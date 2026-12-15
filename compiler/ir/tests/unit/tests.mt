@@ -1976,7 +1976,15 @@ fn verify_store_datatype_and_ext_roundtrip(): Unit {
     let span = Span(1u32, 0u32, 1u32)
     let ty = DataType.Store(mettle_types.TypeId.i64())
     let encoded = ExtOp.make(0u8, ty, 0usize)
+    assert(encoded.type_kind == 82u8, "ExtOp.encode_type must preserve DataType.Store tag 82")
+    assert(encoded.scalar.is(Scalar.I64), "ExtOp.encode_type must retain scalar metadata for DataType.Store scalars")
     assert(encoded.decode_type().is(ty), "ExtOp must round-trip DataType.Store")
+    var pstore = mettle_types.TypeStore.new()
+    let prod_tid = pstore.declare_product(b"StoreProd".to_vec(), true)
+    let prod_ty = DataType.Store(prod_tid)
+    let encoded_prod = ExtOp.make(0u8, prod_ty, 0usize)
+    assert(encoded_prod.type_kind == 82u8, "ExtOp.encode_type must use tag 82 for non-scalar DataType.Store")
+    assert(encoded_prod.decode_type().is(prod_ty), "ExtOp must round-trip non-scalar DataType.Store")
     let block = Block(List<DataType>(), alloc.vec.from_array([Instruction(Operation.Parameter(0usize), span)]),
         Terminator.Return(0usize), span)
     let ok_fn = Function(alloc.vec.from_array([ty]), ty, alloc.vec.from_array([take block]), span,
@@ -2120,6 +2128,384 @@ fn specialize_neutralizes_never_and_builds_callable_adapter(): Unit {
     assert(adapter.result.same(mettle_types.TypeId.i32()), "adapter result must match expected callable")
     let super.borrow_ir.BorrowExit.Unreachable = adapter.blocks[0usize].exit.kind else {
         core.panic.panic("adapter wrapping Never-returning target must terminate as Unreachable")
+    }
+}
+
+@test
+fn verify_va_list_ext_ops(): Unit {
+    let span = Span(1u32, 0u32, 1u32)
+    let unit = DataType.from_scalar(Scalar.Unit)
+    for mode in [0u8, 1u8, 2u8, 3u8] {
+        var store = mettle_types.TypeStore.new()
+        let ptr = store.thin_pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(Scalar.U8)))
+        let insts = alloc.vec.from_array([
+            Instruction(Operation.Parameter(0usize), span),
+            Instruction(Operation.Parameter(1usize), span),
+            Instruction(Operation.Ext(ExtOp.make(50u8, unit, 0usize)), span),
+            Instruction(Operation.Ext(ExtOp.make(51u8, DataType.from_scalar(if mode == 1u8 { Scalar.U8 } else { Scalar.I32 }), 0usize)), span),
+            Instruction(Operation.Ext(ExtOp.make(52u8, unit, if mode == 2u8 { 0usize } else { 1usize }, 0usize, 0usize, if mode == 3u8 { 1u8 } else { 0u8 })), span),
+            Instruction(Operation.Ext(ExtOp.make(53u8, unit, 0usize)), span)
+        ])
+        let block = Block(List<DataType>(), take insts, Terminator.Return(5usize), span)
+        let func = Function(alloc.vec.from_array([ptr, ptr]), unit, alloc.vec.from_array([take block]), span,
+            InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+        let prog = Program(alloc.vec.from_array([Module(alloc.vec.from_array([take func]), List<Product?>(), List<Enumeration?>())]),
+            none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>(), take store)
+        match take capture verify(take prog) {
+            success(_) => assert(mode == 0u8, "invalid va_* ExtOp must fail verification"),
+            failure(err) => {
+                assert(mode != 0u8, "valid va_* ExtOp sequence must pass verification")
+                let Violation.Operand = err.violation else { core.panic.panic("expected Operand violation for invalid va_* op") }
+            }
+        }
+    }
+}
+
+@test
+fn verify_overflow_ext_second_field_must_be_bool(): Unit {
+    let span = Span(1u32, 0u32, 1u32)
+    for bad_second in [false, true] {
+        var store = mettle_types.TypeStore.new()
+        let pair_id = ProductId(0usize, 0usize)
+        let pair_tid = store.declare_product(b"OverflowPair".to_vec(), true)
+        store.register_native_product(pair_id, pair_tid)
+        let pair_ty = store.product_data(pair_id)
+        let second_ty = DataType.from_scalar(if bad_second { Scalar.I32 } else { Scalar.Bool })
+        let products = alloc.vec.from_array([present(Product(alloc.vec.from_array([DataType.from_scalar(Scalar.I32), second_ty]),
+            span, false, none, true, none))])
+        let insts = alloc.vec.from_array([
+            Instruction(Operation.Integer(Scalar.I32, 1u128), span),
+            Instruction(Operation.Integer(Scalar.I32, 2u128), span),
+            Instruction(Operation.Ext(ExtOp.make(9u8, pair_ty, 0usize, 1usize, 0usize, 1u8)), span)
+        ])
+        let block = Block(List<DataType>(), take insts, Terminator.Return(2usize), span)
+        let func = Function(List<DataType>(), pair_ty, alloc.vec.from_array([take block]), span,
+            InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+        let prog = Program(alloc.vec.from_array([Module(alloc.vec.from_array([take func]), take products, List<Enumeration?>())]),
+            none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>(), take store)
+        match take capture verify(take prog) {
+            success(_) => assert(!bad_second, "overflow ExtOp with non-bool second field must fail"),
+            failure(err) => {
+                assert(bad_second, "overflow ExtOp with (i32, bool) must pass")
+                let Violation.Operand = err.violation else { core.panic.panic("expected Operand violation for bad overflow tuple") }
+            }
+        }
+    }
+}
+
+@test
+fn borrow_views_detects_native_erased_and_backing_views(): Unit {
+    var store = mettle_types.TypeStore.new()
+    store.intern_native_views()
+    let erased_tid = store.register_native_erased(0usize)
+    let param_text = store.text_data(SliceBacking.Parameter(0usize)).id()
+    let static_text = store.text_data(SliceBacking.Static).id()
+    let param_bytes = store.mutable_bytes(SliceBacking.Parameter(0usize)).id()
+    assert(!super.borrow_views.view_paths(erased_tid, store).is_empty(), "native erased type must be treated as view/hidden payload")
+    assert(!super.borrow_views.view_paths(param_text, store).is_empty(), "parameter-backed text must be treated as borrowed view")
+    assert(!super.borrow_views.view_paths(param_bytes, store).is_empty(), "parameter-backed mutable bytes must be treated as borrowed view")
+    assert(super.borrow_views.static_view(store, static_text), "static text must be recognized as a static view")
+    assert(!super.borrow_views.static_view(store, param_text), "parameter-backed text must not be static")
+    assert(super.borrow_views.only_static_views(static_text, store), "static text must satisfy only_static_views")
+    assert(!super.borrow_views.only_static_views(param_text, store), "parameter-backed text must fail only_static_views")
+}
+
+@test
+fn cyclic_blocks_detects_self_loops_and_scc_cycles(): Unit {
+    let span = Span(0u32, 0u32, 1u32)
+    // 0 -> 1 (entry), 1 <-> 2 (2-node cycle), 1 -> 3 (self-loop), 3 -> 4 (exit)
+    var blocks = List<super.borrow_ir.BorrowBlock>()
+    blocks.push(super.borrow_ir.BorrowBlock(List<super.borrow_ir.BorrowInstruction>(),
+        super.borrow_ir.BorrowTerminator(super.borrow_ir.BorrowExit.Jump, none, 1usize, 0usize, span)))
+    blocks.push(super.borrow_ir.BorrowBlock(List<super.borrow_ir.BorrowInstruction>(),
+        super.borrow_ir.BorrowTerminator(super.borrow_ir.BorrowExit.Branch, none, 2usize, 3usize, span)))
+    blocks.push(super.borrow_ir.BorrowBlock(List<super.borrow_ir.BorrowInstruction>(),
+        super.borrow_ir.BorrowTerminator(super.borrow_ir.BorrowExit.Jump, none, 1usize, 0usize, span)))
+    blocks.push(super.borrow_ir.BorrowBlock(List<super.borrow_ir.BorrowInstruction>(),
+        super.borrow_ir.BorrowTerminator(super.borrow_ir.BorrowExit.Branch, none, 3usize, 4usize, span)))
+    blocks.push(super.borrow_ir.BorrowBlock(List<super.borrow_ir.BorrowInstruction>(),
+        super.borrow_ir.BorrowTerminator(super.borrow_ir.BorrowExit.Return, none, 0usize, 0usize, span)))
+    var scopes = List<usize?>(); scopes.push(none)
+    let func = super.borrow_ir.BorrowFunction(b"cfg".to_vec(), mettle_types.TypeId.unit(), 0usize,
+        List<super.borrow_ir.BorrowLocal>(), take blocks, take scopes, List<usize>(), List<usize>(),
+        List<super.borrow_ir.WithinFlow>(), false, false, false, false, span, 0usize,
+        mettle_types.TypeId.unknown(), none, List<usize>(), false, List<mettle_types.TypeId>(), List<usize>(), false)
+    let cyclic = super.borrow_flow.cyclic_blocks(func)
+    assert(!cyclic[0usize], "entry block 0 is acyclic")
+    assert(cyclic[1usize], "block 1 is part of 2-block cycle")
+    assert(cyclic[2usize], "block 2 is part of 2-block cycle")
+    assert(cyclic[3usize], "block 3 has a direct self-loop")
+    assert(!cyclic[4usize], "exit block 4 is acyclic")
+}
+
+@test
+fn verify_ext_pointer_offset_atomic_field_store_and_fat_ptr_rules(): Unit {
+    let span = Span(1u32, 0u32, 1u32)
+    let unit = DataType.from_scalar(Scalar.Unit)
+    // F39: ExtOp(4) accepts flags 0..=3 (inbounds/wrapping add/sub), rejects flags == 4.
+    for flag in [0u8, 1u8, 2u8, 3u8, 4u8] {
+        var store = mettle_types.TypeStore.new()
+        let ptr = store.thin_pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(Scalar.U8)))
+        let insts = alloc.vec.from_array([
+            Instruction(Operation.Parameter(0usize), span),
+            Instruction(Operation.Integer(Scalar.Isize, 1u128), span),
+            Instruction(Operation.Ext(ExtOp.make(4u8, DataType.from_scalar(Scalar.U8), 0usize, 1usize, 0usize, flag)), span)
+        ])
+        let block = Block(List<DataType>(), take insts, Terminator.Return(2usize), span)
+        let func = Function(alloc.vec.from_array([ptr]), ptr, alloc.vec.from_array([take block]), span,
+            InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+        let prog = Program(alloc.vec.from_array([Module(alloc.vec.from_array([take func]), List<Product?>(), List<Enumeration?>())]),
+            none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>(), take store)
+        match take capture verify(take prog) {
+            success(_) => assert(flag <= 3u8, "ExtOp(4) must reject flags > 3"),
+            failure(_) => assert(flag > 3u8, "ExtOp(4) must accept flags 0..=3")
+        }
+    }
+    // F41: Reject 128-bit atomic load.
+    {
+        var store = mettle_types.TypeStore.new()
+        let place128 = store.place(Pointee.Scalar(Scalar.U128), PointerAccess.Mut)
+        let insts = alloc.vec.from_array([
+            Instruction(Operation.Parameter(0usize), span),
+            Instruction(Operation.AtomicOrder(mettle_types.AtomicOrdering.SeqCst), span),
+            Instruction(Operation.AtomicLoad(0usize, 1usize), span)
+        ])
+        let block = Block(List<DataType>(), take insts, Terminator.Return(2usize), span)
+        let func = Function(alloc.vec.from_array([place128]), DataType.from_scalar(Scalar.U128), alloc.vec.from_array([take block]), span,
+            InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+        let prog = Program(alloc.vec.from_array([Module(alloc.vec.from_array([take func]), List<Product?>(), List<Enumeration?>())]),
+            none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>(), take store)
+        let failure(err) = take capture verify(take prog) else { core.panic.panic("128-bit atomic load must fail") }
+        let Violation.Operand = err.violation else { core.panic.panic("expected Operand violation for 128-bit atomic") }
+    }
+    // F46: Reject ExtOp(17) field store with mismatched value type.
+    {
+        var store = mettle_types.TypeStore.new()
+        let pid = ProductId(0usize, 0usize)
+        let tid = store.declare_product(b"Boxed".to_vec(), true)
+        store.register_native_product(pid, tid)
+        let products = alloc.vec.from_array([present(Product(alloc.vec.from_array([DataType.from_scalar(Scalar.I32)]),
+            span, false, none, true, none))])
+        let place = store.place(Pointee.Product(pid), PointerAccess.Mut)
+        let insts = alloc.vec.from_array([
+            Instruction(Operation.Parameter(0usize), span),
+            Instruction(Operation.Boolean(true), span),
+            Instruction(Operation.Ext(ExtOp(17u8, 0u8, 0u8, Scalar.Unit, 0usize, 0usize, 0usize, 1usize, 0usize)), span)
+        ])
+        let block = Block(List<DataType>(), take insts, Terminator.Return(2usize), span)
+        let func = Function(alloc.vec.from_array([place]), unit, alloc.vec.from_array([take block]), span,
+            InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+        let prog = Program(alloc.vec.from_array([Module(alloc.vec.from_array([take func]), take products, List<Enumeration?>())]),
+            none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>(), take store)
+        let failure(err) = take capture verify(take prog) else { core.panic.panic("ExtOp(17) mismatched field store must fail") }
+        let Violation.Operand = err.violation else { core.panic.panic("expected Operand violation for mismatched field store") }
+    }
+    // F47: Reject ExtOp(8) fat pointer construction with non-usize length.
+    {
+        var store = mettle_types.TypeStore.new()
+        store.intern_native_views()
+        let ptr = store.thin_pointer(mettle_types.ThinPointer(PointerAccess.Read, Pointee.Scalar(Scalar.U8)))
+        let slice_ty = store.text_data(SliceBacking.Anonymous)
+        let insts = alloc.vec.from_array([
+            Instruction(Operation.Parameter(0usize), span),
+            Instruction(Operation.Integer(Scalar.I32, 4u128), span),
+            Instruction(Operation.Ext(ExtOp.make(8u8, slice_ty, 0usize, 1usize)), span)
+        ])
+        let block = Block(List<DataType>(), take insts, Terminator.Return(2usize), span)
+        let func = Function(alloc.vec.from_array([ptr]), slice_ty, alloc.vec.from_array([take block]), span,
+            InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+        let prog = Program(alloc.vec.from_array([Module(alloc.vec.from_array([take func]), List<Product?>(), List<Enumeration?>())]),
+            none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>(), take store)
+        let failure(err) = take capture verify(take prog) else { core.panic.panic("ExtOp(8) with i32 length must fail") }
+        let Violation.Operand = err.violation else { core.panic.panic("expected Operand violation for non-usize slice length") }
+    }
+}
+
+@test
+fn verify_ownership_hardening_slice_branch_join_ext_and_cell_coercion(): Unit {
+    let span = Span(1u32, 0u32, 1u32)
+    let unit = DataType.from_scalar(Scalar.Unit)
+    // F22: Reject SliceLiteral duplicating the same owned operand slot.
+    {
+        var store = mettle_types.TypeStore.new()
+        let pid = ProductId(0usize, 0usize)
+        let tid = store.declare_product(b"OwnedItem".to_vec(), false)
+        store.register_native_product(pid, tid)
+        let _ = store.backing_view(SliceBacking.Anonymous, SliceElement.Product(pid))
+        let owned_ty = store.product_data(pid)
+        let products = alloc.vec.from_array([present(Product(alloc.vec.from_array([DataType.from_scalar(Scalar.I32)]),
+            span, false, none, false, none))])
+        let insts = alloc.vec.from_array([
+            Instruction(Operation.MoveOwned(0usize), span),
+            Instruction(Operation.SliceLiteral(SliceElement.Product(pid), alloc.vec.from_array([0usize, 0usize])), span),
+            Instruction(Operation.Unit, span)
+        ])
+        let block = Block(List<DataType>(), take insts, Terminator.Return(2usize), span)
+        let func = Function(alloc.vec.from_array([owned_ty]), unit, alloc.vec.from_array([take block]), span,
+            InlineHint.Default, false, false, none, none, none, alloc.vec.from_array([OwnedRoot(owned_ty, present(0usize))]))
+        let prog = Program(alloc.vec.from_array([Module(alloc.vec.from_array([take func]), take products, List<Enumeration?>())]),
+            none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>(), take store)
+        let failure(err) = take capture verify(take prog) else { core.panic.panic("SliceLiteral duplicating owned slot must fail") }
+        let Violation.Ownership = err.violation else { core.panic.panic("expected Ownership violation for duplicate owned SliceLiteral") }
+    }
+    // F43: Reject Branch where one edge consumes owned SSA value and sibling edge leaks it.
+    {
+        var store = mettle_types.TypeStore.new()
+        let pid = ProductId(0usize, 0usize)
+        let tid = store.declare_product(b"OwnedItem".to_vec(), false)
+        store.register_native_product(pid, tid)
+        let owned_ty = store.product_data(pid)
+        let products = alloc.vec.from_array([present(Product(alloc.vec.from_array([DataType.from_scalar(Scalar.I32)]),
+            span, false, none, false, none))])
+        let b0 = Block(List<DataType>(), alloc.vec.from_array([
+            Instruction(Operation.Parameter(1usize), span),
+            Instruction(Operation.MoveOwned(0usize), span)
+        ]), Terminator.Branch(0usize, Edge(1usize, alloc.vec.from_array([1usize])), Edge(2usize, List<usize>())), span)
+        let b1 = Block(alloc.vec.from_array([owned_ty]), alloc.vec.from_array([
+            Instruction(Operation.Ext(ExtOp.make(24u8, owned_ty, 0usize)), span),
+            Instruction(Operation.Unit, span)
+        ]), Terminator.Return(2usize), span)
+        let b2 = Block(List<DataType>(), alloc.vec.from_array([Instruction(Operation.Unit, span)]), Terminator.Return(0usize), span)
+        let func = Function(alloc.vec.from_array([owned_ty, DataType.from_scalar(Scalar.Bool)]), unit,
+            alloc.vec.from_array([take b0, take b1, take b2]), span, InlineHint.Default, false, false, none, none, none,
+            alloc.vec.from_array([OwnedRoot(owned_ty, present(0usize))]))
+        let prog = Program(alloc.vec.from_array([Module(alloc.vec.from_array([take func]), take products, List<Enumeration?>())]),
+            none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>(), take store)
+        let failure(err) = take capture verify(take prog) else { core.panic.panic("branch edge leaking owned SSA value must fail") }
+        let Violation.Ownership = err.violation else { core.panic.panic("expected Ownership violation for leaked sibling edge") }
+    }
+    // F45: Reject double-consume via ExtOp(24) forget.
+    {
+        var store = mettle_types.TypeStore.new()
+        let pid = ProductId(0usize, 0usize)
+        let tid = store.declare_product(b"OwnedItem".to_vec(), false)
+        store.register_native_product(pid, tid)
+        let owned_ty = store.product_data(pid)
+        let products = alloc.vec.from_array([present(Product(alloc.vec.from_array([DataType.from_scalar(Scalar.I32)]),
+            span, false, none, false, none))])
+        let block = Block(List<DataType>(), alloc.vec.from_array([
+            Instruction(Operation.MoveOwned(0usize), span),
+            Instruction(Operation.Ext(ExtOp.make(24u8, owned_ty, 0usize)), span),
+            Instruction(Operation.Ext(ExtOp.make(24u8, owned_ty, 0usize)), span),
+            Instruction(Operation.Unit, span)
+        ]), Terminator.Return(3usize), span)
+        let func = Function(alloc.vec.from_array([owned_ty]), unit, alloc.vec.from_array([take block]), span,
+            InlineHint.Default, false, false, none, none, none, alloc.vec.from_array([OwnedRoot(owned_ty, present(0usize))]))
+        let prog = Program(alloc.vec.from_array([Module(alloc.vec.from_array([take func]), take products, List<Enumeration?>())]),
+            none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>(), take store)
+        let failure(err) = take capture verify(take prog) else { core.panic.panic("double ExtOp(24) forget must fail") }
+        let Violation.Ownership = err.violation else { core.panic.panic("expected Ownership violation for double forget") }
+    }
+    // F26: Reject passing Read optional_cell(P0) to Mut pointer *mut P0.
+    {
+        var store = mettle_types.TypeStore.new()
+        let pid = ProductId(0usize, 0usize)
+        let tid = store.declare_product(b"CellTarget".to_vec(), false)
+        store.register_native_product(pid, tid)
+        let products = alloc.vec.from_array([present(Product(alloc.vec.from_array([DataType.from_scalar(Scalar.I32)]),
+            span, false, none, false, none))])
+        let cell_read = store.optional_cell(pid, PointerAccess.Read)
+        let mut_ptr = store.thin_pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Product(pid)))
+        let callee_block = Block(List<DataType>(), alloc.vec.from_array([Instruction(Operation.Unit, span)]), Terminator.Return(0usize), span)
+        let callee = Function(alloc.vec.from_array([mut_ptr]), unit, alloc.vec.from_array([take callee_block]), span,
+            InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+        let caller_block = Block(List<DataType>(), alloc.vec.from_array([
+            Instruction(Operation.Parameter(0usize), span),
+            Instruction(Operation.Call(FunctionId(0usize, 0usize), alloc.vec.from_array([0usize])), span)
+        ]), Terminator.Return(1usize), span)
+        let caller = Function(alloc.vec.from_array([cell_read]), unit, alloc.vec.from_array([take caller_block]), span,
+            InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+        let prog = Program(alloc.vec.from_array([Module(alloc.vec.from_array([take callee, take caller]), take products, List<Enumeration?>())]),
+            none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>(), take store)
+        let failure(err) = take capture verify(take prog) else { core.panic.panic("Read optional_cell coerced to Mut pointer must fail") }
+        let Violation.ArgumentType = err.violation else { core.panic.panic("expected ArgumentType violation for Read cell -> Mut pointer") }
+    }
+    // F42: SplitOwned must not rebind a Direct BorrowOwned alias when blocks.len() < fields.len().
+    {
+        var store = mettle_types.TypeStore.new()
+        let child_id = ProductId(0usize, 0usize)
+        let child_tid = store.declare_product(b"ChildOwned".to_vec(), false)
+        store.register_native_product(child_id, child_tid)
+        let parent_id = ProductId(0usize, 1usize)
+        let parent_tid = store.declare_product(b"ParentOwned".to_vec(), false)
+        store.register_native_product(parent_id, parent_tid)
+        let child_ty = store.product_data(child_id)
+        let parent_ty = store.product_data(parent_id)
+        let products = alloc.vec.from_array([
+            present(Product(alloc.vec.from_array([DataType.from_scalar(Scalar.I32)]), span, false, none, false, none)),
+            present(Product(alloc.vec.from_array([child_ty, child_ty]), span, false, none, false, none))
+        ])
+        let block = Block(List<DataType>(), alloc.vec.from_array([
+            Instruction(Operation.BorrowOwned(0usize, false), span),
+            Instruction(Operation.SplitOwned(parent_id, 0usize, alloc.vec.from_array([present(1usize), present(2usize)])), span),
+            Instruction(Operation.ProjectStorage(parent_id, 0usize, 0usize), span),
+            Instruction(Operation.DropOwned(1usize), span),
+            Instruction(Operation.DropOwned(2usize), span),
+            Instruction(Operation.Unit, span)
+        ]), Terminator.Return(5usize), span)
+        let func = Function(alloc.vec.from_array([parent_ty]), unit, alloc.vec.from_array([take block]), span,
+            InlineHint.Default, false, false, none, none, none,
+            alloc.vec.from_array([OwnedRoot(parent_ty, present(0usize)), OwnedRoot(child_ty, none), OwnedRoot(child_ty, none)]))
+        let prog = Program(alloc.vec.from_array([Module(alloc.vec.from_array([take func]), take products, List<Enumeration?>())]),
+            none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>(), take store)
+        let failure(err) = take capture verify(take prog) else { core.panic.panic("SplitOwned must keep direct borrow invalidated") }
+        let Violation.Ownership = err.violation else { core.panic.panic("expected Ownership violation for stale direct borrow after SplitOwned") }
+    }
+    // F44: CFG join must preserve ambiguous owned alias roots rather than dropping them.
+    {
+        var store = mettle_types.TypeStore.new()
+        let pid = ProductId(0usize, 0usize)
+        let tid = store.declare_product(b"OwnedItem".to_vec(), false)
+        store.register_native_product(pid, tid)
+        let owned_ty = store.product_data(pid)
+        let borrow_ty = store.place(Pointee.Product(pid), PointerAccess.Read)
+        let products = alloc.vec.from_array([present(Product(alloc.vec.from_array([DataType.from_scalar(Scalar.I32)]),
+            span, false, none, false, none))])
+        let b0 = Block(List<DataType>(), alloc.vec.from_array([
+            Instruction(Operation.Parameter(2usize), span),
+            Instruction(Operation.BorrowOwned(0usize, false), span),
+            Instruction(Operation.BorrowOwned(1usize, false), span)
+        ]), Terminator.Branch(0usize, Edge(1usize, alloc.vec.from_array([1usize])), Edge(1usize, alloc.vec.from_array([2usize]))), span)
+        let b1 = Block(alloc.vec.from_array([borrow_ty]), alloc.vec.from_array([
+            Instruction(Operation.DropOwned(0usize), span),
+            Instruction(Operation.LoadField(pid, 0usize, 0usize), span),
+            Instruction(Operation.DropOwned(1usize), span),
+            Instruction(Operation.Unit, span)
+        ]), Terminator.Return(4usize), span)
+        let func = Function(alloc.vec.from_array([owned_ty, owned_ty, DataType.from_scalar(Scalar.Bool)]), unit,
+            alloc.vec.from_array([take b0, take b1]), span, InlineHint.Default, false, false, none, none, none,
+            alloc.vec.from_array([OwnedRoot(owned_ty, present(0usize)), OwnedRoot(owned_ty, present(1usize))]))
+        let prog = Program(alloc.vec.from_array([Module(alloc.vec.from_array([take func]), take products, List<Enumeration?>())]),
+            none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>(), take store)
+        let failure(err) = take capture verify(take prog) else { core.panic.panic("join block dropping one aliased root must fail") }
+        let Violation.Ownership = err.violation else { core.panic.panic("expected Ownership violation for ambiguous joined alias") }
+    }
+}
+
+@test
+fn verify_enum_union_layout_does_not_sum_variant_payloads(): Unit {
+    let span = Span(1u32, 0u32, 1u32)
+    var store = mettle_types.TypeStore.new()
+    let eid = EnumId(0usize, 0usize)
+    let etid = store.declare_product(b"BigUnion".to_vec(), true)
+    store.register_native_enumeration(eid, etid)
+    let half = store.array_data(ScalarArray(Scalar.U8, 5000000000000000000usize))
+    var tags = Set<u128>()
+    let _ = tags.insert(0u128)
+    let _ = tags.insert(1u128)
+    let variants = alloc.vec.from_array([
+        VariantFields(0usize, alloc.vec.from_array([half])),
+        VariantFields(1usize, alloc.vec.from_array([half]))
+    ])
+    let enums = alloc.vec.from_array([present(Enumeration(EnumRepresentation.Native, take tags, take variants, true, span))])
+    let block = Block(List<DataType>(), alloc.vec.from_array([Instruction(Operation.Unit, span)]), Terminator.Return(0usize), span)
+    let func = Function(List<DataType>(), DataType.from_scalar(Scalar.Unit), alloc.vec.from_array([take block]), span,
+        InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+    let prog = Program(alloc.vec.from_array([Module(alloc.vec.from_array([take func]), List<Product?>(), take enums)]),
+        none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>(), take store)
+    match take capture verify(take prog) {
+        success(_) => {},
+        failure(_) => core.panic.panic("two-variant enum fitting union layout must not overflow as summed product")
     }
 }
 

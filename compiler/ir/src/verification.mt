@@ -59,7 +59,8 @@ pub parent fn compatible_operand(read program: Program, expected: DataType, actu
                 PointerAccess.Mut => if let PointerAccess.Mut = ap.access { true } else { false }
             }
             if !access_ok { return false }
-            if ep.pointee.identity_key() == ap.pointee.identity_key() { return true }
+            if ep.pointee.identity_key() == ap.pointee.identity_key() ||
+                types.pointee_value_type(ep.pointee).is(types.pointee_value_type(ap.pointee)) { return true }
             let raw_expected = match ep.pointee { Pointee.Scalar(Scalar.U8) | Pointee.Scalar(Scalar.Unit) => true, _ => false }
             let raw_actual = match ap.pointee { Pointee.Scalar(Scalar.U8) | Pointee.Scalar(Scalar.Unit) => true, _ => false }
             return raw_expected || raw_actual
@@ -70,7 +71,8 @@ pub parent fn compatible_operand(read program: Program, expected: DataType, actu
                 PointerAccess.Mut => if let PointerAccess.Mut = access { true } else { false }
             }
             if !access_ok { return false }
-            if ep.pointee.identity_key() == pointee.identity_key() { return true }
+            if ep.pointee.identity_key() == pointee.identity_key() ||
+                types.pointee_value_type(ep.pointee).is(types.pointee_value_type(pointee)) { return true }
             let raw_expected = match ep.pointee { Pointee.Scalar(Scalar.U8) | Pointee.Scalar(Scalar.Unit) => true, _ => false }
             return raw_expected && match pointee {
                 Pointee.Product(_) | Pointee.Scalar(_) | Pointee.Array(_) => true,
@@ -78,7 +80,19 @@ pub parent fn compatible_operand(read program: Program, expected: DataType, actu
                 _ => false
             }
         }
-        return types.optional_cell_of(actual).is_present()
+        if let present((cell_id, cell_access)) = types.optional_cell_of(actual) {
+            let access_ok = match ep.access {
+                PointerAccess.Read => true,
+                PointerAccess.Mut => if let PointerAccess.Mut = cell_access { true } else { false }
+            }
+            if !access_ok { return false }
+            return match ep.pointee {
+                Pointee.Product(id) => id.is(cell_id),
+                Pointee.Scalar(Scalar.U8) | Pointee.Scalar(Scalar.Unit) => true,
+                _ => false
+            }
+        }
+        return false
     }
     let array_place = if let present((array, _)) = types.array_place(actual) { present(array) } else { none }
     if let present(ee) = types.enumeration_of(expected) {
@@ -848,6 +862,50 @@ fn verify_ext_decoded_type(read program: Program, ty: DataType, span: Span): Uni
     }
 }
 
+fn supported_atomic_scalar(sc: Scalar): bool {
+    if sc.is(Scalar.Bool) { return true }
+    let width = sc.integer_width()
+    width == 8u32 || width == 16u32 || width == 32u32 || width == 64u32
+}
+
+fn is_va_list_slot(read program: Program, read block: Block, read values: List<DataType>, slot: usize): bool {
+    slot < values.len() && (is_pointer_like(program, values[slot]) || is_local_storage_slot(block, slot))
+}
+
+fn is_va_arg_type(read program: Program, ty: DataType): bool {
+    if program.types.byte_slice_pointer_of(ty).is_present() { return false }
+    if program.types.is_thin_pointer(ty) || program.types.is_pointer(ty.id()) { return true }
+    if let present(sc) = ty.scalar() {
+        return !sc.is(Scalar.F32) && !sc.is(Scalar.Bool) && !sc.is(Scalar.Char) &&
+            !sc.is(Scalar.Unit) && !sc.is(Scalar.Never) &&
+            (sc.integer_width() == 0u32 || sc.integer_width() >= 32u32)
+    }
+    if let present(pid) = program.types.product_of(ty) {
+        if let present(item) = nominal_product(program, pid) {
+            return !item.byte_tail && item.copyable
+        }
+    }
+    false
+}
+
+fn compatible_store_value(read program: Program, target_ty: DataType, val_ty: DataType): bool {
+    let ptr_store_ok = if let present(sp) = program.types.pointer_of(target_ty), let present(vp) = program.types.pointer_of(val_ty) {
+        let access_ok = match sp.access {
+            PointerAccess.Read => true,
+            PointerAccess.Mut => if let PointerAccess.Mut = vp.access { true } else { false }
+        }
+        let raw_s = match sp.pointee { Pointee.Scalar(Scalar.U8) | Pointee.Scalar(Scalar.Unit) => true, _ => false }
+        let raw_v = match vp.pointee { Pointee.Scalar(Scalar.U8) | Pointee.Scalar(Scalar.Unit) => true, _ => false }
+        access_ok && (sp.pointee.identity_key() == vp.pointee.identity_key() ||
+            program.types.pointee_value_type(sp.pointee).is(program.types.pointee_value_type(vp.pointee)) || raw_s || raw_v)
+    } else if program.types.callable_of(target_ty).is_present() && program.types.callable_of(val_ty).is_present() {
+        target_ty.is(val_ty)
+    } else { false }
+    compatible_operand(program, target_ty, val_ty) || ptr_store_ok ||
+        compatible_fat_ptr(program, target_ty, val_ty) ||
+        (if let present(inner) = program.types.stored_type(val_ty) { compatible_operand(program, target_ty, inner) } else { false })
+}
+
 fn verify_ext_op(read program: Program, read block: Block, read values: List<DataType>, ext: ExtOp, span: Span): DataType throws InvalidIr {
     let k = ext.kind
     if k == 25u8 {
@@ -964,7 +1022,7 @@ fn verify_ext_op(read program: Program, read block: Block, read values: List<Dat
         return result
     }
     if k == 4u8 {
-        if ext.flags > 1u8 || ext.a >= values.len() || ext.b >= values.len() { throw InvalidIr(Violation.Operand, span) }
+        if ext.flags > 3u8 || ext.a >= values.len() || ext.b >= values.len() { throw InvalidIr(Violation.Operand, span) }
         if !is_pointer_like(program, values[ext.a]) { throw InvalidIr(Violation.Operand, span) }
         let present(sc) = values[ext.b].scalar() else { throw InvalidIr(Violation.Operand, span) }
         if sc.integer_width() == 0u32 { throw InvalidIr(Violation.Operand, span) }
@@ -1006,22 +1064,7 @@ fn verify_ext_op(read program: Program, read block: Block, read values: List<Dat
             !ext6_dest_compatible(program, dest_ty, stored_ty) {
             throw InvalidIr(Violation.Operand, span)
         }
-        let val_ty = values[ext.b]
-        let ptr_store_ok = if let present(sp) = program.types.pointer_of(stored_ty), let present(vp) = program.types.pointer_of(val_ty) {
-            let access_ok = match sp.access {
-                PointerAccess.Read => true,
-                PointerAccess.Mut => if let PointerAccess.Mut = vp.access { true } else { false }
-            }
-            let raw_s = match sp.pointee { Pointee.Scalar(Scalar.U8) | Pointee.Scalar(Scalar.Unit) => true, _ => false }
-            let raw_v = match vp.pointee { Pointee.Scalar(Scalar.U8) | Pointee.Scalar(Scalar.Unit) => true, _ => false }
-            access_ok && (sp.pointee.identity_key() == vp.pointee.identity_key() || raw_s || raw_v)
-        } else if program.types.callable_of(stored_ty).is_present() && program.types.callable_of(val_ty).is_present() {
-            stored_ty.is(val_ty)
-        } else { false }
-        let val_ok = compatible_operand(program, stored_ty, val_ty) || ptr_store_ok ||
-            compatible_fat_ptr(program, stored_ty, val_ty) ||
-            (if let present(inner) = program.types.stored_type(val_ty) { compatible_operand(program, stored_ty, inner) } else { false })
-        if !val_ok { throw InvalidIr(Violation.Operand, span) }
+        if !compatible_store_value(program, stored_ty, values[ext.b]) { throw InvalidIr(Violation.Operand, span) }
         return DataType.from_scalar(Scalar.Unit)
     }
     if k == 7u8 {
@@ -1039,27 +1082,45 @@ fn verify_ext_op(read program: Program, read block: Block, read values: List<Dat
     }
     if k == 8u8 {
         if ext.flags > 1u8 || ext.a >= values.len() || ext.b >= values.len() { throw InvalidIr(Violation.Operand, span) }
-        if !is_pointer_like(program, values[ext.a]) { throw InvalidIr(Violation.Operand, span) }
+        if !is_pointer_like(program, values[ext.a]) || !values[ext.b].is_scalar(Scalar.Usize) {
+            throw InvalidIr(Violation.Operand, span)
+        }
         let result = ext.decode_type()
         try verify_ext_decoded_type(program, result, span)
         if ext.flags == 1u8 {
             if program.types.byte_slice_pointer_of(result).is_present(),
-                let present(pointer) = program.types.pointer_of(values[ext.a]), pointer.is_scalar_pointee(Scalar.U8),
-                values[ext.b].is_scalar(Scalar.Usize) { return result }
+                let present(pointer) = program.types.pointer_of(values[ext.a]), pointer.is_scalar_pointee(Scalar.U8) {
+                return result
+            }
             throw InvalidIr(Violation.Operand, span)
         }
-        let present(sc) = values[ext.b].scalar() else { throw InvalidIr(Violation.Operand, span) }
-        if sc.integer_width() == 0u32 { throw InvalidIr(Violation.Operand, span) }
+        let fat_result = is_fat_ptr_like(program, result) ||
+            program.types.is_slice(result.id()) ||
+            (program.types.is_view(result.id()) && program.types.is_slice(program.types.view(result.id()).target))
+        if !fat_result { throw InvalidIr(Violation.Operand, span) }
         return result
     }
     if k >= 9u8 && k <= 11u8 {
+        if ext.flags > 1u8 { throw InvalidIr(Violation.Operand, span) }
         if ext.flags == 1u8 {
             let res_ty = ext.decode_type()
             try verify_ext_decoded_type(program, res_ty, span)
-            let present(pid) = program.types.product_of(res_ty) else { throw InvalidIr(Violation.Operand, span) }
-            let present(prod) = nominal_product(program, pid) else { throw InvalidIr(Violation.Operand, span) }
-            if prod.fields.len() != 2usize { throw InvalidIr(Violation.Operand, span) }
-            let present(sc) = prod.fields[0usize].scalar() else { throw InvalidIr(Violation.Operand, span) }
+            let field_pair: (DataType, DataType)? = if let present(pid) = program.types.product_of(res_ty) {
+                let present(prod) = nominal_product(program, pid) else { throw InvalidIr(Violation.Operand, span) }
+                if prod.fields.len() != 2usize { throw InvalidIr(Violation.Operand, span) }
+                present((prod.fields[0usize], prod.fields[1usize]))
+            } else {
+                let tid = res_ty.id()
+                if program.types.contains(tid) && program.types.is_product(tid) {
+                    let fields = read program.types.product(tid).fields
+                    if fields.len() == 2usize {
+                        present((DataType.Store(fields[0usize].ty), DataType.Store(fields[1usize].ty)))
+                    } else { none }
+                } else { none }
+            }
+            let present((first_field, second_field)) = field_pair else { throw InvalidIr(Violation.Operand, span) }
+            let present(sc) = first_field.scalar() else { throw InvalidIr(Violation.Operand, span) }
+            if !second_field.is_scalar(Scalar.Bool) { throw InvalidIr(Violation.Operand, span) }
             if ext.a >= values.len() || ext.b >= values.len() || sc.integer_width() == 0u32 ||
                 !values[ext.a].is(DataType.from_scalar(sc)) || !values[ext.b].is(DataType.from_scalar(sc)) {
                 throw InvalidIr(Violation.Operand, span)
@@ -1094,10 +1155,27 @@ fn verify_ext_op(read program: Program, read block: Block, read values: List<Dat
         return DataType.from_scalar(ext.scalar)
     }
     if k == 17u8 {
+        if ext.flags != 0u8 { throw InvalidIr(Violation.Operand, span) }
         let prod_id = ProductId(ext.mod_idx, ext.type_idx)
         let present(item) = nominal_product(program, prod_id) else { throw InvalidIr(Violation.Product, span) }
         if ext.a >= values.len() || ext.b >= values.len() || ext.c >= item.fields.len() ||
             !is_pointer_like(program, values[ext.a]) {
+            throw InvalidIr(Violation.Operand, span)
+        }
+        let base_ty = values[ext.a]
+        if let present((place_prod, access)) = program.types.product_place(base_ty) {
+            if !place_prod.is(prod_id) { throw InvalidIr(Violation.Operand, span) }
+            if let PointerAccess.Read = access { throw InvalidIr(Violation.Operand, span) }
+        } else if let present((cell_prod, access)) = program.types.optional_cell_of(base_ty) {
+            if !cell_prod.is(prod_id) { throw InvalidIr(Violation.Operand, span) }
+            if let PointerAccess.Read = access { throw InvalidIr(Violation.Operand, span) }
+        } else if let present(pointer) = program.types.pointer_of(base_ty) {
+            if let PointerAccess.Read = pointer.access { throw InvalidIr(Violation.Operand, span) }
+            if let Pointee.Product(ptr_prod) = pointer.pointee, !ptr_prod.is(prod_id) {
+                throw InvalidIr(Violation.Operand, span)
+            }
+        }
+        if !compatible_store_value(program, item.fields[ext.c], values[ext.b]) {
             throw InvalidIr(Violation.Operand, span)
         }
         return DataType.from_scalar(Scalar.Unit)
@@ -1149,6 +1227,35 @@ fn verify_ext_op(read program: Program, read block: Block, read values: List<Dat
         if ext.a >= values.len() { throw InvalidIr(Violation.Operand, span) }
         return DataType.from_scalar(Scalar.Unit)
     }
+    if k == 50u8 {
+        if ext.flags != 0u8 || !is_va_list_slot(program, block, values, ext.a) {
+            throw InvalidIr(Violation.Operand, span)
+        }
+        return DataType.from_scalar(Scalar.Unit)
+    }
+    if k == 51u8 {
+        if ext.flags != 0u8 || !is_va_list_slot(program, block, values, ext.a) {
+            throw InvalidIr(Violation.Operand, span)
+        }
+        let res_ty = ext.decode_type()
+        try verify_ext_decoded_type(program, res_ty, span)
+        if !is_va_arg_type(program, res_ty) { throw InvalidIr(Violation.Operand, span) }
+        return res_ty
+    }
+    if k == 52u8 {
+        if ext.flags != 0u8 || ext.a == ext.b ||
+            !is_va_list_slot(program, block, values, ext.a) ||
+            !is_va_list_slot(program, block, values, ext.b) {
+            throw InvalidIr(Violation.Operand, span)
+        }
+        return DataType.from_scalar(Scalar.Unit)
+    }
+    if k == 53u8 {
+        if ext.flags != 0u8 || !is_va_list_slot(program, block, values, ext.a) {
+            throw InvalidIr(Violation.Operand, span)
+        }
+        return DataType.from_scalar(Scalar.Unit)
+    }
     if k == 54u8 {
         if ext.a >= values.len() || !program.types.is_ordering(values[ext.a]) {
             throw InvalidIr(Violation.Operand, span)
@@ -1160,7 +1267,7 @@ fn verify_ext_op(read program: Program, read block: Block, read values: List<Dat
             throw InvalidIr(Violation.Operand, span)
         }
         let present((sc, _)) = program.types.scalar_place(values[ext.a]) else { throw InvalidIr(Violation.Operand, span) }
-        if !sc.is(ext.scalar) || (!sc.is(Scalar.Bool) && sc.integer_width() == 0u32) {
+        if !sc.is(ext.scalar) || !supported_atomic_scalar(sc) {
             throw InvalidIr(Violation.Operand, span)
         }
         if !values[ext.b].is_scalar(sc) || !program.types.is_ordering(values[ext.c]) {
@@ -1531,9 +1638,14 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
             },
             Operation.SliceLiteral(element, operands) => {
                 let expected = program.types.slice_element_value_type(element)
+                var seen_owned = Set<usize>()
                 for operand in operands.as_slice() {
                     if operand >= values.len() || !compatible_operand(program, expected, values[operand]) {
                         throw InvalidIr(Violation.Operand, span)
+                    }
+                    if is_owned(program, values[operand]) {
+                        let copied0 = operand
+                        if !seen_owned.insert(copied0) { throw InvalidIr(Violation.Ownership, span) }
                     }
                 }
                 let present(ty) = program.types.find_backing_view(SliceBacking.Anonymous, element) else {
@@ -1755,7 +1867,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                     throw InvalidIr(Violation.Operand, span)
                 }
                 if let present((sc, _)) = program.types.scalar_place(values[address]) {
-                    if !sc.is(Scalar.Bool) && sc.integer_width() == 0u32 { throw InvalidIr(Violation.Operand, span) }
+                    if !supported_atomic_scalar(sc) { throw InvalidIr(Violation.Operand, span) }
                     DataType.from_scalar(sc)
                 } else if let present(pointee) = program.types.read_atomic_of(values[address]) {
                     program.types.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, Pointee.Scalar(pointee)))
@@ -1770,7 +1882,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                     throw InvalidIr(Violation.Operand, span)
                 }
                 if let present((sc, _)) = program.types.scalar_place(values[address]) {
-                        if (!sc.is(Scalar.Bool) && sc.integer_width() == 0u32) ||
+                        if !supported_atomic_scalar(sc) ||
                             !values[expected].is_scalar(sc) || !values[desired].is_scalar(sc) {
                             throw InvalidIr(Violation.Operand, span)
                         }
@@ -2725,6 +2837,7 @@ fn function_needs_owned_flow(read program: Program, read function: Function, rea
                 Operation.InitOwned(_, _) | Operation.MoveOwned(_) | Operation.OwnedOptionalPresent(_) | Operation.BorrowOwned(_, _) | Operation.DropOwned(_) | Operation.SplitOwned(_, _, _) | Operation.ReplaceOptionalCell(_, _, _) => true,
                 Operation.BlackBox(ty, _) => is_owned(program, ty),
                 Operation.Construct(pid, _) => is_owned(program, program.types.product_data(pid)),
+                Operation.SliceLiteral(element, _) => is_owned(program, program.types.slice_element_value_type(element)),
                 Operation.ConstructVariant(eid, _, _) | Operation.EnumVariant(eid, _) =>
                     is_owned(program, program.types.enumeration_data(eid)),
                 Operation.ConstructOutcome(outcome, _, _) =>

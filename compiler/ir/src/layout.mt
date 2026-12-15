@@ -345,16 +345,23 @@ pub parent fn verify_layouts(read program: Program): List<List<LayoutFacts?>> th
                     if item.variants.is_empty() {
                         layouts[module_index][index] = present(LayoutFacts(item.representation.hosted_layout(), false, false))
                     } else if finish {
-                        var result = ProductLayout.new()
-                        let _ = try append_field_layout(program, layouts, mut result, DataType.from_scalar(Scalar.I32), item.span)
+                        var payload_size = 0u64
+                        var payload_align = 1u64
                         var address_only = false
                         var plain_storage = true
                         for variant in item.variants.as_slice() {
+                            var variant_layout = ProductLayout.new()
                             for field in variant.types.as_slice() {
-                                address_only = (try append_field_layout(program, layouts, mut result, field, item.span)) || address_only
+                                address_only = (try append_field_layout(program, layouts, mut variant_layout, field, item.span)) || address_only
                                 plain_storage = plain_storage && (field.scalar().is_present() || plain_field(program, layouts, field))
                             }
+                            let finished = variant_layout.finish()
+                            if finished.size > payload_size { payload_size = finished.size }
+                            if finished.alignment > payload_align { payload_align = finished.alignment }
                         }
+                        var result = ProductLayout.new()
+                        let present(_) = result.append(item.representation.hosted_layout()) else { throw InvalidIr(Violation.Product, item.span) }
+                        let present(_) = result.append(ObjectLayout(payload_size, payload_align)) else { throw InvalidIr(Violation.Product, item.span) }
                         layouts[module_index][index] = present(LayoutFacts(result.finish(), address_only, plain_storage))
                     } else {
                         if status[module_index][index] == 1u8 { throw InvalidIr(Violation.Enumeration, item.span) }
