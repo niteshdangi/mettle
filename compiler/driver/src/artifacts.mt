@@ -14,15 +14,26 @@ import super.sources.{ PackageSources, regular_source }
 
 pub parent copy enum BuildArtifact { Llvm, Object, Executable, StaticLibrary, SharedLibrary, NativeIr, Package }
 
-fn find_clang(read clang: path.Path): path.PathBuf throws io.Error {
-    let parent = clang.parent()
-    if let present(directory) = parent {
-        if !directory.as_os_str().is_empty() { return clang.to_path_buf() }
+pub parent type BuildOutput {
+    pub parent artifact: BuildArtifact
+    pub parent path: path.PathBuf
+}
+
+pub parent fn resolve_tool(read tool: path.Path): path.PathBuf throws io.Error {
+    let parent = tool.parent()
+    if let present(directory) = parent, !directory.as_os_str().is_empty() {
+        let absolute = if tool.is_absolute() { tool.to_path_buf() }
+            else { (try env.current_dir()).join(tool) }
+        if try regular_source(absolute.as_path()) { return absolute }
+        throw io.from_kind(io.ErrorKind.NotFound)
     }
     if let present(search) = take env.var_os(os_str_from_text("PATH")) {
         for directory in env.split_paths(search.as_os_str()) {
-            let candidate = directory.join(clang)
-            if try regular_source(candidate.as_path()) { return candidate }
+            let candidate = directory.join(tool)
+            if try regular_source(candidate.as_path()) {
+                return if candidate.is_absolute() { take candidate }
+                    else { (try env.current_dir()).join(candidate) }
+            }
         }
     }
     throw io.from_kind(io.ErrorKind.NotFound)
@@ -108,7 +119,11 @@ fn stage_artifact(read temporary: path.Path, read output: path.Path, read bytes:
         try handle.write_all(bytes)
         try handle.sync_all()
     }
-    var verifier = process.command_text("llvm-as")
+    let verifier_path = match take capture resolve_tool(path.path_from_text("llvm-as")) {
+        success(tool) => take tool,
+        failure(_) => path.path_from_text("llvm-as").to_path_buf()
+    }
+    var verifier = process.command(verifier_path.as_os_str())
     verifier.arg_text("--disable-output")
     verifier.arg(ir.as_os_str())
     if !(try verifier.status()).succeeded() {
@@ -120,7 +135,7 @@ fn stage_artifact(read temporary: path.Path, read output: path.Path, read bytes:
         return true
     }
     let program = temporary.join("artifact")
-    let tool = match take capture find_clang(clang) {
+    let tool = match take capture resolve_tool(clang) {
         success(tool) => take tool,
         failure(error) => {
             report_tool_error(LinkError.Io(take error), artifact)
@@ -279,34 +294,59 @@ fn resolve_caller_sites(read loaded: PackageSources, read spans: List<Span>): (L
     present((take paths, take sites))
 }
 
-pub parent fn build_llvm(read loaded: PackageSources, read output: path.Path, checks: OverflowChecks,
-    opt: OptLevel, artifact: BuildArtifact, read clang: path.Path): i32 throws io.Error {
-    if !loaded.executable, let BuildArtifact.Executable = artifact {
-        io.eprint("mettle: error[package]: a library entry cannot emit an executable\n")
-        return 1
+pub parent fn build_llvm_targets(read loaded: PackageSources, read targets: [BuildOutput], checks: OverflowChecks,
+    opt: OptLevel, read clang: path.Path): i32 throws io.Error {
+    for target in targets {
+        if !loaded.executable, let BuildArtifact.Executable = target.artifact {
+            io.eprint("mettle: error[package]: a library entry cannot emit an executable\n")
+            return 1
+        }
     }
+    if targets.is_empty() { return 0 }
     var detail = alloc.string.from_text("")
     let verified = match take capture compile_modules_with_detail(loaded.sources, loaded.mounts, loaded.executable, mut detail, loaded.libraries) {
         success(verified) => take verified,
         failure(error) => { return try report_compile_error(loaded, error, detail.as_text()) }
     }
-    if let BuildArtifact.NativeIr = artifact {
-        let native_ir = format_native_ir(verified)
-        return try publish_artifact(output, native_ir.as_bytes(), b"", loaded, opt, artifact, clang)
-    }
-    let native_ir = if let BuildArtifact.Package = artifact { format_native_ir(verified) }
-        else { new() }
-    let spans = caller_spans(verified)
-    let present((paths, sites)) = take resolve_caller_sites(loaded, spans) else {
-        io.eprint("mettle: error[internal]: cannot resolve a caller location in the original source\n")
-        return 1
-    }
-    let ir = match take capture emit_ir(verified, checks, paths, sites) {
-        success(ir) => take ir,
-        failure(_) => {
-            io.eprint("mettle: error[backend]: cannot emit the verified program as hosted LLVM IR\n")
-            return 1
+    var needs_native_ir = false
+    var needs_llvm = false
+    for target in targets {
+        match target.artifact {
+            BuildArtifact.NativeIr => { needs_native_ir = true },
+            BuildArtifact.Package => {
+                needs_native_ir = true
+                needs_llvm = true
+            },
+            _ => { needs_llvm = true }
         }
     }
-    try publish_artifact(output, ir.as_bytes(), native_ir.as_bytes(), loaded, opt, artifact, clang)
+    let native_ir = if needs_native_ir { format_native_ir(verified) } else { new() }
+    let ir = if needs_llvm {
+        let spans = caller_spans(verified)
+        let present((paths, sites)) = take resolve_caller_sites(loaded, spans) else {
+            io.eprint("mettle: error[internal]: cannot resolve a caller location in the original source\n")
+            return 1
+        }
+        match take capture emit_ir(verified, checks, paths, sites) {
+            success(ir) => take ir,
+            failure(_) => {
+                io.eprint("mettle: error[backend]: cannot emit the verified program as hosted LLVM IR\n")
+                return 1
+            }
+        }
+    } else { new() }
+    for target in targets {
+        let bytes = if let BuildArtifact.NativeIr = target.artifact { native_ir.as_bytes() }
+            else { ir.as_bytes() }
+        let status = try publish_artifact(target.path.as_path(), bytes, native_ir.as_bytes(), loaded, opt, target.artifact, clang)
+        if status != 0 { return status }
+    }
+    0
+}
+
+pub parent fn build_llvm(read loaded: PackageSources, read output: path.Path, checks: OverflowChecks,
+    opt: OptLevel, artifact: BuildArtifact, read clang: path.Path): i32 throws io.Error {
+    var targets = List<BuildOutput>()
+    targets.push(BuildOutput(artifact, output.to_path_buf()))
+    try build_llvm_targets(loaded, targets.as_slice(), checks, opt, clang)
 }

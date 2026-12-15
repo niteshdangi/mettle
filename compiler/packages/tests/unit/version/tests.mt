@@ -17,3 +17,16 @@ fn requirement_boundaries(): Unit {
     assert(matches("=0.2.*-rc.1", wildcard_candidate) == present(false), "a partial equality qualified a prerelease")
     assert(matches("*,", release).is_none(), "empty comparator was accepted")
 }
+
+@test
+fn requirement_build_metadata_validation(): Unit {
+    let release = parse("1.2.3").or_panic()
+    assert(matches("=1.2.3+build.01", release) == present(true), "valid build metadata in requirement was rejected")
+    assert(matches(">=1.2.3+exp.sha-5114f85", release) == present(true), "valid hyphenated build metadata was rejected")
+    assert(matches("=1.2.3+", release).is_none(), "empty build metadata after + was accepted")
+    assert(matches("=1.2.3+.meta", release).is_none(), "leading empty build metadata identifier was accepted")
+    assert(matches("=1.2.3+meta.", release).is_none(), "trailing empty build metadata identifier was accepted")
+    assert(matches("=1.2.3+a..b", release).is_none(), "empty dot-separated build metadata identifier was accepted")
+    assert(matches("=1.2.3+a_b", release).is_none(), "underscore in build metadata was accepted")
+    assert(matches("=1.2.3+a+b", release).is_none(), "second + in build metadata was accepted")
+}

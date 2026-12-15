@@ -2,6 +2,60 @@ import alloc.vec.new
 import mettle_syntax.inspect.{ Inspection, InspectionNode }
 import std.io.{ Error, Writer }
 
+fn valid_utf8_width(read bytes: [u8], start: usize): usize {
+    let first = bytes[start]
+    if first < 0x80u8 { return 1usize }
+    if first >= 0xc2u8 && first <= 0xdfu8 {
+        if bytes.len() - start < 2usize { return 0usize }
+        let second = bytes[start + 1usize]
+        if second < 0x80u8 || second > 0xbfu8 { return 0usize }
+        return 2usize
+    }
+    if first >= 0xe0u8 && first <= 0xefu8 {
+        if bytes.len() - start < 3usize { return 0usize }
+        let second = bytes[start + 1usize]
+        let third = bytes[start + 2usize]
+        let second_ok = if first == 0xe0u8 { second >= 0xa0u8 && second <= 0xbfu8 }
+            else if first == 0xedu8 { second >= 0x80u8 && second <= 0x9fu8 }
+            else { second >= 0x80u8 && second <= 0xbfu8 }
+        if !second_ok || third < 0x80u8 || third > 0xbfu8 { return 0usize }
+        return 3usize
+    }
+    if first >= 0xf0u8 && first <= 0xf4u8 {
+        if bytes.len() - start < 4usize { return 0usize }
+        let second = bytes[start + 1usize]
+        let third = bytes[start + 2usize]
+        let fourth = bytes[start + 3usize]
+        let second_ok = if first == 0xf0u8 { second >= 0x90u8 && second <= 0xbfu8 }
+            else if first == 0xf4u8 { second >= 0x80u8 && second <= 0x8fu8 }
+            else { second >= 0x80u8 && second <= 0xbfu8 }
+        if !second_ok || third < 0x80u8 || third > 0xbfu8 ||
+            fourth < 0x80u8 || fourth > 0xbfu8 { return 0usize }
+        return 4usize
+    }
+    0usize
+}
+
+fn invalid_utf8_width(read bytes: [u8], start: usize): usize {
+    let first = bytes[start]
+    let expected = if first >= 0xc2u8 && first <= 0xdfu8 { 2usize }
+        else if first >= 0xe0u8 && first <= 0xefu8 { 3usize }
+        else if first >= 0xf0u8 && first <= 0xf4u8 { 4usize }
+        else { return 1usize }
+    var consumed = 1usize
+    while consumed < expected && start + consumed < bytes.len() {
+        let next = bytes[start + consumed]
+        if next < 0x80u8 || next > 0xbfu8 { break }
+        if consumed == 1usize &&
+            ((first == 0xe0u8 && next < 0xa0u8) ||
+             (first == 0xedu8 && next > 0x9fu8) ||
+             (first == 0xf0u8 && next < 0x90u8) ||
+             (first == 0xf4u8 && next > 0x8fu8)) { break }
+        consumed += 1usize
+    }
+    consumed
+}
+
 pub parent fn write_json_text(mut out: Writer, read bytes: [u8], format_piece: bool): Unit throws Error {
     let hex = b"0123456789abcdef"
     var start = 0usize
@@ -9,6 +63,19 @@ pub parent fn write_json_text(mut out: Writer, read bytes: [u8], format_piece: b
     var escaped = false
     while index < bytes.len() {
         let byte = bytes[index]
+        if byte >= 0x80u8 {
+            escaped = false
+            let width = valid_utf8_width(bytes, index)
+            if width != 0usize {
+                index += width
+            } else {
+                try out.write_all(read bytes[start..index])
+                try out.write_all("\\ufffd".as_bytes())
+                index += invalid_utf8_width(bytes, index)
+                start = index
+            }
+            continue
+        }
         if format_piece && !escaped && (byte == b'{' || byte == b'}') {
             let paired = index + 1usize < bytes.len() && bytes[index + 1usize] == byte
             if paired || byte == b'}' {

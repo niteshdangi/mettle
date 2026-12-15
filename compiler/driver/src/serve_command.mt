@@ -9,6 +9,7 @@ import std.macros.format
 import mettle_packages.{ ResolveOptions, resolve_with }
 import mettle_pipeline.{ CompileError, LoweringError, QueryCache, check_modules_with_detail, check_modules_with_queries }
 import super.{ default_library_dir, format_compile_error, is_supported_target, package_input }
+import super.inspection.write_json_text
 import super.sources.{ load_graph, load_single_graph }
 
 type ServeRequest {
@@ -262,32 +263,15 @@ fn parse_serve_request(read bytes: [u8]): ServeRequest throws JsonError {
     ServeRequest(take resolved_id, take args, false)
 }
 
-fn json_escaped(read bytes: [u8]): List<u8> {
-    let hex = b"0123456789abcdef"
-    var out = List<u8>()
-    for byte in bytes {
-        if byte == b'"' || byte == b'\\' { out.push(b'\\'); out.push(byte) }
-        else if byte == b'\n' { out.push(b'\\'); out.push(b'n') }
-        else if byte == b'\r' { out.push(b'\\'); out.push(b'r') }
-        else if byte == b'\t' { out.push(b'\\'); out.push(b't') }
-        else if byte < 32u8 {
-            out.extend_from_slice([b'\\', b'u', b'0', b'0', hex[(byte >> 4u8) as usize], hex[(byte & 15u8) as usize]])
-        } else { out.push(byte) }
-    }
-    out
-}
-
 fn write_serve_response(mut out: Writer, read id_raw: [u8], status: i32,
     read stdout_bytes: [u8], read stderr_bytes: [u8],
     query_hits: usize = 0usize, function_hits: usize = 0usize, instance_hits: usize = 0usize): Unit throws io.Error {
     try out.write("{\"id\":")
     try out.write_all(id_raw)
     try out.write(f",\"status\":{status},\"stdout\":\"")
-    let escaped_stdout = json_escaped(stdout_bytes)
-    try out.write_all(escaped_stdout.as_slice())
+    try write_json_text(mut out, stdout_bytes, false)
     try out.write("\",\"stderr\":\"")
-    let escaped_stderr = json_escaped(stderr_bytes)
-    try out.write_all(escaped_stderr.as_slice())
+    try write_json_text(mut out, stderr_bytes, false)
     try out.write(f"\",\"queryHits\":{query_hits},\"functionQueryHits\":{function_hits},\"instanceQueryHits\":{instance_hits}}}\n")
 }
 

@@ -34,7 +34,7 @@ fn identifiers(read text: Text, prerelease: bool): bool {
 fn partial(read text: Text, complete: bool): Partial? {
     let plus = text.find_byte(b'+').or(text.len())
     let (base, build) = text.split_at(plus)
-    if complete && plus < text.len() && !identifiers(build.split_at(1usize).1, false) { return none }
+    if plus < text.len() && !identifiers(build.split_at(1usize).1, false) { return none }
     let dash = base.find_byte(b'-').or(base.len())
     let (numbers, _) = base.split_at(dash)
     let (_, pre) = base.split_at(if dash < base.len() { dash + 1 } else { dash })

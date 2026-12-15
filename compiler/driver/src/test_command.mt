@@ -65,7 +65,9 @@ type PendingTest {
     child: process.Child
 }
 
-enum TestPoll { Running, TimedOut, Exited(process.ExitStatus), StartError(io.Error) }
+enum TestPoll { Running, TimedOut, Exited(process.ExitStatus), StartError(io.Error), PollError(io.Error) }
+
+enum TestOutput { Captured(List<u8>), ReadError(io.Error) }
 
 type CollectedDoctest {
     source_index: usize
@@ -197,55 +199,79 @@ fn spawn_test(read file: path.Path, read program: path.Path, index: usize): proc
     try command.spawn()
 }
 
-fn classify_test(read entry: TestEntry, take poll: TestPoll, take output: List<u8>,
+fn classify_test(read entry: TestEntry, take poll: TestPoll, take output: TestOutput,
     duration: u128): TestResult {
+    let bytes = match take output {
+        TestOutput.Captured(data) => take data,
+        TestOutput.ReadError(read_error) => {
+            let read_msg = read_error.message()
+            let reason = match take poll {
+                TestPoll.StartError(error) => {
+                    let msg = error.message()
+                    format(f"cannot start the test process: {msg}")
+                },
+                TestPoll.PollError(error) => {
+                    let msg = error.message()
+                    format(f"cannot wait for the test process: {msg}; cannot read test output: {read_msg}")
+                },
+                TestPoll.TimedOut => format(f"timed out; cannot read test output: {read_msg}"),
+                TestPoll.Running => format(f"test process did not finish; cannot read test output: {read_msg}"),
+                TestPoll.Exited(_) => format(f"cannot read test output: {read_msg}")
+            }
+            return TestResult(TestVerdict.Infrastructure, take reason, List<u8>(), new(), duration, true)
+        }
+    }
     match take poll {
-        TestPoll.Running => TestResult(TestVerdict.Infrastructure, from_text("test process did not finish"), take output, new(), duration, true),
-        TestPoll.TimedOut => TestResult(TestVerdict.TimedOut, from_text("timed out"), take output, new(), duration, true),
+        TestPoll.Running => TestResult(TestVerdict.Infrastructure, from_text("test process did not finish"), take bytes, new(), duration, true),
+        TestPoll.TimedOut => TestResult(TestVerdict.TimedOut, from_text("timed out"), take bytes, new(), duration, true),
         TestPoll.StartError(error) => {
             let msg = error.message()
-            TestResult(TestVerdict.Infrastructure, format(f"cannot start the test process: {msg}"), take output, new(), duration, true)
+            TestResult(TestVerdict.Infrastructure, format(f"cannot start the test process: {msg}"), take bytes, new(), duration, true)
+        },
+        TestPoll.PollError(error) => {
+            let msg = error.message()
+            TestResult(TestVerdict.Infrastructure, format(f"cannot wait for the test process: {msg}"), take bytes, new(), duration, true)
         },
         TestPoll.Exited(exit) => {
             let signal = exit.signal()
             let code = exit.code()
             if signal.is_none(), let present(c) = code, c == harness.USAGE_STATUS {
-                return TestResult(TestVerdict.Infrastructure, from_text("the harness did not know the selected test"), take output, new(), duration, true)
+                return TestResult(TestVerdict.Infrastructure, from_text("the harness did not know the selected test"), take bytes, new(), duration, true)
             }
             let panicked = signal.is_none() && code == present(101)
             if entry.should_panic {
                 if let present(sig) = signal, sig != 6 {
                     let desc = harness.signal_description(sig)
                     let text = desc.as_text()
-                    return TestResult(TestVerdict.Terminated, format(f"terminated by {text}"), take output, new(), duration, true)
+                    return TestResult(TestVerdict.Terminated, format(f"terminated by {text}"), take bytes, new(), duration, true)
                 }
                 if !(panicked || signal.is_present()) {
-                    return TestResult(TestVerdict.Failed, from_text("test did not panic as declared"), take output, new(), duration, true)
+                    return TestResult(TestVerdict.Failed, from_text("test did not panic as declared"), take bytes, new(), duration, true)
                 }
-                if !entry.panic_message.is_empty() && !bytes_contain(output.as_slice(), entry.panic_message.as_slice()) {
+                if !entry.panic_message.is_empty() && !bytes_contain(bytes.as_slice(), entry.panic_message.as_slice()) {
                     let expected = String.from_utf8_lossy(entry.panic_message.as_slice())
                     let msg = expected.as_text()
-                    return TestResult(TestVerdict.Failed, format(f"panic output does not contain \"{msg}\""), take output, new(), duration, true)
+                    return TestResult(TestVerdict.Failed, format(f"panic output does not contain \"{msg}\""), take bytes, new(), duration, true)
                 }
-                return TestResult(TestVerdict.Passed, new(), take output, new(), duration, true)
+                return TestResult(TestVerdict.Passed, new(), take bytes, new(), duration, true)
             }
             if let present(sig) = signal {
                 let desc = harness.signal_description(sig)
                 let text = desc.as_text()
-                return TestResult(TestVerdict.Terminated, format(f"terminated by {text}"), take output, new(), duration, true)
+                return TestResult(TestVerdict.Terminated, format(f"terminated by {text}"), take bytes, new(), duration, true)
             }
             if code == present(0) {
-                return TestResult(TestVerdict.Passed, new(), take output, new(), duration, true)
+                return TestResult(TestVerdict.Passed, new(), take bytes, new(), duration, true)
             }
             if panicked {
-                let reason = if bytes_contain(output.as_slice(), "panicked".as_bytes()) { new() } else { from_text("panicked") }
-                return TestResult(TestVerdict.Failed, take reason, take output, new(), duration, true)
+                let reason = if bytes_contain(bytes.as_slice(), "panicked".as_bytes()) { new() } else { from_text("panicked") }
+                return TestResult(TestVerdict.Failed, take reason, take bytes, new(), duration, true)
             }
             if code == present(harness.FAILURE_STATUS) {
-                return TestResult(TestVerdict.Failed, from_text("returned its failure"), take output, new(), duration, true)
+                return TestResult(TestVerdict.Failed, from_text("returned its failure"), take bytes, new(), duration, true)
             }
             let exit_code = code.or(1)
-            TestResult(TestVerdict.Terminated, format(f"exited with status {exit_code}"), take output, new(), duration, true)
+            TestResult(TestVerdict.Terminated, format(f"exited with status {exit_code}"), take bytes, new(), duration, true)
         }
     }
 }
@@ -303,7 +329,7 @@ fn run_selected_tests(read options: TestOptions, read directory: path.Path,
             match take capture spawn_test(file.as_path(), target.program.as_path(), target.harness_index) {
                 success(child) => active.push(PendingTest(entry_index, take file, started, take child)),
                 failure(error) => {
-                    let result = classify_test(entry, TestPoll.StartError(take error), List<u8>(), started.elapsed().as_nanos())
+                    let result = classify_test(entry, TestPoll.StartError(take error), TestOutput.Captured(List<u8>()), started.elapsed().as_nanos())
                     let _ = core.mem.replace(mut results[entry_index], present(take result))
                 }
             }
@@ -314,7 +340,7 @@ fn run_selected_tests(read options: TestOptions, read directory: path.Path,
             var poll = match take capture active[i].child.try_wait() {
                 success(present(exit)) => TestPoll.Exited(exit),
                 success(none) => TestPoll.Running,
-                failure(error) => TestPoll.StartError(take error)
+                failure(error) => TestPoll.PollError(take error)
             }
             if let TestPoll.Running = poll, let present(limit) = options.timeout_seconds {
                 if active[i].started.elapsed().as_secs() >= limit as u64 {
@@ -328,11 +354,11 @@ fn run_selected_tests(read options: TestOptions, read directory: path.Path,
             } else {
                 let item = active.remove(i)
                 let duration = item.started.elapsed().as_nanos()
-                let bytes = match take capture fs.read_bytes(item.file.as_path()) {
-                    success(data) => take data,
-                    failure(_) => List<u8>()
+                let output = match take capture fs.read_bytes(item.file.as_path()) {
+                    success(data) => TestOutput.Captured(take data),
+                    failure(error) => TestOutput.ReadError(take error)
                 }
-                let result = classify_test(read entries[item.pos], take poll, take bytes, duration)
+                let result = classify_test(read entries[item.pos], take poll, take output, duration)
                 let _ = core.mem.replace(mut results[item.pos], present(take result))
                 progressed = true
             }
