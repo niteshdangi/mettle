@@ -557,6 +557,7 @@ pub copy enum Binding {
     ResizeWith(NodeId, NodeId, ProductId, Pointee, FunctionId),
     ByteWindows(NodeId, NodeId),
     IteratorLoop(FunctionId, usize?),
+    IterableLoop(FunctionId, FunctionId, usize?),
     InitializeResultField(ProductId, usize), ReadResultField(ProductId, usize),
     TextBytes(NodeId), ByteParts(NodeId, ProductId), FormatLiteral(FunctionId),
     FormatRecipe(FunctionId, FunctionId, FunctionId, ProductId), ErasedWriteSink(ProductId, FunctionId, usize),
@@ -1716,6 +1717,8 @@ fn require_type(read store: mettle_types.TypeStore, mut body: Body, value: Value
     if let ValueType.ReadProduct(a) = expected, let ValueType.Product(b) = actual, a.is(b) { return }
     if let ValueType.Product(a) = expected, let ValueType.ReadByteProduct(b) = actual, a.is(b) { return }
     if let ValueType.ReadByteProduct(a) = expected, let ValueType.Product(b) = actual, a.is(b) { return }
+    if let ValueType.Product(a) = expected, let ValueType.RegionProduct(b, _) = actual, a.is(b) { return }
+    if let ValueType.RegionProduct(a, _) = expected, let ValueType.Product(b) = actual, a.is(b) { return }
     if let ValueType.ReadProduct(a) = expected, let ValueType.ReadByteProduct(b) = actual, a.is(b) { return }
     if let ValueType.ReadByteProduct(a) = expected, let ValueType.ReadProduct(b) = actual, a.is(b) { return }
     if let ValueType.Optional(mettle_types.CopyPayload.Product(a)) = expected,
@@ -3207,6 +3210,16 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                 declarations[owner].parameters.push(take names)
                 declarations[owner].functions.push(Function(request.expression, request.body, request.result, take inputs,
                     false, 0usize, InlineHint.Default, false, false, none, none, none, none, List<usize>()))
+                if let present(parent_subs) = declarations[owner].member_substitutions.get(id.index) {
+                    var copy_subs = Map<List<u8>, TypeIdentity>()
+                    var sit = parent_subs.keys()
+                    while let present(sk) = sit.next() {
+                        if let present(sv) = parent_subs.get(*sk) {
+                            let _ = copy_subs.insert(sk.as_slice().to_vec(), *sv)
+                        }
+                    }
+                    let _ = declarations[owner].member_substitutions.insert(index + 0usize, take copy_subs)
+                }
                 let key = (id.index, request.expression.index)
                 let _ = declarations[owner].closure_bodies.insert(key, FunctionId(owner, index))
                 let _ = enqueued.insert((owner, index))
@@ -3311,6 +3324,17 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                     }
                     if let present(Binding.FormatRecipe(m_fn, tf_fn, p_fn, _)) = expr.binding {
                         for fn_id in [m_fn, tf_fn, p_fn] {
+                            if record_queries && cur_body_hashes.contains_key((fn_id.module_index, fn_id.index)) &&
+                                fn_callee_seen.insert((fn_id.module_index, fn_id.index)) {
+                                fn_callees.push((fn_id.module_index, fn_id.index))
+                            }
+                            if enqueued.insert((fn_id.module_index, fn_id.index)) {
+                                pending.push_back(DefinitionWork(fn_id, List<GenericArgument>()))
+                            }
+                        }
+                    }
+                    if let present(Binding.IterableLoop(make_fn, next_fn, _)) = expr.binding {
+                        for fn_id in [make_fn, next_fn] {
                             if record_queries && cur_body_hashes.contains_key((fn_id.module_index, fn_id.index)) &&
                                 fn_callee_seen.insert((fn_id.module_index, fn_id.index)) {
                                 fn_callees.push((fn_id.module_index, fn_id.index))

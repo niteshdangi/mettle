@@ -145,7 +145,9 @@ pub fn declare_nominals(read sources: List<SourceModule>, read declarations: Lis
         let scope = read declarations[owner]
         for index in 0usize..scope.products.len() {
             let header = read scope.products[index]
-            if header.application.is_present() || header.tuple_fields.is_present() { continue }
+            if header.application.is_present() { continue }
+            if let present(fields) = header.tuple_fields.as_view(),
+                !fields.is_empty() || header.name.is_empty() || header.name[0usize] == 40u8 { continue }
             let ty = registry.store.declare_product(canonical_name(sources, owner, header.name.as_slice()), header.copyable)
             { let copied0 = ty; let _ = registry.products.insert((owner, index), copied0) }
             registry.store.register_native_product(ProductId(owner, index), ty, !header.regions.is_empty())
@@ -189,7 +191,13 @@ pub fn define_nominals(read sources: List<SourceModule>, read declarations: List
             let header = read declarations[owner].products[index]
             // Interned applications and tuples carry syntax of another declaration; their fields are
             // the origin's fields under substitution, which instantiation derives.
-            if header.application.is_present() || header.tuple_fields.is_present() { continue }
+            if header.application.is_present() { continue }
+            if let present(tfields) = header.tuple_fields.as_view() {
+                if !tfields.is_empty() || header.name.is_empty() || header.name[0usize] == 40u8 { continue }
+                let ty = *registry.products.get((owner, index)).or_panic()
+                registry.store.define_product(ty, List<TypeField>())
+                continue
+            }
             let ty = *registry.products.get((owner, index)).or_panic()
             var scope = TypeScope.empty()
             if let present(parameters) = registry.product_parameters.get((owner, index)) {

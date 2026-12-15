@@ -224,14 +224,26 @@ fn typed_interface_type(read store: mettle_types.TypeStore, read sources: List<S
             }
             return store.byte_slice_pointer(PointerAccess.Read)
         }
+        if inner.kind.is(NodeKind.TypeOutcome) || inner.kind.is(NodeKind.TypeTuple) || inner.kind.is(NodeKind.TypeOptional) {
+            if let present(tid) = declarations[owner].typed_annotations.get(node_syntax.span.begin) {
+                return DataType.Store(*tid)
+            }
+        }
         let resolved = try typed_interface_type(store, sources, declarations, layouts, mounts, libraries, owner, target, inner, b"", false, instance)
         if let present(id) = store.read_byte_product_of(resolved) { return try read_optional_data(store, declarations, owner, node_syntax.span, mettle_types.CopyPayload.ReadProduct(id)) }
         if let present((id, _)) = store.product_place(resolved) { return try read_optional_data(store, declarations, owner, node_syntax.span, mettle_types.CopyPayload.ReadProduct(id)) }
         if let present(payload) = store.copy_payload(resolved) { return try read_optional_data(store, declarations, owner, node_syntax.span, payload) }
-        if store.outcome_of(resolved).is_present() || store.optional_payload_of(resolved).is_present() {
+        if store.outcome_of(resolved).is_present() || store.is_outcome(resolved.id()) ||
+            store.optional_payload_of(resolved).is_present() || store.is_optional(resolved.id()) ||
+            store.is_tuple(resolved.id()) {
             return try read_optional_data(store, declarations, owner, node_syntax.span, mettle_types.CopyPayload.Store(resolved.id()))
         }
         return store.byte_slice_pointer(PointerAccess.Read)
+    }
+    if node_syntax.kind.is(NodeKind.TypeTuple) {
+        if let present(tid) = declarations[owner].typed_annotations.get(node_syntax.span.begin) {
+            return DataType.Store(*tid)
+        }
     }
     if node_syntax.kind.is(NodeKind.TypeOutcome) {
         let parsed = read source.syntax

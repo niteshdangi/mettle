@@ -414,14 +414,41 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                                 let origin = node(parsed, child(parsed, member, 1u32)).span
                                 read source.bytes.as_slice()[origin.begin as usize..origin.end as usize] == b"static"
                             }
+                            let access = if view.kind.is(NodeKind.TypeBorrow) {
+                                try thin_pointer_access(source.bytes.as_slice(), parsed, view)
+                            } else { PointerAccess.Read }
                             let inner = if view.kind.is(NodeKind.TypeBorrow) && view.children.end > view.children.begin {
                                 node(parsed, child(parsed, view, 0u32))
                             } else { view }
-                            if inner.kind.is(NodeKind.TypeName),
+                            let bound_identity: TypeIdentity? = if inner.kind.is(NodeKind.TypeName) && inner.children.end - inner.children.begin == 1u32 {
+                                let ident = node(parsed, child(parsed, inner, 0u32))
+                                let sp = try name(source.bytes.as_slice(), parsed, ident)
+                                match bindings {
+                                    TypeBindings.Empty => none,
+                                    TypeBindings.Outer => if let present(v) = outer.get(sp) { present(*v) } else { none },
+                                    TypeBindings.Local(idx) => if let present(v) = environments[idx].substitutions.get(sp) { present(*v) } else { none }
+                                }
+                            } else { none }
+                            if let present(b_id) = bound_identity {
+                                if registry.store.identity_is_text(b_id) {
+                                    work.push(if is_static { TypeWork.PushTupleText } else { TypeWork.PushTupleBorrowedText })
+                                } else if let present(b_pt) = registry.store.identity_pointee(b_id) {
+                                    work.push(TypeWork.PushTuplePointer(access))
+                                    values.push(b_pt)
+                                } else {
+                                    work.push(TypeWork.PushTuplePointer(access))
+                                    values.push(Pointee.Scalar(Scalar.U8))
+                                }
+                            } else if inner.kind.is(NodeKind.TypeName),
                                 let present(NominalType.Text) = try annotation_nominal(sources, declarations, package_mounts, libraries, scope, inner) {
                                 work.push(if is_static { TypeWork.PushTupleText } else { TypeWork.PushTupleBorrowedText })
+                            } else if !inner.kind.is(NodeKind.TypeSlice) && !inner.kind.is(NodeKind.TypeErased) &&
+                                !inner.kind.is(NodeKind.TypeCallable) && !inner.kind.is(NodeKind.TypeBorrow) &&
+                                !inner.kind.is(NodeKind.TypeSources) {
+                                work.push(TypeWork.PushTuplePointer(access))
+                                work.push(TypeWork.Target(scope, inner, bindings, depth, true))
                             } else {
-                                work.push(TypeWork.PushTuplePointer(PointerAccess.Read))
+                                work.push(TypeWork.PushTuplePointer(access))
                                 values.push(Pointee.Scalar(Scalar.U8))
                             }
                         } else {

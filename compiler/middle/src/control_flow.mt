@@ -1920,20 +1920,58 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
             let present(tpt1) = builder.types.field_pointer_of(checked[tbl_id.module_index].products[tbl_id.index].fields[1usize].field_type),
             let Pointee.Scalar(Scalar.U8) = tpt1.pointee { true } else { false })
         let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(at) }
-        let has_witness = if let present(Binding.IteratorLoop(_, _)) = fact.binding { true } else { false }
+        let has_witness = match fact.binding {
+            present(Binding.IteratorLoop(_, _) | Binding.IterableLoop(_, _, _)) => true,
+            _ => false
+        }
         if has_witness || (!is_list && !is_map && !is_set) {
             let body_id = parsed.children[(item.children.end - 1u32) as usize]
             let offset = if frontend.loop_label(parsed, item).is_present() { 1usize } else { 0usize }
             let pat_id = child(parsed, item, offset)
-            let iterator = if let present(Binding.IteratorLoop(next, _)) = fact.binding {
-                let present(payload) = builder.types.optional_payload_of(checked[next.module_index].functions[next.index].result) else { throw LoweringError.Inconsistent(at) }
-                present((FunctionId(next.module_index, next.index), payload))
-            } else { find_iterator_next(sources, checked, builder.types, iter_id) }
+            let (make_opt, iterator): (FunctionId?, (FunctionId, mettle_types.CopyPayload)?) = match fact.binding {
+                present(Binding.IterableLoop(make_fn, next, _)) => {
+                    let present(payload) = builder.types.optional_payload_of(checked[next.module_index].functions[next.index].result) else { throw LoweringError.Inconsistent(at) }
+                    (present(FunctionId(make_fn.module_index, make_fn.index)), present((FunctionId(next.module_index, next.index), payload)))
+                },
+                present(Binding.IteratorLoop(next, _)) => {
+                    let present(payload) = builder.types.optional_payload_of(checked[next.module_index].functions[next.index].result) else { throw LoweringError.Inconsistent(at) }
+                    (none, present((FunctionId(next.module_index, next.index), payload)))
+                },
+                _ => (none, find_iterator_next(sources, checked, builder.types, iter_id))
+            }
             if let present((next_fn, payload)) = iterator {
-                let iter_place = if let present(_) = builder.types.mut_product_place(base.value_type) { base }
-                    else if base.root.is_present() { try builder.read_value(base, at, true) }
+                var iter_base = base
+                var borrow_base_root: usize? = none
+                if let present(make_fn) = make_opt {
+                    let make_sig = read checked[make_fn.module_index].functions[make_fn.index]
+                    let make_param = make_sig.parameters[0usize]
+                    let make_arg = if builder.types.mut_product_place(make_param).is_present() {
+                        if let present(br) = base.root { borrow_base_root = present(br) }
+                        if builder.types.mut_product_place(base.value_type).is_present() { base }
+                        else if base.root.is_present() { try builder.read_value(base, at, true) }
+                        else {
+                            try builder.address(base, at)
+                            try builder.pop_value(at)
+                        }
+                    } else if builder.types.product_place(make_param).is_present() {
+                        if let present(br) = base.root { borrow_base_root = present(br) }
+                        if builder.types.product_place(base.value_type).is_present() { base }
+                        else if base.root.is_present() { try builder.read_value(base, at, false) }
+                        else {
+                            try builder.address(base, at)
+                            try builder.pop_value(at)
+                        }
+                    } else {
+                        try builder.take_value(base, at)
+                    }
+                    builder.emit_value(Operation.Call(make_fn, alloc.vec.from_array([make_arg.slot])), make_sig.result, at)
+                    if owns_value(checked, builder.types, make_sig.result) { try builder.protect(make_sig.result, at) }
+                    iter_base = try builder.pop_value(at)
+                }
+                let iter_place = if let present(_) = builder.types.mut_product_place(iter_base.value_type) { iter_base }
+                    else if iter_base.root.is_present() { try builder.read_value(iter_base, at, true) }
                     else {
-                        try builder.address(base, at)
+                        try builder.address(iter_base, at)
                         try builder.pop_value(at)
                     }
                 let locals = builder.locals.len()
@@ -1967,8 +2005,12 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
                     builder.enter(run_body)
                     try builder.pop_value(at)
                 }
-                let binding = if let present(Binding.IteratorLoop(_, loop_slot)) = fact.binding { loop_slot }
-                    else if let present(Binding.Local(slot)) = fact.binding { present(slot) } else { none }
+                let binding = match fact.binding {
+                    present(Binding.IterableLoop(_, _, loop_slot)) => loop_slot,
+                    present(Binding.IteratorLoop(_, loop_slot)) => loop_slot,
+                    present(Binding.Local(slot)) => present(slot),
+                    _ => none
+                }
                 if let present(slot) = binding {
                     var v = elem_val
                     if expressions.local_is_addressed(slot) && v.root.is_none() && builder.types.stored_type(v.value_type).is_none() && builder.types.as_place(v.value_type).is_present() {
@@ -1981,7 +2023,14 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
                 } else if elem_val.root.is_present() {
                     builder.drop_value(elem_val, at)
                 }
-                if let present(br) = base.root {
+                if let present(br) = borrow_base_root {
+                    var in_local = false
+                    for lb in builder.locals.as_slice() {
+                        if lb.value.root == present(br) { in_local = true; break }
+                    }
+                    if !in_local { builder.work.push(Work.DropRoot(br, at)) }
+                }
+                if let present(br) = iter_base.root {
                     var in_local = false
                     for lb in builder.locals.as_slice() {
                         if lb.value.root == present(br) { in_local = true; break }

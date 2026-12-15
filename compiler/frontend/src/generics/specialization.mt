@@ -17,8 +17,8 @@ import super.super.{ BinaryProductDemand, Binding, Body, CallbackBound, Callback
     ref_cell_payload, require_type, source_file, take_owned_place, unsupported };
 import super.super.types.nominal_types.{ annotation_nominal, inherited_read_contract, product_pointee, read_product_type, signature_type,
     thin_pointee };
-import super.super.declaration.declaration_syntax.{ contains_generic_parameter, enumeration, generic_parameter, parameter_default,
-    required_parameter_count, thin_pointer_access };
+import super.super.declaration.declaration_syntax.{ contains_generic_parameter, enumeration, generic_parameter, parameter_annotation,
+    parameter_default, required_parameter_count, thin_pointer_access };
 import super.generic_bodies.{ dependent_product_parts, generic_type_argument, require_call_safety };
 import super.super.resolution.name_lookup.{ function_target, module_target, same_type_identity, static_method_path };
 import super.super.resolution.intrinsics.macro_reference_scope;
@@ -27,7 +27,255 @@ import super.obligations.{ dependent_copy_product, dependent_enum_instance, depe
 import super.super.checking.places.{ checked_place, ungroup };
 import super.super.checking.body_checking.expression;
 import super.super.checking.arguments.{ call_argument, call_argument_value, format_argument, optional_cell_argument, place_argument };
-import super.super.checking.store_support.{ copy_payload_to_store_id, generic_arg_erased, generic_arg_is_slice, generic_arg_is_text, generic_arg_optional_payload, generic_arg_pointee, generic_arg_product, generic_arg_scalar, generic_arg_slice_element, identity_to_generic_arg, scalar_to_store, slice_element_to_pointee, store_scalar, value_type_to_store_id };
+import super.super.checking.store_support.{ copy_payload_to_store_id, generic_arg_erased, generic_arg_is_slice, generic_arg_is_text, generic_arg_optional_payload, generic_arg_pointee, generic_arg_product, generic_arg_scalar, generic_arg_slice_element, identity_to_generic_arg, scalar_to_store, slice_element_to_pointee, store_product_id, store_scalar, value_type_to_store_id };
+
+internal fn check_generic_apply_param<region r>(read context: Context<region r>, mut body: Body,
+    declaration: FunctionDeclaration, read generic: GenericSignature, param_index: usize,
+    argument: NodeId, reachable: bool, span: Span, mut inferred: List<GenericArgument?>): bool? throws CheckError {
+    let header = read context.declarations[declaration.module_index].function_headers[declaration.index]
+    if param_index >= header.parameters.len() { return none }
+    let decl_src = source_file(context.sources, declaration.module_index)
+    let decl_parsed = read decl_src.syntax
+    let decl_bytes = decl_src.bytes.as_slice()
+    let pnode = node(decl_parsed, header.parameters[param_index])
+    let ann = node(decl_parsed, child(decl_parsed, pnode, parameter_annotation(decl_parsed, pnode)))
+    let ptr_acc: PointerAccess? = if ann.kind.is(NodeKind.TypePointer),
+        let success(acc) = capture thin_pointer_access(decl_bytes, decl_parsed, ann) {
+        present(acc)
+    } else { none }
+    let target = if ptr_acc.is_present() { node(decl_parsed, child(decl_parsed, ann, 0u32)) } else { ann }
+    if !target.kind.is(NodeKind.TypeApply) { return none }
+    let head = node(decl_parsed, child(decl_parsed, target, 0u32))
+    let decl_mounts = read context.package_mounts[context.sources[declaration.module_index].package_index]
+    let success(present(NominalType.Product(origin))) = capture annotation_nominal(context.sources, context.declarations,
+        decl_mounts, context.libraries, declaration.module_index, head) else { return none }
+    let actual = try expression(context, mut body, argument, reachable)
+    if let present(value) = actual {
+        let matched_prod: ProductId? = if let present(expected_acc) = ptr_acc {
+            if let ValueType.Store(atid) = value, let present(tp) = context.types.store.thin_pointer_parts(atid) {
+                if let PointerAccess.Mut = expected_acc, let PointerAccess.Read = tp.access {
+                    throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type")
+                }
+                match tp.pointee {
+                    Pointee.Product(p) => present(p),
+                    Pointee.Store(ptid) => store_product_id(context, ptid),
+                    _ => none
+                }
+            } else { none }
+        } else {
+            match value {
+                ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.RegionProduct(p, _) => present(p),
+                ValueType.Store(tid) => store_product_id(context, tid),
+                _ => none
+            }
+        }
+        let present(prod) = matched_prod else {
+            throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type")
+        }
+        let present(app) = context.declarations[prod.module_index].products[prod.index].application.as_view() else {
+            throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type")
+        }
+        if !app.origin.is(origin) {
+            throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type")
+        }
+        let arg_nodes = node(decl_parsed, child(decl_parsed, target, 1u32))
+        var arg_pos = 0usize
+        for pos in arg_nodes.children.begin..arg_nodes.children.end {
+            let raw = node(decl_parsed, decl_parsed.children[pos as usize])
+            if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
+            if arg_pos >= app.arguments.len() { break }
+            if let success(arg_ann) = capture generic_type_argument(decl_parsed, decl_parsed.children[pos as usize]),
+                arg_ann.kind.is(NodeKind.TypeName) && arg_ann.children.end - arg_ann.children.begin == 1u32,
+                let success(sp) = take capture name(decl_bytes, decl_parsed, node(decl_parsed, child(decl_parsed, arg_ann, 0u32))),
+                let present(identity) = identity_to_generic_arg(context, app.arguments[arg_pos]) {
+                for ni in 0usize..generic.names.len() {
+                    if generic.names[ni].as_slice() == sp.as_slice() {
+                        if let present(previous) = inferred[ni] {
+                            if previous.key() != identity.key() {
+                                throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
+                            }
+                        } else {
+                            try require_concrete_bounds(context, generic.bounds[ni], identity, span)
+                            inferred[ni] = present(identity)
+                        }
+                        break
+                    }
+                }
+            }
+            arg_pos += 1usize
+        }
+    }
+    present(actual.is_present())
+}
+
+fn resolve_unit_type_apply<region r>(read context: Context<region r>, declaration_module: usize,
+    read generic: GenericSignature, read actual_types: [GenericArgument], target_node: SyntaxNode): (ProductId?, ProductId?, List<TypeIdentity>) {
+    let decl_src = source_file(context.sources, declaration_module)
+    let decl_parsed = read decl_src.syntax
+    let decl_bytes = decl_src.bytes.as_slice()
+    if !target_node.kind.is(NodeKind.TypeApply) { return (none, none, List<TypeIdentity>()) }
+    let head = node(decl_parsed, child(decl_parsed, target_node, 0u32))
+    let decl_mounts = read context.package_mounts[context.sources[declaration_module].package_index]
+    let success(present(NominalType.Product(origin))) = capture annotation_nominal(context.sources, context.declarations,
+        decl_mounts, context.libraries, declaration_module, head) else {
+        return (none, none, List<TypeIdentity>())
+    }
+    let res_args = node(decl_parsed, child(decl_parsed, target_node, 1u32))
+    var wanted = List<TypeIdentity>()
+    for pos in res_args.children.begin..res_args.children.end {
+        let raw = node(decl_parsed, decl_parsed.children[pos as usize])
+        if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
+        let success(arg_ann) = capture generic_type_argument(decl_parsed, decl_parsed.children[pos as usize]) else {
+            return (none, none, List<TypeIdentity>())
+        }
+        var resolved_ti: TypeIdentity? = none
+        if arg_ann.kind.is(NodeKind.TypeApply) {
+            let (inner_prod, inner_miss, inner_wanted) = resolve_unit_type_apply(context, declaration_module, generic, actual_types, arg_ann)
+            if let present(ip) = inner_prod {
+                resolved_ti = present(TypeIdentity.Store(context.types.store.product_data(ip).id()))
+            } else if inner_miss.is_present() {
+                return (none, inner_miss, take inner_wanted)
+            }
+        } else if arg_ann.kind.is(NodeKind.TypeName) {
+            if arg_ann.children.end - arg_ann.children.begin == 1u32,
+                let success(sp) = take capture name(decl_bytes, decl_parsed, node(decl_parsed, child(decl_parsed, arg_ann, 0u32))) {
+                for ni in 0usize..generic.names.len() {
+                    if generic.names[ni].as_slice() == sp.as_slice() && ni < actual_types.len() {
+                        resolved_ti = actual_types[ni].find_identity(context.types.store)
+                        break
+                    }
+                }
+                if resolved_ti.is_none(), let present(sc) = primitive_scalar(sp.as_slice()) {
+                    resolved_ti = present(TypeIdentity.Store(scalar_to_store(sc)))
+                }
+            }
+            if resolved_ti.is_none(), let success(present(nom)) = capture annotation_nominal(context.sources, context.declarations,
+                decl_mounts, context.libraries, declaration_module, arg_ann) {
+                resolved_ti = match nom {
+                    NominalType.Product(dp) => present(TypeIdentity.Store(context.types.store.product_data(dp).id())),
+                    NominalType.Enumeration(de) => present(TypeIdentity.Store(context.types.store.enumeration_data(de).id())),
+                    _ => none
+                }
+            }
+        }
+        if let present(ti) = resolved_ti { wanted.push(ti) } else { return (none, none, List<TypeIdentity>()) }
+    }
+    if wanted.is_empty() { return (none, none, List<TypeIdentity>()) }
+    let origin_params = read context.declarations[origin.module_index].products[origin.index].parameters
+    let orig_mounts = read context.package_mounts[context.sources[origin.module_index].package_index]
+    if wanted.len() < origin_params.len() {
+        var extra = List<TypeIdentity>()
+        var defaults_ok = true
+        for pi in wanted.len()..origin_params.len() {
+            let present(def_node) = origin_params[pi].default_type else { defaults_ok = false; break }
+            if let success(pt) = capture product_pointee(context.sources, context.declarations, orig_mounts,
+                context.libraries, origin.module_index, none, def_node) {
+                let dt_opt = match pt {
+                    Pointee.Scalar(sc) => present(TypeIdentity.Store(scalar_to_store(sc))),
+                    Pointee.Product(dp) => present(TypeIdentity.Store(context.types.store.product_data(dp).id())),
+                    Pointee.Enumeration(de) => present(TypeIdentity.Store(context.types.store.enumeration_data(de).id())),
+                    _ => none
+                }
+                if let present(dti) = dt_opt { extra.push(dti) } else { defaults_ok = false; break }
+            } else { defaults_ok = false; break }
+        }
+        if defaults_ok {
+            for ei in 0usize..extra.len() { let item = extra[ei]; wanted.push(item) }
+        }
+    }
+    let candidates = read context.declarations[origin.module_index].products
+    for ci in 0usize..candidates.len() {
+        if let present(app) = candidates[ci].application.as_view(),
+            app.origin.is(origin) && app.arguments.len() == wanted.len() {
+            var eq = true
+            for wi in 0usize..wanted.len() {
+                if !same_type_identity(app.arguments[wi], wanted[wi]) { eq = false; break }
+            }
+            if eq { return (present(ProductId(origin.module_index, ci)), none, List<TypeIdentity>()) }
+        }
+    }
+    for ci in 0usize..candidates.len() {
+        if let present(app) = candidates[ci].application.as_view(),
+            app.origin.is(origin) && app.arguments.len() >= wanted.len() {
+            var eq = true
+            for wi in 0usize..wanted.len() {
+                if !same_type_identity(app.arguments[wi], wanted[wi]) { eq = false; break }
+            }
+            if eq { return (present(ProductId(origin.module_index, ci)), none, List<TypeIdentity>()) }
+        }
+    }
+    (none, present(origin), take wanted)
+}
+
+internal fn resolve_generic_unit_result<region r>(read context: Context<region r>, mut body: Body,
+    declaration: FunctionDeclaration, read generic: GenericSignature, read actual_types: [GenericArgument],
+    expected_value: ValueType?, span: Span): (DataType?, ValueType) throws CheckError {
+    let header = read context.declarations[declaration.module_index].function_headers[declaration.index]
+    let decl_src = source_file(context.sources, declaration.module_index)
+    let decl_parsed = read decl_src.syntax
+    let decl_bytes = decl_src.bytes.as_slice()
+    let res_node = node(decl_parsed, header.result)
+    let ptr_acc: PointerAccess? = if res_node.kind.is(NodeKind.TypePointer),
+        let success(acc) = capture thin_pointer_access(decl_bytes, decl_parsed, res_node) {
+        present(acc)
+    } else { none }
+    let target_node = if ptr_acc.is_present() { node(decl_parsed, child(decl_parsed, res_node, 0u32)) } else { res_node }
+    var found_res: DataType? = none
+    var missing_origin: ProductId? = none
+    var missing_wanted = List<TypeIdentity>()
+    if target_node.kind.is(NodeKind.TypeApply) {
+        let (matched_prod, miss_org, miss_want) = resolve_unit_type_apply(context, declaration.module_index, generic, actual_types, target_node)
+        if let present(prod) = matched_prod {
+            if let present(acc) = ptr_acc {
+                if let present(ptid) = context.types.store.find_thin_pointer(mettle_types.ThinPointer(acc, Pointee.Product(prod))) {
+                    found_res = present(DataType.Store(ptid))
+                }
+            } else {
+                found_res = present(context.types.store.product_data(prod))
+            }
+        } else if miss_org.is_present() {
+            missing_origin = miss_org
+            missing_wanted = take miss_want
+        }
+    }
+    if let present(resolved) = found_res {
+        return (present(resolved), ValueType.from_result(context.types.store, resolved))
+    }
+    if let present(origin) = missing_origin {
+        let origin_params = read context.declarations[origin.module_index].products[origin.index].parameters
+        if missing_wanted.len() == 1usize {
+            var trailing_defaults = origin_params.len() >= 1usize
+            for pi in 1usize..origin_params.len() {
+                if origin_params[pi].default_type.is_none() { trailing_defaults = false; break }
+            }
+            if trailing_defaults, let present(demand_arg) = identity_to_generic_arg(context, missing_wanted[0usize]) {
+                body.product_demand = present(ProductDemand.UnaryDefault(origin, demand_arg, span))
+                throw unsupported(span)
+            }
+        } else if missing_wanted.len() == 2usize && origin_params.len() == 2usize,
+            let present(p1) = context.types.store.product_of(DataType.Store(missing_wanted[0usize].id())),
+            let present(p2) = context.types.store.product_of(DataType.Store(missing_wanted[1usize].id())) {
+            body.product_demand = present(ProductDemand.Binary(BinaryProductDemand(origin, p1, p2, span)))
+            throw unsupported(span)
+        } else if missing_wanted.len() >= 2usize && missing_wanted.len() <= origin_params.len() && {
+            var defaults = true
+            for pi in missing_wanted.len()..origin_params.len() {
+                if origin_params[pi].default_type.is_none() { defaults = false; break }
+            }
+            defaults
+        } {
+            body.product_demand = present(ProductDemand.MultiGeneric(context.owner.module_index, origin, take missing_wanted, span))
+            throw unsupported(span)
+        }
+    }
+    if ptr_acc.is_none(), let present(ValueType.Product(exp)) = expected_value,
+        context.declarations[exp.module_index].products[exp.index].application.is_present() {
+        let dt = context.types.store.product_data(exp)
+        return (present(dt), ValueType.from_result(context.types.store, dt))
+    }
+    let dt = DataType.from_scalar(Scalar.Unit)
+    (present(dt), ValueType.from_result(context.types.store, dt))
+}
 
 internal fn concrete_generic_type(read store: mettle_types.TypeStore, value: GenericType): DataType? {
     if let GenericType.Store(id) = value {
@@ -1421,6 +1669,11 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
             completes = completes && actual.is_present()
             continue
         }
+        if let GenericType.Store(p_tid) = parameter, p_tid.same(mettle_types.store.records.TypeId.unit()),
+            let present(ok) = try check_generic_apply_param(context, mut body, declaration, generic, index, argument, reachable && completes, span, mut inferred) {
+            completes = completes && ok
+            continue
+        }
         let expected = match parameter {
             GenericType.Store(tid) => {
                 let present(sc) = store_scalar(tid) else { throw unsupported(span) }
@@ -1536,132 +1789,7 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
         let dt = try specialize_tuple_result(context, mut body, declaration.module_index, generic, id, actual_types.as_slice())
         (present(dt), ValueType.from_result(context.types.store, dt))
     } else if let GenericType.Store(res_tid) = generic.result, res_tid.same(mettle_types.store.records.TypeId.unit()) {
-        let decl_src = source_file(context.sources, declaration.module_index)
-        let decl_parsed = read decl_src.syntax
-        let decl_bytes = decl_src.bytes.as_slice()
-        let res_node = node(decl_parsed, header.result)
-        var found_res: DataType? = none
-        var missing_origin: ProductId? = none
-        var missing_wanted = List<TypeIdentity>()
-        if res_node.kind.is(NodeKind.TypeApply) {
-            let head = node(decl_parsed, child(decl_parsed, res_node, 0u32))
-            let decl_mounts = read context.package_mounts[context.sources[declaration.module_index].package_index]
-            if let success(present(NominalType.Product(origin))) = capture annotation_nominal(context.sources, context.declarations,
-                decl_mounts, context.libraries, declaration.module_index, head) {
-                let res_args = node(decl_parsed, child(decl_parsed, res_node, 1u32))
-                var wanted = List<TypeIdentity>()
-                var all_ok = true
-                for pos in res_args.children.begin..res_args.children.end {
-                    let raw = node(decl_parsed, decl_parsed.children[pos as usize])
-                    if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
-                    let success(arg_ann) = capture generic_type_argument(decl_parsed, decl_parsed.children[pos as usize]) else { all_ok = false; break }
-                    var resolved_ti: TypeIdentity? = none
-                    if arg_ann.kind.is(NodeKind.TypeName) && arg_ann.children.end - arg_ann.children.begin == 1u32,
-                        let success(sp) = take capture name(decl_bytes, decl_parsed, node(decl_parsed, child(decl_parsed, arg_ann, 0u32))) {
-                        for ni in 0usize..generic.names.len() {
-                            if generic.names[ni].as_slice() == sp.as_slice() && ni < actual_types.len() {
-                                resolved_ti = actual_types[ni].find_identity(context.types.store)
-                                break
-                            }
-                        }
-                    }
-                    if let present(ti) = resolved_ti { wanted.push(ti) } else { all_ok = false; break }
-                }
-                if all_ok && !wanted.is_empty() {
-                    let origin_params = read context.declarations[origin.module_index].products[origin.index].parameters
-                    let orig_src = source_file(context.sources, origin.module_index)
-                    let orig_mounts = read context.package_mounts[context.sources[origin.module_index].package_index]
-                    if wanted.len() < origin_params.len() {
-                        var extra = List<TypeIdentity>()
-                        var defaults_ok = true
-                        for pi in wanted.len()..origin_params.len() {
-                            let present(def_node) = origin_params[pi].default_type else { defaults_ok = false; break }
-                            if let success(pt) = capture product_pointee(context.sources, context.declarations, orig_mounts,
-                                context.libraries, origin.module_index, none, def_node) {
-                                let dt_opt = match pt {
-                                    Pointee.Scalar(sc) => present(TypeIdentity.Store(scalar_to_store(sc))),
-                                    Pointee.Product(dp) => present(TypeIdentity.Store(context.types.store.product_data(dp).id())),
-                                    Pointee.Enumeration(de) => present(TypeIdentity.Store(context.types.store.enumeration_data(de).id())),
-                                    _ => none
-                                }
-                                if let present(dti) = dt_opt { extra.push(dti) } else { defaults_ok = false; break }
-                            } else { defaults_ok = false; break }
-                        }
-                        if defaults_ok {
-                            for ei in 0usize..extra.len() { let item = extra[ei]; wanted.push(item) }
-                        }
-                    }
-                    let candidates = read context.declarations[origin.module_index].products
-                    for ci in 0usize..candidates.len() {
-                        if let present(app) = candidates[ci].application.as_view(),
-                            app.origin.is(origin) && app.arguments.len() == wanted.len() {
-                            var eq = true
-                            for wi in 0usize..wanted.len() {
-                                if !same_type_identity(app.arguments[wi], wanted[wi]) { eq = false; break }
-                            }
-                            if eq { found_res = present(context.types.store.product_data(ProductId(origin.module_index, ci))); break }
-                        }
-                    }
-                    if found_res.is_none() {
-                        for ci in 0usize..candidates.len() {
-                            if let present(app) = candidates[ci].application.as_view(),
-                                app.origin.is(origin) && app.arguments.len() >= wanted.len() {
-                                var eq = true
-                                for wi in 0usize..wanted.len() {
-                                    if !same_type_identity(app.arguments[wi], wanted[wi]) { eq = false; break }
-                                }
-                                if eq { found_res = present(context.types.store.product_data(ProductId(origin.module_index, ci))); break }
-                            }
-                        }
-                    }
-                    if found_res.is_none() {
-                        missing_origin = present(origin)
-                        missing_wanted = take wanted
-                    }
-                }
-            }
-        }
-        if let present(resolved) = found_res { (present(resolved), ValueType.from_result(context.types.store, resolved)) }
-        else if let present(origin) = missing_origin {
-            let origin_params = read context.declarations[origin.module_index].products[origin.index].parameters
-            if missing_wanted.len() == 1usize {
-                var trailing_defaults = origin_params.len() >= 1usize
-                for pi in 1usize..origin_params.len() {
-                    if origin_params[pi].default_type.is_none() { trailing_defaults = false; break }
-                }
-                if trailing_defaults, let present(demand_arg) = identity_to_generic_arg(context, missing_wanted[0usize]) {
-                    body.product_demand = present(ProductDemand.UnaryDefault(origin, demand_arg, arguments.span))
-                    throw unsupported(arguments.span)
-                }
-            } else if missing_wanted.len() == 2usize && origin_params.len() == 2usize,
-                let present(p1) = context.types.store.product_of(DataType.Store(missing_wanted[0usize].id())),
-                let present(p2) = context.types.store.product_of(DataType.Store(missing_wanted[1usize].id())) {
-                body.product_demand = present(ProductDemand.Binary(BinaryProductDemand(origin, p1, p2, arguments.span)))
-                throw unsupported(arguments.span)
-            } else if missing_wanted.len() >= 2usize && missing_wanted.len() <= origin_params.len() && {
-                var defaults = true
-                for pi in missing_wanted.len()..origin_params.len() {
-                    if origin_params[pi].default_type.is_none() { defaults = false; break }
-                }
-                defaults
-            } {
-                // `Map<K, V>` with defaulted trailing parameters: materialize the instance, then retry.
-                body.product_demand = present(ProductDemand.MultiGeneric(context.owner.module_index, origin, take missing_wanted, arguments.span))
-                throw unsupported(arguments.span)
-            }
-            let dt = if let present(ValueType.Product(exp)) = expected_value,
-                context.declarations[exp.module_index].products[exp.index].application.is_present() {
-                context.types.store.product_data(exp)
-            } else { DataType.from_scalar(Scalar.Unit) }
-            (present(dt), ValueType.from_result(context.types.store, dt))
-        } else if let present(ValueType.Product(exp)) = expected_value,
-            context.declarations[exp.module_index].products[exp.index].application.is_present() {
-            let dt = context.types.store.product_data(exp)
-            (present(dt), ValueType.from_result(context.types.store, dt))
-        } else {
-            let dt = DataType.from_scalar(Scalar.Unit)
-            (present(dt), ValueType.from_result(context.types.store, dt))
-        }
+        try resolve_generic_unit_result(context, mut body, declaration, generic, actual_types.as_slice(), expected_value, arguments.span)
     } else if let present(substituted) = substitute(context.types.store, generic.result, actual_types.as_slice(), context.layouts) {
         let dt = if let present(product) = context.types.store.product_of(substituted),
             context.layouts[product.module_index][product.index].region_field.is_present(),
@@ -2190,6 +2318,85 @@ internal fn intern_specialization(mut store: mettle_types.TypeStore, take reques
                         parameters.push(store.product_data(prod))
                     }
                 } else { throw unsupported(Span(0, 0, 0)) }
+            } else if let GenericType.Store(v_tid) = value, v_tid.same(mettle_types.store.records.TypeId.unit()) {
+                let param_slot = parameters.len() - (header.method_receiver.is_present() as usize)
+                var resolved_unit: DataType? = none
+                if param_slot < header.parameters.len() {
+                    let decl_src = source_file(sources, owner)
+                    let decl_parsed = read decl_src.syntax
+                    let decl_bytes = decl_src.bytes.as_slice()
+                    let pnode = node(decl_parsed, header.parameters[param_slot])
+                    let ann = node(decl_parsed, child(decl_parsed, pnode, parameter_annotation(decl_parsed, pnode)))
+                    let ptr_acc: PointerAccess? = if ann.kind.is(NodeKind.TypePointer),
+                        let success(acc) = capture thin_pointer_access(decl_bytes, decl_parsed, ann) {
+                        present(acc)
+                    } else { none }
+                    let target = if ptr_acc.is_present() { node(decl_parsed, child(decl_parsed, ann, 0u32)) } else { ann }
+                    if target.kind.is(NodeKind.TypeApply) {
+                        let head = node(decl_parsed, child(decl_parsed, target, 0u32))
+                        let origin_opt: ProductId? = if head.kind.is(NodeKind.Name),
+                            let success(sp) = take capture name(decl_bytes, decl_parsed, head) {
+                            if let present(found) = declarations[owner].type_names.get(sp),
+                                let NominalType.Product(p) = *found { present(p) }
+                            else if let present(imp) = declarations[owner].imports.get(sp),
+                                let present(NominalType.Product(p)) = imp.nominal { present(p) }
+                            else { none }
+                        } else { none }
+                        if let present(origin) = origin_opt {
+                            let res_args = node(decl_parsed, child(decl_parsed, target, 1u32))
+                            var wanted = List<TypeIdentity>()
+                            var all_ok = true
+                            for pos in res_args.children.begin..res_args.children.end {
+                                let raw = node(decl_parsed, decl_parsed.children[pos as usize])
+                                if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
+                                let success(arg_ann) = capture generic_type_argument(decl_parsed, decl_parsed.children[pos as usize]) else { all_ok = false; break }
+                                var resolved_ti: TypeIdentity? = none
+                                if arg_ann.kind.is(NodeKind.TypeName) && arg_ann.children.end - arg_ann.children.begin == 1u32,
+                                    let success(sp) = take capture name(decl_bytes, decl_parsed, node(decl_parsed, child(decl_parsed, arg_ann, 0u32))) {
+                                    for ni in 0usize..signature.names.len() {
+                                        if signature.names[ni].as_slice() == sp.as_slice() && ni < arguments.len() {
+                                            resolved_ti = arguments[ni].find_identity(store)
+                                            break
+                                        }
+                                    }
+                                }
+                                if let present(ti) = resolved_ti { wanted.push(ti) } else { all_ok = false; break }
+                            }
+                            if all_ok && !wanted.is_empty() {
+                                let candidates = read declarations[origin.module_index].products
+                                var matched_prod: ProductId? = none
+                                for ci in 0usize..candidates.len() {
+                                    if let present(app) = candidates[ci].application.as_view(),
+                                        app.origin.is(origin) && app.arguments.len() >= wanted.len() {
+                                        var eq = true
+                                        for wi in 0usize..wanted.len() {
+                                            if !same_type_identity(app.arguments[wi], wanted[wi]) { eq = false; break }
+                                        }
+                                        if eq { matched_prod = present(ProductId(origin.module_index, ci)); break }
+                                    }
+                                }
+                                if let present(prod) = matched_prod {
+                                    if let present(acc) = ptr_acc {
+                                        resolved_unit = present(DataType.Store(store.thin_pointer_type(mettle_types.ThinPointer(acc, Pointee.Product(prod)))))
+                                    } else {
+                                        let is_read_param = param_slot < signature.takes.len() && !signature.takes[param_slot]
+                                        resolved_unit = present(if is_read_param {
+                                            read_product_type(store, prod, layouts[prod.module_index][prod.index])
+                                        } else {
+                                            store.product_data(prod)
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let present(dt) = resolved_unit {
+                    parameters.push(dt)
+                } else {
+                    let present(sub_ty) = substitute_mut(mut store, value, arguments, layouts) else { throw unsupported(Span(0, 0, 0)) }
+                    parameters.push(sub_ty)
+                }
             } else {
                 let present(sub_ty) = substitute_mut(mut store, value, arguments, layouts) else { throw unsupported(Span(0, 0, 0)) }
                 parameters.push(sub_ty)

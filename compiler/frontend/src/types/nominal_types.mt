@@ -1071,7 +1071,7 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
             }
             return store.byte_slice_pointer(PointerAccess.Read)
         }
-        if syntax.kind.is(NodeKind.TypeOptional) || syntax.kind.is(NodeKind.TypeOutcome) {
+        if syntax.kind.is(NodeKind.TypeOptional) || syntax.kind.is(NodeKind.TypeOutcome) || syntax.kind.is(NodeKind.TypeTuple) {
             if let present(tid) = declarations[module_index].typed_annotations.get(annotation.span.begin) {
                 return DataType.Store(*tid)
             }

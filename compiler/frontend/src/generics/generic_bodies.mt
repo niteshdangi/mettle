@@ -1747,10 +1747,10 @@ fn check_generic_projection<region r>(read context: Context<region r>, read sign
                 let (bound_id, supplied) = try interface_application(context.sources, context.declarations, context.mounts,
                     context.libraries, context.owner.module_index, annotation)
                 for s in 0usize..supplied.len() {
-                    let k = s
+                    let k = s + 0usize
                     let v = supplied[s]
                     let v_match = supplied[s]
-                    positional.push(usize.MAX)
+                    positional.push(slot + 0usize)
                     let _ = concrete_positional.insert(k, v)
                     supplied_generics.push(match v_match {
                         Pointee.Scalar(sc) => GenericType.Store(scalar_to_store(sc)),
@@ -1764,7 +1764,7 @@ fn check_generic_projection<region r>(read context: Context<region r>, read sign
             let regions = List<usize>()
             var equalities = Map<usize, Pointee>()
             try require_abstract_interface(signature.bounds[slot],
-                super.super.InterfaceRequirement(slot, contract, take positional, take concrete_positional,
+                super.super.InterfaceRequirement(slot + 0usize, contract, take positional, take concrete_positional,
                     take equalities, Map<usize, super.super.RegionalEquality>()), regions.as_slice(), annotation.span)
             let member = node(parsed, child(parsed, application, 2u32))
             let method = try name(bytes, parsed, member)
@@ -2106,11 +2106,17 @@ fn generic_optional_method<region r>(read context: Context<region r>, mut moved:
         if method.as_slice() == b"is_none" || method.as_slice() == b"is_present" {
             return present(GenericType.Store(scalar_to_store(Scalar.Bool)))
         }
+        if method.as_slice() == b"`take`" || method.as_slice() == b"take" || method.as_slice() == b"take_value" {
+            return present(value)
+        }
         return none
     }
     let present(payload) = gt_optional(context.types.store, value) else { return none }
     if method.as_slice() == b"is_none" || method.as_slice() == b"is_present" {
         return present(GenericType.Store(scalar_to_store(Scalar.Bool)))
+    }
+    if method.as_slice() == b"`take`" || method.as_slice() == b"take" || method.as_slice() == b"take_value" {
+        return present(value)
     }
     if method.as_slice() != b"or_panic" { return none }
     let concrete = context.types.store.copy_value_type(payload)
@@ -2666,6 +2672,20 @@ fn check_generic_assignment<region r>(read context: Context<region r>, read sign
     let spelling = read bytes[op.begin as usize..op.end as usize]
     if target.kind.is(NodeKind.Field) {
         let base = node(parsed, child(parsed, target, 0u32))
+        if base.kind.is(NodeKind.Name),
+            let present(index) = moved.find_local((try name(bytes, parsed, base)).as_slice()),
+            gt_product(context.types.store, moved.locals[index].value).is_present() {
+            if !moved.locals[index].writable {
+                throw CheckError(CheckPhase.Ownership, target.span, "cannot assign to an immutable binding")
+            }
+            let root = signature.parameters.len() + index
+            try moved.require_exclusive_view(root, target.span)
+            let field = try check_generic_field(context, signature, parameters, mut moved, target, false)
+            if gt_is_never(field) { return field }
+            if let present(scalar) = gt_scalar(field) {
+                return try assign_generic_scalar(context, signature, parameters, mut moved, item, scalar, op)
+            }
+        }
         if base.kind.is(NodeKind.Index) {
             let list = node(parsed, ungroup(parsed, child(parsed, base, 0u32)))
             if list.kind.is(NodeKind.Name), let present(index) = moved.find_local((try name(bytes, parsed, list)).as_slice()),

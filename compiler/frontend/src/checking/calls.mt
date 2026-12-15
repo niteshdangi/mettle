@@ -11,7 +11,7 @@ import super.super.declaration.declaration_syntax.{ generic_parameter, required_
 import super.super.generics.obligations.{ dependent_copy_product, dependent_enum_instance, require_concrete_bounds }
 import super.patterns.coerce_placeholder_value
 import super.arguments.{ call_argument_value, place_argument }
-import super.super.generics.specialization.substitute_value
+import super.super.generics.specialization.{ check_generic_apply_param, resolve_generic_unit_result, substitute_value }
 import super.erasure.{ erased_effect, erased_method, erased_method_in, store_erased_shape }
 import super.receiver_calls.{ ReceiverCall, check_receiver_call, check_sort_call }
 import super.store_support.{ copy_payload_to_store_id, generic_arg_erased, generic_arg_is_slice, generic_arg_is_text, generic_arg_optional_payload, generic_arg_pointee, generic_arg_product, generic_arg_scalar, generic_arg_slice_element, identity_to_generic_arg, identity_to_value_type, mode_is_mut, mode_is_read, require_value_type, slice_element_to_pointee, store_deref_info, store_enum_id, store_generic_arg, store_index_info, store_is_text, store_product_id, store_scalar, store_to_data_type, store_tuple_components, store_unify, store_unwrap_view, store_value_type, value_is_non_scalar, value_scalar, value_type_to_store_id }
@@ -1990,6 +1990,9 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                         }
                     }
                     completes = completes && actual.is_present()
+                } else if param_tid.same(mettle_types.store.records.TypeId.unit()),
+                    let present(ok) = try check_generic_apply_param(context, mut body, declaration, signature, index, argument, reachable && completes, span, mut inferred) {
+                    completes = completes && ok
                 } else if let present(cp) = context.types.store.optional_payload_of(DataType.Store(param_tid)) {
                     completes = (try call_argument_value(context, mut body, argument, reachable && completes, ValueType.Optional(cp))) && completes
                 } else {
@@ -2150,6 +2153,8 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
     } else if let GenericType.TupleResult(_) = signature.result {
         return try specialize_typed_call(context, mut body, id, declaration, signature, none,
             arguments, reachable, capturing, projecting, expected_value)
+    } else if let GenericType.Store(res_tid) = signature.result, res_tid.same(mettle_types.store.records.TypeId.unit()) {
+        try resolve_generic_unit_result(context, mut body, declaration, signature, actual_types.as_slice(), expected_value, arguments.span)
     } else if let present(sub) = substitute(context.types.store, signature.result, actual_types.as_slice(), context.layouts) {
         (present(sub), ValueType.from_result(context.types.store, sub))
     } else if let present(sub_vt) = substitute_value(context.types.store, signature.result, actual_types.as_slice(), context.layouts) {

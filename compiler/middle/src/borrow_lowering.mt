@@ -1373,7 +1373,7 @@ fn iterate(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, 
             if types.is_product(payload) && !fat_pair(types, payload) && element_type.index != payload.index { element_type = payload }
         }
         if element_type.is_unknown() {
-            if let present(Binding.IteratorLoop(next_fn, _)) = binding_of(facts, id),
+            if let present(Binding.IteratorLoop(next_fn, _) | Binding.IterableLoop(_, next_fn, _)) = binding_of(facts, id),
                 next_fn.module_index < context.offsets.len() {
                 let sig_idx = context.offsets[next_fn.module_index] + next_fn.index
                 if sig_idx < context.signatures.len() {

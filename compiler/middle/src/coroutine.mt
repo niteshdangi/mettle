@@ -250,7 +250,7 @@ pub parent fn plan_coroutine_product(read parsed: Parsed, read expressions: Body
                     }
                 }
             },
-            present(Binding.IteratorLoop(next, present(slot))) => {
+            present(Binding.IteratorLoop(next, present(slot)) | Binding.IterableLoop(_, next, present(slot))) => {
                 if !seen_locals.contains(slot),
                     let present(payload) = types.optional_payload_of(checked[next.module_index].functions[next.index].result) {
                     let ty = types.copy_value_type(payload)

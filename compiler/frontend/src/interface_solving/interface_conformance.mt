@@ -707,8 +707,9 @@ internal fn implement_typed_interface(mut store: mettle_types.TypeStore, read so
             let res_ok = expected_result.is(result) ||
                 store.byte_slice_pointer_of(expected_result).is_present() ||
                 store.byte_slice_pointer_of(result).is_present() ||
-                (if store.optional_payload_of(expected_result).is_present() && store.optional_payload_of(result).is_present() { true } else { false }) ||
-                (if expected_result.is_scalar(Scalar.Unit) && store.optional_payload_of(result).is_present() { true } else { false }) ||
+                ((store.optional_payload_of(expected_result).is_present() || store.is_optional(expected_result.id())) &&
+                 (store.optional_payload_of(result).is_present() || store.is_optional(result.id()))) ||
+                (expected_result.is_scalar(Scalar.Unit) && (store.optional_payload_of(result).is_present() || store.is_optional(result.id()))) ||
                 (if let present(a) = store.enumeration_of(expected_result), let present(b) = store.enumeration_of(result) {
                     declarations[b.module_index].enumerations[b.index].application.is_present() ||
                     !declarations[a.module_index].enumerations[a.index].parameters.is_empty()

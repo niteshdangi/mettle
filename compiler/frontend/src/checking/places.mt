@@ -115,7 +115,7 @@ fn aligned_place_product<region r>(read context: Context<region r>, read body: B
     if item.kind.is(NodeKind.Name) {
         let present(binding) = context.resolve(body, try name(bytes, parsed, item)) else { return (none, false) }
         let product = match binding.scalar {
-            present(ValueType.Product(p) | ValueType.ReadProduct(p)) => present(p),
+            present(ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.RegionProduct(p, _)) => present(p),
             present(ValueType.Store(tid)) => store_product_id(context, tid),
             _ => none
         }
@@ -126,19 +126,32 @@ fn aligned_place_product<region r>(read context: Context<region r>, read body: B
     let present(product) = base else { return (none, unaligned) }
     let member = node(parsed, child(parsed, item, 1u32))
     if !member.kind.is(NodeKind.Name) { return (none, unaligned) }
-    let spelling = try name(bytes, parsed, member)
     let fields = read context.layouts[product.module_index][product.index].fields
-    for index in 0usize..fields.len() {
-        if fields[index].name.as_slice() != spelling.as_slice() { continue }
-        let field_type = DataType.Store(fields[index].field_type.id())
-        let next = context.types.store.product_of(field_type)
-        let alignment = if let present(scalar) = field_type.scalar() { scalar.hosted_layout().alignment }
-            else if let present(target) = next, let present(layout) = context.layouts[target.module_index][target.index].layout { layout.alignment }
-            else { 1u64 }
-        let misplaced = alignment > 1u64 && fields[index].offset % alignment != 0u64
-        return (next, unaligned || misplaced)
-    }
-    (none, unaligned)
+    let matched = if context.declarations[product.module_index].products[product.index].members.kind.is(NodeKind.TypeTuple) ||
+        context.declarations[product.module_index].products[product.index].members.kind.is(NodeKind.Tuple) {
+        let raw = read bytes[member.span.begin as usize..member.span.end as usize]
+        var digits = !raw.is_empty()
+        for digit in raw {
+            if digit < b'0' || digit > b'9' { digits = false; break }
+        }
+        if digits, let success((_, idx)) = capture integer_magnitude(raw, member.span), idx < fields.len() as u128 {
+            present(idx as usize)
+        } else { none }
+    } else if let present(spelling) = parsed.tokens[member.tokens.begin as usize].identifier(bytes) {
+        var found: usize? = none
+        for index in 0usize..fields.len() {
+            if fields[index].name.as_slice() == spelling.as_slice() { found = present(index); break }
+        }
+        found
+    } else { none }
+    let present(index) = matched else { return (none, unaligned) }
+    let field_type = DataType.Store(fields[index].field_type.id())
+    let next = context.types.store.product_of(field_type)
+    let alignment = if let present(scalar) = field_type.scalar() { scalar.hosted_layout().alignment }
+        else if let present(target) = next, let present(layout) = context.layouts[target.module_index][target.index].layout { layout.alignment }
+        else { 1u64 }
+    let misplaced = alignment > 1u64 && fields[index].offset % alignment != 0u64
+    (next, unaligned || misplaced)
 }
 
 // An ordinary `read` or `mut` view needs aligned storage; a packed field must use an explicit unaligned operation.

@@ -1486,9 +1486,43 @@ pub parent fn lower_binary<region r>(mut builder: Builder<region r>, read source
     let op = try operator(source, item)
     if let present(Binding.EnumComparison(target)) = fact.binding {
         let parameters = read checked[target.module_index].functions[target.index].parameters
+        let ret = checked[target.module_index].functions[target.index].result
         let l = try comparison_operand(mut builder, left, parameters[0usize], at)
         let r = try comparison_operand(mut builder, right, parameters[1usize], at)
-        builder.emit(Operation.Call(FunctionId(target.module_index, target.index), alloc.vec.from_array([l.slot, r.slot])), Scalar.Bool, at)
+        if ret.is_scalar(Scalar.Bool) {
+            builder.emit(Operation.Call(FunctionId(target.module_index, target.index), alloc.vec.from_array([l.slot, r.slot])), Scalar.Bool, at)
+            try finish_byte_comparison(mut builder, left, right, at)
+            return
+        }
+        let present(payload) = builder.types.optional_payload_of(ret) else { throw LoweringError.Inconsistent(at) }
+        builder.emit_value(Operation.Call(FunctionId(target.module_index, target.index), alloc.vec.from_array([l.slot, r.slot])), ret, at)
+        let opt = try builder.pop_value(at)
+        let ord_dt = builder.types.copy_value_type(payload)
+        let tag_sc = if let present(e) = builder.types.enumeration_of(ord_dt) {
+            checked[e.module_index].enumerations[e.index].representation.tag().or(Scalar.I8)
+        } else { Scalar.I8 }
+        let joined = builder.continuation(present(DataType.from_scalar(Scalar.Bool)), at)
+        let matched = builder.continuation(present(ord_dt), at)
+        let missed = builder.continuation(none, at)
+        let taken = builder.edge(matched)
+        let skipped = builder.edge(missed)
+        builder.close(Terminator.SwitchOptional(payload, opt.slot, take taken, take skipped))
+        builder.enter(matched)
+        let ord = try builder.pop_value(at)
+        builder.emit(Operation.Cast(tag_sc, tag_sc, ord.slot), tag_sc, at)
+        let ord_tag = try builder.pop_value(at)
+        builder.emit(Operation.Integer(tag_sc, 0u128), tag_sc, at)
+        let zero = try builder.pop_value(at)
+        let cmp = if op == b"<" { Comparison.Less } else if op == b"<=" { Comparison.LessEqual }
+            else if op == b">" { Comparison.Greater } else { Comparison.GreaterEqual }
+        builder.emit(Operation.Compare(cmp, tag_sc, ord_tag.slot, zero.slot), Scalar.Bool, at)
+        let yes_edge = builder.edge(joined)
+        builder.close(Terminator.Jump(take yes_edge))
+        builder.enter(missed)
+        builder.emit(Operation.Boolean(false), Scalar.Bool, at)
+        let no_edge = builder.edge(joined)
+        builder.close(Terminator.Jump(take no_edge))
+        builder.enter(joined)
         try finish_byte_comparison(mut builder, left, right, at)
         return
     }

@@ -616,7 +616,7 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
                 body.record(id, Fact(result, present(Binding.OptionalUnwrap(receiver_id)), none))
                 return present(ReceiverCall.Checked(result))
             }
-            if spelling == b"`take`" || spelling == b"take" {
+            if spelling == b"`take`" || spelling == b"take" || spelling == b"take_value" {
                 if let present(place) = placed.as_view() {
                     if !place.path.root.parameter && place.path.fields.is_empty() && !place.target.writable {
                         throw CheckError(CheckPhase.Ownership, receiver_span, "mut view requires a mutable place")
@@ -707,7 +707,7 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
                     body.record(id, Fact(result, present(Binding.OptionalUnwrap(receiver_id)), none))
                     return present(ReceiverCall.Checked(result))
                 }
-                if spelling == b"`take`" || spelling == b"take" {
+                if spelling == b"`take`" || spelling == b"take" || spelling == b"take_value" {
                     if is_view && !is_mut_view {
                         throw CheckError(CheckPhase.Ownership, receiver_span, "mut view requires a mutable place")
                     }
@@ -769,7 +769,7 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
             body.record(id, Fact(result, present(Binding.OptionalUnwrap(receiver_id)), none))
             return present(ReceiverCall.Checked(result))
         }
-        if spelling == b"`take`" || spelling == b"take" {
+        if spelling == b"`take`" || spelling == b"take" || spelling == b"take_value" {
             if let present(place) = placed.as_view() {
                 if !place.path.root.parameter && place.path.fields.is_empty() && !place.target.writable {
                     throw CheckError(CheckPhase.Ownership, receiver_span, "mut view requires a mutable place")

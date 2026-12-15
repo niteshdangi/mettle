@@ -678,9 +678,11 @@ internal fn require_abstract_interface(read bounds: GenericBounds, read requirem
         if requirement.positional.as_slice() != provided.positional.as_slice() { continue }
         var concrete_ok = true
         for pos in 0usize..requirement.positional.len() {
-            if requirement.positional[pos] == usize.MAX {
-                if let present(req_pt) = requirement.concrete_positional.get(pos),
-                    let present(prov_pt) = provided.concrete_positional.get(pos),
+            let req_concrete = requirement.concrete_positional.get(pos)
+            let prov_concrete = provided.concrete_positional.get(pos)
+            if req_concrete.is_present() || prov_concrete.is_present() {
+                if let present(req_pt) = req_concrete,
+                    let present(prov_pt) = prov_concrete,
                     req_pt.identity_key() == prov_pt.identity_key() {
                     continue
                 }

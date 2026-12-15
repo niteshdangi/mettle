@@ -809,7 +809,13 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
             }
             return registry.store.optional_data(payload)
         }
-        return if let present((s, _)) = registry.store.scalar_place(res) { registry.store.optional_data(mettle_types.CopyPayload.Scalar(s)) } else if let present((p, _)) = registry.store.product_place(res) { registry.store.optional_data(mettle_types.CopyPayload.ReadProduct(p)) } else if let present((e, place_access)) = registry.store.enumeration_place(res), let PointerAccess.Read = place_access { if declarations[e.module_index].enumerations[e.index].copyable { registry.store.optional_data(mettle_types.CopyPayload.Enumeration(e)) }
+        return if let present((s, acc)) = registry.store.scalar_place(res) {
+            if let PointerAccess.Mut = acc {
+                registry.store.optional_data(mettle_types.CopyPayload.Store(res.id()))
+            } else {
+                registry.store.optional_data(mettle_types.CopyPayload.Scalar(s))
+            }
+        } else if let present((p, _)) = registry.store.product_place(res) { registry.store.optional_data(mettle_types.CopyPayload.ReadProduct(p)) } else if let present((e, place_access)) = registry.store.enumeration_place(res), let PointerAccess.Read = place_access { if declarations[e.module_index].enumerations[e.index].copyable { registry.store.optional_data(mettle_types.CopyPayload.Enumeration(e)) }
                 else { registry.store.optional_data(mettle_types.CopyPayload.ReadEnumeration(e)) } } else if registry.store.is_text_data(res) { registry.store.optional_data(mettle_types.CopyPayload.Text) } else {
             if let present(tid) = declarations[owner].typed_annotations.get(ann.span.begin) {
                 return DataType.Store(*tid)

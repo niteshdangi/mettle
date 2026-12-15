@@ -19,6 +19,7 @@ import super.super.{ ArrayOperand, Binding, Body, BodyFacts, CheckError, CheckPh
     IntegerType, IntegerTypes, Literal, Local, LoopScope, MutArgument, NominalType, ProductDemand, Shadow, SourceFile, Specialization,
     ValueType, child, integer, name, node, owned_product_value, ref_cell_payload, require_type, unsupported,
     value_field_type };
+import super.super.generics.materialization.has_generic_extension_member;
 import super.super.declaration.declaration_syntax.enumeration;
 import super.super.FunctionId;
 import super.super.interfaces;
@@ -136,7 +137,9 @@ internal fn tagged_expression<region r>(read context: Context<region r>, mut bod
             return present(ValueType.Optional(cp))
         }
     }
-    let ty = ValueType.from_data(context.types.store, payload)
+    let ty = if let present((sc, PointerAccess.Mut)) = context.types.store.scalar_place(payload) {
+        ValueType.ScalarView(sc, true)
+    } else { ValueType.from_data(context.types.store, payload) }
     let operand = child(parsed, item, 0u32)
     let actual = if item.kind.is(NodeKind.Present), let present(product) = context.types.store.product_of(payload),
         ref_cell_payload(context.types.store, context.declarations, context.layouts, product).is_present() {
@@ -374,6 +377,7 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
     body.loops.push(LoopScope(id, label_node, unit, false, true, ))
     var tuple_elem_types = List<ValueType>()
     var iterator: FunctionId? = none
+    var iterable_make: FunctionId? = none
     let element = if source.kind.is(NodeKind.Range) {
         if source.children.end - source.children.begin != 2u32 {
             throw CheckError(CheckPhase.Type, item.span, "for requires a concrete range or array")
@@ -480,8 +484,30 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
                     present(ValueType.from_data(context.types.store, context.types.store.copy_value_type(payload)))
                 },
                 present(ValueType.Product(product) | ValueType.ReadProduct(product)) => {
-                    if let present(ValueType.Product(_)) = seq, let present((next, payload)) = iterator_witness(context, product, source.span) {
+                    let direct_iter = if let present(ValueType.Product(_)) = seq {
+                        try iterator_witness_or_demand(context, mut body, product, source.span)
+                    } else { none }
+                    let via_iterable = if direct_iter.is_none() {
+                        let input_node = node(parsed, ungroup(parsed, input))
+                        let make_name = if input_node.kind.is(NodeKind.Unary),
+                            let success(op) = capture operator_span(parsed, input_node) {
+                            let w = read bytes[op.begin as usize..op.end as usize]
+                            if w == b"mut" { b"iter_mut".to_vec() }
+                            else if w == b"read" { b"iter".to_vec() }
+                            else { b"into_iter".to_vec() }
+                        } else if let present(ValueType.ReadProduct(_)) = seq {
+                            b"iter".to_vec()
+                        } else {
+                            b"into_iter".to_vec()
+                        }
+                        try iterable_witness_or_demand(context, mut body, product, take make_name, source.span)
+                    } else { none }
+                    if let present((next, payload)) = direct_iter {
                         // A product with its own Iterator.next loops through it, so no shape guess is needed.
+                        iterator = present(next)
+                        present(ValueType.from_data(context.types.store, payload))
+                    } else if let present((make_fn, next, payload)) = via_iterable {
+                        iterable_make = present(make_fn)
                         iterator = present(next)
                         present(ValueType.from_data(context.types.store, payload))
                     } else {
@@ -579,7 +605,10 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
     }
     let iteration = try expression(context, mut body, child(parsed, item, offset + 2u32),
         reachable && element.is_present())
-    if let present(next) = iterator {
+    if let present(make_fn) = iterable_make, let present(next) = iterator {
+        let slot = if let present(Binding.Local(index)) = binding { present(index) } else { none }
+        binding = present(Binding.IterableLoop(make_fn, next, slot))
+    } else if let present(next) = iterator {
         let slot = if let present(Binding.Local(index)) = binding { present(index) } else { none }
         binding = present(Binding.IteratorLoop(next, slot))
     }
@@ -1118,7 +1147,9 @@ fn binary_rhs<region r>(read context: Context<region r>, mut body: Body, id: Nod
             } {
                 let method = if spelling == b"<" { b"lt".to_vec() } else if spelling == b"<=" { b"le".to_vec() }
                     else if spelling == b">" { b"gt".to_vec() } else { b"ge".to_vec() }
-                if let present(target) = ordering_witness(context, product, method, operator) {
+                let witness = if let present(t) = ordering_witness(context, product, method, operator) { present(t) }
+                    else { ordering_witness(context, product, b"partial_cmp".to_vec(), operator) }
+                if let present(target) = witness {
                     let result = present(ValueType.Concrete(Scalar.Bool))
                     body.record(id, Fact(result, present(Binding.EnumComparison(target)), none))
                     return result
@@ -1540,27 +1571,100 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
         locals, take body.specializations)
 }
 
-// The Iterator.next witness of a product with no built-in loop shape (List, Map, Set and the text
-// and path iterators keep theirs). A product with no instance keeps the older shape rules.
-fn iterator_witness<region r>(read context: Context<region r>, product: mettle_types.ProductId, span: Span): (FunctionId, DataType)? {
+fn is_builtin_for_shape<region r>(read context: Context<region r>, product: mettle_types.ProductId): bool {
     let header = read context.declarations[product.module_index].products[product.index]
     let origin = if let present(app) = header.application.as_view() { app.origin } else { product }
     let shape = read context.declarations[origin.module_index].products[origin.index].name
     let n = shape.as_slice()
-    if n == b"List" || n == b"Map" || n == b"Set" || n == b"Chars" || n == b"Split" || n == b"SplitAsciiWhitespace" ||
-        n == b"Lines" || n == b"Iter" || n == b"SplitPaths" { return none }
-    let present(core) = context.libraries.get(b"core".to_vec()) else { return none }
-    let present(iter) = declared_module(context.sources, *core, b"iter".to_vec()) else { return none }
-    let present(nominal) = context.declarations[iter.index].type_names.get(b"Iterator".to_vec()) else { return none }
-    let NominalType.Interface(contract) = *nominal else { return none }
-    let table = read context.declarations[contract.module_index].interfaces
-    let success(witness) = capture table.read_instance(contract.index, product, span) else { return none }
-    let present(next) = table.witness_method(witness, b"next".to_vec()) else { return none }
-    let method = read context.declarations[next.module_index].functions[next.index]
-    if method.parameters.len() != 1usize || !method.parameters[0usize].is(context.types.store.place(Pointee.Product(product), PointerAccess.Mut)) ||
-        method.error.is_present() || method.unsafe_call { return none }
-    let present(payload) = context.types.store.optional_payload_of(method.result) else { return none }
-    present((next, context.types.store.copy_value_type(payload)))
+    n == b"List" || n == b"Map" || n == b"Set" || n == b"Chars" || n == b"Split" ||
+        n == b"SplitAsciiWhitespace" || n == b"Lines" || n == b"SplitPaths" ||
+        (n == b"Iter" && header.application.is_none())
+}
+
+// The Iterator.next witness of a product with no built-in loop shape (List, Map, Set and the text
+// and path iterators keep theirs). Materializes generic Iterator.next on demand.
+fn iterator_witness_or_demand<region r>(read context: Context<region r>, mut body: Body,
+    product: mettle_types.ProductId, span: Span): (FunctionId, DataType)? throws CheckError {
+    if is_builtin_for_shape(context, product) { return none }
+    let mut_self = context.types.store.place(Pointee.Product(product), PointerAccess.Mut)
+    if let present(core) = context.libraries.get(b"core".to_vec()),
+        let present(iter) = declared_module(context.sources, *core, b"iter".to_vec()),
+        let present(nominal) = context.declarations[iter.index].type_names.get(b"Iterator".to_vec()),
+        let NominalType.Interface(contract) = *nominal {
+        let table = read context.declarations[contract.module_index].interfaces
+        if let success(witness) = capture table.read_instance(contract.index, product, span),
+            let present(next) = table.witness_method(witness, b"next".to_vec()) {
+            let method = read context.declarations[next.module_index].functions[next.index]
+            if method.parameters.len() == 1usize &&
+                (method.parameters[0usize].is(mut_self) ||
+                    (if let present(mp) = context.types.store.mut_product_place(method.parameters[0usize]) { mp.is(product) } else { false })) &&
+                method.error.is_none() && !method.unsafe_call,
+                let present(payload) = context.types.store.optional_payload_of(method.result) {
+                return present((next, context.types.store.copy_value_type(payload)))
+            }
+        }
+    }
+    if let present(decl) = context.declarations[product.module_index].inherent_methods.get((0u8, product.index, b"next".to_vec())),
+        let present(fi) = context.declarations[decl.module_index].definition_ids[decl.index] {
+        let next = FunctionId(decl.module_index, fi)
+        let method = read context.declarations[next.module_index].functions[next.index]
+        if method.parameters.len() == 1usize &&
+            (method.parameters[0usize].is(mut_self) ||
+                (if let present(mp) = context.types.store.mut_product_place(method.parameters[0usize]) { mp.is(product) } else { false })) &&
+            method.error.is_none() && !method.unsafe_call,
+            let present(payload) = context.types.store.optional_payload_of(method.result) {
+            return present((next, context.types.store.copy_value_type(payload)))
+        }
+    }
+    if has_generic_extension_member(context.types.store, context.sources, context.declarations,
+        context.package_mounts, context.libraries, product, b"next".to_vec(), false) {
+        body.product_demand = present(ProductDemand.GenericMethod(product, b"next".to_vec(), span))
+        throw unsupported(span)
+    }
+    none
+}
+
+fn iterable_witness_or_demand<region r>(read context: Context<region r>, mut body: Body,
+    product: mettle_types.ProductId, take make_name: List<u8>, span: Span): (FunctionId, FunctionId, DataType)? throws CheckError {
+    if is_builtin_for_shape(context, product) { return none }
+    var make_fn: FunctionId? = none
+    if let present(decl) = context.declarations[product.module_index].inherent_methods.get((0u8, product.index, make_name.as_slice().to_vec())),
+        let present(fi) = context.declarations[decl.module_index].definition_ids[decl.index] {
+        make_fn = present(FunctionId(decl.module_index, fi))
+    }
+    if make_fn.is_none() {
+        let w0 = try context.declarations[context.owner.module_index].interfaces.safe_instance_method(
+            product, make_name.as_slice().to_vec(), span, false)
+        if let present(interfaces.InstanceMethod.Concrete(fn_id)) = w0 {
+            make_fn = present(fn_id)
+        } else if product.module_index != context.owner.module_index {
+            let w1 = try context.declarations[product.module_index].interfaces.safe_instance_method(
+                product, make_name.as_slice().to_vec(), span, false)
+            if let present(interfaces.InstanceMethod.Concrete(fn_id)) = w1 {
+                make_fn = present(fn_id)
+            }
+        }
+    }
+    if make_fn.is_none() {
+        if has_generic_extension_member(context.types.store, context.sources, context.declarations,
+            context.package_mounts, context.libraries, product, make_name.as_slice().to_vec(), false) {
+            body.product_demand = present(ProductDemand.GenericMethod(product, take make_name, span))
+            throw unsupported(span)
+        }
+        return none
+    }
+    let present(maker) = make_fn else { return none }
+    let make_method = read context.declarations[maker.module_index].functions[maker.index]
+    if make_method.parameters.len() != 1usize || make_method.error.is_present() || make_method.unsafe_call {
+        return none
+    }
+    let iter_product = if let present(p) = context.types.store.product_of(make_method.result) { present(p) }
+        else if let present((p, _)) = context.types.store.region_product_of(make_method.result) { present(p) }
+        else if let DataType.Store(tid) = make_method.result { store_product_id(context, tid) }
+        else { none }
+    let present(iter_prod) = iter_product else { return none }
+    let present((next_fn, payload)) = try iterator_witness_or_demand(context, mut body, iter_prod, span) else { return none }
+    present((maker, next_fn, payload))
 }
 
 // `read x` / `mut x` written directly as a comparison operand.

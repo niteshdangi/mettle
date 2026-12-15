@@ -622,6 +622,13 @@ fn store_matches_legacy<region r>(read context: Context<region r>, mut body: Bod
             }
             true
         },
+        ValueType.ScalarView(sc, mutable) => {
+            if let present((pointee, _, is_mut)) = store_deref_info(context, tid),
+                let present(pt_sc) = store_scalar(pointee), pt_sc.is(sc) {
+                return if store_is_expected { !is_mut || mutable } else { !mutable || is_mut }
+            }
+            false
+        },
         _ => false
     }
 }

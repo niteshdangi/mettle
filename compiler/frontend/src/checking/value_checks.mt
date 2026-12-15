@@ -13,7 +13,7 @@ import super.places.{ has_destructor, indexed_loan_base, loan_place }
 import super.super.types.nominal_types.static_read_pointee
 import super.super.types.type_resolution.copy_payload_from_pointee
 import super.super.interface_solving.interfaces
-import super.store_support.{ identity_to_value_type, is_mutable_slice_value, require_value_type, scalar_to_store, store_cast_allowed, store_deref_info, store_enum_id, store_field_info, store_index_info, store_is_bytes, store_is_text, store_product_id, store_scalar, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar }
+import super.store_support.{ identity_to_value_type, is_mutable_slice_value, require_value_type, scalar_to_store, store_cast_allowed, store_deref_info, store_enum_id, store_field_info, store_index_info, store_is_bytes, store_is_text, store_product_id, store_scalar, store_unify, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar }
 
 fn resolve_local_binding(read body: Body, read spelling: List<u8>): super.super.Local? {
     if let present(symbol) = body.symbols.get(spelling) {
@@ -437,10 +437,13 @@ fn mark_borrowed_deref_field_chain(read parsed: mettle_syntax.Parsed, mut body: 
     } else { return false }
     var step = top
     while node(parsed, step).kind.is(NodeKind.Field) {
-        if let present(sf) = body.expressions[step.index as usize - body.first],
-            let present(ValueType.Product(sp) | ValueType.ReadProduct(sp)) = sf.scalar {
-            let new_st = if mutable { ValueType.MutReceiverResult(sp) } else { ValueType.ReadProduct(sp) }
-            body.record(step, Fact(present(new_st), sf.binding, sf.integer))
+        if let present(sf) = body.expressions[step.index as usize - body.first] {
+            if let present(ValueType.Product(sp) | ValueType.ReadProduct(sp)) = sf.scalar {
+                let new_st = if mutable { ValueType.MutReceiverResult(sp) } else { ValueType.ReadProduct(sp) }
+                body.record(step, Fact(present(new_st), sf.binding, sf.integer))
+            } else if step.index == top.index, let present(ValueType.Concrete(sc)) = sf.scalar, sc.has_scalar_storage() {
+                body.record(step, Fact(present(ValueType.ScalarView(sc, mutable)), sf.binding, sf.integer))
+            }
         }
         step = ungroup(parsed, child(parsed, node(parsed, step), 0u32))
     }
@@ -641,7 +644,8 @@ fn check_mut_operand<region r>(read context: Context<region r>, mut body: Body, 
                 present(ValueType.Store(tid)) => {
                     context.types.store.mutable_bytes_of(DataType.Store(tid)).is_present() ||
                     (if let present(PointerAccess.Mut) = context.types.store.byte_slice_pointer_of(DataType.Store(tid)) { true } else { false }) ||
-                    (if let present((SliceElement.Byte, _)) = context.types.store.tracked_slice_of(DataType.Store(tid)) { true } else { false })
+                    (if let present((SliceElement.Byte, _)) = context.types.store.tracked_slice_of(DataType.Store(tid)) { true } else { false }) ||
+                    (if let present((_, false, true)) = store_deref_info(context, tid) { store_is_bytes(context, tid) } else { false })
                 },
                 _ => false
             }
@@ -766,6 +770,8 @@ fn check_mut_operand<region r>(read context: Context<region r>, mut body: Body, 
     }
     let mut_viewed = if deref_mut_chain, let present(ValueType.Product(p)) = val {
         present(ValueType.ReadProduct(p))
+    } else if deref_mut_chain, let present(ValueType.Concrete(sc)) = val, sc.has_scalar_storage() {
+        present(ValueType.ScalarView(sc, true))
     } else { val }
     body.record(id, Fact(mut_viewed, none, none))
     return mut_viewed
@@ -1809,8 +1815,14 @@ fn closure_expression<region r>(read context: Context<region r>, mut body: Body,
             var matches = true
             for pos in 0u32..arity {
                 let input = super.super.checked_fact(body, child(parsed, params, pos)).or_panic().scalar.or_panic()
-                if let present(sc) = value_scalar(context, mut body, input), signature.parameters[pos as usize].is_scalar(sc) {}
-                else { matches = false; break }
+                let sig_param = signature.parameters[pos as usize]
+                let param_ok = if let present(sc) = value_scalar(context, mut body, input) {
+                    sig_param.is_scalar(sc) ||
+                        (if let present((psc, _)) = context.types.store.scalar_place(sig_param) { psc.is(sc) } else { false })
+                } else {
+                    store_unify(context, mut body, input, ValueType.from_data(context.types.store, sig_param))
+                }
+                if !param_ok { matches = false; break }
             }
             if !matches { continue }
             let present(target) = context.declarations[owner].closure_bodies.get((context.owner.index, id.index)) else {
