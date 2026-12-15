@@ -29,3 +29,40 @@ fn frames_complete_json_by_byte_length(): Unit {
         _ => assert(false, "oversize length bypassed framing admission")
     }
 }
+
+@test
+fn rejects_malformed_duplicate_and_overflowing_content_length(): Unit {
+    match capture lsp_frame_extent("Content-Length: 10abc\r\n\r\n0123456789".as_bytes()) {
+        failure(LspFrameError.InvalidLength) => {},
+        _ => assert(false, "trailing non-whitespace junk after Content-Length was accepted")
+    }
+    match capture lsp_frame_extent("Content-Length: 10 20\r\n\r\n0123456789".as_bytes()) {
+        failure(LspFrameError.InvalidLength) => {},
+        _ => assert(false, "trailing tokens after Content-Length were accepted")
+    }
+    match capture lsp_frame_extent("Content-Length: +2\r\n\r\n{}".as_bytes()) {
+        failure(LspFrameError.InvalidLength) => {},
+        _ => assert(false, "signed Content-Length was accepted")
+    }
+    match capture lsp_frame_extent("Content-Length: 99999999999999999999abc\r\n\r\n".as_bytes()) {
+        failure(LspFrameError.InvalidLength) => {},
+        _ => assert(false, "oversize Content-Length with trailing junk was not rejected as InvalidLength")
+    }
+    match capture lsp_frame_extent("Content-Length: 2\r\nContent-Length: 4\r\n\r\n{}".as_bytes()) {
+        failure(LspFrameError.InvalidLength) => {},
+        _ => assert(false, "conflicting duplicate Content-Length headers were accepted")
+    }
+    match capture lsp_frame_extent("Content-Length: 2\r\ncontent-length: 2\r\n\r\n{}".as_bytes()) {
+        failure(LspFrameError.InvalidLength) => {},
+        _ => assert(false, "repeated duplicate Content-Length headers were accepted")
+    }
+    match capture lsp_frame_extent("Content-Length: 184467440737095516160000000000\r\n\r\n".as_bytes()) {
+        failure(LspFrameError.MessageTooLarge) => {},
+        _ => assert(false, "integer-overflowing Content-Length was not reported as MessageTooLarge")
+    }
+    let success(present(frame)) = capture read_lsp_frame("Content-Length: 2 \t \r\n\r\n{}".as_bytes()) else {
+        assert(false, "valid Content-Length with trailing horizontal whitespace was rejected")
+        return
+    }
+    assert(frame.end - frame.begin == 2usize, "wrong body length with trailing horizontal whitespace")
+}

@@ -22,17 +22,23 @@ fn starts_content_length(read line: [u8]): bool {
 
 fn content_length(read line: [u8]): usize throws LspFrameError {
     var at = 15usize
-    while at < line.len() && " \t\r\n\u{b}\u{c}".as_bytes().contains(line[at]) { at += 1 }
-    if at < line.len() && line[at] == b'+' { at += 1 }
+    while at < line.len() && (line[at] == b' ' || line[at] == b'\t') { at += 1 }
     let start = at
     var count = 0usize
+    var too_large = false
     while at < line.len() && line[at] >= b'0' && line[at] <= b'9' {
         let digit = (line[at] - b'0') as usize
-        if count > (LSP_MESSAGE_BYTES - digit) / 10 { throw LspFrameError.MessageTooLarge }
-        count = count * 10 + digit
+        if too_large || count > (LSP_MESSAGE_BYTES - digit) / 10 {
+            too_large = true
+        } else {
+            count = count * 10 + digit
+        }
         at += 1
     }
     if at == start { throw LspFrameError.InvalidLength }
+    while at < line.len() && (line[at] == b' ' || line[at] == b'\t') { at += 1 }
+    if at != line.len() { throw LspFrameError.InvalidLength }
+    if too_large { throw LspFrameError.MessageTooLarge }
     count
 }
 
@@ -50,7 +56,10 @@ pub fn lsp_frame_extent(read input: [u8]): LspFrame? throws LspFrameError {
             }
         } else {
             let line = read input[begin..end]
-            if starts_content_length(line) { length = present(try content_length(line)) }
+            if starts_content_length(line) {
+                if length.is_present() { throw LspFrameError.InvalidLength }
+                length = present(try content_length(line))
+            }
         }
         begin = at + 1
     }
