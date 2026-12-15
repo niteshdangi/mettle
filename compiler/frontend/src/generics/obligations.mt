@@ -89,7 +89,20 @@ internal fn resolve_generic_obligations(mut store: mettle_types.TypeStore, read 
         let head = if applied { node(parsed, child(parsed, bound, 0u32)) } else { bound }
         if !head.kind.is(NodeKind.TypeName) { throw unsupported(head.span) }
         let present(NominalType.Interface(contract)) = try annotation_nominal(sources, declarations,
-            mounts, libraries, scope, head) else { throw CheckError(CheckPhase.Name, head.span, "unresolved interface") }
+            mounts, libraries, scope, head) else {
+            // Reported at the generic declaration that states the bound.
+            var span = head.span
+            var found = false
+            for item in parsed.nodes.as_slice() {
+                if !item.kind.is(NodeKind.Function) || item.span.begin > head.span.begin || head.span.end > item.span.end { continue }
+                if !found || item.span.end - item.span.begin < span.end - span.begin {
+                    span = item.span
+                    found = true
+                }
+            }
+            if !found { throw CheckError(CheckPhase.Name, head.span, "unresolved interface") }
+            throw CheckError(CheckPhase.Type, span, "unknown interface bound")
+        }
         let table = read declarations[contract.module_index].interfaces
         var positional = List<usize>()
         var concrete_positional = Map<usize, Pointee>()

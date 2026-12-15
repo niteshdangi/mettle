@@ -8,7 +8,7 @@ import core.text.Text
 import mettle_foundation.Span
 import mettle_packages.{ PackageGraph, ResolvedPackage }
 import mettle_pipeline.{ CheckError, CheckPhase, LibraryRoot, ModuleLink, ModuleVisibility, SourceFile, SourceModule, active_items, expand_modules, imported_module_candidates, library_references, module_declarations, refresh_inline_items, shadows_library, source_file }
-import mettle_syntax.{ parse, parse_expanded }
+import mettle_syntax.{ NodeKind, parse, parse_expanded }
 import mettle_syntax.macros.Origin
 import super.{ MacroSource, load_source, report_check_error, report_module_error, report_read_error, report_source }
 
@@ -368,7 +368,7 @@ fn expand_loaded(mut loaded: PackageSources, read packages: [ResolvedPackage],
     let no_features = List<String>()
     var converged = false
     var last_changed = 0usize
-    for _pass in 0usize..32usize {
+    for _pass in 0usize..257usize {
         var detail = from_text("")
         let expansions = match take capture expand_modules(loaded.sources, loaded.mounts, loaded.libraries,
             feature_sets, debug_assertions, mut detail) {
@@ -433,8 +433,38 @@ fn expand_loaded(mut loaded: PackageSources, read packages: [ResolvedPackage],
         }
     }
     if !converged {
-        let error = CheckError(CheckPhase.Macro, Span(last_changed as u32, 0u32, 0u32),
-            "macro expansion did not converge within 32 passes")
+        // An invocation still present after every pass recurses past the nesting limit.
+        var remaining: Span? = none
+        for candidate in source_file(loaded.sources, last_changed).syntax.nodes.as_slice() {
+            if !candidate.kind.is(NodeKind.MacroInvocation) { continue }
+            if let present(found) = remaining, found.begin <= candidate.span.begin { continue }
+            remaining = present(candidate.span)
+        }
+        // Report it at the outermost source invocation that the expansions came from.
+        let origins = loaded.paths[last_changed].expansion.origins.as_slice()
+        if let present(span) = remaining, !origins.is_empty() {
+            var lo = 0usize
+            var hi = origins.len()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2usize
+                if origins[mid].start <= span.begin as usize { lo = mid + 1usize } else { hi = mid }
+            }
+            let index = lo
+            if index > 0usize, let present(call) = origins[index - 1usize].invocation {
+                if !quiet {
+                    let error = CheckError(CheckPhase.Macro, call, "macro recursion limit of 256 exceeded")
+                    let unmapped = List<Origin>()
+                    let _ = try report_check_error(loaded.paths[last_changed].source.as_path(),
+                        loaded.paths[last_changed].expansion.bytes.as_slice(), error, unmapped.as_slice())
+                }
+                return false
+            }
+        }
+        let error = if let present(span) = remaining {
+            CheckError(CheckPhase.Macro, span, "macro recursion limit of 256 exceeded")
+        } else {
+            CheckError(CheckPhase.Macro, Span(last_changed as u32, 0u32, 0u32), "macro expansion did not converge within 257 passes")
+        }
         if !quiet { let _ = try report_module_error(loaded, last_changed, error) }
         return false
     }

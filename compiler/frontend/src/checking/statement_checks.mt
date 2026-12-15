@@ -69,7 +69,10 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
                 throw CheckError(CheckPhase.Unsafe, item.span, "operation requires an unsafe block or unsafe function")
             }
             if body.required_constant { throw unsupported(item.span) }
-            let spec = try assembly.describe(context.source, item)
+            let owner_declaration = context.declarations[context.owner.module_index].functions[context.owner.index].declaration
+            let features = super.super.declaration.source_items.function_target_features(
+                context.source.bytes.as_slice(), context.source.syntax, node(context.source.syntax, owner_declaration))
+            let spec = try assembly.describe_checked(context.source, item, features)
             var destinations = Set<usize>()
             for out_idx in 0usize..spec.outputs.len() {
                 let output_id = spec.outputs[out_idx].0
@@ -118,6 +121,12 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
                 } else { completes = false }
             }
             for const_id in spec.constants.as_slice() {
+                // A runtime local is not a required constant, as the seed's constant evaluator reports.
+                let const_inner = node(parsed, ungroup(parsed, const_id))
+                if const_inner.kind.is(NodeKind.Name), let success(local_name) = take capture name(bytes, parsed, const_inner),
+                    context.resolve(body, local_name).is_present() {
+                    throw CheckError(CheckPhase.Type, const_inner.span, "unsupported operation in required constant integer/scalar expression")
+                }
                 let outer_const = body.required_constant
                 body.required_constant = true
                 let value = try expression(context, mut body, const_id, reachable && completes)
@@ -389,7 +398,7 @@ fn bind_scalar_alias<region r>(read context: Context<region r>, mut body: Body, 
             _ => { return false }
         }
         if exclusive && !entry.writable {
-            throw CheckError(CheckPhase.Ownership, root.span, "mut view requires a mutable place")
+            throw CheckError(CheckPhase.Ownership, place.span, "mut view requires a mutable place")
         }
         if transfer {
             if exclusive { let _ = body.taken_places.insert((false, lender)) }
@@ -425,6 +434,24 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
         let op = try operator_span(parsed, item)
         let writable = read bytes[op.begin as usize..op.end as usize] == b"var"
         let has_else = count >= 3u32 && node(parsed, child(parsed, item, count - 1u32)).kind.is(NodeKind.LetElse)
+        // An extern "C" function keeps the C calling convention, so it cannot initialize a native callable.
+        if !has_else && count == 3u32 && pattern.kind.is(NodeKind.Name) {
+            let annotation = node(parsed, child(parsed, item, 1u32))
+            let initializer = node(parsed, child(parsed, item, 2u32))
+            let begin = annotation.span.begin as usize
+            let native = (annotation.span.end as usize) < begin + 6usize ||
+                read bytes[begin..begin + 6usize] != b"extern"
+            if annotation.kind.is(NodeKind.TypeCallable) && initializer.kind.is(NodeKind.Name) && native {
+                let identifier = try name(bytes, parsed, initializer)
+                let module_index = context.owner.module_index
+                if context.declarations[module_index].names.contains_key(identifier),
+                    let success(declaration) = capture function_target(context, module_index, identifier, initializer.span),
+                    let present(index) = context.declarations[declaration.module_index].definition_ids[declaration.index],
+                    context.declarations[declaration.module_index].functions[index].c_symbol.is_present() {
+                    throw CheckError(CheckPhase.Type, item.span, "expected fn, found extern \"C\" fn")
+                }
+            }
+        }
         if !has_else && count == 2u32 && pattern.kind.is(NodeKind.Name) {
             let second = node(parsed, child(parsed, item, 1u32))
             if second.kind.is(NodeKind.TypeName) || second.kind.is(NodeKind.TypeApply) ||
@@ -959,7 +986,7 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                 if node(parsed, ptr_id).kind.is(NodeKind.Name),
                     let present(borrowed) = context.resolve(body, try name(bytes, parsed, node(parsed, ptr_id))),
                     let Binding.MutableAlias(source) = borrowed.binding, let present(ty) = borrowed.scalar {
-                    if !borrowed.writable { throw CheckError(CheckPhase.Ownership, target.span, "cannot write through a read view") }
+                    if !borrowed.writable { throw CheckError(CheckPhase.Ownership, target.span, "cannot write through a read parameter") }
                     let empty = [0usize; 0]
                     let actual = try expression(context, mut body, rhs, reachable, false, false, present(ty))
                     try require_value_type(context, mut body, actual, ty, node(parsed, rhs).span)
@@ -974,7 +1001,7 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                         let success(sp) = take capture name(bytes, parsed, unwrapped),
                         let present(resolved) = context.resolve(body, sp),
                         let present(ValueType.ReadProduct(_) | ValueType.ReadByteProduct(_)) = resolved.scalar {
-                        throw CheckError(CheckPhase.Ownership, u_op, "cannot write through a read view")
+                        throw CheckError(CheckPhase.Ownership, u_op, "cannot write through a read parameter")
                     }
                 }
                 let pv = try expression(context, mut body, ptr_id, reachable, false, false, none, false, false, true)
@@ -985,7 +1012,7 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                     let present(Binding.Function(fn_id) | Binding.ValueReceiverCall(fn_id)) = fact.binding {
                     let result = context.declarations[fn_id.module_index].functions[fn_id.index].result
                     if let present((_, access)) = context.types.store.scalar_place(result), let PointerAccess.Read = access {
-                        throw CheckError(CheckPhase.Ownership, u_op, "cannot write through a read view")
+                        throw CheckError(CheckPhase.Ownership, u_op, "cannot write through a read parameter")
                     }
                     if let present(scalar) = context.types.store.mut_scalar_place(result) {
                         body.record(call_id, Fact(present(ValueType.ScalarView(scalar, true)), fact.binding, none))
@@ -1015,11 +1042,11 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                         },
                         ValueType.MutReceiverResult(p) => present(ValueType.Product(p)),
                         ValueType.MutableBytes(_) => present(ValueType.Concrete(Scalar.U8)),
-                        ValueType.ReadProduct(_) => throw CheckError(CheckPhase.Type, node(parsed, ptr_id).span, "cannot write through a read view"),
+                        ValueType.ReadProduct(_) => throw CheckError(CheckPhase.Type, node(parsed, ptr_id).span, "cannot write through a read parameter"),
                         ValueType.Store(tid) => {
                             if let present((pointee, _, is_mut)) = store_deref_info(context, tid) {
                                 if !is_mut {
-                                    throw CheckError(CheckPhase.Ownership, target.span, "cannot write through a read view")
+                                    throw CheckError(CheckPhase.Ownership, target.span, "cannot write through a read parameter")
                                 }
                                 present(store_value_type(context, pointee))
                             } else { present(ValueType.Store(tid)) }
@@ -1169,6 +1196,10 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
         let actual = try expression(context, mut body, rhs, reachable, false, false,
             if simple { found.scalar } else { none })
         if place.read_only {
+            if simple && !place.path.root.parameter && place.path.fields.is_empty() && !found.writable &&
+                !body.delayed_locals.contains(place.path.root.index) {
+                throw CheckError(CheckPhase.Type, item.span, "cannot assign immutable binding more than once")
+            }
             throw CheckError(CheckPhase.Ownership, target.span, "cannot write through a read parameter")
         }
         if let present(expected) = found.scalar {

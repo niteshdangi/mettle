@@ -56,11 +56,11 @@ internal fn product_field_index<region r>(read context: Context<region r>, produ
         let member = read fields[index]
         if member.name != spelling { continue }
         if !member.exported && !inside_module(context.sources, scope, product.module_index) {
-            throw CheckError(CheckPhase.Name, identifier.span, "private or restricted field")
+            throw CheckError(CheckPhase.Name, field.span, "private or restricted field")
         }
         return index
     }
-    throw CheckError(CheckPhase.Name, identifier.span, "unknown field")
+    throw CheckError(CheckPhase.Name, Span(field.span.source, field.span.begin, identifier.span.end), "unknown field")
 }
 
 // Scalar references use the same storage representation as thin pointers.
@@ -98,6 +98,53 @@ internal fn projected_scalar_view<region r>(read context: Context<region r>, rea
 
 // Whether dereferencing this operand goes through a declared borrow, which
 // shares the pointer representation but needs no unsafe block.
+// The product a field place names, and whether any field on its path sits below its own alignment
+// (a packed product's field), which cannot back an ordinary view.
+fn aligned_place_product<region r>(read context: Context<region r>, read body: Body, id: NodeId): (ProductId?, bool) throws CheckError {
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    let item = node(parsed, super.super.ungroup(parsed, id))
+    if item.kind.is(NodeKind.Name) {
+        let present(binding) = context.resolve(body, try name(bytes, parsed, item)) else { return (none, false) }
+        let product = match binding.scalar {
+            present(ValueType.Product(p) | ValueType.ReadProduct(p)) => present(p),
+            present(ValueType.Store(tid)) => store_product_id(context, tid),
+            _ => none
+        }
+        return (product, false)
+    }
+    if !item.kind.is(NodeKind.Field) || item.children.end - item.children.begin != 2u32 { return (none, false) }
+    let (base, unaligned) = try aligned_place_product(context, body, child(parsed, item, 0u32))
+    let present(product) = base else { return (none, unaligned) }
+    let member = node(parsed, child(parsed, item, 1u32))
+    if !member.kind.is(NodeKind.Name) { return (none, unaligned) }
+    let spelling = try name(bytes, parsed, member)
+    let fields = read context.layouts[product.module_index][product.index].fields
+    for index in 0usize..fields.len() {
+        if fields[index].name.as_slice() != spelling.as_slice() { continue }
+        let field_type = DataType.Store(fields[index].field_type.id())
+        let next = context.types.store.product_of(field_type)
+        let alignment = if let present(scalar) = field_type.scalar() { scalar.hosted_layout().alignment }
+            else if let present(target) = next, let present(layout) = context.layouts[target.module_index][target.index].layout { layout.alignment }
+            else { 1u64 }
+        let misplaced = alignment > 1u64 && fields[index].offset % alignment != 0u64
+        return (next, unaligned || misplaced)
+    }
+    (none, unaligned)
+}
+
+// An ordinary `read` or `mut` view needs aligned storage; a packed field must use an explicit unaligned operation.
+internal fn require_aligned_view<region r>(read context: Context<region r>, read body: Body, id: NodeId): Unit throws CheckError {
+    let parsed = read context.source.syntax
+    let item = node(parsed, super.super.ungroup(parsed, id))
+    if !item.kind.is(NodeKind.Field) { return }
+    let (_, unaligned) = try aligned_place_product(context, body, id)
+    if unaligned {
+        throw CheckError(CheckPhase.Alignment, item.span,
+            "unaligned storage cannot form an ordinary view; use an explicit unaligned operation")
+    }
+}
+
 internal fn safe_view_operand<region r>(read context: Context<region r>, read body: Body, id: NodeId): bool throws CheckError {
     if projected_scalar_view(context, body, id).is_present() { return true }
     let parsed = read context.source.syntax
@@ -241,7 +288,7 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
                 let identifier = node(parsed, child(parsed, projection, 1u32))
                 let member_bytes = read context.source.bytes.as_slice()[identifier.span.begin as usize..identifier.span.end as usize]
                 let present((idx, field_tid, _)) = store_field_info(context, ptr_rec.payload, member_bytes) else {
-                    throw CheckError(CheckPhase.Name, identifier.span, "unknown field")
+                    throw CheckError(CheckPhase.Name, Span(projection.span.source, projection.span.begin, identifier.span.end), "unknown field")
                 }
                 if !mode_is_mut(ptr_rec.mode) { read_only = true }
                 path.fields.push(idx)
@@ -276,7 +323,7 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
             let identifier = node(parsed, child(parsed, projection, 1u32))
             let member_bytes = read context.source.bytes.as_slice()[identifier.span.begin as usize..identifier.span.end as usize]
             let present((idx, field_tid, field_writable)) = store_field_info(context, tid, member_bytes) else {
-                throw CheckError(CheckPhase.Name, identifier.span, "unknown field")
+                throw CheckError(CheckPhase.Name, Span(projection.span.source, projection.span.begin, identifier.span.end), "unknown field")
             }
             if !field_writable { read_only = true }
             path.fields.push(idx)
@@ -303,7 +350,7 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
                 owner
             },
             present(ValueType.VaList) => {
-                throw CheckError(CheckPhase.Name, node(parsed, child(parsed, projection, 1u32)).span, "unknown field")
+                throw CheckError(CheckPhase.Name, Span(projection.span.source, projection.span.begin, node(parsed, child(parsed, projection, 1u32)).span.end), "unknown field")
             },
             _ => throw unsupported(projection.span)
         }
@@ -539,7 +586,7 @@ internal fn owned_product_field_place<region r>(read context: Context<region r>,
         if store.is_copy(tid) || !store.is_product(tid) { return none }
         if store.product(tid).has_destructor {
             if value_is_owned(context, place.target.scalar) {
-                throw CheckError(CheckPhase.Ownership, item.span, "cannot move a field out of a type with a destructor")
+                throw CheckError(CheckPhase.Ownership, item.span, "cannot partially move a value with a user destructor")
             }
             return none
         }
@@ -550,12 +597,33 @@ internal fn owned_product_field_place<region r>(read context: Context<region r>,
     if header.copyable { return none }
     if header.destructor.is_present() {
         if value_is_owned(context, place.target.scalar) {
-            throw CheckError(CheckPhase.Ownership, item.span, "cannot move a field out of a type with a destructor")
+            throw CheckError(CheckPhase.Ownership, item.span, "cannot partially move a value with a user destructor")
         }
         return none
     }
     let split_on_binding = header.members.kind.is(NodeKind.TypeTuple) || context.layouts[product.module_index][product.index].region_field.is_present()
     present((place.path.fields[0usize], split_on_binding))
+}
+
+// Whether the checked function declares this parameter `take`; none for a receiver or an unknown slot.
+fn parameter_taken<region r>(read context: Context<region r>, slot: usize): bool? {
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    let signature = read context.declarations[context.owner.module_index].functions[context.owner.index]
+    let function = node(parsed, signature.declaration)
+    for pos in function.children.begin..function.children.end {
+        let list = node(parsed, parsed.children[pos as usize])
+        if !list.kind.is(NodeKind.Parameters) { continue }
+        let list_len = (list.children.end - list.children.begin) as usize
+        if signature.parameters.len() != list_len { return none }
+        if slot >= list_len { return none }
+        let parameter = node(parsed, parsed.children[(list.children.begin + slot as u32) as usize])
+        if !parameter.kind.is(NodeKind.Parameter) { return none }
+        let present(operation) = parameter.operation else { return present(false) }
+        let word = parsed.tokens[operation as usize].span
+        return present(read bytes[word.begin as usize..word.end as usize] == b"take")
+    }
+    none
 }
 
 internal fn take_owned_place<region r>(read context: Context<region r>, mut body: Body,
@@ -605,6 +673,10 @@ internal fn take_owned_place<region r>(read context: Context<region r>, mut body
         if key.parameter {
             let parameter = context.declarations[context.owner.module_index].functions[context.owner.index].parameters[key.index]
             if body.default_argument || context.types.store.stored_type(parameter).is_present() {
+                throw CheckError(CheckPhase.Ownership, source.span, "cannot move out of a viewed place")
+            }
+            // Only a `take` parameter owns its argument; any other mode views the caller's value.
+            if !body.checking_closure && parameter_taken(context, key.index) == present(false) {
                 throw CheckError(CheckPhase.Ownership, source.span, "cannot move out of a viewed place")
             }
         }

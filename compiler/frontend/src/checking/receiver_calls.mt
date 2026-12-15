@@ -4,7 +4,7 @@ import core.text.Text
 import mettle_foundation.Span
 import mettle_syntax.{ NodeId, NodeKind, SyntaxNode }
 import mettle_types.{ DataType, EffectPayload, FieldType, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeIdentity }
-import super.super.{ Binding, CheckError, CheckPhase, CheckedPlace, ConstantType, Context, Body, Fact, FunctionId, GenericArgument, InherentOwner, IntegerMethod, MutArgument, NominalType, ProductDemand, ValueType, append_usize_decimal, bound_instance_method, check_pointer_method, checked_fact, checked_place, child, constant_target, consuming_operand, copy_payload_from_pointee, declared_module, default_witness_method, dependent_product_instance, encode_hash_type, enumeration, expression, field_value_base, finish_expression, has_generic_extension_member, inherent_instance_target, inherent_method_declaration, loan_place, module_target, name, node, operator_span, place_argument, pointer_method, raw_witness_call, record_read_wrappers, ref_cell_payload, require_call_safety, require_type, scalar_witness_method, source_file, specialize_consuming_method, specialize_read_call, take_owned_place, tuple_key_from_values, ungroup, unsupported }
+import super.super.{ Binding, CheckError, CheckPhase, CheckedPlace, ConstantType, Context, Body, Fact, FunctionId, GenericArgument, InherentOwner, IntegerMethod, MutArgument, NominalType, ProductDemand, ValueType, append_usize_decimal, bound_instance_method, check_pointer_method, checked_fact, checked_place, child, constant_target, consuming_operand, copy_payload_from_pointee, declared_module, default_witness_method, dependent_product_instance, encode_hash_type, enumeration, expression, field_value_base, finish_expression, has_generic_extension_member, inherent_instance_target, inherent_method_declaration, loan_place, module_target, name, node, operator_span, place_argument, pointer_method, raw_witness_call, record_read_wrappers, ref_cell_payload, require_call_safety, require_type, scalar_witness_method, source_file, specialize_consuming_method, specialize_read_call, specialize_typed_call, take_owned_place, tuple_key_from_values, ungroup, unsupported }
 import super.super.resolution.intrinsics.{ pointer_pointee, require_pointer_value_type }
 import super.patterns.{ coerce_placeholder_value, enum_owner }
 import super.loans.LoanMode
@@ -12,7 +12,7 @@ import super.places.indexed_loan_base
 import super.erasure.{ erased_call, erased_local, store_erased_shape }
 import super.store_support.{ copy_payload_to_store_id, identity_to_generic_arg, identity_to_value_type, is_mutable_slice_value, require_value_type, slice_element_to_pointee, store_deref_info, store_enum_id, store_generic_arg, store_index_info, store_is_bytes, store_is_text, store_product_id, store_scalar, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar }
 import super.super.interface_solving.interfaces
-import super.super.types.nominal_types.{ product_pointee, signature_type }
+import super.super.types.nominal_types.{ product_pointee, read_product_type, signature_type }
 
 internal copy enum ReceiverCall { Checked(ValueType?), Resolve(FunctionId?, bool) }
 
@@ -1353,6 +1353,27 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
             body.record(id, Fact(value, none, none))
             return ReceiverCall.Checked(value)
         }
+        if !body.required_constant,
+            let present(decl) = try inherent_method_declaration(context, InherentOwner.Product(product), member, true),
+            context.declarations[decl.module_index].definition_ids[decl.index].is_none(),
+            let present(gen) = context.declarations[decl.module_index].function_headers[decl.index].generics.as_view(),
+            !gen.implicit_read,
+            let present(mr) = context.declarations[decl.module_index].function_headers[decl.index].method_receiver {
+            // A method with its own generic parameters (`Builder.spawn<T, F>`): bind the receiver as the
+            // instance's `self` parameter, then specialize the call as a generic function call.
+            let self_type = match mr.access {
+                interfaces.Receiver.Mut => context.types.store.place(Pointee.Product(product), PointerAccess.Mut),
+                interfaces.Receiver.Take => context.types.store.product_data(product),
+                _ => read_product_type(context.types.store, product, context.layouts[product.module_index][product.index])
+            }
+            let _ = try bind_method_receiver(context, mut body, base, receiver_node, receiver_id, operand, placed, input, sized,
+                explicit, reachable, self_type)
+            let types = if callee.kind.is(NodeKind.GenericApply) { present(node(parsed, child(parsed, callee, 1u32))) } else { none }
+            let value = try specialize_typed_call(context, mut body, NodeId(id.index), decl, gen, types, arguments,
+                reachable, capturing, false, none)
+            body.record(id, Fact(value, none, none))
+            return ReceiverCall.Checked(value)
+        }
         if spelling == b"drop" && context.declarations[product.module_index].products[product.index].destructor.is_present() {
             throw CheckError(CheckPhase.Ownership, callee.span, "cannot invoke a destructor directly")
         }
@@ -1585,6 +1606,20 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
         throw unsupported(callee.span)
     }
     let input_type = function.parameters[0usize]
+    if try bind_method_receiver(context, mut body, base, receiver_node, receiver_id, operand, placed, input, sized,
+        explicit, reachable, input_type) {
+        value_receiver = true
+    }
+    ReceiverCall.Resolve(present(target), value_receiver)
+}
+
+// Binds a method receiver to its `self` parameter type: moves or reads a by-value receiver, loans a
+// place receiver. Returns whether the receiver is passed by value.
+fn bind_method_receiver<region r>(read context: Context<region r>, mut body: Body, base: NodeId,
+    receiver_node: SyntaxNode, receiver_id: NodeId, operand: NodeId, read placed: CheckedPlace?,
+    input: ValueType?, sized: bool, explicit: LoanMode?, reachable: bool, input_type: DataType): bool throws CheckError {
+    let parsed = read context.source.syntax
+    var value_receiver = false
     if context.types.store.product_of(input_type).is_present() {
         if explicit.is_present() { throw unsupported(receiver_node.span) }
         let is_read_view = match input {
@@ -1644,7 +1679,7 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
             }
         }
     }
-    ReceiverCall.Resolve(present(target), value_receiver)
+    value_receiver
 }
 
 fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode,
@@ -2402,7 +2437,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             return ReceiverCall.Checked(res)
         }
         if (ptr_sp == b"read" || ptr_sp == b"read_volatile") && arguments.children.begin == arguments.children.end {
-            try require_call_safety(true, body.unsafe_context, callee.span)
+            try require_call_safety(true, body.unsafe_context, item.span)
             let res = present(ValueType.Store(context.types.store.thin_pointer_id(inner_pt)))
             let read_flag: u8 = if ptr_sp == b"read_volatile" { 1u8 } else { 0u8 }
             body.record(id, Fact(res, present(Binding.Ext(5u8, read_flag, receiver_id, NodeId(0u32), NodeId(0u32))), none))

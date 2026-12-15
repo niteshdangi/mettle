@@ -5,11 +5,15 @@ set -o pipefail
 W=${METTLE_NATIVE_GAP_WORKSPACE:-/root/mettle-wsl}
 C=${1:-$W/build/wave3-verify/stage1/mettle}
 D=$(cd "$(dirname "$0")" && pwd)
-mkdir -p /tmp/ng /tmp/mettle-libshim /tmp/cc
-ln -sf /usr/lib/x86_64-linux-gnu/libxml2.so.16 /tmp/mettle-libshim/libxml2.so.2
+mkdir -p /tmp/ng /tmp/cc
+if [ ! -e /usr/lib/x86_64-linux-gnu/libxml2.so.2 ] && [ -e /usr/lib/x86_64-linux-gnu/libxml2.so.16 ]; then
+  mkdir -p /tmp/mettle-libshim
+  ln -sf /usr/lib/x86_64-linux-gnu/libxml2.so.16 /tmp/mettle-libshim/libxml2.so.2
+  export LD_LIBRARY_PATH="/tmp/mettle-libshim${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
 printf "%s\n" "#!/bin/sh" "exec $W/.tools/linux-x86_64/llvm/bin/clang++ -fuse-ld=lld \"\$@\"" > /tmp/cc/cxx; chmod +x /tmp/cc/cxx
 ln -sf "$W/.tools/linux-x86_64/llvm/bin/ld.lld" /tmp/cc/ld.lld
-export PATH="$W/.tools/linux-x86_64/llvm/bin:$PATH" LD_LIBRARY_PATH=/tmp/mettle-libshim METTLE_RUNTIME=$W/build/fast-seed/libmettle_runtime.a C W
+export PATH="$W/.tools/linux-x86_64/llvm/bin:$PATH" METTLE_RUNTIME="${METTLE_RUNTIME:-$W/build/fast-seed/libmettle_runtime.a}" C W
 one() {
   f=$1; n=$(basename $f .mt); cd $W
   want=$(sed -n 's|^// expect: ||p' $f | head -1)

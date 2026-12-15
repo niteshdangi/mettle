@@ -46,16 +46,23 @@ internal fn collect(mut store: mettle_types.TypeStore, read sources: List<Source
         let item = node(parsed, declaration.id)
         if item.kind.is(NodeKind.MacroDefinition) {
             let count = item.children.end - item.children.begin
-            let exported = count - declaration.offset == 3u32
+            var exported = count - declaration.offset == 3u32
+            var parent_visible = false
             if exported {
                 let visibility = node(parsed, child(parsed, item, declaration.offset))
                 if read bytes[visibility.span.begin as usize..visibility.span.end as usize] != b"pub" {
-                    throw unsupported(visibility.span)
+                    // 'pub parent' opens the macro to the parent module only.
+                    let first = parsed.tokens[visibility.tokens.begin as usize].span
+                    if read bytes[first.begin as usize..first.end as usize] != b"pub" || !has_parent {
+                        throw unsupported(visibility.span)
+                    }
+                    exported = false
+                    parent_visible = true
                 }
             }
             let identifier = node(parsed, child(parsed, item, count - 2u32))
             let spelling = try name(bytes, parsed, identifier)
-            if macros.insert(take spelling, MacroId(index, declaration.id, exported)).is_present() {
+            if macros.insert(take spelling, MacroId(index, declaration.id, exported, parent_visible)).is_present() {
                 throw CheckError(CheckPhase.Macro, identifier.span, "macro is already defined")
             }
             continue
@@ -97,7 +104,7 @@ internal fn collect(mut store: mettle_types.TypeStore, read sources: List<Source
             let identifier = node(parsed, child(parsed, item, offset))
             let id = AliasId(index, aliases.len())
             if type_names.insert(try name(bytes, parsed, identifier), NominalType.Alias(id)).is_present() {
-                throw CheckError(CheckPhase.Name, identifier.span, "duplicate type")
+                throw CheckError(CheckPhase.Name, item.span, "duplicate type")
             }
             aliases.push(TypeAlias(declaration.id, child(parsed, item, offset + 1u32), visibility, AliasState.Unseen))
             continue

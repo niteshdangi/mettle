@@ -382,6 +382,11 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
         let upper = try expression(context, mut body, child(parsed, source, 1), reachable && lower.is_present())
         if let present(first) = lower, let present(last) = upper {
             if value_is_non_scalar(context, first) { throw unsupported(source.span) }
+            // Two known, different bound types: the seed expects the upper bound's type.
+            if let present(low) = value_scalar(context, mut body, first), let present(high) = value_scalar(context, mut body, last),
+                low.integer_width() != 0u32 && high.integer_width() != 0u32 && !low.is(high) {
+                try require_value_type(context, mut body, lower, last, source.span)
+            }
             try require_value_type(context, mut body, upper, first, source.span)
             if let present(scalar) = value_scalar(context, mut body, last), scalar.integer_width() == 0u32 {
                 throw CheckError(CheckPhase.Type, source.span, "range bounds must be integers")
@@ -969,6 +974,10 @@ fn binary_rhs<region r>(read context: Context<region r>, mut body: Body, id: Nod
     let rhs_expected = if equality { lhs } else { none }
     let rhs = try expression(context, mut body, child(parsed, item, 1), reachable && lhs.is_present() && !skips,
         false, false, rhs_expected, projecting: equality)
+    if (equality || spelling == b"<" || spelling == b"<=" || spelling == b">" || spelling == b">=") &&
+        (view_operand(parsed, bytes, child(parsed, item, 0)) || view_operand(parsed, bytes, child(parsed, item, 1))) {
+        throw CheckError(CheckPhase.Type, item.span, "view comparisons require explicitly comparing the referenced values")
+    }
     if !body.required_constant && equality {
         let lhs_enum = match lhs {
             present(ValueType.Enumeration(id)) => present(id),
@@ -1089,6 +1098,18 @@ fn binary_rhs<region r>(read context: Context<region r>, mut body: Body, id: Nod
                 } else { false }
             }
         if ok {
+            // A nominal product compares only through its declared comparison interface.
+            if !(l_bytes && r_bytes) && !(l_text && r_text), let present(product) = match left {
+                ValueType.Product(p) | ValueType.ReadProduct(p) => present(p),
+                ValueType.Store(tid) => store_product_id(context, tid),
+                _ => none
+            } {
+                let header = read context.declarations[product.module_index].products[product.index]
+                if header.application.is_none() && header.parameters.is_empty() && !header.name.is_empty() &&
+                    header.name[0usize] != b'(' && !comparison_declared(context, product, eq_only, operator) {
+                    throw CheckError(CheckPhase.Type, item.span, "product comparisons require a declared comparison interface")
+                }
+            }
             // Ordering two values of one product (not bytes or text, which compare natively) calls its PartialOrd method.
             if !eq_only && !(l_bytes && r_bytes) && !(l_text && r_text), let present(product) = match left {
                 ValueType.Product(p) | ValueType.ReadProduct(p) => present(p),
@@ -1141,14 +1162,23 @@ fn binary_rhs<region r>(read context: Context<region r>, mut body: Body, id: Nod
         let arithmetic = !shift && !bitwise
         if let present(left) = lhs, let present(scalar) = value_scalar(context, mut body, left),
             scalar.integer_width() == 0u32 && !(arithmetic && scalar.is_float()) {
+            try reject_non_integer_operand(body, scalar, bitwise, item.span)
             throw CheckError(CheckPhase.Type, operator, message)
         }
         if let present(right) = rhs, let present(scalar) = value_scalar(context, mut body, right),
             scalar.integer_width() == 0u32 && !(arithmetic && scalar.is_float()) {
+            try reject_non_integer_operand(body, scalar, bitwise, item.span)
             throw CheckError(CheckPhase.Type, operator, message)
         }
         if let present(left) = lhs, let present(right) = rhs {
             if !shift && !store_unify(context, mut body, left, right) && !store_unify(context, mut body, right, left) {
+                // Two known scalars of different types: the seed unifies the left operand with
+                // the right one and reports the whole operation.
+                if let present(want) = value_scalar(context, mut body, right), let present(got) = value_scalar(context, mut body, left),
+                    !want.is(got) {
+                    super.super.record_type_mismatch(mut body, ValueType.Concrete(want), ValueType.Concrete(got), item.span)
+                    throw CheckError(CheckPhase.Type, item.span, message)
+                }
                 throw CheckError(CheckPhase.Type, operator, message)
             }
             return lhs
@@ -1156,6 +1186,17 @@ fn binary_rhs<region r>(read context: Context<region r>, mut body: Body, id: Nod
         none
     } else {
         throw unsupported(operator)
+    }
+}
+
+// The seed's diagnostics for an operand that is not an integer: a float under a bitwise operator
+// and a character in required-constant arithmetic are reported at the whole operation.
+fn reject_non_integer_operand(read body: Body, scalar: Scalar, bitwise: bool, span: Span): Unit throws CheckError {
+    if bitwise && scalar.is_float() {
+        throw CheckError(CheckPhase.Type, span, "operation requires a resolved bool or integer type")
+    }
+    if body.required_constant && scalar.is(Scalar.Char) {
+        throw CheckError(CheckPhase.Type, span, "constant arithmetic requires integer operands")
     }
 }
 
@@ -1258,7 +1299,10 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
     }
     let span = node(parsed, root).span
     if let present(ValueType.VaList) = result {
-        throw CheckError(CheckPhase.Ownership, span, "a variadic cursor cannot escape its invocation")
+        // The seed reports an escaping cursor at its function, from the `fn` keyword.
+        let function = node(parsed, context.declarations[context.owner.module_index].functions[context.owner.index].declaration)
+        throw CheckError(CheckPhase.Ownership, super.super.declaration.declaration_syntax.function_keyword_span(context.source.bytes.as_slice(), parsed, function),
+            "a variadic cursor cannot escape its invocation")
     }
     if required_constant || match expected {
         ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | ValueType.TrackedSlice(SliceElement.Product(_), SliceBacking.Anonymous) => false,
@@ -1517,6 +1561,31 @@ fn iterator_witness<region r>(read context: Context<region r>, product: mettle_t
         method.error.is_present() || method.unsafe_call { return none }
     let present(payload) = context.types.store.optional_payload_of(method.result) else { return none }
     present((next, context.types.store.copy_value_type(payload)))
+}
+
+// `read x` / `mut x` written directly as a comparison operand.
+fn view_operand(read parsed: Parsed, read bytes: [u8], id: NodeId): bool {
+    var current = node(parsed, id)
+    while current.kind.is(NodeKind.Group) && current.children.end - current.children.begin == 1u32 {
+        current = node(parsed, child(parsed, current, 0u32))
+    }
+    if !current.kind.is(NodeKind.Unary) { return false }
+    let present(operation) = current.operation else { return false }
+    let span = parsed.tokens[operation as usize].span
+    let word = read bytes[span.begin as usize..span.end as usize]
+    word == b"read" || word == b"mut"
+}
+
+// Whether the product implements core.cmp.PartialEq (equality) or PartialOrd (ordering).
+fn comparison_declared<region r>(read context: Context<region r>, product: mettle_types.ProductId, equality: bool, span: Span): bool {
+    let present(core_root) = context.libraries.get(b"core".to_vec()) else { return true }
+    let present(cmp) = declared_module(context.sources, *core_root, b"cmp".to_vec()) else { return true }
+    let interface_name = if equality { b"PartialEq".to_vec() } else { b"PartialOrd".to_vec() }
+    let present(nominal) = context.declarations[cmp.index].type_names.get(interface_name) else { return true }
+    let NominalType.Interface(contract) = *nominal else { return true }
+    let method = if equality { b"eq".to_vec() } else { b"lt".to_vec() }
+    (capture context.declarations[contract.module_index].interfaces.select(contract.index,
+        interfaces.Target.Product(product), List<Pointee>(), method, span)).is_success()
 }
 
 fn ordering_witness<region r>(read context: Context<region r>, product: mettle_types.ProductId, method: List<u8>, span: Span): FunctionId? {

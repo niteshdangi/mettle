@@ -1,6 +1,6 @@
 import alloc.hash_map.Map
 import alloc.vec.{ List, with_capacity }
-import mettle_syntax.{ Kind, NodeKind, Token, parse, tokenize }
+import mettle_syntax.{ Kind, NodeKind, Parsed, Token, parse, tokenize }
 
 pub copy enum SymbolKind {
     Function, Type, Union, Enumeration, Interface, Alias, Static, Constant, Module,
@@ -1144,6 +1144,10 @@ fn name_bytes(read bytes: [u8]): List<u8> {
     name
 }
 
+fn identifier_byte(byte: u8): bool {
+    (byte >= b'a' && byte <= b'z') || (byte >= b'A' && byte <= b'Z') || (byte >= b'0' && byte <= b'9') || byte == b'_' || byte >= 128u8
+}
+
 pub parent fn lexical_index(read bytes: [u8]): SymbolIndex {
     let builder = build_index(bytes)
     var declarations = Map<usize, usize>()
@@ -1320,7 +1324,8 @@ extend SymbolIndex {
 
     pub parent fn local_rename(read bytes: [u8], target: usize, read replacement: [u8]): List<Occurrence> throws LocalRenameError {
         let item = read self.symbols[target]
-        if (item.kind as u32) != (SymbolKind.Local as u32) { throw LocalRenameError.Unsupported }
+        let parameter = (item.kind as u32) == (SymbolKind.Parameter as u32)
+        if (item.kind as u32) != (SymbolKind.Local as u32) && !parameter { throw LocalRenameError.Unsupported }
         let parsed = parse(bytes, 0u32)
         if parsed.diagnostics.error_count != 0 { throw LocalRenameError.Unsupported }
         for node in parsed.nodes.as_slice() {
@@ -1328,9 +1333,9 @@ extend SymbolIndex {
             if node.kind.is(NodeKind.Closure) || node.kind.is(NodeKind.MacroInvocation) ||
                 node.kind.is(NodeKind.MacroDefinition) || node.kind.is(NodeKind.Import) ||
                 node.kind.is(NodeKind.Attribute) || node.kind.is(NodeKind.Assembly) || node.kind.is(NodeKind.Arm) ||
-                node.kind.is(NodeKind.Condition) || node.kind.is(NodeKind.Interpolation) ||
+                node.kind.is(NodeKind.Interpolation) ||
                 node.kind.is(NodeKind.PatternAt) || node.kind.is(NodeKind.PatternOr) || node.kind.is(NodeKind.PatternArray) ||
-                node.kind.is(NodeKind.PatternProduct) || node.kind.is(NodeKind.PatternVariant) {
+                node.kind.is(NodeKind.PatternProduct) {
                 throw LocalRenameError.Unsupported
             }
             if node.kind.is(NodeKind.TypeName) {
@@ -1379,6 +1384,50 @@ extend SymbolIndex {
                 edits.push(site)
             }
         }
+        if parameter {
+            if let present(owner) = item.parent {
+                try self.argument_labels(bytes, read parsed, owner, current, mut edits)
+            }
+        }
         edits
+    }
+
+    // The labels naming a parameter at the calls of its function, `f(name: value)`.
+    fn argument_labels(read bytes: [u8], read parsed: Parsed, owner: usize, read name: [u8],
+        mut edits: List<Occurrence>): Unit throws LocalRenameError {
+        let function = self.symbols[owner].name.as_slice()
+        for arg_node in parsed.nodes.as_slice() {
+            if !arg_node.kind.is(NodeKind.NamedArgument) { continue }
+            let begin = arg_node.span.begin as usize
+            let end = begin + name.len()
+            if end > bytes.len() || read bytes[begin..end] != name { continue }
+            if end < bytes.len() && identifier_byte(bytes[end]) { continue }
+            var found = false
+            var call_begin = 0usize
+            var call_end = 0usize
+            var callee_begin = 0usize
+            var callee_end = 0usize
+            for call in parsed.nodes.as_slice() {
+                if !call.kind.is(NodeKind.Call) { continue }
+                if (call.span.begin as usize) > begin || (call.span.end as usize) < arg_node.span.end as usize { continue }
+                if call.children.begin >= call.children.end { continue }
+                if found && (call.span.end as usize) - (call.span.begin as usize) >= call_end - call_begin { continue }
+                let callee = read parsed.nodes[parsed.children[call.children.begin as usize].index as usize]
+                found = true
+                call_begin = call.span.begin as usize
+                call_end = call.span.end as usize
+                callee_begin = callee.span.begin as usize
+                callee_end = callee.span.end as usize
+            }
+            if !found || callee_end > bytes.len() { continue }
+            var stop = callee_begin
+            while stop < callee_end && bytes[stop] != b'<' { stop += 1 }
+            var start = stop
+            while start > callee_begin && identifier_byte(bytes[start - 1]) { start -= 1 }
+            if read bytes[start..stop] != function { continue }
+            if !self.top_level(owner) { throw LocalRenameError.Unsupported }
+            if start != callee_begin && bytes[start - 1] == b'.' { throw LocalRenameError.Unsupported }
+            edits.push(Occurrence(begin, end, SymbolRole.Label, none))
+        }
     }
 }

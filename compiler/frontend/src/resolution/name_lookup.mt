@@ -435,7 +435,7 @@ internal fn inherent_constant_lookup<region r>(read context: Context<region r>, 
     let present(const_idx) = context.declarations[target_module].inherent_constants.get(key) else { return none }
     let constant = context.constants[*const_idx]
     if !visible_at(context.sources, constant.module_index, context.owner.module_index, constant.visibility) {
-        throw CheckError(CheckPhase.Name, span, "associated constant is private")
+        throw CheckError(CheckPhase.Name, span, "unresolved or inaccessible name")
     }
     present(*const_idx)
 }

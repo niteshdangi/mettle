@@ -8,7 +8,7 @@ import mettle_syntax.macros.{ Edit, Expansion, ExpansionError, Origin }
 import mettle_types.TypeStore
 import super.super.{ CheckError, CheckPhase, Declarations, MacroId, SourceFile, SourceModule, child, declared_module, implicit_module, imported_module, module_step, name, node, parent_scope, source_file, unsupported, inside_module }
 import super.derives.{ append_derives, append_member_extension }
-import super.imports.{ collect_scopes, macro_binding }
+import super.imports.{ collect_scopes, macro_binding, parent_macro_access }
 import super.super.declaration.source_items.{ cfg_attribute, module_declarations }
 import super.super.assembly
 
@@ -123,7 +123,8 @@ fn invocation_target(read sources: List<SourceModule>, read declarations: List<D
         if blocked { throw CheckError(CheckPhase.Name, invocation.span, "module is private") }
         throw CheckError(CheckPhase.Name, invocation.span, "unresolved or inaccessible macro invocation")
     }
-    if link.ambiguous || link.denied || blocked || (!link.exported && !inside_module(sources, from, scope)) {
+    if link.ambiguous || link.denied || blocked ||
+        (!link.exported && !inside_module(sources, from, scope) && !parent_macro_access(sources, link, from, scope)) {
         let owner = source_file(sources, link.target.module_index)
         let decl = node(owner.syntax, link.target.declaration)
         let ident = node(owner.syntax, child(owner.syntax, decl, decl.children.end - decl.children.begin - 2u32))

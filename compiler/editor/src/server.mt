@@ -2022,7 +2022,8 @@ fn workspace_rename_reply(read session: LspSession, read space: Workspace, read 
     let target = targets[0usize]
     let t_idx = session.file_index(space.files[target.file])
     let item = read t_idx.symbols[target.symbol]
-    if (item.kind as u32) == (SymbolKind.Local as u32) {
+    if (item.kind as u32) == (SymbolKind.Local as u32) ||
+        ((item.kind as u32) == (SymbolKind.Parameter as u32) && target.file == space.current) {
         let edits = match take capture index.local_rename(bytes, target.symbol, replacement) {
             success(sites) => take sites,
             failure(error) => {

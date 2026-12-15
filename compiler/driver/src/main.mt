@@ -162,21 +162,26 @@ fn bytes_contains(read haystack: [u8], read needle: [u8]): bool {
     false
 }
 
-fn write_diagnostic_help(mut out: Writer, read message: Text): Unit throws io.Error {
+fn diagnostic_help(read message: Text): read Text from static {
     let raw = message.as_bytes()
     if bytes_equal(raw, b"implementation blocks must start with `extend`") {
-        try out.write_line("help: write `extend Type implements Interface`")
+        "help: write `extend Type implements Interface`"
     } else if bytes_equal(raw, b"`let mut` is not valid syntax") {
-        try out.write_line("help: use `var` for a mutable local binding")
+        "help: use `var` for a mutable local binding"
     } else if bytes_equal(raw, b"unresolved or inaccessible type 'HashMap'") {
-        try out.write_line("help: use `Map` for the hash-based key/value collection")
+        "help: use `Map` for the hash-based key/value collection"
     } else if bytes_starts_with(raw, b"expected mut ") && bytes_contains(raw, b", found read ") {
-        try out.write_line("help: this position requires a mutable view; pass `mut value`")
+        "help: this position requires a mutable view; pass `mut value`"
     } else if bytes_contains(raw, b"moves a non-copyable payload out of a viewed scrutinee") {
-        try out.write_line("help: write `match take <expr>` to consume the payload")
+        "help: write `match take <expr>` to consume the payload"
     } else if bytes_equal(raw, b"unsatisfied interface obligation") {
-        try out.write_line("help: add `extend` implementing the required interface")
-    }
+        "help: add `extend` implementing the required interface"
+    } else { "" }
+}
+
+fn write_diagnostic_help(mut out: Writer, read message: Text): Unit throws io.Error {
+    let help = diagnostic_help(message)
+    if !help.is_empty() { try out.write_line(f"{help}") }
 }
 
 fn report_source(read source: path.PathInput, read bytes: [u8], read diagnostics: Diagnostics,
@@ -266,7 +271,8 @@ fn check_phase_name(phase: CheckPhase): read Text from static {
         CheckPhase.Constant => "constant", CheckPhase.Parse => "parse", CheckPhase.Limit => "limit",
         CheckPhase.Unsafe => "unsafe",
         CheckPhase.Ownership => "ownership",
-        CheckPhase.Assembly => "assembly"
+        CheckPhase.Assembly => "assembly",
+        CheckPhase.Alignment => "alignment"
     }
 }
 
@@ -333,7 +339,8 @@ fn write_module_error(mut out: List<u8>, read loaded: PackageSources, index: usi
         var description = from_text("")
         diagnostic_names.describe_name(source_file(loaded.sources, file), error, mut description)
         if !description.is_empty() {
-            return try write_check_error(mut out, path.source.as_path(), original, error, origins, description.as_text())
+            let shown = CheckError(error.phase, diagnostic_names.owner_position(source_file(loaded.sources, file), error), error.message)
+            return try write_check_error(mut out, path.source.as_path(), original, shown, origins, description.as_text())
         }
     }
     try write_check_error(mut out, path.source.as_path(), original, error, origins, detail)
@@ -541,7 +548,7 @@ fn run_check(read args: env.ArgsOs): i32 throws io.Error {
             if profile.same(os_str_from_text("debug")) { debug = present(true) }
             else if profile.same(os_str_from_text("release")) { debug = present(false) }
             else { return check_usage() }
-        } else if arg.same(os_str_from_text("--no-cache")) {
+        } else if arg.same(os_str_from_text("--no-cache")) || arg.same(os_str_from_text("--explain")) {
             // Accepted for CLI parity with `mettle serve` resident checks.
         } else {
             match package.parse(args, mut position) {
@@ -567,6 +574,13 @@ fn run_check(read args: env.ArgsOs): i32 throws io.Error {
 
 fn load_build_input(read source: path.Path, read entry: Text, read options: ResolveOptions, read library_dir: path.Path,
     debug_assertions: bool, harness_build: bool = false): PackageSources? throws io.Error {
+    var emits = List<String>()
+    try load_build_input_emits(source, entry, options, library_dir, debug_assertions, mut emits, harness_build)
+}
+
+// Loads like `load_build_input` and also reports the package manifest's `emit` list.
+fn load_build_input_emits(read source: path.Path, read entry: Text, read options: ResolveOptions, read library_dir: path.Path,
+    debug_assertions: bool, mut emits: List<String>, harness_build: bool = false): PackageSources? throws io.Error {
     if package_input(source) {
         let directory = if source.is_dir() { source.to_path_buf() }
             else if let present(parent) = source.parent() {
@@ -576,6 +590,7 @@ fn load_build_input(read source: path.Path, read entry: Text, read options: Reso
             success(graph) => take graph,
             failure(error) => { let _ = try report_package_error(error); return none }
         }
+        for emit in graph.emits.as_slice() { emits.push(from_text(emit.as_text())) }
         return try load_graph(graph, library_dir, debug_assertions, harness_build)
     }
     try load_single_graph(source, options.features, library_dir, debug_assertions, harness_build)

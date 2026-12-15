@@ -1,15 +1,18 @@
-import std.{ env, io, path, process }
+import std.{ env, fs, io, path, process }
 import std.ffi.os_str_from_text
 import std.io.Writer
+import std.macros.format
+import alloc.string.{ String, from_text }
 import alloc.vec.List
+import core.text.Text
 import mettle_backend_llvm.{ OptLevel, OverflowChecks }
 import mettle_foundation.{ SOURCE_BYTES, Span }
-import mettle_packages.ResolveOptions
+import mettle_packages.{ BlobError, CacheKey, ResolveOptions, StoreLimits, acquire_build_lease, cache_root, commit_project, materialize_entry, write_artifact }
 import mettle_pipeline.{ SourceFile, active_items, prepare_test_functions, refresh_inline_items, source_file }
-import mettle_syntax.parse_expanded
+import mettle_syntax.{ Kind, parse_expanded, reference_kind, tokenize }
 import mettle_syntax.macros.Origin
-import super.{ PackageFlags, PackageOption, invalid_arguments, load_build_input, package_input, report, report_module_error, supported_target }
-import super.artifacts.{ BuildArtifact, build_llvm, create_work_directory, remove_work_directory }
+import super.{ METTLE_VERSION, PackageFlags, PackageOption, file_identity, invalid_arguments, load_build_input_emits, package_input, report, report_module_error, supported_target }
+import super.artifacts.{ BuildArtifact, build_llvm, create_work_directory, remove_work_directory, runtime_archive }
 import super.harness
 import super.sources.PackageSources
 
@@ -163,6 +166,232 @@ fn build_and_bench(take sources: PackageSources, checks: OverflowChecks, opt: Op
     }
 }
 
+// Build cache settings from `--no-cache`, `--explain`, `--cache-limit-kib`,
+// `--cache-max-age-days` and METTLE_CACHE_LIMIT_KIB.
+type CacheSettings {
+    explain: bool
+    disabled: bool
+    limit_kib: u64
+    max_age_days: u64
+}
+
+fn cache_number(read bytes: [u8]): u64? {
+    if bytes.is_empty() || bytes.len() >= 10usize { return none }
+    var value = 0u64
+    for digit in bytes {
+        if digit < b'0' || digit > b'9' { return none }
+        value = value * 10u64 + (digit - b'0') as u64
+    }
+    present(value)
+}
+
+fn artifact_suffix(read format: Text): read Text from static {
+    let bytes = format.as_bytes()
+    if bytes == b"static" || bytes == b"staticlib" { ".a" }
+    else if bytes == b"shared" || bytes == b"dylib" || bytes == b"cdylib" { ".so" }
+    else if bytes == b"object" { ".o" }
+    else if bytes == b"llvm" { ".ll" }
+    else if bytes == b"ir" || bytes == b"native-ir" { ".ir" }
+    else { "" }
+}
+
+// Whether a build output names (or links to) a file the build reads.
+fn output_overwrites_source(read loaded: PackageSources, read outputs: List<path.PathBuf>): bool {
+    let at_fdcwd = -100i32
+    for output in outputs.as_slice() {
+        let written = match take capture file_identity(at_fdcwd, output.as_os_str().as_bytes(), 0i32) {
+            success(identity) => identity,
+            failure(_) => { continue }
+        }
+        for item in loaded.paths.as_slice() {
+            let source = item.source.as_os_str().as_bytes()
+            if source.is_empty() { continue }
+            if let success(identity) = capture file_identity(at_fdcwd, source, 0i32) {
+                if identity == written { return true }
+            }
+        }
+    }
+    false
+}
+
+fn add_stamp(mut key: CacheKey, read tag: Text, read file: path.Path): Unit {
+    key.add(tag.as_bytes())
+    match take capture fs.metadata(file) {
+        success(info) => {
+            let size = info.len()
+            let modified = info.modified()
+            let seconds = modified.unix_secs()
+            var nanos = 0u32
+            if let success(elapsed) = capture modified.duration_since(std.time.unix_epoch()) { nanos = elapsed.subsec_nanos() }
+            let stamp = format(f"{size} {seconds} {nanos}")
+            key.add(stamp.as_text().as_bytes())
+        },
+        failure(_) => { key.add("missing".as_bytes()) }
+    }
+}
+
+// Lexical content with parser-significant line breaks: comments and layout do
+// not change it, a line break between two tokens does. A source that does not
+// lex cleanly counts whole.
+fn add_source_tokens(mut key: CacheKey, read bytes: [u8]): Unit {
+    let lexed = tokenize(bytes, 0u32)
+    if lexed.diagnostics.error_count != 0usize {
+        key.add("text:".as_bytes())
+        key.add(bytes)
+        return
+    }
+    key.add("tokens:".as_bytes())
+    var started = false
+    var newline = false
+    for token in lexed.tokens.as_slice() {
+        if token.kind.is(Kind.Space) { continue }
+        if token.kind.is(Kind.End) { break }
+        let text = read bytes[token.span.begin as usize..token.span.end as usize]
+        if token.kind.is(Kind.Comment) {
+            for byte in text {
+                if byte == b'\n' || byte == b'\r' { newline = started }
+            }
+            continue
+        }
+        if token.kind.is(Kind.Newline) {
+            newline = started
+            continue
+        }
+        if newline { key.add("\n".as_bytes()) }
+        started = true
+        newline = false
+        key.add([reference_kind(token.kind) as u8])
+        key.add(text)
+    }
+}
+
+fn build_cache_key(read loaded: PackageSources, read output: path.Path, artifact: BuildArtifact,
+    debug_assertions: bool, checked: bool, read clang: path.Path, read entry: Text,
+    read features: List<String>): String {
+    var key = CacheKey("mettle-native-build-key-1")
+    key.add(METTLE_VERSION.as_bytes())
+    match take capture env.current_exe() {
+        success(executable) => { add_stamp(mut key, "compiler", executable.as_path()) },
+        failure(_) => { key.add("compiler unknown".as_bytes()) }
+    }
+    match take capture runtime_archive() {
+        success(runtime) => { add_stamp(mut key, "runtime", runtime.as_path()) },
+        failure(_) => { key.add("runtime unknown".as_bytes()) }
+    }
+    let emit = if let BuildArtifact.Object = artifact { "object" } else { "executable" }
+    key.add(emit.as_bytes())
+    let kind = if loaded.executable { "executable" } else { "library" }
+    key.add(kind.as_bytes())
+    let profile = if debug_assertions { "debug" } else { "release" }
+    key.add(profile.as_bytes())
+    let overflow = if checked { "checks" } else { "wrap" }
+    key.add(overflow.as_bytes())
+    key.add(clang.as_os_str().as_bytes())
+    key.add(entry.as_bytes())
+    if let present(name) = output.file_name() {
+        key.add("name".as_bytes())
+        key.add(name.as_bytes())
+    }
+    for feature in features.as_slice() {
+        key.add("feature".as_bytes())
+        key.add(feature.as_text().as_bytes())
+    }
+    for feature in loaded.root_features.as_slice() {
+        key.add("root-feature".as_bytes())
+        key.add(feature.as_text().as_bytes())
+    }
+    for selected in loaded.package_features.as_slice() {
+        key.add("package-features".as_bytes())
+        for feature in selected.as_slice() { key.add(feature.as_text().as_bytes()) }
+    }
+    for index in 0usize..loaded.paths.len() {
+        let source = loaded.paths[index].source.as_os_str().as_bytes()
+        if source.is_empty() { continue }
+        key.add("source".as_bytes())
+        key.add(source)
+        add_source_tokens(mut key, source_file(loaded.sources, index).bytes.as_slice())
+    }
+    (take key).finish()
+}
+
+// One project per root source and output-affecting configuration: a newer
+// build of it releases the entries of the build it replaces.
+fn build_project_identity(read root: path.Path, artifact: BuildArtifact, executable: bool,
+    debug_assertions: bool, checked: bool, read features: List<String>): String {
+    var key = CacheKey("mettle-native-project-1")
+    key.add(root.as_os_str().as_bytes())
+    let profile = if debug_assertions { "debug" } else { "release" }
+    key.add(profile.as_bytes())
+    let emit = if let BuildArtifact.Object = artifact { "object" } else { "executable" }
+    key.add(emit.as_bytes())
+    let kind = if executable { "executable" } else { "library" }
+    key.add(kind.as_bytes())
+    let overflow = if checked { "checks" } else { "wrap" }
+    key.add(overflow.as_bytes())
+    for feature in features.as_slice() { key.add(feature.as_text().as_bytes()) }
+    (take key).finish()
+}
+
+fn cached_build(read loaded: PackageSources, read output: path.Path, checks: OverflowChecks, opt: OptLevel,
+    artifact: BuildArtifact, read clang: path.Path, read settings: CacheSettings, read directory: path.PathBuf?,
+    read key: String, read project: String): i32 throws io.Error {
+    let present(root) = take cache_root(directory) else {
+        return try build_llvm(loaded, output, checks, opt, artifact, clang)
+    }
+    let short = key.as_text().split_at(12usize).0
+    let lease = match take capture acquire_build_lease(root.as_path(), key.as_text()) {
+        success(held) => present(take held),
+        failure(_) => none
+    }
+    if lease.is_none() {
+        if settings.explain { io.eprint("mettle: cache unavailable: could not acquire build lease\n") }
+        return try build_llvm(loaded, output, checks, opt, artifact, clang)
+    }
+    match take capture materialize_entry(root.as_path(), key.as_text(), output) {
+        success(true) => {
+            if settings.explain { io.eprint(f"mettle: cache hit {short}: compile and link skipped\n") }
+            return 0
+        },
+        success(false) => {
+            if settings.explain { io.eprint(f"mettle: cache miss {short}\n") }
+        },
+        failure(BlobError.Corrupt) => {
+            if settings.explain { io.eprint(f"mettle: cache entry corrupt, rebuilding {short}\n") }
+        },
+        failure(_) => {
+            if settings.explain { io.eprint(f"mettle: cache miss {short}\n") }
+        }
+    }
+    let status = try build_llvm(loaded, output, checks, opt, artifact, clang)
+    if status != 0 { return status }
+    let executable = if let BuildArtifact.Executable = artifact { true } else { false }
+    let stored = match take capture write_artifact(root.as_path(), key.as_text(), output, executable) {
+        success(_) => true,
+        failure(_) => false
+    }
+    if settings.explain {
+        if stored { io.eprint(f"mettle: cache stored {short}\n") }
+        else { io.eprint(f"mettle: cache could not store {short}\n") }
+    }
+    let source = if loaded.paths.is_empty() { path.path_from_text("").to_path_buf() }
+        else { loaded.paths[0usize].source.to_path_buf() }
+    let limits = StoreLimits(settings.limit_kib * 1024u64, settings.max_age_days)
+    var keys = List<String>()
+    keys.push(from_text(key.as_text()))
+    match take capture commit_project(root.as_path(), project.as_text(), source.as_path(), keys.as_slice(), limits, key.as_text()) {
+        success(notes) => {
+            if settings.explain {
+                for note in notes.as_slice() {
+                    let text = note.as_text()
+                    io.eprint(f"mettle: cache {text}\n")
+                }
+            }
+        },
+        failure(_) => {}
+    }
+    0
+}
+
 pub parent fn run_build(read args: env.ArgsOs, command: BuildCommand): i32 throws io.Error {
     let execute = if let BuildCommand.Run = command { true } else { false }
     let bench = if let BuildCommand.Bench = command { true } else { false }
@@ -177,6 +406,10 @@ pub parent fn run_build(read args: env.ArgsOs, command: BuildCommand): i32 throw
     var override_checks: bool? = none
     var package = PackageFlags(none, ResolveOptions(), false)
     var bench_options = harness.BenchOptions(List<List<u8>>(), false, false, false, false, 1usize)
+    var settings = CacheSettings(false, false, 0u64, 30u64)
+    if let present(configured) = take env.var_os(os_str_from_text("METTLE_CACHE_LIMIT_KIB")) {
+        if let present(value) = cache_number(configured.as_bytes()) { settings.limit_kib = value }
+    }
     var index = 2usize
     var first = args.len()
     while index < args.len() {
@@ -210,6 +443,16 @@ pub parent fn run_build(read args: env.ArgsOs, command: BuildCommand): i32 throw
             }
             if jobs == 0usize { return build_usage(command) }
             bench_options.jobs = jobs
+        } else if option.same(os_str_from_text("--explain")) {
+            settings.explain = true
+        } else if option.same(os_str_from_text("--no-cache")) {
+            settings.disabled = true
+        } else if option.same(os_str_from_text("--cache-limit-kib")) || option.same(os_str_from_text("--cache-max-age-days")) {
+            let limit = option.same(os_str_from_text("--cache-limit-kib"))
+            index += 1usize
+            if index == args.len() { return build_usage(command) }
+            let present(value) = cache_number(args[index].as_os_str().as_bytes()) else { return build_usage(command) }
+            if limit { settings.limit_kib = value } else { settings.max_age_days = value }
         } else if option.same(os_str_from_text("-o")) {
             index += 1usize
             if index == args.len() || output.is_present() || transient { return build_usage(command) }
@@ -299,7 +542,8 @@ pub parent fn run_build(read args: env.ArgsOs, command: BuildCommand): i32 throw
     let debug_assertions = debug.or(!bench)
     let entry = if let present(selected) = package.entry { args[selected].as_os_str().to_str().or_panic() } else { "main" }
     package.options.include_dev = bench
-    let present(loaded_input) = take try load_build_input(source, entry, package.options, library_dir, debug_assertions, bench) else { return 1 }
+    var emits = List<String>()
+    let present(loaded_input) = take try load_build_input_emits(source, entry, package.options, library_dir, debug_assertions, mut emits, bench) else { return 1 }
     let artifact = emit.or(BuildArtifact.Executable)
     var loaded = take loaded_input
     if !package_input(source) {
@@ -318,6 +562,29 @@ pub parent fn run_build(read args: env.ArgsOs, command: BuildCommand): i32 throw
     if execute { return try build_and_run(loaded, checks, opt, clang, args, first) }
     if bench { return try build_and_bench(take loaded, checks, opt, clang, debug_assertions, bench_options) }
     let output_index = output.or_panic()
-    try build_llvm(loaded, path.path_from_os_str(args[output_index].as_os_str()), checks, opt,
-        artifact, clang)
+    let output_path = path.path_from_os_str(args[output_index].as_os_str())
+    var outputs = List<path.PathBuf>()
+    if emits.len() > 1usize {
+        for format in emits.as_slice() {
+            var named = output_path.as_os_str().as_bytes().to_vec()
+            named.extend_from_slice(artifact_suffix(format.as_text()).as_bytes())
+            outputs.push(path.path_buf_from_bytes(named.as_slice()))
+        }
+    } else {
+        outputs.push(output_path.to_path_buf())
+    }
+    if output_overwrites_source(loaded, outputs) {
+        io.eprint("mettle: error[io]: output would overwrite the source\n")
+        return 1
+    }
+    let cacheable = match artifact { BuildArtifact.Executable | BuildArtifact.Object => true, _ => false }
+    if settings.disabled || !cacheable || emits.len() > 1usize {
+        return try build_llvm(loaded, output_path, checks, opt, artifact, clang)
+    }
+    let key = build_cache_key(loaded, output_path, artifact, debug_assertions, checked, clang, entry,
+        package.options.features)
+    let root_source = if loaded.paths.is_empty() { source.to_path_buf() } else { loaded.paths[0usize].source.to_path_buf() }
+    let project = build_project_identity(root_source.as_path(), artifact, loaded.executable, debug_assertions, checked,
+        package.options.features)
+    try cached_build(loaded, output_path, checks, opt, artifact, clang, settings, package.options.cache_dir, key, project)
 }

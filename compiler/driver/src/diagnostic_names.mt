@@ -1,5 +1,6 @@
 import alloc.string.{ String, from_text }
-import mettle_syntax.Kind
+import mettle_syntax.{ Kind, NodeKind }
+import mettle_foundation.Span
 import mettle_pipeline.{ CheckError, SourceFile }
 
 // Work in the checked token stream. Offsets in an expanded source do not
@@ -24,11 +25,34 @@ pub parent fn describe_name(read source: SourceFile, error: CheckError, mut out:
     var path = from_text("")
     var next_word = true
     var skip = loop_name
+    // An alias target error spans the whole alias declaration: name the target after its '='.
+    var alias_head = false
+    if message == "unresolved type alias target" {
+        for token in source.syntax.tokens.as_slice() {
+            if token.span.begin < error.span.begin { continue }
+            if token.span.begin >= error.span.end { break }
+            if token.kind.is(Kind.Space) || token.kind.is(Kind.Comment) || token.kind.is(Kind.Newline) { continue }
+            let raw = read bytes[token.span.begin as usize..token.span.end as usize]
+            alias_head = raw == b"alias" || raw == b"pub" || raw == b"internal"
+            break
+        }
+    }
     for token in source.syntax.tokens.as_slice() {
         if token.span.begin < error.span.begin { continue }
         if token.span.begin >= error.span.end { break }
         if token.kind.is(Kind.Space) || token.kind.is(Kind.Comment) || token.kind.is(Kind.Newline) { continue }
         let raw = read bytes[token.span.begin as usize..token.span.end as usize]
+        // A field access is reported over the whole access; the field is its last name.
+        if private_field {
+            if let present(word) = token.identifier(bytes) {
+                path = from_text(String.from_utf8_lossy(word.as_slice()).as_text())
+            }
+            continue
+        }
+        if alias_head {
+            if raw == b"=" { alias_head = false }
+            continue
+        }
         if skip {
             if raw == b"label" { skip = false }
             continue
@@ -48,6 +72,19 @@ pub parent fn describe_name(read source: SourceFile, error: CheckError, mut out:
         path.push_str(String.from_utf8_lossy(word.as_slice()).as_text())
         next_word = false
     }
+    if unknown_field {
+        // The span covers the whole field access; the field is its last token.
+        path = from_text("")
+        for token in source.syntax.tokens.as_slice() {
+            if token.span.begin < error.span.begin { continue }
+            if token.span.begin >= error.span.end { break }
+            if token.kind.is(Kind.Space) || token.kind.is(Kind.Comment) || token.kind.is(Kind.Newline) { continue }
+            path = from_text("")
+            if let present(word) = token.identifier(bytes) {
+                path.push_str(String.from_utf8_lossy(word.as_slice()).as_text())
+            }
+        }
+    }
     if path.is_empty() { return }
     if importing { out.push_str("unresolved, inaccessible, ambiguous or cyclic import") }
     else if function { out.push_str("unresolved or inaccessible function") }
@@ -64,4 +101,60 @@ pub parent fn describe_name(read source: SourceFile, error: CheckError, mut out:
     if moved { out.push_str(" may have been moved") }
     if uninitialized { out.push_str(" may be uninitialized") }
     if private_field { out.push_str(" is inaccessible") }
+}
+
+fn type_syntax(kind: NodeKind): bool {
+    kind.is(NodeKind.Name) || kind.is(NodeKind.TypeName) || kind.is(NodeKind.TypeGroup) || kind.is(NodeKind.TypeTuple) ||
+        kind.is(NodeKind.TypeSlice) || kind.is(NodeKind.TypeArray) || kind.is(NodeKind.TypePointer) ||
+        kind.is(NodeKind.TypeOwner) || kind.is(NodeKind.TypePinned) || kind.is(NodeKind.TypeBorrow) ||
+        kind.is(NodeKind.TypeOptional) || kind.is(NodeKind.TypeSources) || kind.is(NodeKind.TypeApply) ||
+        kind.is(NodeKind.TypeArguments) || kind.is(NodeKind.TypeArgument) || kind.is(NodeKind.TypeErased) ||
+        kind.is(NodeKind.TypeOpaque) || kind.is(NodeKind.TypeProjection) || kind.is(NodeKind.TypeOutcome) ||
+        kind.is(NodeKind.TypeCallable) || kind.is(NodeKind.TypeModifier) || kind.is(NodeKind.TypeEffect)
+}
+
+fn parent_of(read source: SourceFile, target: usize): usize? {
+    let parsed = read source.syntax
+    for index in 0usize..parsed.nodes.len() {
+        let item = parsed.nodes[index]
+        for position in item.children.begin..item.children.end {
+            if parsed.children[position as usize].index as usize == target { return present(index) }
+        }
+    }
+    none
+}
+
+// An unresolved type is reported at the declaration, binding or expression that
+// spells it; the name itself still comes from the original position.
+pub parent fn owner_position(read source: SourceFile, error: CheckError): Span {
+    if error.message != "unresolved or inaccessible type" { return error.span }
+    let parsed = read source.syntax
+    var smallest: usize? = none
+    for index in 0usize..parsed.nodes.len() {
+        let span = parsed.nodes[index].span
+        if span.begin > error.span.begin || span.end < error.span.end { continue }
+        if let present(best) = smallest {
+            let current = parsed.nodes[best].span
+            if span.end - span.begin >= current.end - current.begin { continue }
+        }
+        smallest = present(index)
+    }
+    let present(start) = smallest else { return error.span }
+    if !type_syntax(parsed.nodes[start].kind) { return error.span }
+    var cursor = start
+    while let present(parent) = parent_of(source, cursor) {
+        let kind = parsed.nodes[parent].kind
+        if type_syntax(kind) { cursor = parent; continue }
+        var begin = parsed.nodes[parent].span.begin
+        if kind.is(NodeKind.Parameter) {
+            let item = parsed.nodes[parent]
+            for position in item.children.begin..item.children.end {
+                let part = parsed.nodes[parsed.children[position as usize].index as usize]
+                if part.kind.is(NodeKind.Name) { begin = part.span.begin; break }
+            }
+        }
+        if begin > error.span.begin { return error.span }
+        return Span(error.span.source, begin, error.span.end)
+    }
+    error.span
 }

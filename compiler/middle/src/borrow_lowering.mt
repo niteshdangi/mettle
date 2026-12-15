@@ -1216,7 +1216,7 @@ fn construct_variant(mut state: Lowering, ty: TypeId, variant: usize, take opera
 }
 
 // Leaves the function, wrapping the value when the function throws.
-fn leave(mut state: Lowering, read types: mettle_types.TypeStore, value: BorrowValue, failed: bool, span: Span): Unit {
+fn leave(mut state: Lowering, read types: mettle_types.TypeStore, value: BorrowValue, failed: bool, span: Span, result_at: Span? = none): Unit {
     var result = value
     if !state.error.is_unknown() {
         var operands = List<BorrowValue>()
@@ -1225,7 +1225,7 @@ fn leave(mut state: Lowering, read types: mettle_types.TypeStore, value: BorrowV
         result = construct_variant(mut state, outcome, if failed { 1usize } else { 0usize }, take operands, span)
     }
     state.exit_to(types, 0usize, span)
-    state.terminate(BorrowExit.Return, present(result), 0usize, 0usize, span)
+    state.terminate(BorrowExit.Return, present(result), 0usize, 0usize, result_at.or(span))
 }
 
 fn attempt(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, read context: Context, mut types: mettle_types.TypeStore, id: NodeId): BorrowValue throws Unsupported {
@@ -3058,7 +3058,14 @@ fn lower_body(read source: SourceFile, read facts: BodyFacts, read context: Cont
         if let present(slot) = constructed {
             value = state.emit(BorrowOp.Move, constructed_ty, ValueAccess.Owned, List<BorrowValue>(), present(Place.of_local(slot)), span)
         }
-        leave(mut state, types, value, false, span)
+        // A returned view escapes at the body's tail expression.
+        var result_at: Span? = none
+        let body_item = node(source, signature.body)
+        if constructed.is_none() && body_item.kind.is(NodeKind.Block) && arity(body_item) > 0usize {
+            let last = node(source, child(source.syntax, body_item, arity(body_item) - 1usize))
+            if !last.semicolon { result_at = present(last.span) }
+        }
+        leave(mut state, types, value, false, span, result_at)
     }
     finish_blocks(mut state)
     drain(mut state.closures, mut extra)

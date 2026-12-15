@@ -978,6 +978,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
         var module_index = scope
         var identifier_node = callee
         if callee.kind.is(NodeKind.Field) {
+            try require_callable_type_member(context, body, scope, callee)
             module_index = try module_target(context, body, node(parsed, child(parsed, callee, 0)), callee.span)
             identifier_node = node(parsed, child(parsed, callee, 1))
         } else if !callee.kind.is(NodeKind.Name) {
@@ -1543,6 +1544,9 @@ internal fn infer_from_expected_result<region r>(read context: Context<region r>
                         }
                     }
                 }
+            } else if tid.same(mettle_types.store.records.TypeId.unit()) {
+                // A multi-argument product result (`SortedMap<K, V, A>`) is kept as Unit in the signature.
+                try infer_from_result_annotation(context, mut body, declaration, signature, expected, mut hints)
             }
         },
         GenericType.Outcome(slot, _) => {
@@ -1623,67 +1627,84 @@ internal fn infer_from_expected_result<region r>(read context: Context<region r>
                 }
             }
         },
-        _ => {
-            let decl_src = source_file(context.sources, declaration.module_index)
-            let decl_parsed = read decl_src.syntax
-            let decl_bytes = decl_src.bytes.as_slice()
-            let header = read context.declarations[declaration.module_index].function_headers[declaration.index]
-            let res_node = node(decl_parsed, header.result)
-            let exp_prod = match expected {
-                ValueType.Product(exp) => present(exp),
-                ValueType.Store(tid) => store_product_id(context, tid),
-                _ => none
+        _ => { try infer_from_result_annotation(context, mut body, declaration, signature, expected, mut hints) }
+    }
+}
+
+// Infers generic arguments from the declared result annotation (`Map<K, V>`, `T?`, `*T`) against the
+// expected value, for results the signature could not keep as a dependent type.
+fn infer_from_result_annotation<region r>(read context: Context<region r>, mut body: Body,
+    declaration: FunctionDeclaration, read signature: GenericSignature, expected: ValueType,
+    mut hints: List<GenericArgument?>): Unit throws CheckError {
+    let decl_src = source_file(context.sources, declaration.module_index)
+    let decl_parsed = read decl_src.syntax
+    let decl_bytes = decl_src.bytes.as_slice()
+    let header = read context.declarations[declaration.module_index].function_headers[declaration.index]
+    let res_node = node(decl_parsed, header.result)
+    let exp_prod = match expected {
+        ValueType.Product(exp) => present(exp),
+        ValueType.Store(tid) => store_product_id(context, tid),
+        _ => none
+    }
+    if res_node.kind.is(NodeKind.TypeApply), let present(exp) = exp_prod,
+        let present(app) = context.declarations[exp.module_index].products[exp.index].application.as_view(),
+        let present(NominalType.Product(origin)) = try super.super.types.nominal_types.annotation_nominal(
+            context.sources, context.declarations,
+            read context.package_mounts[context.sources[declaration.module_index].package_index], context.libraries,
+            declaration.module_index, node(decl_parsed, child(decl_parsed, res_node, 0u32))),
+        app.origin.is(origin) {
+        let res_args = node(decl_parsed, child(decl_parsed, res_node, 1u32))
+        var ai = 0usize
+        for pos in res_args.children.begin..res_args.children.end {
+            let raw = node(decl_parsed, decl_parsed.children[pos as usize])
+            if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
+            if ai >= app.arguments.len() { break }
+            if let success(arg_ann) = capture generic_type_argument(decl_parsed, decl_parsed.children[pos as usize]),
+                let present(slot) = try generic_parameter(decl_bytes, decl_parsed, arg_ann, signature.names),
+                hints[slot].is_none(),
+                let present(ga) = identity_to_generic_arg(context, app.arguments[ai]) {
+                hints[slot] = present(ga)
             }
-            if res_node.kind.is(NodeKind.TypeApply), let present(exp) = exp_prod,
-                let present(app) = context.declarations[exp.module_index].products[exp.index].application.as_view(),
-                let present(NominalType.Product(origin)) = try super.super.types.nominal_types.annotation_nominal(
-                    context.sources, context.declarations,
-                    read context.package_mounts[context.sources[declaration.module_index].package_index], context.libraries,
-                    declaration.module_index, node(decl_parsed, child(decl_parsed, res_node, 0u32))),
-                app.origin.is(origin) {
-                let res_args = node(decl_parsed, child(decl_parsed, res_node, 1u32))
-                var ai = 0usize
-                for pos in res_args.children.begin..res_args.children.end {
-                    let raw = node(decl_parsed, decl_parsed.children[pos as usize])
-                    if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
-                    if ai >= app.arguments.len() { break }
-                    if let success(arg_ann) = capture generic_type_argument(decl_parsed, decl_parsed.children[pos as usize]),
-                        let present(slot) = try generic_parameter(decl_bytes, decl_parsed, arg_ann, signature.names),
-                        hints[slot].is_none(),
-                        let present(ga) = identity_to_generic_arg(context, app.arguments[ai]) {
-                        hints[slot] = present(ga)
-                    }
-                    ai += 1usize
-                }
-            } else if res_node.kind.is(NodeKind.TypeOptional) {
-                let inner = node(decl_parsed, child(decl_parsed, res_node, 0u32))
-                if let present(slot) = try generic_parameter(decl_bytes, decl_parsed, inner, signature.names),
-                    hints[slot].is_none() {
-                    if let ValueType.Optional(cp) = expected,
-                        let present(ga) = generic_arg_from_value(context, mut body, ValueType.from_data(context.types.store, context.types.store.copy_value_type(cp))) {
-                        hints[slot] = present(ga)
-                    } else if let ValueType.Store(tid) = expected,
-                        let present(pay_tid) = context.types.store.optional_payload(tid) {
-                        hints[slot] = present(store_generic_arg(context, pay_tid))
-                    }
-                }
-            } else if res_node.kind.is(NodeKind.TypePointer) {
-                let inner = node(decl_parsed, child(decl_parsed, res_node, 0u32))
-                if let present(slot) = try generic_parameter(decl_bytes, decl_parsed, inner, signature.names),
-                    hints[slot].is_none() {
-                    if let ValueType.Store(tid) = expected,
-                        let present((pt_tid, _)) = context.types.store.pointee_of(tid) {
-                        hints[slot] = present(store_generic_arg(context, pt_tid))
-                    }
-                }
+            ai += 1usize
+        }
+    } else if res_node.kind.is(NodeKind.TypeOptional) {
+        let inner = node(decl_parsed, child(decl_parsed, res_node, 0u32))
+        if let present(slot) = try generic_parameter(decl_bytes, decl_parsed, inner, signature.names),
+            hints[slot].is_none() {
+            if let ValueType.Optional(cp) = expected,
+                let present(ga) = generic_arg_from_value(context, mut body, ValueType.from_data(context.types.store, context.types.store.copy_value_type(cp))) {
+                hints[slot] = present(ga)
+            } else if let ValueType.Store(tid) = expected,
+                let present(pay_tid) = context.types.store.optional_payload(tid) {
+                hints[slot] = present(store_generic_arg(context, pay_tid))
+            }
+        }
+    } else if res_node.kind.is(NodeKind.TypePointer) {
+        let inner = node(decl_parsed, child(decl_parsed, res_node, 0u32))
+        if let present(slot) = try generic_parameter(decl_bytes, decl_parsed, inner, signature.names),
+            hints[slot].is_none() {
+            if let ValueType.Store(tid) = expected,
+                let present((pt_tid, _)) = context.types.store.pointee_of(tid) {
+                hints[slot] = present(store_generic_arg(context, pt_tid))
             }
         }
     }
 }
 
 fn should_delegate_to_specialize<region r>(read context: Context<region r>, read signature: GenericSignature,
-    expected_value: ValueType?): bool {
+    expected_value: ValueType?, declaration: FunctionDeclaration): bool {
     if !signature.const_parameters.is_empty() { return true }
+    // A multi-argument product result (`Map<K, V>`) is kept as Unit in the signature; without an
+    // expected instance only specialize_typed_call can find or materialize the applied product.
+    if let GenericType.Store(tid) = signature.result, tid.same(mettle_types.store.records.TypeId.unit()),
+        !(if let present(ValueType.Product(exp)) = expected_value {
+            context.declarations[exp.module_index].products[exp.index].application.is_present()
+        } else { false }) {
+        let header = read context.declarations[declaration.module_index].function_headers[declaration.index]
+        if node(source_file(context.sources, declaration.module_index).syntax, header.result).kind.is(NodeKind.TypeApply) {
+            return true
+        }
+    }
     for param in signature.parameters.as_slice() {
         match param {
             GenericType.RefCellParameter(_, _) | GenericType.DirectCallback(_, _) => { return true },
@@ -1707,7 +1728,7 @@ fn should_delegate_to_specialize<region r>(read context: Context<region r>, read
 fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
     declaration: FunctionDeclaration, read signature: GenericSignature, arguments: SyntaxNode,
     reachable: bool, capturing: bool, projecting: bool, expected_value: ValueType?): ValueType? throws CheckError {
-    if should_delegate_to_specialize(context, signature, expected_value) {
+    if should_delegate_to_specialize(context, signature, expected_value, declaration) {
         return try specialize_typed_call(context, mut body, id, declaration, signature, none,
             arguments, reachable, capturing, projecting, expected_value)
     }
@@ -1747,7 +1768,7 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                     let actual = try expression(context, mut body, argument, reachable && completes, false, false, hint_vt)
                     if actual.is_present() && signature.bounds[slot].static_bound.is_present() &&
                         (try borrows_local(context, body, argument)) {
-                        throw CheckError(CheckPhase.Region, span, "viewed source does not outlive the required region")
+                        throw CheckError(CheckPhase.Region, node(parsed, id).span, "viewed source does not outlive the required region")
                     }
                     if let present(value) = actual {
                         if let ValueType.Closure(closure) = value, signature.bounds[slot].static_bound.is_present(),
@@ -2215,6 +2236,40 @@ fn layout_operand_type<region r>(read context: Context<region r>, annotation: Sy
     none
 }
 
+// `Type.member(...)` naming a type rather than a module: a body-less interface method and a
+// destructor cannot be called through the type name.
+fn require_callable_type_member<region r>(read context: Context<region r>, read body: Body, scope: usize,
+    callee: SyntaxNode): Unit throws CheckError {
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    let base = node(parsed, child(parsed, callee, 0u32))
+    let member = node(parsed, child(parsed, callee, 1u32))
+    if !base.kind.is(NodeKind.Name) || !member.kind.is(NodeKind.Name) { return }
+    let base_name = try name(bytes, parsed, base)
+    if context.resolve(body, base_name).is_present() || declared_module(context.sources, scope, base_name).is_present() { return }
+    let present(nominal) = context.declarations[scope].type_names.get(base_name) else { return }
+    let member_name = try name(bytes, parsed, member)
+    match *nominal {
+        NominalType.Interface(contract) => {
+            let defined = source_file(context.sources, contract.module_index)
+            let table = read context.declarations[contract.module_index].interfaces
+            for method in table.method_declarations(contract.index) {
+                let shape = try interfaces.method_shape(defined.bytes.as_slice(), defined.syntax, node(defined.syntax, method))
+                if shape.name == member_name && shape.body.is_none() {
+                    throw CheckError(CheckPhase.Type, callee.span,
+                        "an interface method without a body cannot be called through the interface name; call it as a method or as 'T.(Interface).method'")
+                }
+            }
+        },
+        NominalType.Product(product) => {
+            if member_name.as_slice() == b"drop" && context.declarations[product.module_index].products[product.index].destructor.is_present() {
+                throw CheckError(CheckPhase.Ownership, callee.span, "cannot invoke a destructor directly")
+            }
+        },
+        _ => {}
+    }
+}
+
 fn resolve_scope_module<region r>(read context: Context<region r>, read body: Body, base: SyntaxNode, span: Span,
     start_scope: usize): usize throws CheckError {
     if start_scope == context.owner.module_index {
@@ -2264,6 +2319,31 @@ fn resolve_scope_module<region r>(read context: Context<region r>, read body: Bo
         }
     }
     scope
+}
+
+// Whether the method `method` declared in the body of product `origin` has its own generic
+// parameters; none when the body declares no such method.
+fn declared_method_generics<region r>(read context: Context<region r>, origin: ProductId, read method: [u8]): bool? {
+    let members = context.declarations[origin.module_index].products[origin.index].members
+    if !members.kind.is(NodeKind.Members) { return none }
+    let source = source_file(context.sources, origin.module_index)
+    let syntax = read source.syntax
+    let text = source.bytes.as_slice()
+    for position in members.children.begin..members.children.end {
+        let member = node(syntax, syntax.children[position as usize])
+        if !member.kind.is(NodeKind.Function) { continue }
+        var matched = false
+        var generic = false
+        for part in member.children.begin..member.children.end {
+            let piece = node(syntax, syntax.children[part as usize])
+            if !matched && piece.kind.is(NodeKind.Name) {
+                if read text[piece.span.begin as usize..piece.span.end as usize] != method { break }
+                matched = true
+            } else if matched && piece.kind.is(NodeKind.GenericParameters) { generic = true }
+        }
+        if matched { return present(generic) }
+    }
+    none
 }
 
 fn generic_application_call<region r>(read context: Context<region r>, mut body: Body, id: NodeId, item: SyntaxNode,
@@ -2337,6 +2417,22 @@ fn generic_application_call<region r>(read context: Context<region r>, mut body:
     }
     let types = node(parsed, child(parsed, callee, 1u32))
     let ref_scope = if let present(scope) = definition_scope { scope } else { context.owner.module_index }
+    // Type arguments on a static method that declares no generic parameters of its own: the
+    // owner's parameters are not the method's (the seed's explicit argument count check).
+    if path.kind.is(NodeKind.Field) && node(parsed, child(parsed, path, 0u32)).kind.is(NodeKind.Name) {
+        var type_arguments = 0u32
+        for position in types.children.begin..types.children.end {
+            if !node(parsed, parsed.children[position as usize]).kind.is(NodeKind.TypeRegionArgument) { type_arguments += 1u32 }
+        }
+        let base = node(parsed, child(parsed, path, 0u32))
+        if type_arguments != 0u32, let success(owner_name) = take capture name(bytes, parsed, base),
+            context.resolve(body, owner_name).is_none(),
+            let success(present(NominalType.Product(origin))) = take capture visible_nominal(context, ref_scope, owner_name, path.span),
+            let success(method_name) = take capture name(bytes, parsed, node(parsed, child(parsed, path, 1u32))),
+            let present(false) = declared_method_generics(context, origin, method_name.as_slice()) {
+            throw CheckError(CheckPhase.Type, item.span, "excess explicit generic arguments")
+        }
+    }
     let generic_product_origin = {
         var m_idx = ref_scope
         var id_node = path
@@ -2575,7 +2671,13 @@ fn move_taken_copies<region r>(read context: Context<region r>, mut body: Body, 
         if !node(parsed, actual).kind.is(NodeKind.Name) { continue }
         let present(fact) = checked_fact(body, actual) else { continue }
         let present(Binding.Local(slot)) = fact.binding else { continue }
-        let present(ValueType.Concrete(_)) = fact.scalar else { continue }
+        if let present(ValueType.ReadProduct(product)) = fact.scalar,
+            !context.declarations[product.module_index].products[product.index].copyable,
+            let present(binding) = super.patterns.enclosing_arm_binding(context, actual) {
+            let bytes = context.source.bytes.as_slice()
+            throw super.patterns.borrowed_payload_move(mut body, binding, read bytes[binding.span.begin as usize..binding.span.end as usize])
+        }
+        let present(ValueType.Concrete(_) | ValueType.Integer(_)) = fact.scalar else { continue }
         body.record(actual, Fact(fact.scalar, present(Binding.TakeLocal(slot)), none))
         let _ = body.taken_places.insert((false, slot))
     }
@@ -2592,6 +2694,14 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
     capturing: bool, scoped_argument: bool, span: Span, callee_span: Span): (ValueType?, Binding) throws CheckError {
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
+    for position in arguments.children.begin..arguments.children.end {
+        let argument = parsed.children[position as usize]
+        let slot = first + (position - arguments.children.begin) as usize
+        if (try declared_mode(context, target, slot, b"read")) == present(true) ||
+            (try declared_mode(context, target, slot, b"mut")) == present(true) {
+            try super.places.require_aligned_view(context, body, argument)
+        }
+    }
     let signature = read context.declarations[target.module_index].functions[target.index]
     let mutable_result = if signature.result_source.is_present(), let present(_) = context.types.store.mut_product_place(signature.result) {
         if let present(initializer) = body.receiver_loan_initializer, initializer.index == id.index {
@@ -2672,6 +2782,7 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
         if node(parsed, argument).kind.is(NodeKind.NamedArgument) {
             seen_named = true
             let nnode = node(parsed, child(parsed, node(parsed, argument), 0u32))
+            let arg_span = node(parsed, child(parsed, node(parsed, argument), 1u32)).span
             let present(slot) = target_params.get(try name(bytes, parsed, nnode)) else {
                 if let present(product) = ctor_product {
                     let base_id = if let present(app) = context.declarations[product.module_index].products[product.index].application.as_view() {

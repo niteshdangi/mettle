@@ -47,7 +47,7 @@ fn report_tool_error(take error: LinkError, artifact: BuildArtifact): Unit {
     }
 }
 
-fn runtime_archive(): path.PathBuf throws io.Error {
+pub parent fn runtime_archive(): path.PathBuf throws io.Error {
     if let present(configured) = take env.var_os(os_str_from_text("METTLE_RUNTIME")) {
         return path.path_from_os_str(configured.as_os_str()).to_path_buf()
     }

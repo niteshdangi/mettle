@@ -7,9 +7,13 @@ NAME=$(basename "$SRC")
 W=$HOME/wt/$NAME
 REF=${METTLE_REF:-$HOME/ref/mettle}
 TOOLS=$HOME/mettle-wsl/.tools/linux-x86_64
-mkdir -p /tmp/mettle-libshim "$W/dev" "$W/bin"
-ln -sf /usr/lib/x86_64-linux-gnu/libxml2.so.16 /tmp/mettle-libshim/libxml2.so.2
-export PATH="$TOOLS/llvm/bin:$PATH" LD_LIBRARY_PATH=/tmp/mettle-libshim METTLE_RUNTIME=$HOME/ref/libmettle_runtime.a
+mkdir -p "$W/dev" "$W/bin"
+export PATH="$TOOLS/llvm/bin:$PATH" METTLE_RUNTIME=$HOME/ref/libmettle_runtime.a
+if [ ! -e /usr/lib/x86_64-linux-gnu/libxml2.so.2 ] && [ -e /usr/lib/x86_64-linux-gnu/libxml2.so.16 ]; then
+    mkdir -p /tmp/mettle-libshim
+    ln -sf /usr/lib/x86_64-linux-gnu/libxml2.so.16 /tmp/mettle-libshim/libxml2.so.2
+    export LD_LIBRARY_PATH="/tmp/mettle-libshim${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
 sync_sources() {
     rsync -a --delete --exclude /build --exclude /.git --exclude /.tools --exclude /SelfHost --exclude /dev --exclude /bin --exclude /results --exclude /verify --exclude /sites "$SRC/" "$W/"
     ln -sfn "$HOME/mettle-wsl/.tools" "$W/.tools"

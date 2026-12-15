@@ -872,7 +872,12 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
             throw CheckError(CheckPhase.Region, list.span, "excess explicit region arguments")
         }
         if type_arg_nodes.len() > generic.names.len() {
-            throw CheckError(CheckPhase.Type, list.span, "excess explicit generic arguments")
+            // Reported at the call, which starts at its callee.
+            let call = node(parsed, id).span
+            let span = if call.source == list.span.source && call.begin <= list.span.begin {
+                Span(call.source, call.begin, list.span.end)
+            } else { list.span }
+            throw CheckError(CheckPhase.Type, span, "excess explicit generic arguments")
         }
     }
     var inferred = with_capacity<GenericArgument?>(generic.names.len())
@@ -888,14 +893,24 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
             }
             if let present(parameter) = generic.const_parameters.get(index) {
                 let value_id = try super.generic_bodies.constant_argument(parsed, type_arg_nodes[index])
-                let bits = try super.super.declaration.constants.scalar_expression(context, value_id, parameter.scalar)
+                let bits = match capture super.super.declaration.constants.scalar_expression(context, value_id, parameter.scalar) {
+                    success(bits) => bits,
+                    failure(error) => {
+                        // An explicit const argument of another scalar type is reported at the call.
+                        if let CheckPhase.Type = error.phase, error.message == "scalar type does not match the expected type" {
+                            throw CheckError(CheckPhase.Type, node(parsed, id).span, "const argument does not match its declared type")
+                        }
+                        throw error
+                    }
+                }
                 inferred.push(present(GenericArgument.Constant(parameter.scalar, bits)))
                 continue
             }
             let annotation = try generic_type_argument(parsed, type_arg_nodes[index])
             if generic.bounds[index].callback.is_present() { throw unsupported(annotation.span) }
             let actual = try generic_call_argument(context, annotation)
-            try require_concrete_bounds(context, generic.bounds[index], actual, annotation.span)
+            // An explicit argument's bound failure is reported at the call.
+            try require_concrete_bounds(context, generic.bounds[index], actual, node(parsed, id).span)
             inferred.push(present(actual))
         } else { inferred.push(none) }
     }
@@ -1523,6 +1538,16 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
                 let present(p1) = context.types.store.product_of(DataType.Store(missing_wanted[0usize].id())),
                 let present(p2) = context.types.store.product_of(DataType.Store(missing_wanted[1usize].id())) {
                 body.product_demand = present(ProductDemand.Binary(BinaryProductDemand(origin, p1, p2, arguments.span)))
+                throw unsupported(arguments.span)
+            } else if missing_wanted.len() >= 2usize && missing_wanted.len() <= origin_params.len() && {
+                var defaults = true
+                for pi in missing_wanted.len()..origin_params.len() {
+                    if origin_params[pi].default_type.is_none() { defaults = false; break }
+                }
+                defaults
+            } {
+                // `Map<K, V>` with defaulted trailing parameters: materialize the instance, then retry.
+                body.product_demand = present(ProductDemand.MultiGeneric(context.owner.module_index, origin, take missing_wanted, arguments.span))
                 throw unsupported(arguments.span)
             }
             let dt = if let present(ValueType.Product(exp)) = expected_value,

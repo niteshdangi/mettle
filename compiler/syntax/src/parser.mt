@@ -184,6 +184,30 @@ extend<region r> Parser<region r> {
         self.look = look
         followed
     }
+    // Whether the parenthesized group at the cursor is directly followed by `text`.
+    mut fn parenthesized_then(read text: Text): bool {
+        let position = self.position
+        let look = self.look
+        var depth = 0
+        var found = false
+        while !self.look.token.kind.is(Kind.End) && !self.look.token.kind.is(Kind.Newline) {
+            if self.at("(") { depth += 1 }
+            else if self.at(")") {
+                depth -= 1
+                if depth == 0 {
+                    self.position = self.look.next
+                    self.refresh()
+                    found = self.at(text)
+                    break
+                }
+            }
+            self.position = self.look.next
+            self.refresh()
+        }
+        self.position = position
+        self.look = look
+        found
+    }
     mut fn followed_by_word(): bool {
         let position = self.position
         let look = self.look
@@ -1467,10 +1491,16 @@ extend<region r> Parser<region r> {
             let visibility_mark = self.pending.len()
             let operation = self.look.index as u32
             let public = self.at("pub")
+            let keyword = self.look.token.span
             self.advance()
             if public {
                 if self.at("parent") && self.followed_by_word() { self.advance() }
                 else if self.at("(") {
+                    // Macro declarations report the removed form at its 'pub' keyword.
+                    if self.parenthesized_then("macro") {
+                        self.result.diagnostics.report(Phase.Parse, keyword, "'pub(path)' visibility was removed; use 'internal' for package visibility or 'pub parent' for the parent module")
+                        throw Failure()
+                    }
                     try self.fail("'pub(path)' visibility was removed; use 'internal' for package visibility or 'pub parent' for the parent module", Phase.Parse)
                 }
             }

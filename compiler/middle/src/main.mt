@@ -412,7 +412,14 @@ extend<region r> Builder<region r> {
         while self.locals.len() > size {
             let binding = self.locals.pop().or_panic()
             if binding.id < self.local_indices.len() { self.local_indices[binding.id] = none }
-            if reachable { self.drop_value(binding.value, span) }
+            // A `read` binding can share its owner's root; leaving the binding's scope must not drop the owner.
+            var aliased = false
+            if let present(root) = binding.value.root {
+                for outer in self.locals.as_slice() {
+                    if let present(other) = outer.value.root, other == root { aliased = true; break }
+                }
+            }
+            if reachable && !aliased { self.drop_value(binding.value, span) }
         }
     }
 
@@ -2170,7 +2177,13 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
             let converted = try coerce_value_to(mut builder, checked, val, signature.result, span)
             builder.values.push(converted)
         }
-        try builder.finish_result(constructed, span)
+        // A constructor finishes `self` after its last statement.
+        var finish_at = span
+        let body_item = parsed.nodes[signature.body.index as usize]
+        if constructed.is_present() && body_item.kind.is(NodeKind.Block) && body_item.children.end > body_item.children.begin {
+            finish_at = parsed.nodes[parsed.children[(body_item.children.end - 1u32) as usize].index as usize].span
+        }
+        try builder.finish_result(constructed, finish_at)
         if !builder.values.is_empty() { throw LoweringError.Inconsistent(span) }
     }
     if builder.locals.len() != parameter_locals { throw LoweringError.Inconsistent(span) }

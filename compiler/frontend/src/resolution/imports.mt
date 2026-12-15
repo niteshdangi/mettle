@@ -13,16 +13,25 @@ internal fn macro_binding(read declarations: List<Declarations>, scope: usize, r
     none
 }
 
+// A 'pub parent' macro is visible from the parent of the module that defines it.
+internal fn parent_macro_access(read sources: List<SourceModule>, link: MacroLink, from: usize, scope: usize): bool {
+    if !link.target.parent_visible || link.target.module_index != scope { return false }
+    let present(parent) = sources[scope].parent else { return false }
+    inside_module(sources, from, parent)
+}
+
 fn macro_target(read sources: List<SourceModule>, read declarations: List<Declarations>,
     scope: usize, from: usize, read spelling: List<u8>): MacroId? {
     let present(link) = macro_binding(declarations, scope, spelling) else { return none }
-    if !link.denied && (link.exported || inside_module(sources, from, scope)) { present(link.target) } else { none }
+    if !link.denied && (link.exported || inside_module(sources, from, scope) || parent_macro_access(sources, link, from, scope)) {
+        present(link.target)
+    } else { none }
 }
 
 internal fn import_scope(read sources: List<SourceModule>, read declarations: List<Declarations>,
     read mounts: Map<List<u8>, usize>,
     read libraries: Map<List<u8>, usize>, from: usize,
-    path: SyntaxNode, end: u32): usize? throws CheckError {
+    path: SyntaxNode, end: u32, macro_paths: bool = false): usize? throws CheckError {
     let source = source_file(sources, from)
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
@@ -44,10 +53,18 @@ internal fn import_scope(read sources: List<SourceModule>, read declarations: Li
             scope = try parent_scope(sources, scope, path.span)
             continue
         }
+        let first = relative
         relative = false
-        let link = if let present(link) = declared_module(sources, scope, spelling) {
+        var link = if let present(link) = declared_module(sources, scope, spelling) {
             present(link)
         } else { imported_module(declarations, scope, spelling) }
+        // Macro discovery also reads an import path from the package root.
+        if macro_paths && first && link.is_none() {
+            var root = from
+            while let present(parent) = sources[root].parent { root = parent }
+            link = declared_module(sources, root, spelling)
+            if link.is_present() { scope = root }
+        }
         let present(link) = link else { return none }
         if !visible_at(sources, scope, from, link.visibility) { return none }
         scope = link.index
@@ -226,7 +243,7 @@ fn import_binding(read sources: List<SourceModule>, mut declarations: List<Decla
 
 fn resolve_imports(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     read constants: List<Constant>,
-    read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>, from: usize): (bool, Span?) throws CheckError {
+    read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>, from: usize, macro_paths: bool): (bool, Span?) throws CheckError {
     let source = source_file(sources, from)
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
@@ -239,13 +256,13 @@ fn resolve_imports(read sources: List<SourceModule>, mut declarations: List<Decl
         if path.children.begin < path.children.end {
             let head_seg = node(parsed, child(parsed, path, 0u32))
             if read bytes[head_seg.span.begin as usize..head_seg.span.end as usize] == b"package" {
-                throw CheckError(CheckPhase.Name, head_seg.span, "'package' is not a path head; use the package name `main` instead")
+                throw CheckError(CheckPhase.Name, item.span, "'package' is not a path head; use the package name `main` instead")
             }
         }
         if item.children.end - item.children.begin > declaration.offset + 1u32 {
             let selection = node(parsed, child(parsed, item, declaration.offset + 1u32))
             if selection.kind.is(NodeKind.ImportGroup) {
-                let present(scope) = try import_scope(sources, declarations, mounts, libraries, from, path, path.children.end) else {
+                let present(scope) = try import_scope(sources, declarations, mounts, libraries, from, path, path.children.end, macro_paths) else {
                     if unresolved.is_none() { unresolved = present(item.span) }
                     continue
                 }
@@ -263,7 +280,7 @@ fn resolve_imports(read sources: List<SourceModule>, mut declarations: List<Decl
             }
         }
         let end = path.children.end - 1u32
-        let present(scope) = try import_scope(sources, declarations, mounts, libraries, from, path, end) else {
+        let present(scope) = try import_scope(sources, declarations, mounts, libraries, from, path, end, macro_paths) else {
             if unresolved.is_none() { unresolved = present(item.span) }
             continue
         }
@@ -290,7 +307,7 @@ internal fn collect_scopes(mut store: TypeStore, read sources: List<SourceModule
         var changed = false
         var unresolved: Span? = none
         for index in 0usize..sources.len() {
-            let (added, missing) = try resolve_imports(sources, mut declarations, constant_items, mounts[sources[index].package_index], libraries, index)
+            let (added, missing) = try resolve_imports(sources, mut declarations, constant_items, mounts[sources[index].package_index], libraries, index, macro_only)
             changed = changed || added
             if unresolved.is_none() { unresolved = missing }
         }
