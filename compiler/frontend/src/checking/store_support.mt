@@ -748,7 +748,25 @@ internal fn is_mutable_slice_value<region r>(read context: Context<region r>, re
             else if let present(PointerAccess.Mut) = context.types.store.byte_slice_pointer_of(dt) { true }
             else {
                 let (inner, is_view, is_mut_view) = store_unwrap_view(context, tid)
-                is_view && is_mut_view && context.types.store.is_slice(inner)
+                if is_view && is_mut_view && context.types.store.is_slice(inner) { true }
+                else if context.types.store.is_slice(inner) {
+                    let parsed = read context.source.syntax
+                    let unwrapped = ungroup(parsed, expr_id)
+                    let un = node(parsed, unwrapped)
+                    let bytes = context.source.bytes.as_slice()
+                    let through_mut = if un.kind.is(NodeKind.Unary) && un.children.end > un.children.begin && un.span.end - un.span.begin >= 3u32 &&
+                        read bytes[un.span.begin as usize..un.span.begin as usize + 3usize] == b"mut" {
+                        body.mut_slice_nodes.contains(ungroup(parsed, child(parsed, un, 0u32)).index)
+                    } else { false }
+                    if through_mut || body.mut_slice_nodes.contains(unwrapped.index) { true }
+                    else if let present(rf) = checked_fact(body, unwrapped) {
+                        match rf.binding {
+                            present(Binding.Ext(39u8, _, _, _, _)) => true,
+                            present(Binding.Local(slot)) => body.mut_slice_locals.contains(slot),
+                            _ => false
+                        }
+                    } else { false }
+                } else { false }
             }
         },
         _ => false

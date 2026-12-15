@@ -1213,6 +1213,8 @@ type Body {
     read_enum_bindings: Set<usize>
     mut_slice_locals: Set<usize>
     mut_slice_nodes: Set<u32>
+    safe_view_locals: Set<usize>
+    safe_view_nodes: Set<u32>
     scoped_slice_capture: NodeId?
     propagating: bool
     effect: DataType?

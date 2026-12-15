@@ -2431,7 +2431,10 @@ fn verify_function(read program: Program, read layouts: List<List<LayoutFacts?>>
     if program.types.read_atomic_of(function.result).is_present() {
         throw InvalidIr(Violation.Return, function.span)
     }
-    if program.types.optional_cell_of(function.result).is_present() || program.types.array_of(function.result).is_present() {
+    if program.types.optional_cell_of(function.result).is_present() {
+        throw InvalidIr(Violation.Return, function.span)
+    }
+    if let present(array) = program.types.array_of(function.result), array.hosted_layout().is_none() {
         throw InvalidIr(Violation.Return, function.span)
     }
     try verify_value_storage(program, layouts, function.result, function.span)
@@ -2442,6 +2445,7 @@ fn verify_function(read program: Program, read layouts: List<List<LayoutFacts?>>
     if let present(id) = program.types.callable_of(function.result) { try verify_callable(program, id, function.span) }
     if !program.types.is_ordering(function.result) && program.types.byte_slice_pointer_of(function.result).is_none() &&
         program.types.product_of(function.result).is_none() && program.types.enumeration_of(function.result).is_none() &&
+        program.types.array_of(function.result).is_none() &&
         program.types.callable_of(function.result).is_none() && program.types.erased_of(function.result).is_none() &&
         program.types.read_byte_product_of(function.result).is_none() && !program.types.is_raw_byte_pointer(function.result) &&
         program.types.outcome_of(function.result).is_none() && program.types.optional_payload_of(function.result).is_none() &&

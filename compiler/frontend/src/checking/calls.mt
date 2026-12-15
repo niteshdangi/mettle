@@ -805,7 +805,30 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
             } else if let present(nominal) = try visible_nominal(context, scope,
                 try name(bytes, parsed, base), base.span) {
                 match nominal {
-                    NominalType.Product(product) => interfaces.Target.Product(product),
+                    NominalType.Product(product) => {
+                        let pdecl = read context.declarations[product.module_index].products[product.index]
+                        if !pdecl.parameters.is_empty() && pdecl.application.is_none() {
+                            var all_defaulted = true
+                            for pi in 0usize..pdecl.parameters.len() {
+                                if pdecl.parameters[pi].default_type.is_none() { all_defaulted = false; break }
+                            }
+                            if all_defaulted {
+                                var default_pid: ProductId? = none
+                                let cands = read context.declarations[product.module_index].products
+                                for ci in 0usize..cands.len() {
+                                    if let present(app) = cands[ci].application.as_view(), app.origin.is(product) {
+                                        default_pid = present(ProductId(product.module_index, ci))
+                                        break
+                                    }
+                                }
+                                if let present(dp) = default_pid { interfaces.Target.Product(dp) }
+                                else {
+                                    body.product_demand = present(ProductDemand.DefaultProduct(scope, product, base.span))
+                                    throw unsupported(base.span)
+                                }
+                            } else { interfaces.Target.Product(product) }
+                        } else { interfaces.Target.Product(product) }
+                    },
                     NominalType.Enumeration(enumeration) => interfaces.Target.Enumeration(enumeration),
                     _ => throw unsupported(base.span)
                 }
@@ -819,7 +842,19 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
             success((contract, supplied)) => {
                 match capture context.declarations[contract.module_index].interfaces.select(contract.index, target, take supplied, method, callee.span) {
                     success(fn_id) => present(fn_id),
-                    failure(_) => none
+                    failure(_) => {
+                        if let interfaces.Target.Product(p) = target,
+                            let success(_) = capture context.declarations[contract.module_index].interfaces.read_instance(contract.index, p, callee.span) {
+                            if let present(d) = context.declarations[p.module_index].inherent_methods.get((0u8, p.index, method.as_slice().to_vec())),
+                                let present(fi) = context.declarations[d.module_index].definition_ids[d.index] {
+                                present(FunctionId(d.module_index, fi))
+                            } else if has_generic_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
+                                context.libraries, p, method.as_slice().to_vec(), false) {
+                                body.product_demand = present(ProductDemand.GenericMethod(p, method.as_slice().to_vec(), callee.span))
+                                throw unsupported(callee.span)
+                            } else { none }
+                        } else { none }
+                    }
                 }
             },
             failure(_) => none
@@ -1202,6 +1237,30 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                         }
                     }
                     fi += 1usize
+                }
+                if let present(subst) = context.declarations[context.owner.module_index].member_substitutions.get(context.owner.index) {
+                    for slot in 0usize..param_count {
+                        if inferred[slot].is_none(), let present(ti) = subst.get(header.parameters[slot].name) {
+                            inferred[slot] = present(*ti)
+                        }
+                    }
+                }
+                if !context.type_arguments.is_empty() {
+                    let hdr_idx = context.declarations[context.owner.module_index].parameter_owners[context.owner.index]
+                    if hdr_idx < context.declarations[context.owner.module_index].function_headers.len(),
+                        let present(gsig) = context.declarations[context.owner.module_index].function_headers[hdr_idx].generics.as_view() {
+                        for slot in 0usize..param_count {
+                            if inferred[slot].is_present() { continue }
+                            let pname = header.parameters[slot].name.as_slice()
+                            for ni in 0usize..gsig.names.len() {
+                                if gsig.names[ni].as_slice() == pname && ni < context.type_arguments.len(),
+                                    let present(ti) = context.type_arguments[ni].find_identity(context.types.store) {
+                                    inferred[slot] = present(ti)
+                                    break
+                                }
+                            }
+                        }
+                    }
                 }
                 var all_ok = true
                 var wanted = List<TypeIdentity>()
@@ -1694,21 +1753,19 @@ fn infer_from_result_annotation<region r>(read context: Context<region r>, mut b
 fn should_delegate_to_specialize<region r>(read context: Context<region r>, read signature: GenericSignature,
     expected_value: ValueType?, declaration: FunctionDeclaration): bool {
     if !signature.const_parameters.is_empty() { return true }
-    // A multi-argument product result (`Map<K, V>`) is kept as Unit in the signature; without an
-    // expected instance only specialize_typed_call can find or materialize the applied product.
-    if let GenericType.Store(tid) = signature.result, tid.same(mettle_types.store.records.TypeId.unit()),
-        !(if let present(ValueType.Product(exp)) = expected_value {
-            context.declarations[exp.module_index].products[exp.index].application.is_present()
-        } else { false }) {
+    // A multi-argument product result (`Map<K, V>`, `List<T, A>`) is kept as Unit in the signature;
+    // only specialize_typed_call resolves or materializes the applied product result.
+    if let GenericType.Store(tid) = signature.result, tid.same(mettle_types.store.records.TypeId.unit()) {
         let header = read context.declarations[declaration.module_index].function_headers[declaration.index]
         if node(source_file(context.sources, declaration.module_index).syntax, header.result).kind.is(NodeKind.TypeApply) {
             return true
         }
     }
-    for param in signature.parameters.as_slice() {
-        match param {
+    for pi in 0usize..signature.parameters.len() {
+        match signature.parameters[pi] {
             GenericType.RefCellParameter(_, _) | GenericType.DirectCallback(_, _) => { return true },
             GenericType.FormatMessage(_) | GenericType.MutDependentProduct(_, _) => { return true },
+            GenericType.DependentProduct(_, _) => { if pi < signature.takes.len() && !signature.takes[pi] { return true } },
             _ => {}
         }
     }

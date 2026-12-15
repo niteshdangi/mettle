@@ -263,6 +263,11 @@ internal fn format_argument<region r>(read context: Context<region r>, mut body:
         for wrapper in wrappers.as_slice() { body.record(wrapper, Fact(res, none, none)) }
         return res
     }
+    if actual_val.is_text() {
+        let res = present(ValueType.RegionProduct(message, SliceBacking.Anonymous))
+        for wrapper in wrappers.as_slice() { body.record(wrapper, Fact(res, none, none)) }
+        return res
+    }
     throw CheckError(CheckPhase.Type, node(parsed, argument).span, "argument does not match the expected format message type")
 }
 

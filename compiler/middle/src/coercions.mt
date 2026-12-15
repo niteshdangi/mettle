@@ -338,6 +338,20 @@ fn is_compatible_coercion(read types: mettle_types.TypeStore, expected: DataType
 pub parent fn coerce_call_arg<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, value: Value, pty: DataType,
     site: u32, span: Span, mut temp_forget_roots: List<usize>): Value? throws LoweringError {
     if value.value_type.is(pty) { return none }
+    if builder.types.is_text_data(value.value_type),
+        let present((msg_prod, _)) = builder.types.region_product_of(pty) {
+        let mod_fns = read checked[msg_prod.module_index].functions
+        for fi in 0usize..mod_fns.len() {
+            let f = read mod_fns[fi]
+            if f.parameters.len() == 1usize && builder.types.is_text_data(f.parameters[0usize]),
+                let present((rp, _)) = builder.types.region_product_of(f.result), rp.is(msg_prod) {
+                var call_args = List<usize>()
+                call_args.push(value.slot)
+                builder.emit_value(Operation.Call(mettle_ir.FunctionId(msg_prod.module_index, fi), take call_args), pty, span)
+                return present(try builder.pop_value(span))
+            }
+        }
+    }
     if let present(_) = builder.types.pointer_of(pty), let present(_) = builder.types.pointer_of(value.value_type) {
         builder.emit_value(Operation.Ext(ExtOp.make(3u8, pty, value.slot)), pty, span)
         return present(try builder.pop_value(span))

@@ -990,7 +990,12 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                                 if by_read {
                                     if let present(product) = declarations[module_index].product_applications.get(annotation.span.begin) {
                                         GenericType.Store(store.place(Pointee.Product(*product), PointerAccess.Read).id())
-                                    } else { GenericType.Store(mettle_types.store.records.TypeId.unit()) }
+                                    } else {
+                                        match capture dependent_product_type(sources, declarations, mounts, libraries, module_index, generic, annotation, false) {
+                                            success(product) => product,
+                                            failure(_) => GenericType.Store(mettle_types.store.records.TypeId.unit())
+                                        }
+                                    }
                                 } else {
                                     match capture dependent_product_type(sources, declarations, mounts, libraries, module_index, generic, annotation, false) {
                                         success(product) => {

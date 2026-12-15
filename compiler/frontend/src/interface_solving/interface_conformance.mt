@@ -107,6 +107,9 @@ internal fn interface_application(read sources: List<SourceModule>, read declara
             } else if argument.kind.is(NodeKind.TypeName),
                 let present(NominalType.Text) = try annotation_nominal(sources, declarations, mounts, libraries, owner, argument) {
                 supplied.push(Pointee.Scalar(Scalar.U8))
+            } else if argument.kind.is(NodeKind.TypeApply),
+                let present(product_ref) = declarations[owner].product_applications.get(argument.span.begin) {
+                supplied.push(Pointee.Product(*product_ref))
             } else {
                 supplied.push(try product_pointee(sources, declarations, mounts, libraries, owner, none, argument))
             }
@@ -1145,16 +1148,26 @@ internal fn register_generic_implementations(read store: mettle_types.TypeStore,
         }
         declarations[bound.module_index].interfaces.register_generic_witness(bound.index,
             interfaces.Target.Product(product), take supplied, assoc_values, item.span)
-        if let success(witness) = capture declarations[bound.module_index].interfaces.read_instance(bound.index, product, item.span),
-            let present(contracts) = declarations[bound.module_index].interfaces.typed_methods(bound.index) {
+        if let success(witness) = capture declarations[bound.module_index].interfaces.read_instance(bound.index, product, item.span) {
             let expected_source = source_file(sources, bound.module_index)
-            let entries_ordered = interfaces.source_ordered(contracts)
-            for entries_position in 0usize..entries_ordered.len() {
-                let cid = entries_ordered[entries_position]
-                let cmember = node(expected_source.syntax, cid)
-                if let success(cshape) = capture interfaces.method_shape(expected_source.bytes.as_slice(), expected_source.syntax, cmember),
-                    cshape.body.is_present() && cshape.type_binder.is_none() && cshape.region_binder.is_none() && cshape.constraints.is_none() {
-                    defaults.push(InterfaceDefault(bound, witness, interfaces.Target.Product(product), cid))
+            if let present(contracts) = declarations[bound.module_index].interfaces.typed_methods(bound.index) {
+                let entries_ordered = interfaces.source_ordered(contracts)
+                for entries_position in 0usize..entries_ordered.len() {
+                    let cid = entries_ordered[entries_position]
+                    let cmember = node(expected_source.syntax, cid)
+                    if let success(cshape) = capture interfaces.method_shape(expected_source.bytes.as_slice(), expected_source.syntax, cmember),
+                        cshape.body.is_present() && cshape.type_binder.is_none() && cshape.region_binder.is_none() && cshape.constraints.is_none() {
+                        defaults.push(InterfaceDefault(bound, witness, interfaces.Target.Product(product), cid))
+                    }
+                }
+            }
+            let abstract_table = declarations[bound.module_index].interfaces.abstract_methods(bound.index)
+            let abstract_names = interfaces.source_ordered_names(abstract_table)
+            for ai in 0usize..abstract_names.len() {
+                if let present(amethod) = abstract_table.get(abstract_names[ai]),
+                    amethod.shape.body.is_present() && amethod.shape.type_binder.is_none() &&
+                    amethod.shape.region_binder.is_none() && amethod.shape.constraints.is_none() {
+                    defaults.push(InterfaceDefault(bound, witness, interfaces.Target.Product(product), amethod.declaration))
                 }
             }
         }

@@ -226,6 +226,7 @@ fn typed_interface_type(read store: mettle_types.TypeStore, read sources: List<S
         }
         let resolved = try typed_interface_type(store, sources, declarations, layouts, mounts, libraries, owner, target, inner, b"", false, instance)
         if let present(id) = store.read_byte_product_of(resolved) { return try read_optional_data(store, declarations, owner, node_syntax.span, mettle_types.CopyPayload.ReadProduct(id)) }
+        if let present((id, _)) = store.product_place(resolved) { return try read_optional_data(store, declarations, owner, node_syntax.span, mettle_types.CopyPayload.ReadProduct(id)) }
         if let present(payload) = store.copy_payload(resolved) { return try read_optional_data(store, declarations, owner, node_syntax.span, payload) }
         if store.outcome_of(resolved).is_present() || store.optional_payload_of(resolved).is_present() {
             return try read_optional_data(store, declarations, owner, node_syntax.span, mettle_types.CopyPayload.Store(resolved.id()))

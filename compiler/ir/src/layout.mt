@@ -200,7 +200,8 @@ pub parent fn verify_value_storage(read program: Program, read layouts: List<Lis
     }
     if let present((owner, slot)) = layout_node(program, value),
         let present(layout) = layouts[owner][slot], layout.address_only {
-        if program.types.product_of(value).is_present() || program.types.enumeration_of(value).is_present(), layout.plain_storage { return }
+        if program.types.product_of(value).is_present() || program.types.enumeration_of(value).is_present() ||
+            program.types.region_product_of(value).is_present(), layout.plain_storage { return }
         throw InvalidIr(Violation.Product, span)
     }
 }

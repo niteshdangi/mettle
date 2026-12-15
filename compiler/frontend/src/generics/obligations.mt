@@ -212,6 +212,7 @@ internal fn dependent_product_type(read sources: List<SourceModule>, read declar
     var first_scalar: Scalar? = none
     var argument = try generic_type_argument(parsed, child(parsed, arguments, 0u32))
     let slot = if let present(found) = try generic_parameter(source.bytes.as_slice(), parsed, argument, generic.names) {
+        if argc != 1u32 { throw unsupported(annotation.span) }
         found
     } else if argc == 2u32 {
         first_scalar = primitive_scalar(read source.bytes.as_slice()[argument.span.begin as usize..argument.span.end as usize])
@@ -675,6 +676,19 @@ internal fn require_abstract_interface(read bounds: GenericBounds, read requirem
     for provided in generic_obligations(bounds) {
         if contract.module_index != provided.contract.module_index || contract.index != provided.contract.index { continue }
         if requirement.positional.as_slice() != provided.positional.as_slice() { continue }
+        var concrete_ok = true
+        for pos in 0usize..requirement.positional.len() {
+            if requirement.positional[pos] == usize.MAX {
+                if let present(req_pt) = requirement.concrete_positional.get(pos),
+                    let present(prov_pt) = provided.concrete_positional.get(pos),
+                    req_pt.identity_key() == prov_pt.identity_key() {
+                    continue
+                }
+                concrete_ok = false
+                break
+            }
+        }
+        if !concrete_ok { continue }
         matched = true
         var entails = true
         for equality in requirement.equalities {

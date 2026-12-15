@@ -913,9 +913,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                 } else {
                     tid
                 }
-                let present(ptr_tid) = context.types.store.find_thin_pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Store(inner_tid))) else {
-                    throw unsupported(inner_span)
-                }
+                let ptr_tid = context.types.store.thin_pointer_id(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Store(inner_tid)))
                 present(ValueType.Store(ptr_tid))
             },
             present(ValueType.MutableBytes(_) | ValueType.ByteSlicePointer(PointerAccess.Mut)) =>
@@ -1113,9 +1111,8 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                         } else {
                             tid
                         }
-                        if context.types.store.find_thin_pointer(mettle_types.ThinPointer(PointerAccess.Read, Pointee.Store(inner))).is_present() {
-                            present(Pointee.Store(inner))
-                        } else { none }
+                        let _ = context.types.store.thin_pointer_id(mettle_types.ThinPointer(PointerAccess.Read, Pointee.Store(inner)))
+                        present(Pointee.Store(inner))
                     },
                     _ => none
                 }

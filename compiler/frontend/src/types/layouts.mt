@@ -937,7 +937,38 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                         declarations[id.module_index].products[id.index].declaration).span
                     throw CheckError(CheckPhase.Type, decl_span, "Copy product field is not Copy")
                 }
-                let layout = try field_layout(states, declarations, store, field_type, span)
+                let raw_layout = try field_layout(states, declarations, store, field_type, span)
+                var pack_align: u64? = none
+                let decl_source = source_file(sources, id.module_index)
+                let decl_node = node(decl_source.syntax, declarations[id.module_index].products[id.index].declaration)
+                for ai in decl_node.children.begin..decl_node.children.end {
+                    let attr = node(decl_source.syntax, decl_source.syntax.children[ai as usize])
+                    if !attr.kind.is(NodeKind.Attribute) { break }
+                    let aident = node(decl_source.syntax, child(decl_source.syntax, attr, 0u32))
+                    if read decl_source.bytes[aident.span.begin as usize..aident.span.end as usize] == b"packed" {
+                        var p = 1u64
+                        if attr.children.end - attr.children.begin >= 2u32 {
+                            let aargs = node(decl_source.syntax, child(decl_source.syntax, attr, 1u32))
+                            if aargs.children.end > aargs.children.begin {
+                                let arg0 = node(decl_source.syntax, child(decl_source.syntax, aargs, 0u32))
+                                var parsed_n = 0u64
+                                var valid_n = arg0.span.end > arg0.span.begin
+                                for bi in arg0.span.begin..arg0.span.end {
+                                    let ch = decl_source.bytes[bi as usize]
+                                    if ch >= b'0' && ch <= b'9' {
+                                        parsed_n = parsed_n * 10u64 + (ch - b'0') as u64
+                                    } else { valid_n = false; break }
+                                }
+                                if valid_n && parsed_n > 0u64 { p = parsed_n }
+                            }
+                        }
+                        pack_align = present(p)
+                        break
+                    }
+                }
+                let layout = if let present(p) = pack_align, p < raw_layout.alignment {
+                    ObjectLayout(raw_layout.size, p)
+                } else { raw_layout }
                 let present(offset) = frame.layout.append(layout) else {
                     throw CheckError(CheckPhase.Type, span, "product size exceeds target address space")
                 }

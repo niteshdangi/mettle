@@ -636,7 +636,16 @@ fn check_mut_operand<region r>(read context: Context<region r>, mut body: Body, 
         if read bytes[u_op.begin as usize..u_op.end as usize] == b"*" {
             let ptr_id = child(parsed, inner_node, 0u32)
             let pv = try expression(context, mut body, ptr_id, reachable)
-            if let present(ValueType.ByteSlicePointer(PointerAccess.Mut) | ValueType.MutableBytes(_)) = pv {
+            let is_mut_bytes_pv = match pv {
+                present(ValueType.ByteSlicePointer(PointerAccess.Mut) | ValueType.MutableBytes(_)) => true,
+                present(ValueType.Store(tid)) => {
+                    context.types.store.mutable_bytes_of(DataType.Store(tid)).is_present() ||
+                    (if let present(PointerAccess.Mut) = context.types.store.byte_slice_pointer_of(DataType.Store(tid)) { true } else { false }) ||
+                    (if let present((SliceElement.Byte, _)) = context.types.store.tracked_slice_of(DataType.Store(tid)) { true } else { false })
+                },
+                _ => false
+            }
+            if is_mut_bytes_pv {
                 let res = if expected_value.is_present() { expected_value } else { present(ValueType.MutableBytes(SliceBacking.Anonymous)) }
                 body.record(inner_id, Fact(res, none, none))
                 body.record(id, Fact(res, none, none))
@@ -733,14 +742,19 @@ fn check_mut_operand<region r>(read context: Context<region r>, mut body: Body, 
         let present(ValueType.Array(_)) = place.target.scalar, !place.target.writable {
         throw CheckError(CheckPhase.Ownership, item.span, "mut view requires a mutable place")
     }
-    if node(parsed, inner_id).kind.is(NodeKind.Index), let present(ValueType.TrackedSlice(_, _)) = val {
+    let val_is_slice = match val {
+        present(ValueType.TrackedSlice(_, _)) => true,
+        present(ValueType.Store(vtid)) => context.types.store.is_slice(store_unwrap_view(context, vtid).0),
+        _ => false
+    }
+    if node(parsed, inner_id).kind.is(NodeKind.Index) && val_is_slice {
         let idx_base = child(parsed, node(parsed, inner_id), 0u32)
         if let present(base_fact) = checked_fact(body, ungroup(parsed, idx_base)),
             let present(base_vt) = base_fact.scalar {
             let base_mut_slice = is_mutable_slice_value(context, body, idx_base, base_vt)
             let base_mut_array = if !base_mut_slice && (match base_vt {
-                ValueType.Array(_) => true,
-                ValueType.Store(btid) => context.types.store.is_array(btid),
+                ValueType.Array(_) | ValueType.TrackedSlice(_, _) => true,
+                ValueType.Store(btid) => context.types.store.is_array(store_unwrap_view(context, btid).0),
                 _ => false
             }), let present(place) = try checked_place(context, mut body, indexed_loan_base(parsed, inner_id)) {
                 place.target.writable && !place.read_only
@@ -833,13 +847,13 @@ fn check_unary<region r>(read context: Context<region r>, mut body: Body, item: 
                         (present(ValueType.Store(context.types.store.thin_pointer_id(inner))), present(Binding.Ext(5u8, 0u8, operand, NodeId(0u32), NodeId(0u32))))
                     },
                     present(ValueType.ByteSlicePointer(PointerAccess.Mut)) => {
-                        if !body.unsafe_context {
+                        if !body.unsafe_context && !(try super.places.safe_view_operand(context, body, operand)) {
                             throw CheckError(CheckPhase.Unsafe, operator, "operation requires an unsafe block or unsafe function")
                         }
                         (present(ValueType.MutableBytes(SliceBacking.Anonymous)), none)
                     },
                     present(ValueType.ByteSlicePointer(_)) => {
-                        if !body.unsafe_context {
+                        if !body.unsafe_context && !(try super.places.safe_view_operand(context, body, operand)) {
                             throw CheckError(CheckPhase.Unsafe, operator, "operation requires an unsafe block or unsafe function")
                         }
                         let deref_ty = if let present(exp) = expected_value, exp.is_text() {
@@ -1233,6 +1247,9 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                     let present((_, field_tid, _)) = store_field_info(context, tid, member_bytes) else {
                         throw CheckError(CheckPhase.Name, Span(item.span.source, item.span.begin, member_node.span.end), "unknown field")
                     }
+                    if context.types.store.is_view(field_tid) {
+                        let _ = body.safe_view_nodes.insert(id.index + 0u32)
+                    }
                     let result = present(store_value_type(context, field_tid))
                     body.record(id, Fact(result, none, none))
                     return result
@@ -1588,6 +1605,13 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                 throw CheckError(CheckPhase.Type, item.span, "a function with a 'format' parameter cannot be used as a value")
             }
             throw unsupported(item.span)
+        } else if let present(nominal) = context.declarations[scope].type_names.get(identifier),
+            let NominalType.Product(product) = *nominal,
+            context.declarations[product.module_index].products[product.index].parameters.is_empty(),
+            context.declarations[product.module_index].products[product.index].regions.is_empty(),
+            context.layouts[product.module_index][product.index].fields.is_empty() {
+            binding = present(Binding.Construct(product))
+            present(ValueType.Product(product))
         } else {
             throw CheckError(CheckPhase.Name, item.span, "unresolved value")
         }
@@ -1633,8 +1657,29 @@ fn closure_expression<region r>(read context: Context<region r>, mut body: Body,
         if !pattern.kind.is(NodeKind.Name) { throw unsupported(pattern.span) }
         let ty = if param.children.end - param.children.begin == 2u32 {
             let syntax = node(parsed, child(parsed, param, 1u32))
-            let data = try signature_type(context.types.store, context.sources, context.declarations, context.layouts, context.mounts,
-                context.libraries, owner, syntax, true, false, false, true)
+            let sub_data: DataType? = if syntax.kind.is(NodeKind.TypeName) && syntax.children.end - syntax.children.begin == 1u32,
+                let present(subs) = context.declarations[owner].member_substitutions.get(context.owner.index),
+                let success(sp) = capture name(bytes, parsed, node(parsed, child(parsed, syntax, 0u32))),
+                let present(ident) = subs.get(sp) {
+                present(DataType.Store(ident.id()))
+            } else { none }
+            let base_data = if let present(sd) = sub_data { sd } else {
+                try signature_type(context.types.store, context.sources, context.declarations, context.layouts, context.mounts,
+                    context.libraries, owner, syntax, true, false, false, true)
+            }
+            let data = if let present(op) = param.operation {
+                let osp = parsed.tokens[op as usize].span
+                let mode_b = read bytes[osp.begin as usize..osp.end as usize]
+                let access_opt: PointerAccess? = if mode_b == b"mut" { present(PointerAccess.Mut) }
+                    else if mode_b == b"read" { present(PointerAccess.Read) } else { none }
+                if let present(acc) = access_opt {
+                    if let present(sc) = base_data.scalar() { context.types.store.place(Pointee.Scalar(sc), acc) }
+                    else if let present(p) = context.types.store.product_of(base_data) { context.types.store.place(Pointee.Product(p), acc) }
+                    else if let present(e) = context.types.store.enumeration_of(base_data) { context.types.store.place(Pointee.Enumeration(e), acc) }
+                    else if let present(a) = context.types.store.array_of(base_data) { context.types.store.place(Pointee.Array(a), acc) }
+                    else { base_data }
+                } else { base_data }
+            } else { base_data }
             if let present(index) = contract, !context.declarations[0usize].callables[index].parameters[pos as usize].is(data) {
                 throw CheckError(CheckPhase.Type, param.span, "closure or function is not compatible with the function pointer")
             }

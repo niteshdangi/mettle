@@ -63,6 +63,27 @@ internal fn product_field_index<region r>(read context: Context<region r>, produ
     throw CheckError(CheckPhase.Name, Span(field.span.source, field.span.begin, identifier.span.end), "unknown field")
 }
 
+internal fn stored_view_field<region r>(read context: Context<region r>, owner: ProductId, index: usize): bool {
+    let fields = read context.layouts[owner.module_index][owner.index].fields
+    if index >= fields.len() { return false }
+    let field = read fields[index]
+    let source = source_file(context.sources, owner.module_index)
+    let parsed = read source.syntax
+    if field.declaration.index as usize >= parsed.nodes.len() { return false }
+    let declaration = node(parsed, field.declaration)
+    var annotation = if declaration.kind.is(NodeKind.FieldDeclaration) {
+        if declaration.children.begin == declaration.children.end { return false }
+        node(parsed, parsed.children[(declaration.children.end - 1u32) as usize])
+    } else {
+        declaration
+    }
+    while annotation.kind.is(NodeKind.TypeSources) || annotation.kind.is(NodeKind.TypeGroup) {
+        if annotation.children.begin == annotation.children.end { return false }
+        annotation = node(parsed, child(parsed, annotation, 0u32))
+    }
+    annotation.kind.is(NodeKind.TypeBorrow)
+}
+
 // Scalar references use the same storage representation as thin pointers.
 // Only a declared borrow carries the safe dereference and lifetime rules.
 internal fn stored_scalar_view<region r>(read context: Context<region r>, owner: ProductId,
@@ -73,20 +94,7 @@ internal fn stored_scalar_view<region r>(read context: Context<region r>, owner:
     let present(thin) = context.types.store.field_pointer_of(field.field_type) else { return none }
     let access = thin.access
     let Pointee.Scalar(scalar) = thin.pointee else { return none }
-    let source = source_file(context.sources, owner.module_index)
-    let parsed = read source.syntax
-    if field.declaration.index as usize >= parsed.nodes.len() { return none }
-    let declaration = node(parsed, field.declaration)
-    if !declaration.kind.is(NodeKind.FieldDeclaration) || declaration.children.begin == declaration.children.end { return none }
-    var annotation = node(parsed, parsed.children[(declaration.children.end - 1u32) as usize])
-    while annotation.kind.is(NodeKind.TypeSources) || annotation.kind.is(NodeKind.TypeGroup) {
-        annotation = node(parsed, child(parsed, annotation, 0u32))
-    }
-    if !annotation.kind.is(NodeKind.TypeBorrow) { return none }
-    let payload = node(parsed, child(parsed, annotation, 0u32))
-    if !payload.kind.is(NodeKind.TypeName) { return none }
-    let present(actual) = primitive_scalar(read source.bytes.as_slice()[payload.span.begin as usize..payload.span.end as usize]) else { return none }
-    if !actual.is(scalar) { return none }
+    if !stored_view_field(context, owner, index) { return none }
     present(context.types.store.place(Pointee.Scalar(scalar), access))
 }
 
@@ -146,13 +154,27 @@ internal fn require_aligned_view<region r>(read context: Context<region r>, read
 }
 
 internal fn safe_view_operand<region r>(read context: Context<region r>, read body: Body, id: NodeId): bool throws CheckError {
-    if projected_scalar_view(context, body, id).is_present() { return true }
     let parsed = read context.source.syntax
+    let unwrapped = ungroup(parsed, id)
+    if body.safe_view_nodes.contains(unwrapped.index) { return true }
+    if projected_scalar_view(context, body, unwrapped).is_present() { return true }
+    if let present(fact) = checked_fact(body, unwrapped) {
+        if let present(Binding.Project(owner, field) | Binding.ProjectPlace(owner, field) | Binding.LoadField(owner, field)) = fact.binding,
+            stored_view_field(context, owner, field) {
+            return true
+        }
+        if let present(ValueType.ScalarView(_, _) | ValueType.ReadProduct(_) | ValueType.MutableBytes(_) | ValueType.TrackedSlice(_, _)) = fact.scalar {
+            return true
+        }
+    }
     let bytes = context.source.bytes.as_slice()
-    let operand = node(parsed, ungroup(parsed, id))
+    let operand = node(parsed, unwrapped)
     if !operand.kind.is(NodeKind.Name) { return false }
     let spelling = try name(bytes, parsed, operand)
     let present(entry) = context.resolve(body, spelling) else { return false }
+    if let Binding.Local(slot) = entry.binding {
+        return body.safe_view_locals.contains(slot)
+    }
     let present(Binding.Parameter(_)) = present(entry.binding) else { return false }
     let signature = read context.declarations[context.owner.module_index].functions[context.owner.index]
     let function = node(parsed, signature.declaration)
@@ -166,8 +188,10 @@ internal fn safe_view_operand<region r>(read context: Context<region r>, read bo
             let binder = node(parsed, child(parsed, parameter, 0u32))
             if !binder.kind.is(NodeKind.Name) || (try name(bytes, parsed, binder)) != spelling { continue }
             var annotation = node(parsed, child(parsed, parameter, slot))
-            if !annotation.kind.is(NodeKind.TypeGroup) { return false }
-            while annotation.kind.is(NodeKind.TypeGroup) { annotation = node(parsed, child(parsed, annotation, 0u32)) }
+            while annotation.kind.is(NodeKind.TypeSources) || annotation.kind.is(NodeKind.TypeGroup) {
+                if annotation.children.begin == annotation.children.end { return false }
+                annotation = node(parsed, child(parsed, annotation, 0u32))
+            }
             return annotation.kind.is(NodeKind.TypeBorrow)
         }
     }

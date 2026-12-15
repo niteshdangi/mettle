@@ -5,7 +5,7 @@ import mettle_types.{ DataType, EffectPayload, OutcomeType, Pointee, PointerAcce
 import super.super.{ Binding, Body, CheckError, CheckPhase, ConstantType, Context, Fact, FunctionId, GenericArgument, IndirectEffect, Local, SourceFile, SpecializedEffect, ValueType, annotation_nominal, cell_result_match, checked_fact, checked_place, child, constant_target, constructor_field, consuming_operand, expression, finish_expression, function_target, module_target, name, node, operator_span, optional_cell_deref, place_key, receiver_loan_initializer, require_cell_result_source, require_type, scalar_array_annotation, signature_type, source_file, tagged_expression, ungroup, unsupported }
 import super.patterns.{ bind_copy_tuple_pattern, bind_variant_payload, coerce_placeholder_value, is_mut_borrow_expr, optional_pattern, pattern_variant }
 import super.loans.{ LoanMode, PlacePath, PlaceRoot }
-import super.places.{ loan_place }
+import super.places.{ loan_place, safe_view_operand }
 import super.super.assembly
 import super.erasure.{ erased_argument, store_erased_shape }
 import super.store_support.{ is_mutable_slice_value, require_value_type, store_deref_info, store_enum_id, store_index_info, store_is_bytes, store_product_id, store_scalar, store_to_data_type, store_tuple_components, store_unify, store_value_type, value_is_non_scalar, value_is_owned, value_scalar }
@@ -935,6 +935,17 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
             if let present(lt) = local_type, is_mutable_slice_value(context, body, init_cursor, lt) {
                 let _ = body.mut_slice_locals.insert(index + 0usize)
             }
+            let declared_safe_view = if count == 3u32 {
+                var ann = node(parsed, child(parsed, item, 1u32))
+                while ann.kind.is(NodeKind.TypeSources) || ann.kind.is(NodeKind.TypeGroup) {
+                    if ann.children.begin == ann.children.end { break }
+                    ann = node(parsed, child(parsed, ann, 0u32))
+                }
+                ann.kind.is(NodeKind.TypeBorrow)
+            } else { false }
+            if declared_safe_view || (try safe_view_operand(context, body, init_cursor)) {
+                let _ = body.safe_view_locals.insert(index + 0usize)
+            }
             body.bind_local(take identifier, Local(local_type, local_binding, writable || is_mut_deref || is_mut_ref || is_mut_borrow))
             binding = if let present(contract) = inject_callable {
                 present(Binding.OptionalCallableLocal(index, contract))
@@ -1043,6 +1054,12 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                         ValueType.MutReceiverResult(p) => present(ValueType.Product(p)),
                         ValueType.MutableBytes(_) => present(ValueType.Concrete(Scalar.U8)),
                         ValueType.ReadProduct(_) => throw CheckError(CheckPhase.Type, node(parsed, ptr_id).span, "cannot write through a read parameter"),
+                        ValueType.ScalarView(sc, mutable) => {
+                            if !mutable {
+                                throw CheckError(CheckPhase.Ownership, target.span, "cannot write through a read parameter")
+                            }
+                            present(ValueType.Concrete(sc))
+                        },
                         ValueType.Store(tid) => {
                             if let present((pointee, _, is_mut)) = store_deref_info(context, tid) {
                                 if !is_mut {

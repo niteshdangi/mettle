@@ -1429,10 +1429,21 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                         else { try builder.load(value, span) }
                     builder.values.push(loaded)
                 },
+                present(Binding.Construct(product)) => {
+                    let present(result) = value_type(mut builder.types, fact) else { throw LoweringError.Inconsistent(span) }
+                    builder.emit_value(Operation.Construct(product, List<usize>()), result, span)
+                    if owns_value(checked, builder.types, result) { try builder.protect(result, span) }
+                },
                 _ => { throw LoweringError.Inconsistent(span) }
             }
         },
         NodeKind.Field => {
+            if let present(Binding.Construct(product)) = fact.binding {
+                let present(result) = value_type(mut builder.types, fact) else { throw LoweringError.Inconsistent(span) }
+                builder.emit_value(Operation.Construct(product, List<usize>()), result, span)
+                if owns_value(checked, builder.types, result) { try builder.protect(result, span) }
+                return
+            }
             if let present(Binding.ReadResultField(product, member)) = fact.binding {
                 let present(value) = value_type(mut builder.types, fact) else { throw LoweringError.Inconsistent(span) }
                 let ty = if let present(array) = builder.types.array_of(value) { builder.types.place(Pointee.Array(array), PointerAccess.Read) } else { value }

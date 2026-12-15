@@ -193,6 +193,15 @@ pub parent fn storage_place<region r>(mut builder: Builder<region r>, read sourc
                         Pointee.Scalar(s) => present(if writable { builder.types.place(Pointee.Scalar(s), PointerAccess.Mut) } else { builder.types.place(Pointee.Scalar(s), PointerAccess.Read) }),
                         Pointee.Enumeration(e) => present(builder.types.place(Pointee.Enumeration(e), PointerAccess.Read)),
                         Pointee.Array(a) => present(if writable { builder.types.place(Pointee.Array(a), PointerAccess.Mut) } else { builder.types.place(Pointee.Array(a), PointerAccess.Read) }),
+                        Pointee.Store(ptid) => {
+                            let pdt = DataType.Store(ptid)
+                            let acc = if writable { PointerAccess.Mut } else { PointerAccess.Read }
+                            if let present(p) = builder.types.product_of(pdt) { present(builder.types.place(Pointee.Product(p), acc)) }
+                            else if let present(s) = pdt.scalar() { present(builder.types.place(Pointee.Scalar(s), acc)) }
+                            else if let present(e) = builder.types.enumeration_of(pdt) { present(builder.types.place(Pointee.Enumeration(e), PointerAccess.Read)) }
+                            else if let present(a) = builder.types.array_of(pdt) { present(builder.types.place(Pointee.Array(a), acc)) }
+                            else { none }
+                        },
                         _ => none
                     }
                     if let present(place_ty) = deref_place {

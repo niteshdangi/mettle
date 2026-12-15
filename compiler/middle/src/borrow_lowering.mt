@@ -622,7 +622,8 @@ fn lower_place(mut state: Lowering, read source: SourceFile, read facts: BodyFac
                 Binding.TakeProductField(_, _, idx, _) => present(idx),
                 _ => none
             }
-            if let present(idx) = bound_idx, idx < types.product(owner).fields.len() {
+            if let present(idx) = bound_idx, idx < types.product(owner).fields.len(),
+                !types.product(owner).fields[idx].ty.is_unknown() {
                 place.project(Projection.field(idx as u32))
                 return place
             }
@@ -630,8 +631,11 @@ fn lower_place(mut state: Lowering, read source: SourceFile, read facts: BodyFac
         let member = text(source, node(source, child(source.syntax, item, 1usize)).span)
         for field in 0usize..types.product(owner).fields.len() {
             if types.product(owner).fields[field].name.as_slice() == member.as_slice() {
-                place.project(Projection.field(field as u32))
-                return place
+                if !types.product(owner).fields[field].ty.is_unknown() {
+                    place.project(Projection.field(field as u32))
+                    return place
+                }
+                break
             }
         }
         // Numeric tuple field projection (e.g. pair.0, pair.1).
@@ -643,7 +647,8 @@ fn lower_place(mut state: Lowering, read source: SourceFile, read facts: BodyFac
                 if b >= b'0' && b <= b'9' { parsed_idx = parsed_idx * 10usize + (b - b'0') as usize }
                 else { all_digits = false; break }
             }
-            if all_digits && parsed_idx < types.product(owner).fields.len() {
+            if all_digits && parsed_idx < types.product(owner).fields.len(),
+                !types.product(owner).fields[parsed_idx].ty.is_unknown() {
                 place.project(Projection.field(parsed_idx as u32))
                 return place
             }

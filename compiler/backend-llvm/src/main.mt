@@ -889,7 +889,8 @@ fn is_llvm_ptr_slot(read program: Program, read function: Function, read block: 
             Operation.MoveOwned(root) => { return root < function.owned.len() && is_llvm_ptr_type(program, function.owned[root].value_type) },
             Operation.Call(target, _) | Operation.CallVariadic(target, _, _) | Operation.RawWitnessCall(target, _, _) | Operation.CaptureCall(target, _) | Operation.CallWithArrays(target, _, _) => {
                 if let present(callee) = lookup_function(program, target) {
-                    return callee.constructed_result(program.types).is_present() || (callee.error.is_none() && is_llvm_ptr_type(program, callee.result))
+                    return callee.constructed_result(program.types).is_present() ||
+                        (callee.error.is_none() && (is_llvm_ptr_type(program, callee.result) || program.types.array_of(callee.result).is_present()))
                 }
                 return false
             },

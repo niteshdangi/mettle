@@ -190,7 +190,11 @@ pub parent fn append_call<region r>(mut out: String, mut allocas: String, read p
             }
         }
     }
-    if result_index.is_present() && construction.is_none() &&
+    let array_result = result_index.is_present() && construction.is_none() && callee.error.is_none() &&
+        program.types.array_of(callee.result).is_present()
+    if array_result {
+        append_format(mut out, f"  %v{call_index}.val = ")
+    } else if result_index.is_present() && construction.is_none() &&
         (callee.error.is_present() || !is_unit_type(callee.result)) {
         append_format(mut out, f"  %v{call_index} = ")
     } else if callee.error.is_present() {
@@ -269,6 +273,14 @@ pub parent fn append_call<region r>(mut out: String, mut allocas: String, read p
         try callers.append(mut out, span, tracking)
     }
     out.push_str(")\n")
+    if array_result {
+        append_format(mut allocas, f"  %v{call_index} = alloca ")
+        append_data_type(mut allocas, program, callee.result)
+        allocas.push_str("\n")
+        out.push_str("  store ")
+        append_data_type(mut out, program, callee.result)
+        append_format(mut out, f" %v{call_index}.val, ptr %v{call_index}\n")
+    }
 }
 
 pub parent fn append_indirect_call(mut out: String, mut allocas: String, read program: Program, read caller: Function, read block: Block, block_id: usize,
