@@ -460,26 +460,84 @@ pub fn reverse_postorder(read function: BorrowFunction): List<usize> {
     result
 }
 
-// Whether each block lies on a cycle.
+// Whether each block lies on a cycle, computed in O(V + E) via iterative Tarjan SCC.
 pub fn cyclic_blocks(read function: BorrowFunction): List<bool> {
     let count = function.blocks.len()
     var cyclic = List<bool>()
+    cyclic.resize(count, false)
+    if count == 0usize { return cyclic }
+
+    var adj = List<List<usize>>()
     for block in 0usize..count {
-        var seen = List<bool>()
-        seen.resize(count, false)
-        var work = function.blocks[block].exit.successors()
-        var found = false
-        while let present(next) = work.pop() {
-            if next == block {
-                found = true
-                break
-            }
-            if seen[next] { continue }
-            seen[next] = true
-            let successors = function.blocks[next].exit.successors()
-            for index in 0usize..successors.len() { { let copied0 = successors[index]; work.push(copied0) } }
+        let successors = function.blocks[block].exit.successors()
+        for index in 0usize..successors.len() {
+            if successors[index] == block { cyclic[block] = true }
         }
-        { let copied0 = found; cyclic.push(copied0) }
+        adj.push(take successors)
+    }
+
+    var disc = List<usize>()
+    disc.resize(count, 0usize)
+    var low = List<usize>()
+    low.resize(count, 0usize)
+    var on_stack = List<bool>()
+    on_stack.resize(count, false)
+    var tarjan_stack = List<usize>()
+    var call_node = List<usize>()
+    var call_edge = List<usize>()
+    var next_disc = 1usize
+
+    for start in 0usize..count {
+        if disc[start] != 0usize { continue }
+        disc[start] = next_disc
+        low[start] = next_disc
+        next_disc += 1usize
+        tarjan_stack.push(start + 0usize)
+        on_stack[start] = true
+        call_node.push(start + 0usize)
+        call_edge.push(0usize)
+
+        while !call_node.is_empty() {
+            let depth = call_node.len() - 1usize
+            let v = call_node[depth]
+            let edge_idx = call_edge[depth]
+            if edge_idx < adj[v].len() {
+                call_edge[depth] = edge_idx + 1usize
+                let w = adj[v][edge_idx]
+                if w >= count { continue }
+                if disc[w] == 0usize {
+                    disc[w] = next_disc
+                    low[w] = next_disc
+                    next_disc += 1usize
+                    tarjan_stack.push(w + 0usize)
+                    on_stack[w] = true
+                    call_node.push(w + 0usize)
+                    call_edge.push(0usize)
+                } else if on_stack[w] && disc[w] < low[v] {
+                    low[v] = disc[w]
+                }
+            } else {
+                let _ = call_node.pop()
+                let _ = call_edge.pop()
+                if low[v] == disc[v] {
+                    var members = List<usize>()
+                    while let present(member) = tarjan_stack.pop() {
+                        on_stack[member] = false
+                        members.push(member + 0usize)
+                        if member == v { break }
+                    }
+                    if members.len() > 1usize {
+                        for m in 0usize..members.len() {
+                            cyclic[members[m]] = true
+                        }
+                    }
+                }
+                if !call_node.is_empty() {
+                    let parent = call_node[call_node.len() - 1usize]
+                    if low[v] < low[parent] { low[parent] = low[v] }
+                }
+            }
+        }
     }
     cyclic
 }

@@ -41,9 +41,8 @@ pub copy type ExtOp {
 
 extend ExtOp {
     pub static fn encode_type(ty: DataType): (u8, Scalar, usize, usize) {
-        if let present(s) = ty.scalar() { return (0u8, s, 0usize, 0usize) }
         let id = ty.id()
-        (82u8, Scalar.Unit, 0usize, id.index as usize)
+        (82u8, ty.scalar().or(Scalar.Unit), 0usize, id.index as usize)
     }
 
     pub fn decode_type(): DataType {

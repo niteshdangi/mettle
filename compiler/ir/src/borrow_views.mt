@@ -2,7 +2,7 @@
 // bootstrap/analysis/origins.cpp.
 import alloc.vec.List
 import super.borrow_ir.{ copy_projections }
-import mettle_types.TypeStore
+import mettle_types.{ DataType, SliceBacking, TypeStore }
 import mettle_types.store.records.{ AggregateKind, ParameterMode, TypeId }
 import mettle_types.store.regions.{ RegionId, RegionKind }
 import super.borrow_ir.{ BorrowFunction, BorrowInstruction, BorrowOp, Projection, projected_type }
@@ -105,11 +105,26 @@ pub fn view_free(ty: TypeId, read types: TypeStore): bool {
     view_free_in(ty, types, mut active)
 }
 
+fn native_backing_of(read types: TypeStore, ty: TypeId): SliceBacking? {
+    let dt = DataType.Store(ty)
+    if let present(backing) = types.text_backing_of(dt) { return present(backing) }
+    if let present(backing) = types.mutable_bytes_of(dt) { return present(backing) }
+    if let present((_, backing)) = types.tracked_slice_of(dt) { return present(backing) }
+    if let present((_, backing)) = types.region_product_of(dt) { return present(backing) }
+    if let present((_, backing)) = types.exclusive_byte_descriptor_of(dt) { return present(backing) }
+    none
+}
+
+fn is_native_view_or_erased(read types: TypeStore, ty: TypeId): bool {
+    types.erased_of(DataType.Store(ty)).is_present() || native_backing_of(types, ty).is_present()
+}
+
 fn view_free_in(ty: TypeId, read types: TypeStore, mut active: List<TypeId>): bool {
     if !types.contains(ty) { return false }
     for index in 0usize..active.len() {
         if active[index].index == ty.index { return true }
     }
+    if is_native_view_or_erased(types, ty) { return false }
     if types.is_slice(ty) {
         { let copied0 = ty; active.push(copied0) }
         let free = view_free_in(types.slice(ty).element, types, mut active)
@@ -164,6 +179,16 @@ fn static_only_in(ty: TypeId, read types: TypeStore, mut active: List<TypeId>, r
         let bound = types.erased(ty).bound
         return static_region(types, bound) || (region_free && bound.is_unspecified())
     }
+    if types.erased_of(DataType.Store(ty)).is_present() {
+        return region_free
+    }
+    if let present(backing) = native_backing_of(types, ty) {
+        return match backing {
+            SliceBacking.Static => true,
+            SliceBacking.Anonymous => region_free,
+            _ => false
+        }
+    }
     if types.is_slice(ty) {
         { let copied0 = ty; active.push(copied0) }
         let fixed = static_only_in(types.slice(ty).element, types, mut active, region_free)
@@ -196,7 +221,11 @@ fn static_only_in(ty: TypeId, read types: TypeStore, mut active: List<TypeId>, r
 
 // Whether one view path's type is a view (or erased value) bounded by the static region.
 pub fn static_view(read types: TypeStore, ty: TypeId): bool {
-    (types.is_view(ty) || types.is_erased(ty)) && static_region(types, view_or_erased_region(types, ty))
+    if types.is_view(ty) || types.is_erased(ty) {
+        return static_region(types, view_or_erased_region(types, ty))
+    }
+    if let present(SliceBacking.Static) = native_backing_of(types, ty) { return true }
+    false
 }
 
 fn is_kind(read types: TypeStore, ty: TypeId, kind: AggregateKind): bool {
@@ -229,9 +258,9 @@ fn visit_views(current: TypeId, read types: TypeStore, mut active: List<TypeId>,
     for index in 0usize..active.len() {
         if active[index].index == current.index { return }
     }
-    // The hidden contents of an erased type retain loans even after lifetime
-    // erasure.
-    if types.is_view(current) || types.is_erased(current) {
+    // The hidden contents of an erased type or native reverse-map view retain
+    // loans even after lifetime erasure or product lowering.
+    if types.is_view(current) || types.is_erased(current) || is_native_view_or_erased(types, current) {
         result.push(ViewPathEntry(path.duplicate(), current))
         return
     }
@@ -275,7 +304,9 @@ pub fn view_region_is(read types: TypeStore, view: TypeId, read name: [u8]): boo
 }
 
 fn view_or_erased_region(read types: TypeStore, ty: TypeId): RegionId {
-    if types.is_view(ty) { types.view(ty).lifetime } else { types.erased(ty).bound }
+    if types.is_view(ty) { return types.view(ty).lifetime }
+    if types.is_erased(ty) { return types.erased(ty).bound }
+    RegionId.unspecified()
 }
 
 fn static_region(read types: TypeStore, lifetime: RegionId): bool {
