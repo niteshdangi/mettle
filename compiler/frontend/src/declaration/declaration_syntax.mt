@@ -335,6 +335,16 @@ internal fn enumeration(read bytes: [u8], read parsed: Parsed, declaration: Acti
         take regions, single_template, take type_parameters, none)
 }
 
+// The part of an item's span that follows its visibility marker, as the item keyword starts it.
+internal fn after_visibility(read parsed: Parsed, marker: SyntaxNode, span: Span): Span {
+    if !marker.kind.is(NodeKind.Visibility) { return span }
+    var at = marker.tokens.end as usize
+    while at < parsed.tokens.len() && (parsed.tokens[at].kind.is(Kind.Space) || parsed.tokens[at].kind.is(Kind.Newline) ||
+        parsed.tokens[at].kind.is(Kind.Comment)) { at += 1 }
+    if at >= parsed.tokens.len() || parsed.tokens[at].span.begin >= span.end || parsed.tokens[at].span.begin < span.begin { return span }
+    Span(span.source, parsed.tokens[at].span.begin, span.end)
+}
+
 internal fn item_visibility(read bytes: [u8], read parsed: Parsed, marker: SyntaxNode,
     has_parent: bool, span: Span): ModuleVisibility throws CheckError {
     if !marker.kind.is(NodeKind.Visibility) { return ModuleVisibility.Private }
@@ -342,7 +352,8 @@ internal fn item_visibility(read bytes: [u8], read parsed: Parsed, marker: Synta
     if read bytes[first.begin as usize..first.end as usize] == b"internal" { return ModuleVisibility.Internal }
     if read bytes[marker.span.begin as usize..marker.span.end as usize] == b"pub" { return ModuleVisibility.Public }
     if !has_parent {
-        throw CheckError(CheckPhase.Name, span, "'pub parent' needs a parent module; the package root has none")
+        // Reported at the item keyword that follows the visibility marker.
+        throw CheckError(CheckPhase.Name, after_visibility(parsed, marker, span), "'pub parent' needs a parent module; the package root has none")
     }
     ModuleVisibility.Parent
 }

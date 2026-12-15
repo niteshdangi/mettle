@@ -833,7 +833,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                 _ => target_size
             }
             if target_size > src_size {
-                throw CheckError(CheckPhase.Type, node(parsed, operand).span, "transmute_copy destination type is larger than source")
+                throw CheckError(CheckPhase.Constant, node(parsed, id).span, "transmute_copy destination is larger than source")
             }
         }
         let res = if value.is_present() { present(ValueType.from_data(context.types.store, target_dt)) } else { none }

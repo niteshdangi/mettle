@@ -920,7 +920,7 @@ copy type Imported {
     macro_origin: u32
 }
 
-copy type MacroId { module_index: usize; declaration: NodeId; exported: bool }
+copy type MacroId { module_index: usize; declaration: NodeId; exported: bool; parent_visible: bool }
 copy type MacroLink { target: MacroId; exported: bool; ambiguous: bool; denied: bool }
 
 copy type ImportItem { id: NodeId; offset: u32; exported: bool }
@@ -2772,9 +2772,17 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
             match take checked {
                 success(definition) => take definition,
                 failure(error) => {
-                    if constant.is_static &&
-                        ((if let CheckPhase.Feature = error.phase { error.message == "unsupported expression in native required constant" } else { false }) ||
-                         (if let CheckPhase.Constant = error.phase { error.message == "non-const function cannot be called in a constant expression" } else { false })) {
+                    // A literal of another type is not a validated initializer shape either.
+                    let initializer = node(source_file(sources, owner).syntax, constant.initializer)
+                    let mistyped_literal = (if let CheckPhase.Type = error.phase { true } else { false }) &&
+                        error.span.begin == initializer.span.begin && error.span.end == initializer.span.end &&
+                        (initializer.kind.is(NodeKind.Boolean) || initializer.kind.is(NodeKind.Integer) ||
+                         initializer.kind.is(NodeKind.Floating) || initializer.kind.is(NodeKind.Character) ||
+                         initializer.kind.is(NodeKind.Byte) || initializer.kind.is(NodeKind.Text))
+                    if (constant.is_static &&
+                        (if let CheckPhase.Feature = error.phase { error.message == "unsupported expression in native required constant" } else { false })) ||
+                        (if let CheckPhase.Constant = error.phase { error.message == "non-const function cannot be called in a constant expression" } else { false }) ||
+                        mistyped_literal {
                         detail = alloc.string.from_text("")
                         throw CheckError(CheckPhase.Constant, error.span, "static initializer requires a validated constant expression")
                     }

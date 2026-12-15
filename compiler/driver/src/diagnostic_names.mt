@@ -29,6 +29,13 @@ pub parent fn describe_name(read source: SourceFile, error: CheckError, mut out:
         if token.span.begin >= error.span.end { break }
         if token.kind.is(Kind.Space) || token.kind.is(Kind.Comment) || token.kind.is(Kind.Newline) { continue }
         let raw = read bytes[token.span.begin as usize..token.span.end as usize]
+        // A field access is reported over the whole access; the field is its last name.
+        if private_field {
+            if let present(word) = token.identifier(bytes) {
+                path = from_text(String.from_utf8_lossy(word.as_slice()).as_text())
+            }
+            continue
+        }
         if skip {
             if raw == b"label" { skip = false }
             continue

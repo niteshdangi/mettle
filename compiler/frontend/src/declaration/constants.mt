@@ -27,7 +27,7 @@ fn signed_number(scalar: Scalar, bits: u128): i128 {
 }
 
 fn overflow(span: Span): CheckError {
-    CheckError(CheckPhase.Constant, span, "integer overflow in required constant")
+    CheckError(CheckPhase.Constant, span, "required integer constant overflows")
 }
 
 fn checked_signed_bits(scalar: Scalar, result: i128?, span: Span): u128 throws CheckError {
@@ -707,9 +707,7 @@ fn eval_constant(read sources: List<SourceModule>, read declarations: List<Const
         return clone_eval(cached)
     }
     if visiting[index] {
-        var message = if declarations[index].is_static {
-            "cycle in required static initialization"
-        } else { "cycle in required constant" }
+        var message = "cycle in required static initialization"
         var report_span = at
         let decl = declarations[index]
         let src = source_file(sources, decl.module_index)

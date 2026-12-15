@@ -1510,6 +1510,10 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
         if let present(resolved) = found_res { (present(resolved), ValueType.from_result(context.types.store, resolved)) }
         else if let present(origin) = missing_origin {
             let origin_params = read context.declarations[origin.module_index].products[origin.index].parameters
+            var defaults_ok = true
+            for pi in missing_wanted.len()..origin_params.len() {
+                if origin_params[pi].default_type.is_none() { defaults_ok = false; break }
+            }
             if missing_wanted.len() == 1usize {
                 var trailing_defaults = origin_params.len() >= 1usize
                 for pi in 1usize..origin_params.len() {
@@ -1523,6 +1527,10 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
                 let present(p1) = context.types.store.product_of(DataType.Store(missing_wanted[0usize].id())),
                 let present(p2) = context.types.store.product_of(DataType.Store(missing_wanted[1usize].id())) {
                 body.product_demand = present(ProductDemand.Binary(BinaryProductDemand(origin, p1, p2, arguments.span)))
+                throw unsupported(arguments.span)
+            } else if missing_wanted.len() >= 2usize && missing_wanted.len() <= origin_params.len() && defaults_ok {
+                // Several supplied arguments, any further parameters defaulted.
+                body.product_demand = present(ProductDemand.MultiGeneric(context.owner.module_index, origin, take missing_wanted, arguments.span))
                 throw unsupported(arguments.span)
             }
             let dt = if let present(ValueType.Product(exp)) = expected_value,

@@ -56,7 +56,7 @@ internal fn product_field_index<region r>(read context: Context<region r>, produ
         let member = read fields[index]
         if member.name != spelling { continue }
         if !member.exported && !inside_module(context.sources, scope, product.module_index) {
-            throw CheckError(CheckPhase.Name, identifier.span, "private or restricted field")
+            throw CheckError(CheckPhase.Name, field.span, "private or restricted field")
         }
         return index
     }

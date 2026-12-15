@@ -1283,6 +1283,29 @@ internal fn materialize_multi_generic(read sources: List<SourceModule>, mut decl
     mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
     read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry, mut applications: ProductApplications,
     scope: usize, origin: ProductId, take args: List<TypeIdentity>, span: Span): Unit throws CheckError {
+    // Parameters past the supplied arguments take their declared defaults.
+    let param_count = declarations[origin.module_index].products[origin.index].parameters.len()
+    if args.len() < param_count {
+        var env = Map<List<u8>, TypeIdentity>()
+        for i in 0usize..args.len() {
+            let given = args[i]
+            let pname = declarations[origin.module_index].products[origin.index].parameters[i].name.as_slice().to_vec()
+            let _ = env.insert(take pname, given)
+        }
+        let start = args.len()
+        for i in start..param_count {
+            let present(def_ty) = declarations[origin.module_index].products[origin.index].parameters[i].default_type else {
+                throw unsupported(span)
+            }
+            let resolved = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry, mut applications,
+                env, TypeWork.Target(origin.module_index, def_ty, TypeBindings.Outer, 0usize, false))
+            let id_val = registry.store.identity_named(resolved)
+            let id_copy = id_val
+            let pname = declarations[origin.module_index].products[origin.index].parameters[i].name.as_slice().to_vec()
+            let _ = env.insert(take pname, id_val)
+            args.push(id_copy)
+        }
+    }
     let id = intern_product_application(sources, declarations, libraries, mut registry, mut applications, origin, take args, span, 0usize)
     try flush_new_applications(sources, mut declarations, mut layouts, mounts, libraries, mut registry, mut applications)
     register_generic_implementations_for(registry.store, sources, mut declarations, layouts, mounts, libraries, id)
