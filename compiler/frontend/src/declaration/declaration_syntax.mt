@@ -1036,6 +1036,12 @@ fn literal_array_count(read bytes: [u8], extent: SyntaxNode): usize throws Check
 }
 
 internal fn const_array_count<region r>(read context: Context<region r>, module_index: usize, extent: SyntaxNode): usize throws CheckError {
+    var visiting = Set<(usize, usize)>()
+    try const_array_count_guarded(context, module_index, extent, mut visiting, extent.span)
+}
+
+fn const_array_count_guarded<region r>(read context: Context<region r>, module_index: usize, extent: SyntaxNode,
+    mut visiting: Set<(usize, usize)>, use_span: Span): usize throws CheckError {
     let source = source_file(context.sources, module_index)
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
@@ -1070,11 +1076,18 @@ internal fn const_array_count<region r>(read context: Context<region r>, module_
             throw CheckError(CheckPhase.Type, item.span, "array length must be a constant integer")
         }
         let c = context.constants[index]
+        let report_span = if visiting.is_empty() { item.span } else { use_span }
+        let key = (c.module_index, index)
+        if !visiting.insert(key) {
+            throw CheckError(CheckPhase.Constant, report_span, "cycle in constant evaluation")
+        }
         let cs = source_file(context.sources, c.module_index)
-        return match capture const_array_count(context, c.module_index, node(cs.syntax, c.initializer)) {
+        let outcome = capture const_array_count_guarded(context, c.module_index, node(cs.syntax, c.initializer), mut visiting, report_span)
+        let _ = visiting.remove(key)
+        return match outcome {
             success(n) => n,
             failure(err) => {
-                if c.module_index == context.owner.module_index {
+                if let CheckPhase.Feature = err.phase, c.module_index == context.owner.module_index {
                     let evaluated = try super.constants.scalar_expression(context, c.initializer, Scalar.Usize)
                     if evaluated > usize.MAX as u128 {
                         throw CheckError(CheckPhase.Limit, item.span, "array size exceeds target address space")
@@ -1145,7 +1158,17 @@ internal fn const_array_count<region r>(read context: Context<region r>, module_
                             let pfields = read context.layouts[pid.module_index][pid.index].fields
                             for fi in 0usize..pfields.len() {
                                 if pfields[fi].name.as_slice() == member_sp.as_slice() && fi < (args.children.end - args.children.begin) as usize {
-                                    return try const_array_count(context, c.module_index, node(cparsed, child(cparsed, args, fi as u32)))
+                                    let report_span = if visiting.is_empty() { item.span } else { use_span }
+                                    let key = (c.module_index, ic)
+                                    if !visiting.insert(key) {
+                                        throw CheckError(CheckPhase.Constant, report_span, "cycle in constant evaluation")
+                                    }
+                                    let outcome = capture const_array_count_guarded(context, c.module_index, node(cparsed, child(cparsed, args, fi as u32)), mut visiting, report_span)
+                                    let _ = visiting.remove(key)
+                                    return match outcome {
+                                        success(n) => n,
+                                        failure(err) => { throw err }
+                                    }
                                 }
                             }
                         }
@@ -1196,20 +1219,34 @@ internal fn const_array_count<region r>(read context: Context<region r>, module_
             if let super.super.ConstantType.Scalar(_) = c.ty {} else {
                 throw CheckError(CheckPhase.Constant, item.span, "required integer expression needs a scalar associated constant")
             }
+            let report_span = if visiting.is_empty() { item.span } else { use_span }
+            let key = (c.module_index, index)
+            if !visiting.insert(key) {
+                throw CheckError(CheckPhase.Constant, report_span, "cycle in constant evaluation")
+            }
             let cs = source_file(context.sources, c.module_index)
-            return try const_array_count(context, c.module_index, node(cs.syntax, c.initializer))
+            let outcome = capture const_array_count_guarded(context, c.module_index, node(cs.syntax, c.initializer), mut visiting, report_span)
+            let _ = visiting.remove(key)
+            return match outcome {
+                success(n) => n,
+                failure(err) => { throw err }
+            }
         }
         throw unsupported(item.span)
     }
     if item.kind.is(NodeKind.Binary) && item.children.end - item.children.begin == 2u32 {
         let op = try operator_span(parsed, item)
         let sp = read bytes[op.begin as usize..op.end as usize]
-        let left = try const_array_count(context, module_index, node(parsed, child(parsed, item, 0u32)))
-        let right = try const_array_count(context, module_index, node(parsed, child(parsed, item, 1u32)))
-        if sp == b"+" { return left + right }
-        if sp == b"-" { return left - right }
-        if sp == b"*" { return left * right }
-        if sp == b"/" && right != 0usize { return left / right }
+        if sp == b"+" || sp == b"-" || sp == b"*" || sp == b"/" || sp == b"%" ||
+            sp == b"<<" || sp == b">>" || sp == b"&" || sp == b"|" || sp == b"^" {
+            let left = try const_array_count_guarded(context, module_index, node(parsed, child(parsed, item, 0u32)), mut visiting, use_span)
+            let right = try const_array_count_guarded(context, module_index, node(parsed, child(parsed, item, 1u32)), mut visiting, use_span)
+            let result = try super.constants.binary(sp, Scalar.Usize, Scalar.Usize, left as u128, right as u128, item.span)
+            if result > usize.MAX as u128 {
+                throw CheckError(CheckPhase.Limit, item.span, "array size exceeds target address space")
+            }
+            return result as usize
+        }
     }
     throw unsupported(item.span)
 }

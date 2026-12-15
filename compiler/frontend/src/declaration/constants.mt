@@ -51,7 +51,7 @@ fn checked_signed_bits(scalar: Scalar, result: i128?, span: Span): u128 throws C
     bits
 }
 
-fn binary(read spelling: [u8], left_type: Scalar, right_type: Scalar,
+internal fn binary(read spelling: [u8], left_type: Scalar, right_type: Scalar,
     left: u128, right: u128, span: Span): u128 throws CheckError {
     let operator = read spelling[..]
     if left_type.is_float() {
@@ -721,9 +721,9 @@ fn eval_constant(read sources: List<SourceModule>, read declarations: List<Const
         return clone_eval(cached)
     }
     if visiting[index] {
-        var message = "cycle in required static initialization"
-        var report_span = at
         let decl = declarations[index]
+        var message = if decl.is_static { "cycle in required static initialization" } else { "cycle in constant evaluation" }
+        var report_span = at
         let src = source_file(sources, decl.module_index)
         for item_ref in sources[decl.module_index].items.as_slice() {
             let item_node = node(src.syntax, item_ref.id)
@@ -731,6 +731,11 @@ fn eval_constant(read sources: List<SourceModule>, read declarations: List<Const
                 item_node.children.end > item_node.children.begin &&
                 src.syntax.children[(item_node.children.end - 1u32) as usize].index == decl.initializer.index {
                 report_span = item_node.span
+                message = if item_node.kind.is(NodeKind.Static) {
+                    "cycle in required static initialization"
+                } else {
+                    "cycle in constant evaluation"
+                }
                 break
             }
             if item_node.kind.is(NodeKind.Extension) && item_node.children.end > item_node.children.begin {

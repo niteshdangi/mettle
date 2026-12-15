@@ -3,7 +3,7 @@ import alloc.vec.{ List, with_capacity }
 import mettle_foundation.Span
 import mettle_syntax.{ IndexRange, Kind, NodeId, NodeKind, Parsed }
 import mettle_types.{ DataType, EffectPayload, EnumId, EnumRepresentation, FieldType, InlineHint, ObjectLayout, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeIdentity }
-import super.super.{ ActiveItem, AliasState, AsyncKind, CheckError, CheckPhase, Constant, ConstantType, Declarations, EnumVariant, Enumeration, Function, FunctionDeclaration, FunctionId, GenericObligations, GenericType, InherentOwner, ModuleVisibility, NominalType, ProductField, ProductHeader, ProductParameter, ProductState, SourceModule, annotation_nominal, atomic_annotation, atomic_scalar_field, bare_signature, byte_slice_annotation, byte_slice_parameter, canonical_format_message, child, constructor_header, dependent_enum_type, dependent_product_type, enumeration, generic_parameter, generic_type_argument, has_byte_tail, imported_module, name, node, optional_cell_annotation, owned_product_value, parameter_annotation, primitive_scalar, product_pointee, read_product_type, receiver_borrow_payload, receiver_borrow_product, ref_cell_application, region_product_type, region_product_type_mut, require_nominal_argument_bounds, resolve_generic_obligations, scalar_array_annotation, scalar_type, signature_header, signature_type, single_read_payload, source_file, sourced_borrow, unsupported }
+import super.super.{ ActiveItem, AliasState, AsyncKind, CheckError, CheckPhase, Constant, ConstantType, Declarations, EnumVariant, Enumeration, Function, FunctionDeclaration, FunctionId, GenericObligations, GenericType, InherentOwner, ModuleVisibility, NominalType, ProductField, ProductHeader, ProductParameter, ProductState, SourceModule, annotation_nominal, atomic_annotation, atomic_scalar_field, bare_signature, byte_slice_annotation, byte_slice_parameter, canonical_format_message, child, constructor_header, dependent_enum_type, dependent_product_type, enumeration, generic_parameter, generic_type_argument, has_byte_tail, imported_module, integer, name, node, optional_cell_annotation, owned_product_value, parameter_annotation, primitive_scalar, product_pointee, read_product_type, receiver_borrow_payload, receiver_borrow_product, ref_cell_application, region_product_type, region_product_type_mut, require_nominal_argument_bounds, resolve_generic_obligations, scalar_array_annotation, scalar_type, signature_header, signature_type, single_read_payload, source_file, sourced_borrow, unsupported }
 import super.declaration_syntax.{ after_visibility, item_visibility }
 import super.super.types.nominal_types.static_read_pointee
 import super.super.interface_solving.interfaces
@@ -268,13 +268,23 @@ fn check_overlapping_constructors(read sources: List<SourceModule>, read declara
     }
 }
 
-fn compact_bound_text(read bytes: [u8], span: Span): List<u8> {
-    var text = List<u8>()
-    for index in span.begin as usize..span.end as usize {
-        let byte = bytes[index]
-        if byte != 32u8 && byte != 9u8 && byte != 10u8 && byte != 13u8 { text.push(byte) }
-    }
-    text
+type BoundEnv {
+    module_index: usize
+    method_params: Map<List<u8>, usize>
+    ext_params: Map<List<u8>, usize>
+    interface_id: interfaces.InterfaceId?
+    interface_args_module: usize
+    interface_args: List<NodeId>
+    interface_args_from_ext: bool
+    self_ext_params: Map<List<u8>, usize>
+    self_type: (usize, NodeId)?
+}
+
+enum ResolvedBound {
+    Interface(interfaces.InterfaceId, usize, List<NodeId>),
+    Builtin(List<u8>, usize, List<NodeId>),
+    Modifier(List<u8>),
+    Other
 }
 
 fn method_part(read parsed: Parsed, item: mettle_syntax.SyntaxNode, kind: NodeKind): mettle_syntax.SyntaxNode? {
@@ -285,86 +295,523 @@ fn method_part(read parsed: Parsed, item: mettle_syntax.SyntaxNode, kind: NodeKi
     none
 }
 
-fn parameter_bound_texts(read bytes: [u8], read parsed: Parsed, parameter: mettle_syntax.SyntaxNode): List<List<u8>> {
-    var texts = List<List<u8>>()
-    let present(bounds) = method_part(parsed, parameter, NodeKind.Bounds) else { return texts }
-    for position in bounds.children.begin..bounds.children.end {
-        let part = node(parsed, parsed.children[position as usize])
-        texts.push(compact_bound_text(bytes, part.span))
+fn normalized_node_tokens(read bytes: [u8], read parsed: Parsed, item: mettle_syntax.SyntaxNode): List<u8> {
+    var out = List<u8>()
+    var first = true
+    for ti in item.tokens.begin..item.tokens.end {
+        let tok = parsed.tokens[ti as usize]
+        if tok.kind.is(Kind.Space) || tok.kind.is(Kind.Comment) || tok.kind.is(Kind.Newline) { continue }
+        if !first { out.push(32u8) }
+        first = false
+        for bi in tok.span.begin as usize..tok.span.end as usize { out.push(bytes[bi]) }
     }
-    texts
+    out
 }
 
-fn same_bound_text(read left: [u8], read right: [u8]): bool {
-    if left == right { return true }
-    return bound_suffix(left, right) || bound_suffix(right, left)
+fn single_type_identifier(read bytes: [u8], read parsed: Parsed, item: mettle_syntax.SyntaxNode): List<u8>? {
+    if item.kind.is(NodeKind.Name) {
+        return present(bytes[item.span.begin as usize..item.span.end as usize].to_vec())
+    }
+    if item.kind.is(NodeKind.TypeName) && item.children.end - item.children.begin == 1u32 {
+        let seg = node(parsed, child(parsed, item, 0u32))
+        if seg.kind.is(NodeKind.Name) {
+            return present(bytes[seg.span.begin as usize..seg.span.end as usize].to_vec())
+        }
+    }
+    none
 }
 
-fn bound_suffix(read long: [u8], read short: [u8]): bool {
-    if long.len() <= short.len() { return false }
-    let start = long.len() - short.len()
-    if long[start - 1usize] != b'.' { return false }
-    for index in 0usize..short.len() {
-        if long[start + index] != short[index] { return false }
+fn extract_type_arguments(read parsed: Parsed, apply_node: mettle_syntax.SyntaxNode): List<NodeId> {
+    var args = List<NodeId>()
+    if apply_node.children.end - apply_node.children.begin < 2u32 { return args }
+    let list_node = node(parsed, child(parsed, apply_node, 1u32))
+    for pos in list_node.children.begin..list_node.children.end {
+        let arg_id = parsed.children[pos as usize]
+        let arg = node(parsed, arg_id)
+        if arg.kind.is(NodeKind.TypeArgument) && arg.operation.is_none() &&
+            arg.children.end - arg.children.begin == 1u32 {
+            args.push(child(parsed, arg, 0u32))
+        } else {
+            args.push(arg_id)
+        }
+    }
+    args
+}
+
+fn unwrap_group_node(read parsed: Parsed, id: NodeId): NodeId {
+    var current = id
+    var steps = 0usize
+    while steps < 32usize {
+        steps += 1usize
+        let item = node(parsed, current)
+        if (item.kind.is(NodeKind.TypeGroup) || item.kind.is(NodeKind.Group)) &&
+            item.children.end - item.children.begin == 1u32 {
+            current = child(parsed, item, 0u32)
+            continue
+        }
+        break
+    }
+    current
+}
+
+fn collect_type_param_slots(read bytes: [u8], read parsed: Parsed, generics_opt: mettle_syntax.SyntaxNode?): Map<List<u8>, usize> {
+    var slots = Map<List<u8>, usize>()
+    let present(generics) = generics_opt else { return slots }
+    var slot = 0usize
+    for pos in generics.children.begin..generics.children.end {
+        let param = node(parsed, parsed.children[pos as usize])
+        if !param.kind.is(NodeKind.GenericParameter) || param.operation.is_present() { continue }
+        if param.children.end > param.children.begin {
+            let ident = node(parsed, child(parsed, param, 0u32))
+            if ident.kind.is(NodeKind.Name) {
+                let key = bytes[ident.span.begin as usize..ident.span.end as usize].to_vec()
+                let _ = slots.insert(take key, slot)
+            }
+        }
+        slot += 1usize
+    }
+    slots
+}
+
+fn resolve_nominal_following_aliases(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
+    module_index: usize, head_node: mettle_syntax.SyntaxNode, depth: usize): NominalType? {
+    if depth > 32usize { return none }
+    let scope = read mounts[sources[module_index].package_index]
+    let success(present(found)) = capture annotation_nominal(sources, declarations, scope, libraries, module_index, head_node) else {
+        return none
+    }
+    if let NominalType.Alias(aid) = found {
+        let alias_target = declarations[aid.module_index].aliases[aid.index].target
+        let alias_src = source_file(sources, aid.module_index)
+        let target_node = node(alias_src.syntax, unwrap_group_node(alias_src.syntax, alias_target))
+        if target_node.kind.is(NodeKind.TypeName) {
+            return resolve_nominal_following_aliases(sources, declarations, mounts, libraries,
+                aid.module_index, target_node, depth + 1usize)
+        }
+        if target_node.kind.is(NodeKind.TypeApply) && target_node.children.end > target_node.children.begin {
+            return resolve_nominal_following_aliases(sources, declarations, mounts, libraries,
+                aid.module_index, node(alias_src.syntax, child(alias_src.syntax, target_node, 0u32)), depth + 1usize)
+        }
+        return none
+    }
+    present(found)
+}
+
+fn env_for_module(read base: BoundEnv, module_index: usize, keep_ext: bool): BoundEnv {
+    var empty_method = Map<List<u8>, usize>()
+    var ext = Map<List<u8>, usize>()
+    var self_ext = Map<List<u8>, usize>()
+    for k in base.self_ext_params.keys() {
+        if let present(v) = base.self_ext_params.get(k) {
+            if keep_ext { let _ = ext.insert(k.as_slice().to_vec(), *v) }
+            let _ = self_ext.insert(k.as_slice().to_vec(), *v)
+        }
+    }
+    BoundEnv(module_index, take empty_method, take ext, none, module_index, List<NodeId>(), false, take self_ext, base.self_type)
+}
+
+fn resolve_bound_node(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
+    read env: BoundEnv, bound_id: NodeId, depth: usize): ResolvedBound {
+    if depth > 32usize { return ResolvedBound.Other }
+    let src = source_file(sources, env.module_index)
+    let parsed = read src.syntax
+    let bytes = src.bytes.as_slice()
+    let current_id = unwrap_group_node(parsed, bound_id)
+    let current = node(parsed, current_id)
+    if current.kind.is(NodeKind.Modifier) {
+        return ResolvedBound.Modifier(normalized_node_tokens(bytes, parsed, current))
+    }
+    if current.kind.is(NodeKind.TypeName) || current.kind.is(NodeKind.TypeApply) {
+        let head = if current.kind.is(NodeKind.TypeApply) {
+            node(parsed, child(parsed, current, 0u32))
+        } else { current }
+        let args = if current.kind.is(NodeKind.TypeApply) {
+            extract_type_arguments(parsed, current)
+        } else { List<NodeId>() }
+        let scope = read mounts[sources[env.module_index].package_index]
+        if let success(present(found)) = capture annotation_nominal(sources, declarations, scope, libraries, env.module_index, head) {
+            if let NominalType.Alias(aid) = found {
+                let alias_target = declarations[aid.module_index].aliases[aid.index].target
+                if args.is_empty() {
+                    let alias_env = env_for_module(env, aid.module_index, false)
+                    return resolve_bound_node(sources, declarations, mounts, libraries, alias_env, alias_target, depth + 1usize)
+                }
+                if let present(NominalType.Interface(iid)) = resolve_nominal_following_aliases(sources, declarations,
+                    mounts, libraries, env.module_index, head, depth + 1usize) {
+                    return ResolvedBound.Interface(iid, env.module_index, take args)
+                }
+                return ResolvedBound.Other
+            }
+            if let NominalType.Interface(iid) = found {
+                return ResolvedBound.Interface(iid, env.module_index, take args)
+            }
+            return ResolvedBound.Other
+        }
+        if let present(ident) = take single_type_identifier(bytes, parsed, head) {
+            return ResolvedBound.Builtin(take ident, env.module_index, take args)
+        }
+    }
+    ResolvedBound.Other
+}
+
+fn expand_type_step(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
+    read env: BoundEnv, id: NodeId): (usize, NodeId, bool)? {
+    let src = source_file(sources, env.module_index)
+    let parsed = read src.syntax
+    let bytes = src.bytes.as_slice()
+    let current = node(parsed, unwrap_group_node(parsed, id))
+    if let present(ident) = take single_type_identifier(bytes, parsed, current) {
+        if ident.as_slice() != b"Self" && !env.method_params.contains_key(ident) && !env.ext_params.contains_key(ident) {
+            if let present(iid) = env.interface_id,
+                let present(slot) = declarations[iid.module_index].interfaces.parameter_slot(iid.index, ident),
+                slot < env.interface_args.len() {
+                return present((env.interface_args_module, env.interface_args[slot], env.interface_args_from_ext))
+            }
+        }
+    }
+    if current.kind.is(NodeKind.TypeName) {
+        if let present(ident) = take single_type_identifier(bytes, parsed, current) {
+            if ident.as_slice() == b"Self" || env.method_params.contains_key(ident) || env.ext_params.contains_key(ident) {
+                return none
+            }
+        }
+        let scope = read mounts[sources[env.module_index].package_index]
+        if let success(present(NominalType.Alias(aid))) = capture annotation_nominal(sources, declarations,
+            scope, libraries, env.module_index, current) {
+            return present((aid.module_index, declarations[aid.module_index].aliases[aid.index].target, false))
+        }
+    }
+    none
+}
+
+fn same_resolved_type(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
+    read left_env: BoundEnv, left_id: NodeId, read right_env: BoundEnv, right_id: NodeId,
+    depth: usize): bool {
+    if depth > 32usize { return false }
+    if let present((next_mod, next_left_id, keep_ext)) = expand_type_step(sources, declarations, mounts, libraries, left_env, left_id) {
+        let next_left_env = env_for_module(left_env, next_mod, keep_ext)
+        return same_resolved_type(sources, declarations, mounts, libraries, next_left_env, next_left_id, right_env, right_id, depth + 1usize)
+    }
+    if let present((next_mod, next_right_id, keep_ext)) = expand_type_step(sources, declarations, mounts, libraries, right_env, right_id) {
+        let next_right_env = env_for_module(right_env, next_mod, keep_ext)
+        return same_resolved_type(sources, declarations, mounts, libraries, left_env, left_id, next_right_env, next_right_id, depth + 1usize)
+    }
+    let lsrc = source_file(sources, left_env.module_index)
+    let rsrc = source_file(sources, right_env.module_index)
+    let lparsed = read lsrc.syntax
+    let rparsed = read rsrc.syntax
+    let lbytes = lsrc.bytes.as_slice()
+    let rbytes = rsrc.bytes.as_slice()
+    let a_id = unwrap_group_node(lparsed, left_id)
+    let b_id = unwrap_group_node(rparsed, right_id)
+    let a = node(lparsed, a_id)
+    let b = node(rparsed, b_id)
+    let lident = single_type_identifier(lbytes, lparsed, a)
+    let rident = single_type_identifier(rbytes, rparsed, b)
+    if let present(li) = lident.as_view(), let present(ri) = rident.as_view() {
+        if li.as_slice() == b"Self" && ri.as_slice() == b"Self" { return true }
+    }
+    if let present(li) = lident.as_view(), li.as_slice() == b"Self", let present((sm, sid)) = left_env.self_type {
+        let next_env = env_for_module(left_env, sm, true)
+        return same_resolved_type(sources, declarations, mounts, libraries, next_env, sid, right_env, b_id, depth + 1usize)
+    }
+    if let present(ri) = rident.as_view(), ri.as_slice() == b"Self", let present((sm, sid)) = right_env.self_type {
+        let next_env = env_for_module(right_env, sm, true)
+        return same_resolved_type(sources, declarations, mounts, libraries, left_env, a_id, next_env, sid, depth + 1usize)
+    }
+    let l_mparam = if let present(li) = lident.as_view() { left_env.method_params.get(li) } else { none }
+    let r_mparam = if let present(ri) = rident.as_view() { right_env.method_params.get(ri) } else { none }
+    if l_mparam.is_present() || r_mparam.is_present() {
+        if let present(ls) = l_mparam, let present(rs) = r_mparam { return *ls == *rs }
+        return false
+    }
+    let l_eparam = if let present(li) = lident.as_view() { left_env.ext_params.get(li) } else { none }
+    let r_eparam = if let present(ri) = rident.as_view() { right_env.ext_params.get(ri) } else { none }
+    if l_eparam.is_present() || r_eparam.is_present() {
+        if let present(ls) = l_eparam, let present(rs) = r_eparam { return *ls == *rs }
+        return false
+    }
+    if let present(li) = lident.as_view(), let present(ri) = rident.as_view() {
+        let ls = primitive_scalar(li.as_slice())
+        let rs = primitive_scalar(ri.as_slice())
+        if ls.is_present() || rs.is_present() {
+            if let present(a_sc) = ls, let present(b_sc) = rs { return a_sc.is(b_sc) }
+            return false
+        }
+    }
+    if a.kind.is(NodeKind.TypeName) && b.kind.is(NodeKind.TypeName) {
+        let lnom = resolve_nominal_following_aliases(sources, declarations, mounts, libraries, left_env.module_index, a, depth + 1usize)
+        let rnom = resolve_nominal_following_aliases(sources, declarations, mounts, libraries, right_env.module_index, b, depth + 1usize)
+        if lnom.is_present() || rnom.is_present() {
+            if let present(ln) = lnom, let present(rn) = rnom { return ln.is(rn) }
+            return false
+        }
+        return normalized_node_tokens(lbytes, lparsed, a) == normalized_node_tokens(rbytes, rparsed, b)
+    }
+    if a.kind.is(NodeKind.TypeApply) && b.kind.is(NodeKind.TypeApply) {
+        let a_head = child(lparsed, a, 0u32)
+        let b_head = child(rparsed, b, 0u32)
+        if !same_resolved_type(sources, declarations, mounts, libraries, left_env, a_head, right_env, b_head, depth + 1usize) {
+            return false
+        }
+        let a_args = extract_type_arguments(lparsed, a)
+        let b_args = extract_type_arguments(rparsed, b)
+        if a_args.len() != b_args.len() { return false }
+        for index in 0usize..a_args.len() {
+            if !same_resolved_type(sources, declarations, mounts, libraries, left_env, a_args[index], right_env, b_args[index], depth + 1usize) {
+                return false
+            }
+        }
+        return true
+    }
+    if !a.kind.is(b.kind) { return false }
+    match (a.operation, b.operation) {
+        (none, none) => {},
+        (present(oa), present(ob)) => {
+            if read lbytes[oa.begin as usize..oa.end as usize] != read rbytes[ob.begin as usize..ob.end as usize] {
+                return false
+            }
+        },
+        _ => { return false }
+    }
+    let ca = a.children.end - a.children.begin
+    let cb = b.children.end - b.children.begin
+    if ca != cb { return false }
+    if ca == 0u32 {
+        if a.kind.is(NodeKind.Integer) {
+            if let success((_, va)) = capture integer(read lbytes[a.span.begin as usize..a.span.end as usize], a.span),
+                let success((_, vb)) = capture integer(read rbytes[b.span.begin as usize..b.span.end as usize], b.span) {
+                return va == vb
+            }
+        }
+        return normalized_node_tokens(lbytes, lparsed, a) == normalized_node_tokens(rbytes, rparsed, b)
+    }
+    for index in 0u32..ca {
+        if !same_resolved_type(sources, declarations, mounts, libraries,
+            left_env, child(lparsed, a, index), right_env, child(rparsed, b, index), depth + 1usize) {
+            return false
+        }
     }
     true
+}
+
+fn same_bound_args(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
+    read left_env: BoundEnv, left_mod: usize, read left_args: List<NodeId>,
+    read right_env: BoundEnv, right_mod: usize, read right_args: List<NodeId>): bool {
+    if left_args.len() != right_args.len() { return false }
+    if left_mod != left_env.module_index {
+        let next_left = env_for_module(left_env, left_mod, false)
+        return same_bound_args(sources, declarations, mounts, libraries, next_left, left_mod, left_args, right_env, right_mod, right_args)
+    }
+    if right_mod != right_env.module_index {
+        let next_right = env_for_module(right_env, right_mod, false)
+        return same_bound_args(sources, declarations, mounts, libraries, left_env, left_mod, left_args, next_right, right_mod, right_args)
+    }
+    for index in 0usize..left_args.len() {
+        if !same_resolved_type(sources, declarations, mounts, libraries,
+            left_env, left_args[index], right_env, right_args[index], 0usize) {
+            return false
+        }
+    }
+    true
+}
+
+fn same_resolved_bound(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
+    read left_env: BoundEnv, left_bound: NodeId, read right_env: BoundEnv, right_bound: NodeId): bool {
+    let left = resolve_bound_node(sources, declarations, mounts, libraries, left_env, left_bound, 0usize)
+    let right = resolve_bound_node(sources, declarations, mounts, libraries, right_env, right_bound, 0usize)
+    match take left {
+        ResolvedBound.Interface(a_id, a_mod, a_args) => {
+            if let ResolvedBound.Interface(b_id, b_mod, b_args) = take right {
+                if a_id.module_index != b_id.module_index || a_id.index != b_id.index { return false }
+                same_bound_args(sources, declarations, mounts, libraries,
+                    left_env, a_mod, a_args, right_env, b_mod, b_args)
+            } else { false }
+        },
+        ResolvedBound.Builtin(a_name, a_mod, a_args) => {
+            if let ResolvedBound.Builtin(b_name, b_mod, b_args) = take right {
+                if a_name != b_name { return false }
+                same_bound_args(sources, declarations, mounts, libraries,
+                    left_env, a_mod, a_args, right_env, b_mod, b_args)
+            } else { false }
+        },
+        ResolvedBound.Modifier(a_text) => {
+            if let ResolvedBound.Modifier(b_text) = take right { a_text == b_text } else { false }
+        },
+        ResolvedBound.Other => false
+    }
+}
+
+fn collect_method_obligations(read bytes: [u8], read parsed: Parsed, item: mettle_syntax.SyntaxNode): (List<(NodeId, NodeId)>, List<(NodeId, NodeId)>) {
+    var bounds = List<(NodeId, NodeId)>()
+    var equalities = List<(NodeId, NodeId)>()
+    if let present(generics) = method_part(parsed, item, NodeKind.GenericParameters) {
+        for pos in generics.children.begin..generics.children.end {
+            let param = node(parsed, parsed.children[pos as usize])
+            if !param.kind.is(NodeKind.GenericParameter) || param.operation.is_present() ||
+                param.children.end == param.children.begin { continue }
+            let subject_id = child(parsed, param, 0u32)
+            let present(param_bounds) = method_part(parsed, param, NodeKind.Bounds) else { continue }
+            for bp in param_bounds.children.begin..param_bounds.children.end {
+                bounds.push((subject_id, parsed.children[bp as usize]))
+            }
+        }
+    }
+    if let present(constraints) = method_part(parsed, item, NodeKind.Constraints) {
+        for cp in constraints.children.begin..constraints.children.end {
+            let constraint = node(parsed, parsed.children[cp as usize])
+            if !constraint.kind.is(NodeKind.Constraint) || constraint.children.end - constraint.children.begin != 2u32 { continue }
+            let subject_id = child(parsed, constraint, 0u32)
+            let rhs_id = child(parsed, constraint, 1u32)
+            if let present(op) = constraint.operation, read bytes[op.begin as usize..op.end as usize] == b"=" {
+                equalities.push((subject_id, rhs_id))
+            } else {
+                let rhs = node(parsed, rhs_id)
+                if rhs.kind.is(NodeKind.Bounds) {
+                    for bp in rhs.children.begin..rhs.children.end {
+                        bounds.push((subject_id, parsed.children[bp as usize]))
+                    }
+                }
+            }
+        }
+    }
+    (take bounds, take equalities)
+}
+
+fn extension_impl_parts(read bytes: [u8], read parsed: Parsed, extension: ActiveItem): (NodeId, NodeId, NodeId, NodeId?)? {
+    let item = node(parsed, extension.id)
+    if item.kind.is(NodeKind.NegativeExtension) { return none }
+    let total = item.children.end - item.children.begin
+    var pos = extension.offset + (interfaces.unsafe_extension(bytes, parsed, extension) as u32)
+    var ext_generics: NodeId? = none
+    if pos < total && node(parsed, child(parsed, item, pos)).kind.is(NodeKind.GenericParameters) {
+        ext_generics = present(child(parsed, item, pos))
+        pos += 1u32
+    }
+    if total < pos + 3u32 { return none }
+    let target_id = child(parsed, item, pos)
+    let contract_id = child(parsed, item, pos + 1u32)
+    let contract = node(parsed, contract_id)
+    if contract.kind.is(NodeKind.Constraints) || contract.kind.is(NodeKind.Members) { return none }
+    let members_id = child(parsed, item, total - 1u32)
+    if !node(parsed, members_id).kind.is(NodeKind.Members) { return none }
+    present((target_id, contract_id, members_id, ext_generics))
+}
+
+fn feature_list_contains(read features: List<List<u8>>, read needle: [u8]): bool {
+    for feature in features.as_slice() {
+        if feature.as_slice() == needle { return true }
+    }
+    false
+}
+
+fn check_extension_methods(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
+    owner: usize, extension: ActiveItem): Unit throws CheckError {
+    let source = source_file(sources, owner)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    let present((target_id, contract_id, members_id, ext_generics_id)) = extension_impl_parts(bytes, parsed, extension) else { return }
+    let ext_generics = if let present(gid) = ext_generics_id { present(node(parsed, gid)) } else { none }
+    let contract_env = BoundEnv(owner, Map<List<u8>, usize>(),
+        collect_type_param_slots(bytes, parsed, ext_generics),
+        none, owner, List<NodeId>(), false,
+        collect_type_param_slots(bytes, parsed, ext_generics), present((owner, target_id)))
+    let ResolvedBound.Interface(found, contract_args_module, contract_args) =
+        take resolve_bound_node(sources, declarations, mounts, libraries, contract_env, contract_id, 0usize) else { return }
+    let contract_args_from_ext = node(parsed, unwrap_group_node(parsed, contract_id)).kind.is(NodeKind.TypeApply)
+    let defined = source_file(sources, found.module_index)
+    let defined_bytes = defined.bytes.as_slice()
+    let table = read declarations[found.module_index].interfaces
+    let members = node(parsed, members_id)
+    for position in members.children.begin..members.children.end {
+        let member = node(parsed, parsed.children[position as usize])
+        if !member.kind.is(NodeKind.Function) { continue }
+        let success(shape) = capture interfaces.method_shape(bytes, parsed, member) else { continue }
+        let impl_features = super.source_items.function_target_features(bytes, parsed, member)
+        let impl_generics = method_part(parsed, member, NodeKind.GenericParameters)
+        for method in table.method_declarations(found.index) {
+            let declared = node(defined.syntax, method)
+            let success(expected) = capture interfaces.method_shape(defined_bytes, defined.syntax, declared) else { continue }
+            if expected.name != shape.name { continue }
+            let declared_features = super.source_items.function_target_features(defined_bytes, defined.syntax, declared)
+            for feature in impl_features.as_slice() {
+                if !super.source_items.baseline_target_feature(feature.as_slice()) &&
+                    !feature_list_contains(declared_features, feature.as_slice()) {
+                    throw CheckError(CheckPhase.Type,
+                        super.source_items.item_keyword_span(parsed, member, shape.attributes),
+                        "implementation method contract does not match interface")
+                }
+            }
+            let declared_generics = method_part(defined.syntax, declared, NodeKind.GenericParameters)
+            let (written_bounds, written_eqs) = collect_method_obligations(bytes, parsed, member)
+            if written_bounds.is_empty() && written_eqs.is_empty() { break }
+            let (allowed_bounds, allowed_eqs) = collect_method_obligations(defined_bytes, defined.syntax, declared)
+            let impl_env = BoundEnv(owner,
+                collect_type_param_slots(bytes, parsed, impl_generics),
+                collect_type_param_slots(bytes, parsed, ext_generics),
+                none, owner, List<NodeId>(), false,
+                collect_type_param_slots(bytes, parsed, ext_generics), present((owner, target_id)))
+            var iface_args_copy = List<NodeId>()
+            for arg_id in contract_args.as_slice() { iface_args_copy.push(arg_id) }
+            let iface_env = BoundEnv(found.module_index,
+                collect_type_param_slots(defined_bytes, defined.syntax, declared_generics),
+                Map<List<u8>, usize>(),
+                present(found), contract_args_module, take iface_args_copy, contract_args_from_ext,
+                collect_type_param_slots(bytes, parsed, ext_generics), present((owner, target_id)))
+            for (w_subj, w_bound) in written_bounds.as_slice() {
+                var matched = false
+                for (a_subj, a_bound) in allowed_bounds.as_slice() {
+                    if same_resolved_type(sources, declarations, mounts, libraries,
+                        impl_env, w_subj, iface_env, a_subj, 0usize) &&
+                        same_resolved_bound(sources, declarations, mounts, libraries,
+                            impl_env, w_bound, iface_env, a_bound) {
+                        matched = true
+                        break
+                    }
+                }
+                if !matched {
+                    throw CheckError(CheckPhase.Type, member.span, "implementation method strengthens its interface bounds")
+                }
+            }
+            for (w_lhs, w_rhs) in written_eqs.as_slice() {
+                var matched = false
+                for (a_lhs, a_rhs) in allowed_eqs.as_slice() {
+                    if (same_resolved_type(sources, declarations, mounts, libraries,
+                            impl_env, w_lhs, iface_env, a_lhs, 0usize) &&
+                        same_resolved_type(sources, declarations, mounts, libraries,
+                            impl_env, w_rhs, iface_env, a_rhs, 0usize)) ||
+                       (same_resolved_type(sources, declarations, mounts, libraries,
+                            impl_env, w_lhs, iface_env, a_rhs, 0usize) &&
+                        same_resolved_type(sources, declarations, mounts, libraries,
+                            impl_env, w_rhs, iface_env, a_lhs, 0usize)) {
+                        matched = true
+                        break
+                    }
+                }
+                if !matched {
+                    throw CheckError(CheckPhase.Type, member.span, "implementation method strengthens its interface bounds")
+                }
+            }
+            break
+        }
+    }
 }
 
 fn check_implementation_method_bounds(read sources: List<SourceModule>, read declarations: List<Declarations>,
     read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>): Unit throws CheckError {
     for owner in 0usize..sources.len() {
-        let source = source_file(sources, owner)
-        let parsed = read source.syntax
-        let bytes = source.bytes.as_slice()
-        let scope = read mounts[sources[owner].package_index]
         for extension in declarations[owner].nominal_implementations.as_slice() {
-            let item = node(parsed, extension.id)
-            if item.kind.is(NodeKind.NegativeExtension) { continue }
-            let offset = extension.offset + (interfaces.unsafe_extension(bytes, parsed, extension) as u32)
-            let total = item.children.end - item.children.begin
-            if total < offset + 3u32 { continue }
-            let contract = node(parsed, child(parsed, item, offset + 1u32))
-            if !contract.kind.is(NodeKind.TypeName) { continue }
-            let success(present(NominalType.Interface(found))) = capture annotation_nominal(sources, declarations,
-                scope, libraries, owner, contract) else { continue }
-            let defined = source_file(sources, found.module_index)
-            let defined_bytes = defined.bytes.as_slice()
-            let table = read declarations[found.module_index].interfaces
-            let members = node(parsed, child(parsed, item, total - 1u32))
-            for position in members.children.begin..members.children.end {
-                let member = node(parsed, parsed.children[position as usize])
-                if !member.kind.is(NodeKind.Function) { continue }
-                let success(shape) = capture interfaces.method_shape(bytes, parsed, member) else { continue }
-                if shape.constraints.is_present() { continue }
-                let present(generics) = method_part(parsed, member, NodeKind.GenericParameters) else { continue }
-                for method in table.method_declarations(found.index) {
-                    let declared = node(defined.syntax, method)
-                    let success(expected) = capture interfaces.method_shape(defined_bytes, defined.syntax, declared) else { continue }
-                    if expected.name != shape.name { continue }
-                    if expected.constraints.is_present() { break }
-                    let present(declared_generics) = method_part(defined.syntax, declared, NodeKind.GenericParameters) else { break }
-                    let count = generics.children.end - generics.children.begin
-                    if count != declared_generics.children.end - declared_generics.children.begin { break }
-                    for index in 0u32..count {
-                        let parameter = node(parsed, child(parsed, generics, index))
-                        let declared_parameter = node(defined.syntax, child(defined.syntax, declared_generics, index))
-                        if !parameter.kind.is(NodeKind.GenericParameter) || parameter.operation.is_present() ||
-                            declared_parameter.operation.is_present() { continue }
-                        let written = parameter_bound_texts(bytes, parsed, parameter)
-                        let allowed = parameter_bound_texts(defined_bytes, defined.syntax, declared_parameter)
-                        for bound in written.as_slice() {
-                            var matched = false
-                            for candidate in allowed.as_slice() {
-                                if same_bound_text(bound.as_slice(), candidate.as_slice()) { matched = true; break }
-                            }
-                            if !matched {
-                                throw CheckError(CheckPhase.Type, member.span, "implementation method strengthens its interface bounds")
-                            }
-                        }
-                    }
-                    break
-                }
-            }
+            try check_extension_methods(sources, declarations, mounts, libraries, owner, extension)
+        }
+        for extension in declarations[owner].generic_extensions.as_slice() {
+            try check_extension_methods(sources, declarations, mounts, libraries, owner, extension)
         }
     }
 }

@@ -5,11 +5,12 @@
 import alloc.vec.List;
 import mettle_foundation.{ Diagnostics, Span };
 import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode, character_value };
+import mettle_types.Scalar;
 import mettle_types.store.records.{ AggregateKind, NumericLiteral, ParameterMode, TypeBinding, TypeId, TypeParameterKind };
 import mettle_types.store.store.TypeStore;
 import mettle_types.store.numeric.{ builtin_type, is_integer, is_signed_integer };
 import mettle_types.store.integer.{ integer_literal, integer_literal_fits_on, integer_maximum_on };
-import super.super.{ CheckError, CheckPhase, SourceFile, child, node };
+import super.super.{ CheckError, CheckPhase, SourceFile, child, integer, node };
 
 pub const MAX_GENERIC_DEPTH: usize = 64usize
 
@@ -475,70 +476,31 @@ fn node_operator(read bytes: [u8], read parsed: Parsed, item: SyntaxNode): List<
     bytes[sp.begin as usize..sp.end as usize].to_vec()
 }
 
-fn parse_integer_suffix(read spelling: [u8]): (usize, TypeId) {
-    let len = spelling.len()
-    if len >= 5usize {
-        let tail5 = read spelling[len - 5usize..len]
-        if tail5 == b"usize" { return (len - 5usize, TypeId.usize()) }
-        if tail5 == b"isize" { return (len - 5usize, TypeId.isize()) }
+fn scalar_type_id(scalar: Scalar): TypeId {
+    match scalar {
+        Scalar.I8 => TypeId.i8(),
+        Scalar.I16 => TypeId.i16(),
+        Scalar.I32 => TypeId.i32(),
+        Scalar.I64 => TypeId.i64(),
+        Scalar.I128 => TypeId.i128(),
+        Scalar.Isize => TypeId.isize(),
+        Scalar.U8 => TypeId.u8(),
+        Scalar.U16 => TypeId.u16(),
+        Scalar.U32 => TypeId.u32(),
+        Scalar.U64 => TypeId.u64(),
+        Scalar.U128 => TypeId.u128(),
+        Scalar.Usize => TypeId.usize(),
+        _ => TypeId.unknown()
     }
-    if len >= 4usize {
-        let tail4 = read spelling[len - 4usize..len]
-        if tail4 == b"u128" { return (len - 4usize, TypeId.u128()) }
-        if tail4 == b"i128" { return (len - 4usize, TypeId.i128()) }
-    }
-    if len >= 3usize {
-        let tail3 = read spelling[len - 3usize..len]
-        if tail3 == b"u64" { return (len - 3usize, TypeId.u64()) }
-        if tail3 == b"i64" { return (len - 3usize, TypeId.i64()) }
-        if tail3 == b"u32" { return (len - 3usize, TypeId.u32()) }
-        if tail3 == b"i32" { return (len - 3usize, TypeId.i32()) }
-        if tail3 == b"u16" { return (len - 3usize, TypeId.u16()) }
-        if tail3 == b"i16" { return (len - 3usize, TypeId.i16()) }
-    }
-    if len >= 2usize {
-        let tail2 = read spelling[len - 2usize..len]
-        if tail2 == b"u8" { return (len - 2usize, TypeId.u8()) }
-        if tail2 == b"i8" { return (len - 2usize, TypeId.i8()) }
-    }
-    (len, TypeId.unknown())
 }
 
-fn parse_numeric_literal(read spelling: [u8], negative: bool): (NumericLiteral, TypeId)? {
-    let (digits_end, suffix) = parse_integer_suffix(spelling)
-    let raw = read spelling[0usize..digits_end]
-    if raw.is_empty() { return none }
-    var base = 10u64
-    var start = 0usize
-    if raw.len() >= 2usize && raw[0usize] == b'0' {
-        let prefix = raw[1usize]
-        if prefix == b'x' || prefix == b'X' { base = 16u64; start = 2usize }
-        else if prefix == b'b' || prefix == b'B' { base = 2u64; start = 2usize }
-        else if prefix == b'o' || prefix == b'O' { base = 8u64; start = 2usize }
-    }
-    var low = 0u64
-    var high = 0u64
-    var has_digit = false
-    for index in start..raw.len() {
-        let byte = raw[index]
-        if byte == b'_' { continue }
-        let digit: u64 = if byte >= b'0' && byte <= b'9' { (byte - b'0') as u64 }
-            else if byte >= b'a' && byte <= b'f' { (byte - b'a' + 10u8) as u64 }
-            else if byte >= b'A' && byte <= b'F' { (byte - b'A' + 10u8) as u64 }
-            else { return none }
-        if digit >= base { return none }
-        has_digit = true
-        // Multiply (high, low) by base and add digit, detecting 128-bit overflow.
-        let value = (high as u128 << 64u32) | (low as u128)
-        let max_before = (u128.MAX - digit as u128) / base as u128
-        if value > max_before { return none }
-        let next = value * base as u128 + digit as u128
-        low = next as u64
-        high = (next >> 64u32) as u64
-    }
-    if !has_digit { return none }
-    let is_neg = negative && !(low == 0u64 && high == 0u64)
-    present((NumericLiteral(low, high, List<u8>(), is_neg, none), suffix))
+fn parse_numeric_literal(read spelling: [u8], negative: bool, span: Span): (NumericLiteral, TypeId) throws CheckError {
+    let (suffix_scalar, magnitude) = try integer(spelling, span)
+    let suffix = if let present(scalar) = suffix_scalar { scalar_type_id(scalar) } else { TypeId.unknown() }
+    let low = magnitude as u64
+    let high = (magnitude >> 64u32) as u64
+    let is_neg = negative && magnitude != 0u128
+    (NumericLiteral(low, high, List<u8>(), is_neg, none), suffix)
 }
 
 fn parse_char_literal_value(read spelling: [u8]): (bool, u64)? {
@@ -579,8 +541,10 @@ pub fn constant_context(read store: TypeStore, read source: SourceFile, read env
     }
     if item.kind.is(NodeKind.Integer) {
         let text = read bytes[item.span.begin as usize..item.span.end as usize]
-        let (_, suffix) = parse_integer_suffix(text)
-        return suffix
+        if let success((present(scalar), _)) = capture integer(text, item.span) {
+            return scalar_type_id(scalar)
+        }
+        return TypeId.unknown()
     }
     if item.kind.is(NodeKind.Name) {
         let text = read bytes[item.span.begin as usize..item.span.end as usize]
@@ -635,9 +599,7 @@ pub fn constant_type(mut store: TypeStore, read source: SourceFile, read env: Ge
     if item.kind.is(NodeKind.Integer) || neg_integer {
         let syntax = if neg_integer { node(parsed, child(parsed, item, 0u32)) } else { item }
         let text = read bytes[syntax.span.begin as usize..syntax.span.end as usize]
-        let present((lit, suffix)) = parse_numeric_literal(text, neg_integer) else {
-            throw CheckError(CheckPhase.Type, item.span, "invalid integer literal in constant expression")
-        }
+        let (lit, suffix) = take try parse_numeric_literal(text, neg_integer, syntax.span)
         let target_type = if !suffix.is_unknown() { suffix }
             else if is_integer(expected) { expected }
             else { TypeId.i32() }
