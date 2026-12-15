@@ -334,11 +334,15 @@ fn discard_staging(read path: Path, take error: io.Error): Never throws BlobErro
     }
 }
 
-const ENTRY_DIGEST_END: usize = 65
-const ENTRY_BODY_BYTES: usize = ENTRY_DIGEST_END + 8
-pub const ENTRY_RECORD_BYTES: usize = ENTRY_BODY_BYTES + 64
-const ENTRY_VERSION: u8 = 1
-const EXECUTABLE_ENTRY_VERSION: u8 = 2
+// An entry is one text line, `file DIGEST SIZE x|- CHECKSUM`, with a fixed-width decimal size and a
+// checksum over the key and everything before it.
+const ENTRY_DIGEST_BEGIN: usize = 5
+const ENTRY_DIGEST_END: usize = ENTRY_DIGEST_BEGIN + 64
+const ENTRY_SIZE_BEGIN: usize = ENTRY_DIGEST_END + 1
+const ENTRY_SIZE_END: usize = ENTRY_SIZE_BEGIN + 20
+const ENTRY_FLAG: usize = ENTRY_SIZE_END + 1
+const ENTRY_BODY_BYTES: usize = ENTRY_FLAG + 2
+pub const ENTRY_RECORD_BYTES: usize = ENTRY_BODY_BYTES + 65
 pub type EntryRecord { pub digest: String; pub size: u64; pub executable: bool }
 
 fn entry_directory(read root: Path, read key: Text): PathBuf {
@@ -372,22 +376,30 @@ fn publish_indexed_entry(read root: Path, read key: Text, read entry: EntryRecor
 }
 
 pub fn publish_record(read entries: Path, read key: Text, read digest: Text, size: u64, executable: bool): Unit throws BlobError {
-    var record = [0u8; ENTRY_RECORD_BYTES]
-    record[0] = if executable { EXECUTABLE_ENTRY_VERSION } else { ENTRY_VERSION }
+    if digest.len() != 64usize { throw BlobError.InvalidDigest }
+    var record = [b' '; ENTRY_RECORD_BYTES]
     {
-        var destination = mut record[1..ENTRY_DIGEST_END]
+        var destination = mut record[..ENTRY_DIGEST_BEGIN]
+        destination.copy_from_slice(b"file ")
+    }
+    {
+        var destination = mut record[ENTRY_DIGEST_BEGIN..ENTRY_DIGEST_END]
         destination.copy_from_slice(digest.as_bytes())
     }
-    {
-        let size = size.to_be_bytes()
-        var destination = mut record[ENTRY_DIGEST_END..ENTRY_BODY_BYTES]
-        destination.copy_from_slice(size)
+    var remaining = size
+    var position = ENTRY_SIZE_END
+    while position > ENTRY_SIZE_BEGIN {
+        position -= 1usize
+        record[position] = b'0' + (remaining % 10u64) as u8
+        remaining = remaining / 10u64
     }
+    record[ENTRY_FLAG] = if executable { b'x' } else { b'-' }
     let checksum = entry_checksum(key, record[..ENTRY_BODY_BYTES])
     {
-        var destination = mut record[ENTRY_BODY_BYTES..]
+        var destination = mut record[ENTRY_BODY_BYTES..ENTRY_RECORD_BYTES - 1usize]
         destination.copy_from_slice(checksum.as_bytes())
     }
+    record[ENTRY_RECORD_BYTES - 1usize] = b'\n'
     try publish_file(entries.join(key.split_at(2usize).0).as_path(), key, record)
 }
 
@@ -405,19 +417,25 @@ pub fn read_record_in(read entries: Path, read key: Text): EntryRecord? throws B
         failure(error) => throw error
     }
     let data = record.as_slice()
-    if data.len() != ENTRY_RECORD_BYTES || (data[0] != ENTRY_VERSION && data[0] != EXECUTABLE_ENTRY_VERSION) {
+    if data.len() != ENTRY_RECORD_BYTES || read data[..ENTRY_DIGEST_BEGIN] != b"file " ||
+        data[ENTRY_DIGEST_END] != b' ' || data[ENTRY_SIZE_END] != b' ' ||
+        (data[ENTRY_FLAG] != b'x' && data[ENTRY_FLAG] != b'-') || data[ENTRY_FLAG + 1usize] != b' ' ||
+        data[ENTRY_RECORD_BYTES - 1usize] != b'\n' {
         throw BlobError.Corrupt
     }
     let checksum = entry_checksum(key, data[..ENTRY_BODY_BYTES])
-    if checksum.as_bytes() != data[ENTRY_BODY_BYTES..] { throw BlobError.Corrupt }
-    let digest = match from_utf8(data[1..ENTRY_DIGEST_END]) {
+    if checksum.as_bytes() != data[ENTRY_BODY_BYTES..ENTRY_RECORD_BYTES - 1usize] { throw BlobError.Corrupt }
+    let digest = match from_utf8(data[ENTRY_DIGEST_BEGIN..ENTRY_DIGEST_END]) {
         success(text) => text,
         failure(_) => throw BlobError.Corrupt
     }
     if !valid_sha256_hex(digest) { throw BlobError.Corrupt }
     var size = 0u64
-    for byte in data[ENTRY_DIGEST_END..ENTRY_BODY_BYTES] { size = (size << 8u64) | byte as u64 }
-    present(EntryRecord(from_text(digest), size, data[0] == EXECUTABLE_ENTRY_VERSION))
+    for byte in data[ENTRY_SIZE_BEGIN..ENTRY_SIZE_END] {
+        if byte < b'0' || byte > b'9' { throw BlobError.Corrupt }
+        size = size * 10u64 + (byte - b'0') as u64
+    }
+    present(EntryRecord(from_text(digest), size, data[ENTRY_FLAG] == b'x'))
 }
 
 pub fn invalidate_entry(read root: Path, read key: Text, read digest: Text): bool throws BlobError {
