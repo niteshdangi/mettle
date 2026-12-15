@@ -39,8 +39,19 @@ The native (self-hosted) compiler must:
 
 Plus driver features missing from the native driver (the seed has them): serve cache, `build --no-cache`, `--explain`, two LSP diagnostic cases.
 
-## Batch 32 (written, NOT on main; redo these)
-Crash fixes written and compile-checked but never committed, covering ~8 of the 33 crashes:
+## Batch 32 (on branches, NOT on main; untested)
+All batch 32 work is pushed as-is. It compiles against the C++ seed but never went through a full build or the suites.
+- `batch-32-wip` (0dc653d): shared changes, including the crash fixes below. Start here.
+- Unfinished per-area fixes from parallel workers, kept apart because they clash in shared files:
+  - `batch-32-wip-fail-machine` (a920faa)
+  - `batch-32-wip-fail-types` (1071fee)
+  - `batch-32-wip-fail-library` (cba7c77)
+  - `batch-32-wip-fail-ownership` (a00dc59)
+  - `batch-32-wip-std-alloc` (ceaa83d)
+  - `batch-32-wip-driver-serve-lsp` (6a831e6)
+  - `batch-32-wip-crashes` (dc0b50b)
+
+Crash fixes in batch-32-wip, covering ~8 of the 33 crashes:
 - `main.mt` leave_scope: skip drop for an aliased read binding.
 - `patterns.mt` Work.Bind: root unrooted owned values bound by `let` (Rc try_unwrap / weak, `let x = capture f(); if .. { return }`, `i13_path_bytes`).
 - ir `layout.mt` plain_field: accept text/slice/pointer/place/region-product fields; region_field no longer blocks plain_storage (fixes `to_lowercase` / LowercaseChars).
@@ -49,7 +60,7 @@ Crash fixes written and compile-checked but never committed, covering ~8 of the 
 Open, cause not pinned: `BorrowedFd<region r>` with a `Phantom<read u8 from r>` marker (`i13_fd_borrow_transfer`). The verifier sees the result as a plain product (product() rejects region_field), likely because the frontend signature path doesn't produce region_product for Phantom-only region products.
 
 ## Suggested order
-1. Rebuild batch 32 crash fixes, together with as many group 5 crashes as you can prove on repros.
+1. Review batch-32-wip and the per-area branches, merge what holds up, and rebuild batch 32's crash fixes together with as many group 5 crashes as you can prove on repros.
 2. Run the 3-stage self-build (verify.sh) early; it was still running when work stopped, so its result is unknown.
 3. Port groups 1, 3, 4 area by area against the seed, then group 2 (messages), batching each area into one rebuild.
 4. Port the driver features and run the handover tests.
