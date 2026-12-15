@@ -146,12 +146,22 @@ fn explicit_register_class(read reg: [u8], span: Span): RegisterClass throws Che
     RegisterClass.General
 }
 
+fn is_decimal_digits(read bytes: [u8]): bool {
+    if bytes.is_empty() { return false }
+    for byte in bytes {
+        if byte < b'0' || byte > b'9' { return false }
+    }
+    true
+}
+
 fn parse_decimal(read bytes: [u8]): usize? {
     if bytes.is_empty() { return none }
     var value = 0usize
     for byte in bytes {
         if byte < b'0' || byte > b'9' { return none }
-        value = value * 10usize + (byte - b'0') as usize
+        let present(shifted) = value.checked_mul(10usize) else { return none }
+        let present(next) = shifted.checked_add((byte - b'0') as usize) else { return none }
+        value = next
     }
     present(value)
 }
@@ -180,7 +190,10 @@ fn operand_template(read bytes: [u8], read names: Map<List<u8>, TemplateOperand>
                     let op = positional[next_positional]
                     next_positional += 1usize
                     op
-                } else if let present(idx) = parse_decimal(selector) {
+                } else if is_decimal_digits(selector) {
+                    let present(idx) = parse_decimal(selector) else {
+                        throw CheckError(CheckPhase.Type, span, "positional assembly template operand out of range")
+                    }
                     if idx >= positional.len() {
                         throw CheckError(CheckPhase.Type, span, "positional assembly template operand out of range")
                     }

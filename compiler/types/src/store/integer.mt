@@ -28,7 +28,7 @@ fn mask(width: u32): u128 {
 }
 
 fn encode(read value: NumericLiteral, width: u32): u128 {
-    let bits = if value.negative { 0u128 - magnitude(value) } else { magnitude(value) }
+    let bits = if value.negative { 0u128.wrapping_sub(magnitude(value)) } else { magnitude(value) }
     bits & mask(width)
 }
 
@@ -37,7 +37,7 @@ fn decode(raw: u128, ty: TypeId): NumericLiteral {
     let bound = mask(width)
     var bits = raw & bound
     let negative = is_signed_integer(ty) && ((bits >> (width - 1u32) as u128) & 1u128) != 0u128
-    if negative { bits = (0u128 - bits) & bound }
+    if negative { bits = 0u128.wrapping_sub(bits) & bound }
     literal(bits, negative)
 }
 
@@ -106,8 +106,7 @@ fn arithmetic(read op_text: [u8], read a: NumericLiteral, read b: NumericLiteral
     if op == b"*" {
         negative = a.negative != b.negative
         if left != 0u128 && right > 340282366920938463463374607431768211455u128 / left { overflow = true }
-        bits = left * right
-        if overflow { bits = left.wrapping_mul(right) }
+        bits = left.wrapping_mul(right)
     } else {
         let subtracted = b.negative != (op == b"-")
         if a.negative == subtracted {

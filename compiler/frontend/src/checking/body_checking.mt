@@ -100,7 +100,9 @@ internal fn tagged_expression<region r>(read context: Context<region r>, mut bod
             match expected {
                 present(ValueType.Optional(_) | ValueType.ByteSlicePointer(_)) => { return expected },
                 present(ValueType.Store(tid)) => {
-                    if context.types.store.is_optional(tid) { return expected }
+                    if context.types.store.is_optional(tid) || context.types.store.is_unresolved_none(tid) {
+                        return expected
+                    }
                     throw unsupported(item.span)
                 },
                 _ => { throw unsupported(item.span) }
@@ -204,7 +206,7 @@ fn tuple_expression<region r>(read context: Context<region r>, mut body: Body, i
         for index in item.children.begin..item.children.end {
             let operand = parsed.children[index as usize]
             if node(parsed, operand).kind.is(NodeKind.None) {
-                components.push(ValueType.Optional(mettle_types.CopyPayload.Scalar(Scalar.Usize)))
+                components.push(ValueType.Store(context.types.store.unresolved_none_id()))
                 continue
             }
             let actual = try expression(context, mut body, operand, reachable && completes)
@@ -212,12 +214,18 @@ fn tuple_expression<region r>(read context: Context<region r>, mut body: Body, i
             let comp = match val {
                 ValueType.Concrete(s) => present(ValueType.Concrete(s)),
                 ValueType.Integer(_) => present(ValueType.Concrete(body.integers.known(val).or(Scalar.I32))),
-                ValueType.Product(p) | ValueType.ReadProduct(p) => present(ValueType.Product(p)),
+                ValueType.Product(p) => present(ValueType.Product(p)),
+                ValueType.ReadProduct(p) => present(ValueType.ReadProduct(p)),
+                ValueType.ReadByteProduct(p) => present(ValueType.ReadByteProduct(p)),
                 ValueType.Enumeration(e) => present(ValueType.Enumeration(e)),
                 ValueType.Optional(cp) => present(ValueType.Optional(cp)),
                 ValueType.Outcome(oc) => present(ValueType.Outcome(oc)),
-                ValueType.Text(SliceBacking.Static) => present(ValueType.Text(SliceBacking.Static)),
-                ValueType.Text(SliceBacking.Anonymous) | ValueType.Text(SliceBacking.Parameter(_)) => present(ValueType.Text(SliceBacking.Anonymous)),
+                ValueType.Text(backing) => present(ValueType.Text(backing)),
+                ValueType.TrackedSlice(element, backing) => present(ValueType.TrackedSlice(element, backing)),
+                ValueType.MutableBytes(backing) => present(ValueType.MutableBytes(backing)),
+                ValueType.ByteSlicePointer(access) => present(ValueType.ByteSlicePointer(access)),
+                ValueType.RegionProduct(p, backing) => present(ValueType.RegionProduct(p, backing)),
+                ValueType.ExclusiveByteDescriptor(p, backing) => present(ValueType.ExclusiveByteDescriptor(p, backing)),
                 ValueType.Store(tid) => present(ValueType.Store(tid)),
                 _ => none
             }
@@ -243,7 +251,7 @@ fn tuple_expression<region r>(read context: Context<region r>, mut body: Body, i
     for index in 0usize..state.fields.len() {
         let operand = child(parsed, item, index as u32)
         let span = node(parsed, operand).span
-        let expected = try value_field_type(context.types.store, state.fields[index].field_type, span)
+        let expected = try value_field_type(context.types.store, state.fields[index].field_type, span, true)
         let actual = if value_is_owned(context, present(expected)) {
             try consuming_operand(context, mut body, operand, reachable && completes, present(expected))
         } else {
@@ -967,7 +975,7 @@ fn check_if<region r>(read context: Context<region r>, mut body: Body, item: Syn
     var joined = if result.is_present() { result } else { alternative }
     if let present(left) = result, let present(right) = alternative,
         !store_unify(context, mut body, left, right) && !store_unify(context, mut body, right, left) {
-        joined = join_view_types(left, right)
+        joined = join_view_types(context.types.store, left, right)
         if joined.is_none(), let ValueType.Product(p1) = left, let ValueType.Product(p2) = right {
             joined = try join_tuple_or_demand(context, mut body, p1, p2, consequent_span)
         }
@@ -1267,7 +1275,13 @@ internal fn infer_body_result<region r>(read context: Context<region r>, root: N
     match value {
         ValueType.Concrete(scalar) => if scalar.is(Scalar.Unit) { none } else { present(value) },
         ValueType.Integer(_) => present(ValueType.Concrete(body.integers.known(value).or(Scalar.I32))),
-        ValueType.Product(_) | ValueType.Enumeration(_) | ValueType.Optional(_) | ValueType.Outcome(_) | ValueType.Array(_) | ValueType.Store(_) => present(value),
+        ValueType.Product(_) | ValueType.Enumeration(_) | ValueType.Optional(_) | ValueType.Outcome(_) |
+        ValueType.Array(_) | ValueType.Store(_) | ValueType.Text(_) | ValueType.MutableBytes(_) |
+        ValueType.TrackedSlice(_, _) | ValueType.ByteArray(_) | ValueType.RegionProduct(_, _) |
+        ValueType.ExclusiveByteDescriptor(_, _) | ValueType.Callable(_) | ValueType.DoublePointer(_, _) |
+        ValueType.ByteSlicePointer(_) | ValueType.Erased(_) | ValueType.AtomicOrdering |
+        ValueType.AtomicPlace(_) | ValueType.ReadProduct(_) | ValueType.MutReceiverResult(_) |
+        ValueType.ReadByteProduct(_) | ValueType.RawBytePointer(_, _) | ValueType.ScalarView(_, _) => present(value),
         _ => none
     }
 }
@@ -1418,8 +1432,8 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
     let locals = body.local_count
     var integers = take body.integers
     for (span, value) in body.c_varargs.as_slice() {
-        let eligible = if let ValueType.DoublePointer(access, _) = value {
-            context.types.store.is_c_vararg(context.types.store.thin_pointer(mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.Usize))))
+        let eligible = if let ValueType.DoublePointer(_, _) = value {
+            true
         } else if let ValueType.Concrete(_) | ValueType.Integer(_) = value {
             DataType.from_scalar(integers.known(value).or(Scalar.I32)).is_c_vararg()
         } else if let ValueType.Store(tid) = value {
@@ -1523,9 +1537,19 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
                         (none, none, none, none, none)
                     }
                 },
-                present(ValueType.DoublePointer(access, _)) => (none, none, none, present(mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.Usize))), none),
+                present(ValueType.DoublePointer(access, inner)) => {
+                    let inner_id = context.types.store.thin_pointer(inner).id()
+                    let ptr = mettle_types.ThinPointer(access, Pointee.Store(inner_id))
+                    if let present(found) = context.types.store.find_thin_pointer(ptr) {
+                        (none, none, present(DataType.Store(found)), present(ptr), none)
+                    } else {
+                        pending_slices.push((expressions.len(), ValueType.DoublePointer(access, inner)))
+                        (none, none, none, present(ptr), none)
+                    }
+                },
                 present(ValueType.AtomicPlace(scalar)) => (none, none, present(context.types.store.read_atomic_pointer(scalar)), none, none),
                 present(ValueType.AtomicOrdering) => (none, none, present(context.types.store.ordering_data()), none, none),
+                present(ValueType.VaList) => (none, none, present(context.types.store.va_list_data()), none, none),
                 present(ValueType.Erased(shape) | ValueType.ErasedPointer(_, shape)) => (none, none, present(context.types.store.erased_data(shape)), none, none),
                 present(ValueType.Store(tid)) => if let present(sc) = store_scalar(tid) {
                     (present(sc), none, none, none, none)

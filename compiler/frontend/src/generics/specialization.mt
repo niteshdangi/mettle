@@ -547,7 +547,7 @@ fn substitute_pointer(read store: mettle_types.TypeStore, access: PointerAccess,
         if let present(found) = store.find_thin_pointer(mettle_types.ThinPointer(access, Pointee.Store(id))) {
             return present(DataType.Store(found))
         }
-        return present(store.thin_pointer(mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.Usize))))
+        return none
     }
     if let GenericArgument.DirectCallback(_) = argument {
         return present(store.thin_pointer(mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.U8))))
@@ -987,7 +987,8 @@ internal fn generic_call_argument<region r>(read context: Context<region r>, ann
         let present(subs) = context.declarations[owner].member_substitutions.get(context.owner.index) {
         let sp = try name(bytes, parsed, node(parsed, child(parsed, annotation, 0u32)))
         if let present(ident) = subs.get(sp) {
-            return identity_to_generic_arg(context, *ident).or(GenericArgument.Store(mettle_types.store.records.TypeId.u8()))
+            let present(arg) = identity_to_generic_arg(context, *ident) else { throw unsupported(annotation.span) }
+            return arg
         }
     }
     if annotation.kind.is(NodeKind.TypeApply),
@@ -996,68 +997,104 @@ internal fn generic_call_argument<region r>(read context: Context<region r>, ann
         let has_targs = !context.type_arguments.is_empty()
         if has_subs || has_targs {
             let head = node(parsed, child(parsed, annotation, 0u32))
-            if let success(present(NominalType.Product(target))) = capture annotation_nominal(context.sources, context.declarations,
+            if let success(present(nom)) = capture annotation_nominal(context.sources, context.declarations,
                 context.mounts, context.libraries, owner, head) {
                 let args_node = node(parsed, child(parsed, annotation, 1u32))
                 var wanted = List<TypeIdentity>()
                 var all_ok = true
                 for ai in args_node.children.begin..args_node.children.end {
                     let targ = node(parsed, parsed.children[ai as usize])
+                    if targ.kind.is(NodeKind.TypeRegionArgument) { continue }
                     let inner = if targ.kind.is(NodeKind.TypeArgument) && targ.children.end - targ.children.begin == 1u32 {
                         node(parsed, child(parsed, targ, 0u32))
                     } else { targ }
                     var resolved_ti: TypeIdentity? = none
-                    if inner.kind.is(NodeKind.TypeName) && inner.children.end - inner.children.begin == 1u32,
-                        let success(sp) = take capture name(bytes, parsed, node(parsed, child(parsed, inner, 0u32))) {
-                        if let present(subs) = context.declarations[owner].member_substitutions.get(context.owner.index),
-                            let present(ti) = subs.get(sp) {
-                            resolved_ti = present(*ti)
-                        } else if has_targs {
-                            let hdr_idx = context.declarations[owner].parameter_owners[context.owner.index]
-                            if let present(gsig) = context.declarations[owner].function_headers[hdr_idx].generics.as_view() {
-                                for ni in 0usize..gsig.names.len() {
-                                    if gsig.names[ni].as_slice() == sp.as_slice() && ni < context.type_arguments.len() {
-                                        resolved_ti = context.type_arguments[ni].find_identity(context.types.store)
-                                        break
+                    if let success(arg) = capture generic_call_argument(context, inner) {
+                        resolved_ti = arg.find_identity(context.types.store)
+                    }
+                    if let present(ti) = resolved_ti { wanted.push(ti) }
+                    else { all_ok = false; break }
+                }
+                if all_ok {
+                    match nom {
+                        NominalType.Product(target) => {
+                            let origin_params = read context.declarations[target.module_index].products[target.index].parameters
+                            let orig_mounts = read context.package_mounts[context.sources[target.module_index].package_index]
+                            if wanted.len() < origin_params.len() {
+                                for pi in wanted.len()..origin_params.len() {
+                                    let present(def_node) = origin_params[pi].default_type else { all_ok = false; break }
+                                    if let success(pt) = capture product_pointee(context.sources, context.declarations, orig_mounts,
+                                        context.libraries, target.module_index, none, def_node),
+                                        let present(dti) = context.types.store.find_identity_named(pt) {
+                                        wanted.push(dti)
+                                    } else { all_ok = false; break }
+                                }
+                            }
+                            if all_ok && wanted.len() == origin_params.len() {
+                                let candidates = read context.declarations[target.module_index].products
+                                for ci in 0usize..candidates.len() {
+                                    if let present(app) = candidates[ci].application.as_view(),
+                                        app.origin.is(target) && app.arguments.len() == wanted.len() {
+                                        var eq = true
+                                        for pi in 0usize..wanted.len() {
+                                            if !same_type_identity(app.arguments[pi], wanted[pi]) { eq = false; break }
+                                        }
+                                        if eq { return GenericArgument.Store(context.types.store.product_data(ProductId(target.module_index, ci)).id()) }
                                     }
                                 }
                             }
-                        }
-                    }
-                    if let present(ti) = resolved_ti { wanted.push(ti) }
-                    else if let success(pt) = capture product_pointee(context.sources, context.declarations, context.mounts, context.libraries, owner, none, inner),
-                        let present(ti) = context.types.store.find_identity_named(pt) {
-                        wanted.push(ti)
-                    } else { all_ok = false; break }
-                }
-                if all_ok {
-                    let candidates = read context.declarations[target.module_index].products
-                    for ci in 0usize..candidates.len() {
-                        if let present(app) = candidates[ci].application.as_view(),
-                            app.origin.is(target) && app.arguments.len() >= wanted.len() {
-                            var eq = true
-                            for pi in 0usize..wanted.len() {
-                                if !same_type_identity(app.arguments[pi], wanted[pi]) { eq = false; break }
+                        },
+                        NominalType.Enumeration(target) => {
+                            let origin_params = read context.declarations[target.module_index].enumerations[target.index].parameters
+                            let orig_mounts = read context.package_mounts[context.sources[target.module_index].package_index]
+                            if wanted.len() < origin_params.len() {
+                                for pi in wanted.len()..origin_params.len() {
+                                    let present(def_node) = origin_params[pi].default_type else { all_ok = false; break }
+                                    if let success(pt) = capture product_pointee(context.sources, context.declarations, orig_mounts,
+                                        context.libraries, target.module_index, none, def_node),
+                                        let present(dti) = context.types.store.find_identity_named(pt) {
+                                        wanted.push(dti)
+                                    } else { all_ok = false; break }
+                                }
                             }
-                            if eq { return GenericArgument.Store(context.types.store.product_data(ProductId(target.module_index, ci)).id()) }
-                        }
+                            if all_ok && wanted.len() == origin_params.len() {
+                                let candidates = read context.declarations[target.module_index].enumerations
+                                for ci in 0usize..candidates.len() {
+                                    if let present(app) = candidates[ci].application.as_view(),
+                                        app.origin.is(target) && app.arguments.len() == wanted.len() {
+                                        var eq = true
+                                        for pi in 0usize..wanted.len() {
+                                            if !same_type_identity(app.arguments[pi], wanted[pi]) { eq = false; break }
+                                        }
+                                        if eq { return GenericArgument.Store(context.types.store.enumeration_data(EnumId(target.module_index, ci)).id()) }
+                                    }
+                                }
+                            }
+                        },
+                        _ => {}
                     }
                 }
             }
-            return GenericArgument.Store(mettle_types.store.records.TypeId.u8())
+            throw unsupported(annotation.span)
         }
     }
     if annotation.kind.is(NodeKind.TypePointer) {
+        if !context.declarations[owner].member_substitutions.contains_key(context.owner.index),
+            context.type_arguments.is_empty(),
+            let present(tid) = context.declarations[owner].typed_annotations.get(annotation.span.begin) {
+            return GenericArgument.Store(*tid)
+        }
         let acc = try thin_pointer_access(bytes, parsed, annotation)
         let inner = node(parsed, child(parsed, annotation, 0u32))
-        if inner.kind.is(NodeKind.TypePointer) {
-            return GenericArgument.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.Usize))))
-        }
-        if inner.kind.is(NodeKind.TypeSlice) || inner.kind.is(NodeKind.TypeErased) {
-            return GenericArgument.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(acc, Pointee.Scalar(Scalar.U8))))
+        if let success(GenericArgument.Store(inner_tid)) = capture generic_call_argument(context, inner),
+            let present(found) = context.types.store.find_thin_pointer(mettle_types.ThinPointer(acc, Pointee.Store(inner_tid))) {
+            return GenericArgument.Store(found)
         }
         let pt = try product_pointee(context.sources, context.declarations, context.mounts, context.libraries, owner, none, inner)
-        return GenericArgument.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(acc, pt)))
+        let present(found) = context.types.store.find_thin_pointer(mettle_types.ThinPointer(acc, pt)) else {
+            throw unsupported(annotation.span)
+        }
+        return GenericArgument.Store(found)
     }
     if annotation.kind.is(NodeKind.TypeArray) {
         if let success(arr) = capture scalar_array_annotation(bytes, parsed, annotation),
@@ -1313,7 +1350,12 @@ fn capture_data_type<region r>(read context: Context<region r>, mut body: Body, 
         ValueType.ByteArray(count) | ValueType.ConstantArray(count) => store.find_array_data(mettle_types.ScalarArray(Scalar.U8, count)),
         ValueType.Store(tid) => present(DataType.Store(tid)),
         ValueType.ByteSlicePointer(acc) => present(store.byte_slice_pointer(acc)),
-        ValueType.DoublePointer(access, _) => present(store.thin_pointer(mettle_types.ThinPointer(access, Pointee.Scalar(Scalar.Usize)))),
+        ValueType.DoublePointer(access, inner) => {
+            let inner_id = store.thin_pointer(inner).id()
+            if let present(found) = store.find_thin_pointer(mettle_types.ThinPointer(access, Pointee.Store(inner_id))) {
+                present(DataType.Store(found))
+            } else { none }
+        },
         ValueType.Text(SliceBacking.Temporary(_)) => store.find_text_data(SliceBacking.Anonymous),
         ValueType.Text(b) => store.find_text_data(b),
         ValueType.TrackedSlice(se, b) => store.find_backing_view(b, se),
@@ -1323,6 +1365,7 @@ fn capture_data_type<region r>(read context: Context<region r>, mut body: Body, 
         ValueType.ScalarView(sc, m) => present(store.place(Pointee.Scalar(sc), if m { PointerAccess.Mut } else { PointerAccess.Read })),
         ValueType.AtomicPlace(sc) => present(store.read_atomic_pointer(sc)),
         ValueType.AtomicOrdering => present(store.ordering_data()),
+        ValueType.VaList => present(store.va_list_data()),
         ValueType.Callable(id) => present(store.callable_data(id)),
         ValueType.Erased(shape) | ValueType.ErasedPointer(_, shape) => present(store.erased_data(shape)),
         ValueType.RawBytePointer(id, _) => present(store.raw_byte_pointer(id)),
@@ -1976,8 +2019,9 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
                     if let present(ValueType.Product(prod)) = actual,
                         let present(app) = context.declarations[prod.module_index].products[prod.index].application.as_view(),
                         app.origin.is(origin), app.arguments.len() == 2usize {
-                        let identity = identity_to_generic_arg(context, app.arguments[1usize]).or(GenericArgument.Store(mettle_types.store.records.TypeId.u8()))
-                        inferred[slot] = present(identity)
+                        if let present(identity) = identity_to_generic_arg(context, app.arguments[1usize]) {
+                            inferred[slot] = present(identity)
+                        }
                     }
                     completes = completes && actual.is_present()
                     continue
@@ -2010,8 +2054,9 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
                             origin_hdr.parameters[1usize].default_type.is_none() {
                             app.arguments[app.arguments.len() - 1usize]
                         } else { app.arguments[0usize] }
-                        let identity = identity_to_generic_arg(context, ti).or(GenericArgument.Store(mettle_types.store.records.TypeId.u8()))
-                        inferred[slot] = present(identity)
+                        if let present(identity) = identity_to_generic_arg(context, ti) {
+                            inferred[slot] = present(identity)
+                        }
                     }
                     completes = completes && actual.is_present()
                     continue
@@ -2675,6 +2720,11 @@ fn value_to_data(mut store: mettle_types.TypeStore, value: ValueType): DataType 
         ValueType.Array(array) => store.array_data(array),
         ValueType.Store(tid) => DataType.Store(tid),
         ValueType.ByteSlicePointer(acc) => store.byte_slice_pointer(acc),
+        ValueType.DoublePointer(access, inner) => {
+            let inner_id = store.thin_pointer(inner).id()
+            let mode = if let PointerAccess.Mut = access { mettle_types.store.records.ParameterMode.Mut } else { mettle_types.store.records.ParameterMode.Read }
+            DataType.Store(store.pointer_type(inner_id, mode))
+        },
         ValueType.Text(SliceBacking.Temporary(_)) => store.text_data(SliceBacking.Anonymous),
         ValueType.Text(b) => store.text_data(b),
         ValueType.TrackedSlice(se, b) => store.backing_view(b, se),
@@ -2684,6 +2734,7 @@ fn value_to_data(mut store: mettle_types.TypeStore, value: ValueType): DataType 
         ValueType.ScalarView(sc, m) => store.place(Pointee.Scalar(sc), if m { PointerAccess.Mut } else { PointerAccess.Read }),
         ValueType.AtomicPlace(sc) => store.read_atomic_pointer(sc),
         ValueType.AtomicOrdering => store.ordering_data(),
+        ValueType.VaList => store.va_list_data(),
         ValueType.Callable(id) => store.callable_data(id),
         ValueType.Erased(shape) | ValueType.ErasedPointer(_, shape) => store.erased_data(shape),
         ValueType.RawBytePointer(id, _) => store.raw_byte_pointer(id),
