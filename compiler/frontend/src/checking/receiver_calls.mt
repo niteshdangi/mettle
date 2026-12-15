@@ -384,12 +384,14 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
             return result
         }
         let is_ptr_builtin = spelling == b"add" || spelling == b"sub" || spelling == b"offset" ||
+            spelling == b"wrapping_add" || spelling == b"wrapping_sub" || spelling == b"wrapping_offset" ||
             spelling == b"cast" || spelling == b"cast_const" || spelling == b"cast_mut" ||
             spelling == b"is_null" || spelling == b"addr" || spelling == b"read_unaligned" ||
             spelling == b"read" || spelling == b"`read`" || spelling == b"read_volatile" ||
-            spelling == b"write" || spelling == b"`write`" || spelling == b"replace" ||
-            spelling == b"drop_in_place" || spelling == b"write_bytes" ||
-            spelling == b"copy_to" || spelling == b"copy_to_nonoverlapping" || spelling == b"swap"
+            spelling == b"write" || spelling == b"`write`" || spelling == b"write_volatile" ||
+            spelling == b"replace" || spelling == b"drop_in_place" || spelling == b"write_bytes" ||
+            spelling == b"copy_to" || spelling == b"copy_to_nonoverlapping" || spelling == b"swap" ||
+            spelling == b"as_ref_unchecked" || spelling == b"as_mut_unchecked"
         let nominal_input = input
         let nominal = match take nominal_input {
             present(ValueType.Product(product)) => present((product, true)),
@@ -534,9 +536,22 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
         return present(ReceiverCall.Checked(result))
     }
     if atomic_method, let present(in_val) = input, let present(sc) = value_scalar(context, mut body, in_val),
-        (sc.is(Scalar.Bool) || sc.integer_width() != 0u32) {
+        (sc.is(Scalar.Bool) || (sc.integer_width() != 0u32 && sc.integer_width() <= 64u32)) {
         let arg_count = arguments.children.end - arguments.children.begin
         let operand = ungroup(parsed, receiver_id)
+        if let present(place) = placed.as_view() {
+            if place.path.root.parameter {
+                let _ = body.addressed_parameters.insert(place.path.root.index + 0usize)
+            } else {
+                let _ = body.addressed_locals.insert(place.path.root.index + 0usize)
+            }
+        } else if let present(rf) = checked_fact(body, operand) {
+            match rf.binding {
+                present(Binding.Local(slot)) => { let _ = body.addressed_locals.insert(slot + 0usize) },
+                present(Binding.Parameter(idx)) => { let _ = body.addressed_parameters.insert(idx + 0usize) },
+                _ => {}
+            }
+        }
         if spelling == b"load" {
             if arg_count != 1u32 {
                 throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
@@ -2492,15 +2507,20 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             body.record(id, Fact(res, present(Binding.Ext(1u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
         }
-        if (ptr_sp == b"sub" || ptr_sp == b"offset") && arguments.children.end - arguments.children.begin == 1u32 {
+        if (ptr_sp == b"sub" || ptr_sp == b"offset" || ptr_sp == b"wrapping_add" ||
+            ptr_sp == b"wrapping_sub" || ptr_sp == b"wrapping_offset") &&
+            arguments.children.end - arguments.children.begin == 1u32 {
             let off_id = child(parsed, arguments, 0u32)
-            let is_sub = ptr_sp == b"sub"
-            let expected_off = ValueType.Concrete(if is_sub { Scalar.Usize } else { Scalar.Isize })
+            let is_sub = ptr_sp == b"sub" || ptr_sp == b"wrapping_sub"
+            let is_wrapping = ptr_sp == b"wrapping_add" || ptr_sp == b"wrapping_sub" || ptr_sp == b"wrapping_offset"
+            let is_unsigned = ptr_sp == b"sub" || ptr_sp == b"wrapping_sub" || ptr_sp == b"wrapping_add"
+            let expected_off = ValueType.Concrete(if is_unsigned { Scalar.Usize } else { Scalar.Isize })
             let off_val = try expression(context, mut body, off_id, reachable, false, false, present(expected_off))
             try require_type(context.types.store, mut body, off_val, expected_off, node(parsed, off_id).span)
             let _ = dp_acc
             let res = if off_val.is_present() { input } else { none }
-            body.record(id, Fact(res, present(Binding.Ext(4u8, if is_sub { 1u8 } else { 0u8 }, receiver_id, off_id, NodeId(0u32))), none))
+            let ext_flags: u8 = (if is_sub { 1u8 } else { 0u8 }) | (if is_wrapping { 2u8 } else { 0u8 })
+            body.record(id, Fact(res, present(Binding.Ext(4u8, ext_flags, receiver_id, off_id, NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
         }
         if (ptr_sp == b"read" || ptr_sp == b"read_volatile") && arguments.children.begin == arguments.children.end {
@@ -2510,14 +2530,15 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             body.record(id, Fact(res, present(Binding.Ext(5u8, read_flag, receiver_id, NodeId(0u32), NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
         }
-        if ptr_sp == b"write" && arguments.children.end - arguments.children.begin == 1u32 {
+        if (ptr_sp == b"write" || ptr_sp == b"write_volatile") && arguments.children.end - arguments.children.begin == 1u32 {
             try require_call_safety(true, body.unsafe_context, callee.span)
             let exp_val = try pointer_pointee(context.types.store, ValueType.DoublePointer(dp_acc, inner_pt), true, receiver_node.span)
             let v_id = child(parsed, arguments, 0u32)
             let vv = try expression(context, mut body, v_id, reachable, false, false, present(exp_val), false, false, true)
             try require_pointer_value_type(context.types.store, mut body, vv, exp_val, node(parsed, v_id).span)
             let res = if vv.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
-            body.record(id, Fact(res, present(Binding.Ext(6u8, 0u8, receiver_id, v_id, NodeId(0u32))), none))
+            let write_flag: u8 = if ptr_sp == b"write_volatile" { 1u8 } else { 0u8 }
+            body.record(id, Fact(res, present(Binding.Ext(6u8, write_flag, receiver_id, v_id, NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
         }
     }
@@ -2612,12 +2633,14 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             arguments.children.end - arguments.children.begin == 1u32 {
             let off_id = child(parsed, arguments, 0u32)
             let is_sub = ptr_sp == b"sub" || ptr_sp == b"wrapping_sub"
+            let is_wrapping = ptr_sp == b"wrapping_add" || ptr_sp == b"wrapping_sub" || ptr_sp == b"wrapping_offset"
             let is_unsigned = ptr_sp == b"sub" || ptr_sp == b"wrapping_sub" || ptr_sp == b"wrapping_add"
             let expected_off = ValueType.Concrete(if is_unsigned { Scalar.Usize } else { Scalar.Isize })
             let off_val = try expression(context, mut body, off_id, reachable, false, false, present(expected_off))
             try require_value_type(context, mut body, off_val, expected_off, node(parsed, off_id).span)
             let res = if off_val.is_present() { input } else { none }
-            body.record(id, Fact(res, present(Binding.Ext(4u8, if is_sub { 1u8 } else { 0u8 }, receiver_id, off_id, NodeId(0u32))), none))
+            let ext_flags: u8 = (if is_sub { 1u8 } else { 0u8 }) | (if is_wrapping { 2u8 } else { 0u8 })
+            body.record(id, Fact(res, present(Binding.Ext(4u8, ext_flags, receiver_id, off_id, NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
         }
         if ptr_sp == b"read_volatile" && arguments.children.begin == arguments.children.end {

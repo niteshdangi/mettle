@@ -4834,7 +4834,17 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
         let base = try builder.pop_value(span)
         let present(pointer) = fact.pointer else { throw LoweringError.Inconsistent(span) }
         let elem_ty = builder.types.pointee_value_type(pointer.pointee)
-        builder.emit_value(Operation.Ext(ExtOp.make(4u8, elem_ty, base.slot, offset.slot, 0usize, flags)), builder.types.thin_pointer(pointer), span)
+        let is_sub = (flags & 1u8) != 0u8
+        let is_wrapping = (flags & 2u8) != 0u8
+        let eff_offset = if is_sub {
+            let idx_sc = try offset.scalar(span)
+            builder.emit(Operation.Integer(idx_sc, 0u128), idx_sc, span)
+            let zero = try builder.pop_value(span)
+            builder.emit(Operation.WrappingSub(idx_sc, zero.slot, offset.slot), idx_sc, span)
+            try builder.pop_value(span)
+        } else { offset }
+        let ir_flags: u8 = if is_wrapping { 1u8 } else { 0u8 }
+        builder.emit_value(Operation.Ext(ExtOp.make(4u8, elem_ty, base.slot, eff_offset.slot, 0usize, ir_flags)), builder.types.thin_pointer(pointer), span)
         return
     }
     if k == 5u8 {
@@ -4863,11 +4873,11 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
                 raw_val = try builder.pop_value(span)
             }
         }
-        if let present((_, PointerAccess.Mut)) = builder.types.scalar_place(ptr_op.value_type) {
+        if flags == 0u8, let present((_, PointerAccess.Mut)) = builder.types.scalar_place(ptr_op.value_type) {
             builder.emit(Operation.StoreStorage(ptr_op.slot, raw_val.slot), Scalar.Unit, span)
             return
         }
-        builder.emit(Operation.Ext(ExtOp.make(6u8, raw_val.value_type, ptr_op.slot, raw_val.slot)), Scalar.Unit, span)
+        builder.emit(Operation.Ext(ExtOp.make(6u8, raw_val.value_type, ptr_op.slot, raw_val.slot, 0usize, flags)), Scalar.Unit, span)
         return
     }
     if k == 7u8 {
@@ -5066,7 +5076,7 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
         if flags == 4u8 {
             let cell = if let present((found, _)) = builder.types.product_place(operand.value_type) { present(found) }
                 else if operand.root.is_present() { builder.types.product_of(operand.value_type) } else { none }
-            if let present(found) = cell, cell_like(checked, found) {
+            if let present(found) = cell, cell_like(builder, found) {
                 let place = if operand.root.is_present() { try builder.read_value(operand, span, true) } else { operand }
                 let result = value_type(mut builder.types, fact)
                 let payload = try cell_payload_place(mut builder, checked, place, result, span)
@@ -6445,18 +6455,57 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
     if k == 51u8 {
         let present(res_ty) = value_type(mut builder.types, fact) else { throw LoweringError.Inconsistent(span) }
         let cursor = try builder.pop_value(span)
-        builder.emit_value(Operation.Ext(ExtOp.make(51u8, res_ty, cursor.slot)), res_ty, span)
+        let cursor_ptr = if cursor.root.is_present() {
+            try builder.read_value(cursor, span, true)
+        } else { cursor }
+        builder.emit_value(Operation.Ext(ExtOp.make(51u8, res_ty, cursor_ptr.slot)), res_ty, span)
+        if let present(root) = cursor.root, !is_bound_root(builder, root) {
+            builder.drop_value(cursor, span)
+        }
         return
     }
     if k == 52u8 {
-        let present(res_ty) = value_type(mut builder.types, fact) else { throw LoweringError.Inconsistent(span) }
+        let va_ty = {
+            let candidate = value_type(mut builder.types, fact)
+            if let present(ty) = candidate, builder.types.contains(ty.id()),
+                builder.types.is_product(ty.id()),
+                let mettle_types.store.records.AggregateKind.VarArgs = builder.types.product(ty.id()).kind {
+                ty
+            } else {
+                DataType.Store(builder.types.structural(mettle_types.store.records.AggregateKind.VarArgs, List<TypeId>()))
+            }
+        }
         let src = try builder.pop_value(span)
-        builder.emit_value(Operation.Ext(ExtOp.make(52u8, res_ty, src.slot, src.slot)), res_ty, span)
+        let src_ptr = if src.root.is_present() {
+            try builder.read_value(src, span, false)
+        } else { src }
+        let dst_root = builder.new_root(va_ty)
+        let present(dst_root_idx) = dst_root.root else { throw LoweringError.Inconsistent(span) }
+        let init_val = if src_ptr.value_type.is(va_ty) {
+            src_ptr
+        } else {
+            builder.emit_value(Operation.Ext(ExtOp.make(5u8, va_ty, src_ptr.slot)), va_ty, span)
+            try builder.pop_value(span)
+        }
+        builder.blocks[builder.current].instructions.push(Instruction(Operation.InitOwned(dst_root_idx, init_val.slot), span))
+        builder.emit_value(Operation.BorrowOwned(dst_root_idx, true), va_ty, span)
+        let dst_ptr = try builder.pop_value(span)
+        builder.emit(Operation.Ext(ExtOp.make(52u8, DataType.from_scalar(Scalar.Unit), dst_ptr.slot, src_ptr.slot)), Scalar.Unit, span)
+        let _ = try builder.pop_value(span)
+        if let present(root) = src.root, !is_bound_root(builder, root) {
+            builder.drop_value(src, span)
+        }
+        builder.values.push(dst_root)
         return
     }
     if k == 53u8 {
         let cursor = try builder.pop_value(span)
-        builder.emit(Operation.Ext(ExtOp.make(53u8, DataType.from_scalar(Scalar.Unit), cursor.slot)), Scalar.Unit, span)
+        if cursor.root.is_present() {
+            builder.drop_value(cursor, span)
+            builder.emit(Operation.Unit, Scalar.Unit, span)
+        } else {
+            builder.emit(Operation.Ext(ExtOp.make(53u8, DataType.from_scalar(Scalar.Unit), cursor.slot)), Scalar.Unit, span)
+        }
         return
     }
     if k == 54u8 {
@@ -6517,6 +6566,13 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
         }
     }
     throw LoweringError.Inconsistent(span)
+}
+
+fn is_bound_root<region r>(read builder: Builder<region r>, root: usize): bool {
+    for binding in builder.locals.as_slice() {
+        if let present(other) = binding.value.root, other == root { return true }
+    }
+    false
 }
 
 fn lower_bytes_cmp<region r>(mut builder: Builder<region r>, lhs_b: Value, rhs_b: Value, ord_id: EnumId,

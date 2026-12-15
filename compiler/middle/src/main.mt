@@ -290,6 +290,7 @@ type Builder<region r> {
     split_targets: Set<usize>
     split_locals: Map<usize, (usize, usize, usize)>
     format_roots: List<usize>
+    cell_products: Set<(usize, usize)>
     async_state: AsyncState?
     // Block shared by failing calls when owned roots exist, with its error type.
     // It is filled in once lowering ends, so it drops every root of the function;
@@ -1560,8 +1561,9 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
     var local_indices = List<usize?>()
     local_indices.resize(signature.local_count + param_slots, none)
     let split_targets = places.split_bindings(source, parsed, expressions, signature.local_count)
+    let cell_products = places.collect_cell_products(sources, checked)
     var builder = Builder(List<PendingBlock>(), 0usize, List<Value>(), List<LocalValue>(), take local_indices,
-        List<Work>(), List<LoopFrame>(), none, List<OwnedRoot>(), take split_targets, Map<usize, (usize, usize, usize)>(), List<usize>(), none, none, DataType.from_scalar(Scalar.Unit), mut store)
+        List<Work>(), List<LoopFrame>(), none, List<OwnedRoot>(), take split_targets, Map<usize, (usize, usize, usize)>(), List<usize>(), take cell_products, none, none, DataType.from_scalar(Scalar.Unit), mut store)
     let _ = builder.add_block(List<DataType>(), span)
     match take async_setup {
         present((plan, coro_id, poll_enum, body_error, body_params, body_result)) => {

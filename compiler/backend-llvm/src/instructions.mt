@@ -46,7 +46,7 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
         return
     }
     if k == 55u8 {
-        let bits = atomic_scalar_bits(op.scalar)
+        let present(bits) = atomic_scalar_bits(op.scalar) else { throw EmitError.InvalidIr(span) }
         let is_bool = op.scalar.is(Scalar.Bool)
         if is_bool {
             append_format(mut out, f"  %a{index}.z = zext i1 ")
@@ -128,19 +128,14 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
             if sc.integer_width() != 0u32 { sc } else { Scalar.Usize }
         } else { Scalar.Usize }
         let idx_ty = llvm_type(idx_sc)
-        if op.flags == 1u8 {
-            append_format(mut out, f"  %suboff{index} = sub {idx_ty} 0, ")
-            append_value(mut out, value_at(program, block, block_id, base, op.b))
-            out.push('\n')
-        }
-        append_format(mut out, f"  %v{index} = getelementptr inbounds ")
+        let inbounds = if op.flags == 0u8 { " inbounds" } else { "" }
+        append_format(mut out, f"  %v{index} = getelementptr{inbounds} ")
         if is_bool_type(elem_ty) || is_unit_type(elem_ty) { out.push_str("i8") }
         else { append_data_type(mut out, program, elem_ty) }
         out.push_str(", ptr ")
         append_value(mut out, value_at(program, block, block_id, base, op.a))
         append_format(mut out, f", {idx_ty} ")
-        if op.flags == 1u8 { append_format(mut out, f"%suboff{index}") }
-        else { append_value(mut out, value_at(program, block, block_id, base, op.b)) }
+        append_value(mut out, value_at(program, block, block_id, base, op.b))
         out.push('\n')
         return
     }
@@ -942,7 +937,7 @@ pub parent fn append_instructions<region r>(mut out: String, mut allocas: String
             },
             Operation.AtomicLoad(address, order) => {
                 if let present((sc, _)) = program.types.scalar_place(slot_data_type(program, signature, block, address)) {
-                        let bits = atomic_scalar_bits(sc)
+                        let present(bits) = atomic_scalar_bits(sc) else { throw EmitError.InvalidIr(instruction.span) }
                         if sc.is(Scalar.Bool) {
                             append_format(mut out, f"  %a{index}.r = call i8 @mettle.atomic.load.i8(ptr ")
                         } else {
@@ -967,7 +962,7 @@ pub parent fn append_instructions<region r>(mut out: String, mut allocas: String
             },
             Operation.AtomicCompareExchange(address, expected, desired, success_order, failure_order) => {
                 if let present((sc, _)) = program.types.scalar_place(slot_data_type(program, signature, block, address)) {
-                        let bits = atomic_scalar_bits(sc)
+                        let present(bits) = atomic_scalar_bits(sc) else { throw EmitError.InvalidIr(instruction.span) }
                         if sc.is(Scalar.Bool) {
                             append_format(mut out, f"  %a{index}.e = zext i1 ")
                             append_value(mut out, value_at(program, block, block_id, base, expected))
