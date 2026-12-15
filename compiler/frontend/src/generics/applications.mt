@@ -349,13 +349,30 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                 else if let present((pt, _)) = try sourced_borrow(definition.bytes.as_slice(), definition.syntax, inner, b"mut") { present(pt) }
                 else { none }
             if let present(pointee) = borrowed_inner {
-                match try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
-                    mut applications, substitutions, TypeWork.Target(owner, pointee, TypeBindings.Outer, depth + 1usize, false)) {
-                    Pointee.Scalar(Scalar.Never) => { throw unsupported(inner.span) },
-                    Pointee.Scalar(scalar) => FieldType.Store(registry.store.optional_data(mettle_types.CopyPayload.Scalar(scalar)).id()),
-                    Pointee.Product(product) => FieldType.Store(registry.store.optional_data(mettle_types.CopyPayload.ReadProduct(product)).id()),
-                    Pointee.Enumeration(enumeration) => FieldType.Store(registry.store.optional_data(mettle_types.CopyPayload.Enumeration(enumeration)).id()),
-                    _ => { throw unsupported(inner.span) }
+                if pointee.kind.is(NodeKind.TypeSlice) {
+                    let slice_id = if pointee.children.end - pointee.children.begin == 1u32 {
+                        let elem_node = node(definition.syntax, child(definition.syntax, pointee, 0u32))
+                        if let success(elem_pt) = capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
+                            mut applications, substitutions, TypeWork.Target(owner, elem_node, TypeBindings.Outer, depth + 1usize, false)),
+                            !(if let Pointee.Scalar(Scalar.U8) = elem_pt { true } else { false }),
+                            mettle_types.SliceElement.from_pointee(elem_pt).is_present() {
+                            registry.store.field_slice(elem_pt, SliceBacking.Parameter(1usize)).id()
+                        } else {
+                            registry.store.byte_slice_pointer(PointerAccess.Read).id()
+                        }
+                    } else {
+                        registry.store.byte_slice_pointer(PointerAccess.Read).id()
+                    }
+                    FieldType.Store(registry.store.optional_data(mettle_types.CopyPayload.Store(slice_id)).id())
+                } else {
+                    match try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
+                        mut applications, substitutions, TypeWork.Target(owner, pointee, TypeBindings.Outer, depth + 1usize, false)) {
+                        Pointee.Scalar(Scalar.Never) => { throw unsupported(inner.span) },
+                        Pointee.Scalar(scalar) => FieldType.Store(registry.store.optional_data(mettle_types.CopyPayload.Scalar(scalar)).id()),
+                        Pointee.Product(product) => FieldType.Store(registry.store.optional_data(mettle_types.CopyPayload.ReadProduct(product)).id()),
+                        Pointee.Enumeration(enumeration) => FieldType.Store(registry.store.optional_data(mettle_types.CopyPayload.Enumeration(enumeration)).id()),
+                        _ => { throw unsupported(inner.span) }
+                    }
                 }
             } else if inner.kind.is(NodeKind.TypeName) && inner.children.end - inner.children.begin == 1u32,
                 let present(argument) = substitutions.get((try name(definition.bytes.as_slice(), definition.syntax, node(definition.syntax, child(definition.syntax, inner, 0u32))))) {

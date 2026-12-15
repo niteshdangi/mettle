@@ -206,18 +206,25 @@ internal fn dependent_product_type(read sources: List<SourceModule>, read declar
     let parsed = read source.syntax
     let base = node(parsed, child(parsed, annotation, 0u32))
     let arguments = node(parsed, child(parsed, annotation, 1u32))
-    let argc = arguments.children.end - arguments.children.begin
-    if argc != 1u32 && argc != 2u32 { throw unsupported(annotation.span) }
+    var type_args = List<NodeId>()
+    for ai in arguments.children.begin..arguments.children.end {
+        let aid = parsed.children[ai as usize]
+        if !node(parsed, aid).kind.is(NodeKind.TypeRegionArgument) {
+            type_args.push(aid)
+        }
+    }
+    let argc = type_args.len()
+    if argc != 1usize && argc != 2usize { throw unsupported(annotation.span) }
     var param_index = 0usize
     var first_scalar: Scalar? = none
-    var argument = try generic_type_argument(parsed, child(parsed, arguments, 0u32))
+    var argument = try generic_type_argument(parsed, type_args[0usize])
     let slot = if let present(found) = try generic_parameter(source.bytes.as_slice(), parsed, argument, generic.names) {
-        if argc != 1u32 { throw unsupported(annotation.span) }
+        if argc != 1usize { throw unsupported(annotation.span) }
         found
-    } else if argc == 2u32 {
+    } else if argc == 2usize {
         first_scalar = primitive_scalar(read source.bytes.as_slice()[argument.span.begin as usize..argument.span.end as usize])
         param_index = 1usize
-        argument = try generic_type_argument(parsed, child(parsed, arguments, 1u32))
+        argument = try generic_type_argument(parsed, type_args[1usize])
         let present(found) = try generic_parameter(source.bytes.as_slice(), parsed, argument, generic.names) else {
             throw unsupported(argument.span)
         }
@@ -232,8 +239,8 @@ internal fn dependent_product_type(read sources: List<SourceModule>, read declar
     for pi in (param_index + 1usize)..template.parameters.len() {
         if template.parameters[pi].default_type.is_none() { trailing_defaults = false; break }
     }
-    if !trailing_defaults || template.c_layout || !template.regions.is_empty() { throw unsupported(annotation.span) }
-    if generic.bounds[slot].unsized && (!template.copyable || !template.parameters[param_index].unsized) {
+    if !trailing_defaults || template.c_layout { throw unsupported(annotation.span) }
+    if generic.bounds[slot].unsized && !template.parameters[param_index].unsized {
         let message = if template.copyable { "generic type argument must be sized" }
             else if result { "dependent owned result requires a sized type argument" }
             else { "dependent owned parameter requires a sized type argument" }
@@ -760,7 +767,7 @@ internal fn require_concrete_bounds<region r>(read context: Context<region r>, r
         has_byte_tail(store, context.layouts[id.module_index][id.index])
     } else if let GenericArgument.Store(id) = actual {
         let dt = DataType.Store(id)
-        if store.enumeration_of(dt).is_present() || store.product_of(dt).is_present() { false }
+        if store.enumeration_of(dt).is_present() || store.product_of(dt).is_present() || store.is_array(id) { false }
         else { mettle_types.store.layout.object_layout(store, id).is_none() }
     } else { false }
     if bounds.thin && unsized {

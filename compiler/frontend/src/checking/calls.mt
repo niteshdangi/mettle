@@ -1216,7 +1216,9 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                                 }
                             } else if match_kind == 3u8 {
                                 match actual {
-                                    ValueType.Optional(cp) => store.find_identity_optional(cp),
+                                    ValueType.Optional(cp) => if let present(pt) = copy_payload_to_store_id(store, cp) {
+                                        present(TypeIdentity.Store(pt))
+                                    } else { none },
                                     ValueType.Store(tid) => if let present(pay_tid) = store.optional_payload(tid) {
                                         present(TypeIdentity.Store(pay_tid))
                                     } else { none },

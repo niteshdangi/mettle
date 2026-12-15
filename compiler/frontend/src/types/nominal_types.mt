@@ -1160,6 +1160,25 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
                 return store.find_text_data(SliceBacking.Static).or_panic()
             }
         }
+        if implicit_read {
+            if byte_slice_annotation(bytes, source.syntax, view) {
+                return store.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous).or_panic()
+            }
+            if view.kind.is(NodeKind.TypeName),
+                let present(NominalType.Text) = try annotation_nominal(sources, declarations, mounts, libraries, module_index, view) {
+                return store.find_text_data(SliceBacking.Anonymous).or_panic()
+            }
+            if let success(Pointee.Product(id)) = capture product_pointee(sources, declarations, mounts, libraries, module_index, none, view) {
+                if has_byte_tail(store, layouts[id.module_index][id.index]) { return store.read_byte_product(id) }
+                return store.place(Pointee.Product(id), PointerAccess.Read)
+            }
+            if let success(Pointee.Scalar(s)) = capture product_pointee(sources, declarations, mounts, libraries, module_index, none, view) {
+                return store.place(Pointee.Scalar(s), PointerAccess.Read)
+            }
+            if let success(Pointee.Enumeration(e)) = capture product_pointee(sources, declarations, mounts, libraries, module_index, none, view) {
+                return store.place(Pointee.Enumeration(e), PointerAccess.Read)
+            }
+        }
         return store.byte_slice_pointer(PointerAccess.Read)
     }
     if permits_aggregate && annotation.kind.is(NodeKind.TypeApply),

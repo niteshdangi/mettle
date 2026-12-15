@@ -2472,7 +2472,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
         let ptr_sp = ptr_name.as_slice()
         if ptr_sp == b"write" && arguments.children.end - arguments.children.begin == 1u32 {
             if !body.unsafe_context {
-                throw CheckError(CheckPhase.Unsafe, member.span, "operation requires an unsafe block or unsafe function")
+                throw CheckError(CheckPhase.Unsafe, callee.span, "operation requires an unsafe block or unsafe function")
             }
             if let PointerAccess.Read = pt.access {
                 throw CheckError(CheckPhase.Type, receiver_node.span, "invalid primitive operation or operand types")
@@ -2515,7 +2515,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
         }
         if ptr_sp == b"read" && arguments.children.begin == arguments.children.end {
             if !body.unsafe_context {
-                throw CheckError(CheckPhase.Unsafe, member.span, "operation requires an unsafe block or unsafe function")
+                throw CheckError(CheckPhase.Unsafe, callee.span, "operation requires an unsafe block or unsafe function")
             }
             let res = present(match pt.pointee {
                 Pointee.Store(elem_tid) => store_value_type(context, elem_tid),

@@ -645,7 +645,7 @@ fn check_mut_operand<region r>(read context: Context<region r>, mut body: Body, 
                     context.types.store.mutable_bytes_of(DataType.Store(tid)).is_present() ||
                     (if let present(PointerAccess.Mut) = context.types.store.byte_slice_pointer_of(DataType.Store(tid)) { true } else { false }) ||
                     (if let present((SliceElement.Byte, _)) = context.types.store.tracked_slice_of(DataType.Store(tid)) { true } else { false }) ||
-                    (if let present((_, false, true)) = store_deref_info(context, tid) { store_is_bytes(context, tid) } else { false })
+                    (if let present((_, _, true)) = store_deref_info(context, tid) { store_is_bytes(context, store_unwrap_view(context, tid).0) } else { false })
                 },
                 _ => false
             }

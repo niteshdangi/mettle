@@ -1491,7 +1491,8 @@ extend<region r> Context<region r> {
             return present(Local(none, Binding.OptionalCellParameter(index, payload), false))
         }
         let exclusive_descriptor = self.types.store.exclusive_byte_descriptor_of(parameter).is_present()
-        let anon_mut_bytes = if let present(SliceBacking.Anonymous) = self.types.store.mutable_bytes_of(parameter) { true } else { false }
+        let anon_mut_bytes = self.types.store.mutable_bytes_of(parameter).is_present() ||
+            (if let present(PointerAccess.Mut) = self.types.store.byte_slice_pointer_of(parameter) { true } else { false })
         present(Local(present(ValueType.from_data(self.types.store, parameter)), Binding.Parameter(index),
             anon_mut_bytes || exclusive_descriptor ||
                 (self.types.store.stored_type(parameter).is_present() && !self.types.store.is_read_place(parameter))))
@@ -2010,7 +2011,7 @@ fn owned_product_value(read store: mettle_types.TypeStore, read declarations: Li
         for member in state.fields.as_slice() {
             let supported = if store.field_erased_pointer_of(member.field_type).is_present() {
                 true
-            } else if let present((_, 0usize, PointerAccess.Mut)) = store.field_region_product_of(member.field_type) {
+            } else if let present((_, 0usize, _)) = store.field_region_product_of(member.field_type) {
                 true
             } else if let present((_, 0usize)) = store.field_erased_mut_write_of(member.field_type) {
                 true

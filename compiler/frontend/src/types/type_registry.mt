@@ -336,9 +336,10 @@ fn annotate_node(read sources: List<SourceModule>, read declarations: List<Decla
             match capture resolve_type(sources, declarations, mounts, libraries, mut registry, owner, scope, item) {
                 success(ty) => {
                     if !ty.is_unknown() && registry.store.type_parameters(ty).is_empty() &&
-                        (mettle_types.store.layout.object_layout(registry.store, ty).is_present() || item.kind.is(NodeKind.TypeOutcome)) {
-                        // An optional iterator item can keep a view's mode or an outcome payload.
-                        if registry.store.is_view(ty) || item.kind.is(NodeKind.TypeOutcome) {
+                        (mettle_types.store.layout.object_layout(registry.store, ty).is_present() || item.kind.is(NodeKind.TypeOutcome) ||
+                            item.kind.is(NodeKind.TypeOptional) || item.kind.is(NodeKind.TypeTuple)) {
+                        // An optional iterator item can keep a view's mode, tuple, or an outcome payload.
+                        if registry.store.is_view(ty) || item.kind.is(NodeKind.TypeOutcome) || item.kind.is(NodeKind.TypeTuple) {
                             let _ = registry.store.optional_data(mettle_types.CopyPayload.Store(ty))
                         }
                         let _ = registry.annotations[owner].insert(item.span.begin, ty)

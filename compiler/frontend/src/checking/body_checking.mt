@@ -1154,6 +1154,11 @@ fn binary_rhs<region r>(read context: Context<region r>, mut body: Body, id: Nod
                     body.record(id, Fact(result, present(Binding.EnumComparison(target)), none))
                     return result
                 }
+                if has_generic_extension_member(context.types.store, context.sources, context.declarations,
+                    context.package_mounts, context.libraries, product, b"partial_cmp".to_vec(), false) {
+                    body.product_demand = present(ProductDemand.GenericMethod(product, b"partial_cmp".to_vec(), operator))
+                    throw unsupported(operator)
+                }
             }
             return present(ValueType.Concrete(Scalar.Bool))
         }
@@ -1693,12 +1698,25 @@ fn comparison_declared<region r>(read context: Context<region r>, product: mettl
 }
 
 fn ordering_witness<region r>(read context: Context<region r>, product: mettle_types.ProductId, method: List<u8>, span: Span): FunctionId? {
-    let present(core_root) = context.libraries.get(b"core".to_vec()) else { return none }
-    let present(cmp) = declared_module(context.sources, *core_root, b"cmp".to_vec()) else { return none }
-    let present(nominal) = context.declarations[cmp.index].type_names.get(b"PartialOrd".to_vec()) else { return none }
-    let NominalType.Interface(contract) = *nominal else { return none }
-    let success(target) = capture context.declarations[contract.module_index].interfaces.select(contract.index,
-        interfaces.Target.Product(product), List<Pointee>(), method, span) else { return none }
+    var candidate: FunctionId? = none
+    if let present(core_root) = context.libraries.get(b"core".to_vec()),
+        let present(cmp) = declared_module(context.sources, *core_root, b"cmp".to_vec()),
+        let present(nominal) = context.declarations[cmp.index].type_names.get(b"PartialOrd".to_vec()),
+        let NominalType.Interface(contract) = *nominal {
+        if let success(t) = capture context.declarations[contract.module_index].interfaces.select(contract.index,
+            interfaces.Target.Product(product), List<Pointee>(), method.as_slice().to_vec(), span) {
+            candidate = present(t)
+        } else if let success(t) = capture context.declarations[contract.module_index].interfaces.select(contract.index,
+            interfaces.Target.Product(product), alloc.vec.from_array([Pointee.Product(product)]), method.as_slice().to_vec(), span) {
+            candidate = present(t)
+        }
+    }
+    if candidate.is_none(),
+        let present(decl) = context.declarations[product.module_index].inherent_methods.get((0u8, product.index, method.as_slice().to_vec())),
+        let present(idx) = context.declarations[decl.module_index].definition_ids[decl.index] {
+        candidate = present(FunctionId(decl.module_index, idx))
+    }
+    let present(target) = candidate else { return none }
     let function = read context.declarations[target.module_index].functions[target.index]
     if function.parameters.len() != 2usize || function.error.is_present() || function.unsafe_call { return none }
     present(target)

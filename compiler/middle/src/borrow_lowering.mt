@@ -1562,10 +1562,15 @@ fn builtin_call(mut state: Lowering, read source: SourceFile, read facts: BodyFa
                 place.project(Projection.dereference())
                 ty = types.view(ty).payload
             }
-            let value = state.emit(if exclusive { BorrowOp.BorrowMut } else { BorrowOp.BorrowRead }, ty,
-                if exclusive { ValueAccess.Mut } else { ValueAccess.Read }, List<BorrowValue>(), present(place.duplicate()), item.span)
-            { let copied0 = value; operands.push(copied0) }
-            viewed = present(take place)
+            if !exclusive && !types.is_view(found) && fat_pair(types, ty) {
+                let value = state.emit(BorrowOp.Load, ty, ValueAccess.Read, List<BorrowValue>(), present(place.duplicate()), item.span)
+                { let copied0 = value; operands.push(copied0) }
+            } else {
+                let value = state.emit(if exclusive { BorrowOp.BorrowMut } else { BorrowOp.BorrowRead }, ty,
+                    if exclusive { ValueAccess.Mut } else { ValueAccess.Read }, List<BorrowValue>(), present(place.duplicate()), item.span)
+                { let copied0 = value; operands.push(copied0) }
+                viewed = present(take place)
+            }
         }
     }
     for position in 0usize..arguments.len() {
@@ -1600,7 +1605,7 @@ fn builtin_call(mut state: Lowering, read source: SourceFile, read facts: BodyFa
                 let op_val = operands[oi]
                 if erased {
                     if holds_payload(types, op_val.ty) { sources.push(op_val) }
-                } else if types.is_view(op_val.ty) || types.contains_views(op_val.ty, true) {
+                } else if types.is_view(op_val.ty) || types.contains_views(op_val.ty, true) || fat_pair(types, op_val.ty) {
                     sources.push(op_val)
                 }
             }

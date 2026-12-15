@@ -816,11 +816,17 @@ fn check_typed_plain_target<region r>(read context: Context<region r>, read sign
                 result = GenericType.BorrowedProduct(product, origin)
             } else if gt_is_text(context.types.store, actual) {} else { throw unsupported(at) }
         }
-        if let present((SliceElement.Byte, SliceBacking.Anonymous)) = context.types.store.tracked_slice_of(parameter), let GenericType.BorrowedBytes(_) = actual { continue }
+        if let present((SliceElement.Byte, SliceBacking.Anonymous)) = context.types.store.tracked_slice_of(parameter) {
+            if let GenericType.BorrowedBytes(_) = actual { continue }
+            if let GenericType.FixedArray(arr) = actual, arr.element.is(Scalar.U8) { continue }
+            if let GenericType.Store(atid) = actual,
+                let present(arr) = context.types.store.array_of(DataType.Store(atid)), arr.element.is(Scalar.U8) { continue }
+        }
         if let present(SliceBacking.Anonymous) = context.types.store.text_backing_of(parameter), let GenericType.BorrowedText(_) = actual { continue }
         let is_mut_bytes_param = context.types.store.mutable_bytes_of(parameter).is_present() ||
             (if let present(PointerAccess.Mut) = context.types.store.byte_slice_pointer_of(parameter) { true } else { false })
         if is_mut_bytes_param {
+            if let GenericType.FixedArray(arr) = actual, arr.element.is(Scalar.U8) { continue }
             if let GenericType.Store(atid) = actual,
                 (context.types.store.mutable_bytes_of(DataType.Store(atid)).is_present() ||
                  (if let present(PointerAccess.Mut) = context.types.store.byte_slice_pointer_of(DataType.Store(atid)) { true } else { false }) ||
@@ -1732,6 +1738,7 @@ fn check_generic_projection<region r>(read context: Context<region r>, read sign
                         let pt = try product_pointee(context.sources, context.declarations, context.mounts,
                             context.libraries, context.owner.module_index, none, arg)
                         let pt_copy = pt
+                        positional.push(slot + 0usize)
                         let _ = concrete_positional.insert(arg_index, pt_copy)
                         let pt_val = match pt {
                             Pointee.Scalar(sc) => GenericType.Store(scalar_to_store(sc)),
@@ -1763,6 +1770,7 @@ fn check_generic_projection<region r>(read context: Context<region r>, read sign
             }
             let regions = List<usize>()
             var equalities = Map<usize, Pointee>()
+            try context.declarations[contract.module_index].interfaces.complete_bound_arguments(contract.index, slot + 0usize, mut positional, annotation.span)
             try require_abstract_interface(signature.bounds[slot],
                 super.super.InterfaceRequirement(slot + 0usize, contract, take positional, take concrete_positional,
                     take equalities, Map<usize, super.super.RegionalEquality>()), regions.as_slice(), annotation.span)

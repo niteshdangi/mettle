@@ -52,7 +52,11 @@ internal fn check_generic_apply_param<region r>(read context: Context<region r>,
     let actual = try expression(context, mut body, argument, reachable)
     if let present(value) = actual {
         let matched_prod: ProductId? = if let present(expected_acc) = ptr_acc {
-            if let ValueType.Store(atid) = value, let present(tp) = context.types.store.thin_pointer_parts(atid) {
+            let tp_opt: mettle_types.ThinPointer? = match value {
+                ValueType.Store(atid) => context.types.store.thin_pointer_parts(atid),
+                _ => none
+            }
+            if let present(tp) = tp_opt {
                 if let PointerAccess.Mut = expected_acc, let PointerAccess.Read = tp.access {
                     throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type")
                 }
@@ -214,7 +218,18 @@ internal fn resolve_generic_unit_result<region r>(read context: Context<region r
     let decl_src = source_file(context.sources, declaration.module_index)
     let decl_parsed = read decl_src.syntax
     let decl_bytes = decl_src.bytes.as_slice()
-    let res_node = node(decl_parsed, header.result)
+    var res_id = header.result
+    var res_node = node(decl_parsed, res_id)
+    var is_optional = false
+    if res_node.kind.is(NodeKind.TypeOptional) && res_node.children.end - res_node.children.begin == 1u32 {
+        is_optional = true
+        res_id = child(decl_parsed, res_node, 0u32)
+        res_node = node(decl_parsed, res_id)
+        while res_node.kind.is(NodeKind.TypeGroup) && res_node.children.end - res_node.children.begin == 1u32 {
+            res_id = child(decl_parsed, res_node, 0u32)
+            res_node = node(decl_parsed, res_id)
+        }
+    }
     let ptr_acc: PointerAccess? = if res_node.kind.is(NodeKind.TypePointer),
         let success(acc) = capture thin_pointer_access(decl_bytes, decl_parsed, res_node) {
         present(acc)
@@ -237,8 +252,70 @@ internal fn resolve_generic_unit_result<region r>(read context: Context<region r
             missing_origin = miss_org
             missing_wanted = take miss_want
         }
+    } else if target_node.kind.is(NodeKind.TypeTuple) {
+        var elems = List<ValueType>()
+        var all_resolved = true
+        for ei in target_node.children.begin..target_node.children.end {
+            var en = node(decl_parsed, decl_parsed.children[ei as usize])
+            while en.kind.is(NodeKind.TypeGroup) && en.children.end - en.children.begin == 1u32 {
+                en = node(decl_parsed, child(decl_parsed, en, 0u32))
+            }
+            let e_ptr: PointerAccess? = if en.kind.is(NodeKind.TypePointer),
+                let success(acc) = capture thin_pointer_access(decl_bytes, decl_parsed, en) {
+                present(acc)
+            } else { none }
+            let e_target = if e_ptr.is_present() { node(decl_parsed, child(decl_parsed, en, 0u32)) } else { en }
+            if e_target.kind.is(NodeKind.TypeApply) {
+                let (m_prod, m_org, m_want) = resolve_unit_type_apply(context, declaration.module_index, generic, actual_types, e_target)
+                if let present(prod) = m_prod {
+                    if let present(acc) = e_ptr {
+                        elems.push(ValueType.Store(context.types.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Product(prod))).id()))
+                    } else {
+                        elems.push(ValueType.Product(prod))
+                    }
+                } else {
+                    all_resolved = false
+                    if m_org.is_present() { missing_origin = m_org; missing_wanted = take m_want }
+                    break
+                }
+            } else if e_ptr.is_none() && e_target.kind.is(NodeKind.TypeName) && e_target.children.end - e_target.children.begin == 1u32 {
+                let sp = read decl_bytes[e_target.span.begin as usize..e_target.span.end as usize]
+                if let present(sc) = primitive_scalar(sp) {
+                    elems.push(ValueType.Concrete(sc))
+                } else {
+                    var matched_slot: usize? = none
+                    for si in 0usize..generic.names.len() {
+                        if generic.names[si].as_slice() == sp { matched_slot = present(si); break }
+                    }
+                    if let present(si) = matched_slot, si < actual_types.len(),
+                        let present(pt) = generic_arg_pointee(context.types.store, actual_types[si]) {
+                        elems.push(ValueType.from_data(context.types.store, context.types.store.pointee_value_type(pt)))
+                    } else { all_resolved = false; break }
+                }
+            } else { all_resolved = false; break }
+        }
+        if all_resolved && !elems.is_empty() {
+            if let present(key) = tuple_key_from_values(context.types.store, elems.as_slice()),
+                let present(tid) = context.tuples.get(key) {
+                found_res = present(context.types.store.product_data(*tid))
+            } else {
+                body.product_demand = present(ProductDemand.TupleExpr(declaration.module_index, res_id, take elems, span))
+                throw unsupported(span)
+            }
+        }
     }
     if let present(resolved) = found_res {
+        if is_optional {
+            if let present(cp) = context.types.store.copy_payload(resolved) {
+                if let present(opt_dt) = context.types.store.find_optional_data(cp) {
+                    return (present(opt_dt), ValueType.from_result(context.types.store, opt_dt))
+                }
+                return (present(resolved), ValueType.Optional(cp))
+            }
+            if let present(opt_dt) = context.types.store.find_optional_data(mettle_types.CopyPayload.Store(resolved.id())) {
+                return (present(opt_dt), ValueType.from_result(context.types.store, opt_dt))
+            }
+        }
         return (present(resolved), ValueType.from_result(context.types.store, resolved))
     }
     if let present(origin) = missing_origin {

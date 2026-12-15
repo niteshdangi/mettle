@@ -1692,6 +1692,8 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                     builder.values.push(addr)
                 } else if builder.types.stored_type(value.value_type).is_present() {
                     builder.values.push(value)
+                } else if builder.types.pointer_of(value.value_type).is_present() {
+                    builder.values.push(value)
                 } else if builder.types.read_byte_product_of(value.value_type).is_present() || builder.types.region_product_of(value.value_type).is_present() {
                     builder.values.push(value)
                 } else if builder.types.is_text_data(value.value_type) || builder.types.is_byte_view_data(value.value_type) {
