@@ -124,11 +124,15 @@ fn generic_layout_value<region r>(read context: Context<region r>, mut instances
             context.declarations[id.module_index].products[id.index].copyable),
         Pointee.Enumeration(id) => ((2usize, id.module_index, id.index), FieldType.Store(context.types.store.enumeration_data(id).id()),
             context.declarations[id.module_index].enumerations[id.index].copyable),
-        Pointee.Array(array) => ((100usize, array.element as usize, array.count), FieldType.Store(context.types.store.find_array_data(array).or_panic().id()), true),
+        Pointee.Array(array) => {
+            let present(array_data) = context.types.store.find_array_data(array) else { throw unsupported(annotation.span) }
+            ((100usize, array.element as usize, array.count), FieldType.Store(array_data.id()), true)
+        },
         Pointee.Store(id) => (pointee.identity_key(), FieldType.Store(id), context.types.store.is_copy(id)),
         other => {
             let payload = other.optional_payload().or_panic()
-            (other.identity_key(), FieldType.Store(context.types.store.find_optional_data(payload).or_panic().id()),
+            let present(optional_data) = context.types.store.find_optional_data(payload) else { throw unsupported(annotation.span) }
+            (other.identity_key(), FieldType.Store(optional_data.id()),
                 optional_payload_copyable(context.declarations, context.types.store, payload))
         }
     }
@@ -344,6 +348,7 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
                                     } else if dynamic_val { ObjectLayout(0u64, 1u64) }
                                     else { throw CheckError(CheckPhase.Type, annotation.span, "unsized type has no static layout") }
                                 },
+                                Pointee.Array(_) => try store_object_layout(store, tid, annotation.span),
                                 other =>
                                     try optional_payload_layout(context.layouts, context.declarations, store, other.optional_payload().or_panic(), annotation.span)
                             }
@@ -389,6 +394,7 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
                         } else if dynamic_val { ObjectLayout(0u64, 1u64) }
                         else { throw CheckError(CheckPhase.Type, annotation.span, "unsized type has no static layout") }
                     },
+                    Pointee.Array(_) => try store_object_layout(store, ident.id(), annotation.span),
                     other => try optional_payload_layout(context.layouts, context.declarations, store, other.optional_payload().or_panic(), annotation.span)
                 }
             } else {
@@ -459,6 +465,7 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
                                         let lay = try store_object_layout(store, id, annotation.span)
                                         (lay, store.is_copy(id))
                                     },
+                                    Pointee.Array(_) => (try store_object_layout(store, tid, annotation.span), true),
                                     other => {
                                         let payload = other.optional_payload().or_panic()
                                         (try optional_payload_layout(context.layouts, context.declarations, store, payload, annotation.span),
@@ -505,6 +512,7 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
                                 let lay = try store_object_layout(store, tid, annotation.span)
                                 (entry.value.key(), lay, store.is_copy(tid))
                             },
+                            Pointee.Array(_) => (entry.value.key(), try store_object_layout(store, entry.value.id(), annotation.span), true),
                             other => {
                                 let payload = other.optional_payload().or_panic()
                                 (entry.value.key(), try optional_payload_layout(context.layouts, context.declarations, store, payload, annotation.span),
@@ -634,7 +642,12 @@ internal fn optional_payload_layout(read layouts: List<List<ProductState>>, read
         mettle_types.CopyPayload.Enumeration(target) => {
             let item = read declarations[target.module_index].enumerations[target.index]
             if !item.has_payloads { item.representation.hosted_layout() }
-            else { let layout = item.payload_layout; layout.or_panic() }
+            else {
+                let present(layout) = item.payload_layout else {
+                    throw CheckError(CheckPhase.Type, span, "optional payload must be sized")
+                }
+                layout
+            }
         },
         mettle_types.CopyPayload.Product(target) => {
             let present(layout) = layouts[target.module_index][target.index].layout else {

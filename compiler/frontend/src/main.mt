@@ -119,6 +119,32 @@ fn move_reported(mut reported: List<ReportedError>, mut extra: List<ReportedErro
     extra.append(mut reported)
 }
 
+// The report of a specialization nested past the limit, naming the generic function instantiated.
+fn specialization_limit_detail(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    module_index: usize, index: usize): String {
+    var out = alloc.string.from_text("generic specialization nesting limit exceeded while instantiating '")
+    let source = source_file(sources, module_index)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    let item = node(parsed, declarations[module_index].function_headers[index].declaration)
+    for position in item.children.begin..item.children.end {
+        let part = node(parsed, parsed.children[position as usize])
+        if part.kind.is(NodeKind.Name) {
+            let spelled = bytes[part.span.begin as usize..part.span.end as usize].to_vec()
+            out.push_str(String.from_utf8_lossy(spelled.as_slice()).as_text())
+            break
+        }
+    }
+    out.push_str("'")
+    out
+}
+
+// Whether a place's pointee is a slice: a `[T]` view stays a view, not a thin pointer.
+fn is_slice_pointee(read store: mettle_types.TypeStore, pointee: Pointee): bool {
+    if let Pointee.Store(placed) = pointee { return store.is_slice(placed) }
+    false
+}
+
 copy type TypeMismatch { span: Span; expected: ValueType; actual: ValueType }
 
 fn record_type_mismatch(mut body: Body, expected: ValueType, actual: ValueType, span: Span): Unit {
@@ -178,7 +204,15 @@ fn format_pointee<region r>(read context: Context<region r>, pointee: Pointee, m
         Pointee.Scalar(scalar) => out.push_str(scalar.spelling()),
         Pointee.Product(id) => format_product_name(context, id, mut out),
         Pointee.Enumeration(id) => format_enum_name(context, id, mut out),
-        Pointee.Array(array) => { out.push_str("["); out.push_str(array.element.spelling()); out.push_str("]") },
+        Pointee.Array(array) => {
+            out.push_str("[")
+            out.push_str(array.element.spelling())
+            out.push_str("; ")
+            var digits = List<u8>()
+            append_usize_decimal(mut digits, array.count)
+            out.push_str(String.from_utf8_lossy(digits.as_slice()).as_text())
+            out.push_str("]")
+        },
         Pointee.Optional(payload) => { format_copy_payload(context, payload, mut out); out.push_str("?") },
         Pointee.Store(id) => out.push_str(String.from_utf8_lossy(context.types.store.name(id).as_slice()).as_text())
     }
@@ -1152,7 +1186,7 @@ extend ValueType {
         else if let present(backing) = store.text_backing_of(value) {
             if let SliceBacking.Temporary(_) = backing { ValueType.Text(SliceBacking.Anonymous) } else { ValueType.Text(backing) }
         } else if let present(backing) = store.mutable_bytes_of(value) { ValueType.MutableBytes(backing) }
-        else if let present((scalar, _)) = store.scalar_place(value) { ValueType.Concrete(scalar) } else if let present((array, _)) = store.array_place(value) { ValueType.Array(array) } else if let present((id, _)) = store.product_place(value) { ValueType.Product(id) } else if let present((id, _)) = store.enumeration_place(value) { ValueType.Enumeration(id) } else if let present((pointee, access)) = store.place_of(value), let present(tid) = store.find_thin_pointer(mettle_types.ThinPointer(access, pointee)) { ValueType.Store(tid) } else if let present(id) = store.product_of(value) { ValueType.Product(id) } else if let present(id) = store.enumeration_of(value) { ValueType.Enumeration(id) } else if let present(array) = store.array_of(value) { ValueType.Array(array) } else if let present(payload) = store.optional_payload_of(value) { ValueType.Optional(payload) } else if let present(outcome) = store.outcome_of(value) { ValueType.Outcome(outcome) } else if store.is_ordering(value) { ValueType.AtomicOrdering } else if store.is_va_list(value) { ValueType.VaList } else if let present(sc) = store.read_atomic_of(value) { ValueType.AtomicPlace(sc) } else if let present(acc) = store.byte_slice_pointer_of(value) { ValueType.ByteSlicePointer(acc) } else if let present(id) = store.read_byte_product_of(value) { ValueType.ReadByteProduct(id) } else if let present(id) = store.raw_byte_pointer_product(value) { ValueType.RawBytePointer(present(id), none) } else if store.is_raw_byte_pointer(value) { ValueType.RawBytePointer(none, none) } else if let present(id) = store.callable_of(value) { ValueType.Callable(id) } else if let present(shape) = store.erased_of(value) { ValueType.Erased(shape) } else if store.optional_cell_of(value).is_present() { panic("owned optional cell is an internal storage operand") } else { ValueType.from_value(value) }
+        else if let present((scalar, _)) = store.scalar_place(value) { ValueType.Concrete(scalar) } else if let present((array, _)) = store.array_place(value) { ValueType.Array(array) } else if let present((id, _)) = store.product_place(value) { ValueType.Product(id) } else if let present((id, _)) = store.enumeration_place(value) { ValueType.Enumeration(id) } else if let present((pointee, access)) = store.place_of(value), !is_slice_pointee(store, pointee), let present(tid) = store.find_thin_pointer(mettle_types.ThinPointer(access, pointee)) { ValueType.Store(tid) } else if let present(id) = store.product_of(value) { ValueType.Product(id) } else if let present(id) = store.enumeration_of(value) { ValueType.Enumeration(id) } else if let present(array) = store.array_of(value) { ValueType.Array(array) } else if let present(payload) = store.optional_payload_of(value) { ValueType.Optional(payload) } else if let present(outcome) = store.outcome_of(value) { ValueType.Outcome(outcome) } else if store.is_ordering(value) { ValueType.AtomicOrdering } else if store.is_va_list(value) { ValueType.VaList } else if let present(sc) = store.read_atomic_of(value) { ValueType.AtomicPlace(sc) } else if let present(acc) = store.byte_slice_pointer_of(value) { ValueType.ByteSlicePointer(acc) } else if let present(id) = store.read_byte_product_of(value) { ValueType.ReadByteProduct(id) } else if let present(id) = store.raw_byte_pointer_product(value) { ValueType.RawBytePointer(present(id), none) } else if store.is_raw_byte_pointer(value) { ValueType.RawBytePointer(none, none) } else if let present(id) = store.callable_of(value) { ValueType.Callable(id) } else if let present(shape) = store.erased_of(value) { ValueType.Erased(shape) } else if store.optional_cell_of(value).is_present() { panic("owned optional cell is an internal storage operand") } else { ValueType.from_value(value) }
     }
 
     // A value type for any data type that is not a store place or thin pointer.
@@ -3269,6 +3303,9 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
             }
         }
     }
+    // How many generic specializations deep each instance was first reached: a specialization that
+    // grows its own type arguments (`deep(Wrap(value))` inside `deep<T>`) never reaches a fixed point.
+    var specialization_depths = Map<(usize, usize), usize>()
     while !pending.is_empty() {
         let work = pending.pop_front().or_panic()
         let id = work.id
@@ -3590,12 +3627,25 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
             }
         }
         var fn_spec_callees = List<(usize, bool, usize, List<(usize, usize, usize)>)>()
+        let caller_depth = if let present(depth) = specialization_depths.get((owner, id.index)) { *depth } else { 0usize }
         for request in take requests {
             let call = request.call
             let effect = request.effect
+            let generic_module = request.declaration.module_index
+            let generic_index = request.declaration.index
+            let known_functions = declarations[generic_module].functions.len()
             let prev_reused_len = reused_spec_keys.len()
             let target = try intern_specialization(mut registry.store, take request, sources, product_states,
                 mut declarations, mut instances, mut pending, record_queries, reusable_instances, mut reused_spec_keys, mut new_instance_keys)
+            if target.module_index == generic_module && target.index >= known_functions {
+                let depth = caller_depth + 1usize
+                if depth > 128usize {
+                    detail = specialization_limit_detail(sources, declarations, generic_module, generic_index)
+                    throw CheckError(CheckPhase.Limit, node(source_file(sources, owner).syntax, call).span,
+                        "generic specialization nesting limit exceeded")
+                }
+                let _ = specialization_depths.insert((target.module_index, target.index), depth)
+            }
             let _ = enqueued.insert((target.module_index, target.index))
             if record_queries {
                 if reused_spec_keys.len() > prev_reused_len {

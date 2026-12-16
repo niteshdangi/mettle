@@ -357,6 +357,11 @@ internal fn field_effect_payload(read store: mettle_types.TypeStore, read source
         Pointee.Product(target) => EffectPayload.Value(mettle_types.CopyPayload.Product(target)),
         Pointee.Enumeration(target) => EffectPayload.Value(mettle_types.CopyPayload.Enumeration(target)),
         Pointee.Store(tid) => EffectPayload.Value(mettle_types.CopyPayload.Store(tid)),
+        Pointee.Array(array) => {
+            if let present(dt) = store.find_array_data(array) {
+                EffectPayload.Value(mettle_types.CopyPayload.Store(dt.id()))
+            } else { throw unsupported(annotation.span) }
+        },
         other => other.optional_payload().or_panic().as_effect(true)
     }
 }

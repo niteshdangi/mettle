@@ -882,6 +882,27 @@ internal fn materialize_generic_enum_member(read sources: List<SourceModule>, mu
     let _ = declarations[ext_owner].member_substitutions.insert(fn_idx, take substitutions)
 }
 
+// The name of a member function of an extension block, whether it is an instance method (no
+// `static` or `take` modifier) and whether its receiver is `mut`. Unlike
+// `interfaces.method_shape`, it reads `pub` members.
+fn extension_member_name(read bytes: [u8], read parsed: Parsed, method: SyntaxNode): (List<u8>, bool, bool)? {
+    var instance = true
+    var writes = false
+    for position in method.children.begin..method.children.end {
+        let part = node(parsed, parsed.children[position as usize])
+        if part.kind.is(NodeKind.Attribute) || part.kind.is(NodeKind.Visibility) { continue }
+        if part.kind.is(NodeKind.Modifier) {
+            let modifier = read bytes[part.span.begin as usize..part.span.end as usize]
+            if modifier == b"static" || modifier == b"take" { instance = false }
+            if modifier == b"mut" { writes = true }
+            continue
+        }
+        if !part.kind.is(NodeKind.Name) { return none }
+        return present((bytes[part.span.begin as usize..part.span.end as usize].to_vec(), instance, writes))
+    }
+    none
+}
+
 // The member `member_name` of an `extend<T> [T]` block whose binder accepts `element`: a
 // non-generic instance method, with the binder parameter substituted by the element type.
 fn find_generic_slice_extension_member(read store: mettle_types.TypeStore, read sources: List<SourceModule>,
@@ -929,12 +950,8 @@ fn find_generic_slice_extension_member(read store: mettle_types.TypeStore, read 
                 let mid = parsed.children[pos as usize]
                 let method = node(parsed, mid)
                 if !method.kind.is(NodeKind.Function) { continue }
-                let success(shape) = capture interfaces.method_shape(bytes, parsed, method) else { continue }
-                if shape.name != member_name { continue }
-                let instance = match shape.receiver_mode {
-                    interfaces.Receiver.Read | interfaces.Receiver.Mut => true,
-                    _ => false
-                }
+                let present((spelling, instance, writes)) = extension_member_name(bytes, parsed, method) else { continue }
+                if spelling != member_name { continue }
                 var generic = false
                 for ci in method.children.begin..method.children.end {
                     if node(parsed, parsed.children[ci as usize]).kind.is(NodeKind.GenericParameters) {
@@ -942,7 +959,9 @@ fn find_generic_slice_extension_member(read store: mettle_types.TypeStore, read 
                         break
                     }
                 }
-                if !instance || generic { return none }
+                // A `mut` receiver would take a `mut [T]` view of a non-byte element, which the
+                // lowering cannot pass to a call yet (its argument type does not match).
+                if !instance || writes || generic { return none }
                 return present((owner, extension, mid, take substitutions))
             }
         }

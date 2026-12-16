@@ -695,7 +695,9 @@ fn slice_receiver_element<region r>(read context: Context<region r>, actual: Val
             present(identity.id())
         },
         ValueType.Store(tid) => {
-            let (inner, _, _) = store_unwrap_view(context, tid)
+            // An unsized slice place such as `list[..]` is no view the call could pass.
+            let (inner, viewed, _) = store_unwrap_view(context, tid)
+            if !viewed { return none }
             context.types.store.slice_element(inner)
         },
         _ => none

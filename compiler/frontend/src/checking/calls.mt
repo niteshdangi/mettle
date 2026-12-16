@@ -9,6 +9,7 @@ import super.super.types.nominal_types.{ annotation_nominal, byte_slice_annotati
 import super.super.types.type_resolution.copy_payload_from_pointee
 import super.super.declaration.declaration_syntax.{ const_array_count, generic_parameter, required_parameter_count, scalar_array_annotation }
 import super.super.generics.obligations.{ dependent_copy_product, dependent_enum_instance, require_concrete_bounds }
+import super.super.generics.materialization.has_generic_enum_extension_member
 import super.patterns.coerce_placeholder_value
 import super.places.{ field_value_base, place_is_borrowed, safe_view_operand }
 import super.arguments.{ call_argument_value, place_argument }
@@ -956,11 +957,16 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
         let base_id = child(parsed, callee, 0u32)
         let base = node(parsed, base_id)
         let target = if base.kind.is(NodeKind.GenericApply) {
-            let present(product_ref) = context.declarations[scope].product_applications.get(base.span.begin) else {
-                body.product_demand = present(ProductDemand.GenericApplyProduct(scope, base_id, base.span))
-                throw unsupported(base.span)
+            // A generic enumeration base is materialized into enum_applications, not product_applications.
+            if let present(enum_ref) = context.declarations[scope].enum_applications.get(base.span.begin) {
+                interfaces.Target.Enumeration(*enum_ref)
+            } else {
+                let present(product_ref) = context.declarations[scope].product_applications.get(base.span.begin) else {
+                    body.product_demand = present(ProductDemand.GenericApplyProduct(scope, base_id, base.span))
+                    throw unsupported(base.span)
+                }
+                interfaces.Target.Product(*product_ref)
             }
-            interfaces.Target.Product(*product_ref)
         } else if base.kind.is(NodeKind.Field) {
             let m_idx = try module_target(context, body, node(parsed, child(parsed, base, 0u32)), base.span)
             let id_node = node(parsed, child(parsed, base, 1u32))
@@ -1167,8 +1173,10 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                     child(parsed, raw, 0u32)
                 } else { raw_id }
                 let arg_node = node(parsed, arg_id)
+                // A generic enumeration argument is materialized into enum_applications, not product_applications.
                 if arg_node.kind.is(NodeKind.TypeApply) &&
-                    context.declarations[scope].product_applications.get(arg_node.span.begin).is_none() {
+                    context.declarations[scope].product_applications.get(arg_node.span.begin).is_none() &&
+                    context.declarations[scope].enum_applications.get(arg_node.span.begin).is_none() {
                     body.product_demand = present(ProductDemand.GenericApplyProduct(scope, arg_id, arg_node.span))
                     throw unsupported(arg_node.span)
                 }
@@ -1369,17 +1377,30 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
         let base_id = child(parsed, callee, 0u32)
         let base_node = node(parsed, base_id)
         let member = node(parsed, child(parsed, callee, 1u32))
-        let present(product_ref) = context.declarations[scope].product_applications.get(base_node.span.begin) else {
-            body.product_demand = present(ProductDemand.GenericApplyProduct(scope, base_id, base_node.span))
-            throw unsupported(base_node.span)
+        // A generic enumeration base (`Choice<i32>.make()`) is materialized into enum_applications.
+        let method_owner = if let present(enum_ref) = context.declarations[scope].enum_applications.get(base_node.span.begin) {
+            InherentOwner.Enumeration(*enum_ref)
+        } else {
+            let present(product_ref) = context.declarations[scope].product_applications.get(base_node.span.begin) else {
+                body.product_demand = present(ProductDemand.GenericApplyProduct(scope, base_id, base_node.span))
+                throw unsupported(base_node.span)
+            }
+            InherentOwner.Product(*product_ref)
         }
-        let product = *product_ref
-        let present(method) = try inherent_method_declaration(context, InherentOwner.Product(product), member, false) else {
+        let present(method) = try inherent_method_declaration(context, method_owner, member, false) else {
             let method_name = try name(bytes, parsed, member)
-            if has_generic_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
-                context.libraries, product, method_name, false) {
-                body.product_demand = present(ProductDemand.GenericMethod(product, take method_name, callee.span))
-                throw unsupported(callee.span)
+            if let InherentOwner.Product(product) = method_owner {
+                if has_generic_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
+                    context.libraries, product, method_name, false) {
+                    body.product_demand = present(ProductDemand.GenericMethod(product, take method_name, callee.span))
+                    throw unsupported(callee.span)
+                }
+            } else if let InherentOwner.Enumeration(enumeration) = method_owner {
+                if has_generic_enum_extension_member(context.sources, context.declarations, context.package_mounts,
+                    context.libraries, enumeration, method_name) {
+                    body.product_demand = present(ProductDemand.GenericEnumMethod(enumeration, take method_name, callee.span))
+                    throw unsupported(callee.span)
+                }
             }
             throw unsupported(callee.span)
         }
