@@ -4283,6 +4283,9 @@ internal fn check_generic_body<region r>(read context: Context<region r>, read h
         failure(error) => {
             let demand = core.mem.replace(mut moved.product_demand, none)
             if demand.is_present() { return take demand }
+            // The generic pre-check covers only part of the language; a construct it cannot model yet
+            // is still checked in full on each specialization, so it must not reject the program.
+            if let CheckPhase.Feature = error.phase { return none }
             throw error
         }
     }
