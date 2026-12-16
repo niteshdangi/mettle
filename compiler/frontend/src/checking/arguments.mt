@@ -578,9 +578,25 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
     let store_view_read = if store_view_param, let DataType.Store(tid) = parameter {
         !mode_is_mut(context.types.store.view(tid).mode)
     } else { false }
+    // `read x` / `mut x` passed where a thin pointer to a scalar is expected (a view generic argument such as
+    // `T = read i32 from a`) lends the place; the lowering passes its address.
+    let lent_argument = {
+        let outer = node(parsed, ungroup(parsed, argument))
+        if outer.kind.is(NodeKind.Unary) {
+            let op = try operator_span(parsed, outer)
+            let spelled = read context.source.bytes.as_slice()[op.begin as usize..op.end as usize]
+            spelled == b"read" || spelled == b"mut"
+        } else { false }
+    }
+    let scalar_pointer_place: (Scalar, bool)? = if lent_argument, let present(pointer) = context.types.store.pointer_of(parameter),
+        let Pointee.Scalar(pointee_scalar) = pointer.pointee {
+        present((pointee_scalar, if let PointerAccess.Read = pointer.access { true } else { false }))
+    } else { none }
     let actual = if store_view_param {
         try place_argument(context, mut body, argument, reachable, store_view_read,
             false, present(ValueType.from_data(context.types.store, parameter)))
+    } else if let present((pointee_scalar, read_only)) = scalar_pointer_place {
+        try place_argument(context, mut body, argument, reachable, read_only, false, present(ValueType.Concrete(pointee_scalar)))
     } else if context.types.store.stored_type(parameter).is_present() || context.types.store.is_receiver_borrow(parameter) || raw_mut_place {
         try place_argument(context, mut body, argument, reachable, context.types.store.is_read_place(parameter) || context.types.store.is_receiver_borrow(parameter),
             false, present(ValueType.from_data(context.types.store, parameter)))
@@ -680,7 +696,10 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
         let present(ValueType.Product(found) | ValueType.ReadProduct(found) | ValueType.RegionProduct(found, _)) = actual {
         found.is(expected)
     } else { false }
-    let matching_read = pointer_read || actual_ptr_read || product_value_match || mut_byte_slice_match || read_byte_slice_match || read_byte_product_match || slice_or_mut_bytes_match || region_product_match || match (actual, parameter, product_place, read_product_place) {
+    let scalar_pointer_match = if let present((pointee_scalar, _)) = scalar_pointer_place, let present(ValueType.Concrete(found)) = actual {
+        found.is(pointee_scalar)
+    } else { false }
+    let matching_read = scalar_pointer_match || pointer_read || actual_ptr_read || product_value_match || mut_byte_slice_match || read_byte_slice_match || read_byte_product_match || slice_or_mut_bytes_match || region_product_match || match (actual, parameter, product_place, read_product_place) {
         (present(ValueType.MutReceiverResult(found)), _, present(expected), _) =>
             found.module_index == expected.module_index && found.index == expected.index,
         (present(ValueType.RegionProduct(found, _)), _, present(expected), _) =>

@@ -396,6 +396,23 @@ pub parent fn coerce_call_arg<region r>(mut builder: Builder<region r>, read che
         builder.emit_value(Operation.Ext(ExtOp.make(3u8, pty, value.slot)), pty, span)
         return present(try builder.pop_value(span))
     }
+    // A `read x` / `mut x` place passed where a thin pointer is stored or expected (a scalar view field such
+    // as `v: read i32 from r`, or a view generic argument) is the place's address, not its loaded value.
+    if let present(tp) = builder.types.pointer_of(pty) {
+        let writable = if let PointerAccess.Mut = tp.access { true } else { false }
+        let src: Value? = if value.root.is_present() {
+            let cand = if writable { builder.types.as_place(value.value_type) } else { builder.types.as_read_place(value.value_type) }
+            if let present(c) = cand, let present((cp, _)) = builder.types.place_of(c), cp.identity_key() == tp.pointee.identity_key() {
+                present(try builder.read_value(value, span, writable))
+            } else { none }
+        } else if let present((vp, vacc)) = builder.types.place_of(value.value_type), vp.identity_key() == tp.pointee.identity_key() {
+            if writable, let PointerAccess.Read = vacc { none } else { present(value) }
+        } else { none }
+        if let present(s) = src {
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, pty, s.slot)), pty, span)
+            return present(try builder.pop_value(span))
+        }
+    }
     if let present(ep) = builder.types.optional_payload_of(pty),
         let present(CopyPayload.Scalar(Scalar.Usize)) = builder.types.optional_payload_of(value.value_type),
         value.root.is_none(), !builder.types.copy_value_type(ep).is(DataType.from_scalar(Scalar.Usize)) {
