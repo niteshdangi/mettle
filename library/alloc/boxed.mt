@@ -175,9 +175,8 @@ pub fn try_copy_text_in<A: Allocator>(
     unsafe {
         core.ptr.copy(core.slice.data(bytes), data, bytes.len())
     }
-    let slice = slice_ptr_mut(data, bytes.len())
     // The slice metadata is the byte length required by Text's representation.
-    let text = unsafe { core.mem.transmute<ptr<mut Text>>(slice) }
+    let text = unsafe { core.mem.transmute<ptr<mut Text>>(slice_ptr_mut(data, bytes.len())) }
     Heap(text, a)
 }
 

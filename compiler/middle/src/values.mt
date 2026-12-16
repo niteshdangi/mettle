@@ -15,6 +15,18 @@ pub parent fn lower_value_work<region r>(mut builder: Builder<region r>, task: W
     read checked: List<CheckedModule>): Unit throws LoweringError {
     match task {
         Work.Binary(id) => { try lower_binary(mut builder, source, parsed, expressions, checked, id) },
+        Work.UnaryOperator(target, span) => {
+            let operand = try builder.pop_value(span)
+            let parameters = read checked[target.module_index].functions[target.index].parameters
+            let ret = checked[target.module_index].functions[target.index].result
+            if parameters.len() != 1usize { throw LoweringError.Inconsistent(span) }
+            let arg = try comparison_operand(mut builder, operand, parameters[0usize], span)
+            builder.emit_value(Operation.Call(target, alloc.vec.from_array([arg.slot])), ret, span)
+            if owns_value(checked, builder.types, ret) { try builder.protect(ret, span) }
+            let result = try builder.pop_value(span)
+            if operator_borrows(builder, parameters[0usize]) { drop_unbound_operand(mut builder, operand, span) }
+            builder.values.push(result)
+        },
         Work.Negate(span) => {
             let operand = try builder.pop_value(span)
             let scalar = try operand.scalar(span)
@@ -1503,6 +1515,20 @@ fn comparison_operand<region r>(mut builder: Builder<region r>, operand: Value, 
     try builder.pop_value(at)
 }
 
+// An operator method borrows an operand through a read place parameter; a value parameter took it.
+fn operator_borrows<region r>(read builder: Builder<region r>, parameter: DataType): bool {
+    builder.types.read_enumeration_place(parameter).is_present() || builder.types.place_of(parameter).is_present()
+}
+
+// Drops an operator's temporary operand that no local binds.
+fn drop_unbound_operand<region r>(mut builder: Builder<region r>, operand: Value, at: Span): Unit {
+    if operand.root.is_none() { return }
+    for binding in builder.locals.as_slice() {
+        if binding.value.root == operand.root { return }
+    }
+    builder.drop_value(operand, at)
+}
+
 pub parent fn lower_binary<region r>(mut builder: Builder<region r>, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts, read checked: List<CheckedModule>, id: NodeId): Unit throws LoweringError {
     let item = parsed.nodes[id.index as usize]
     let at = item.span
@@ -1519,6 +1545,16 @@ pub parent fn lower_binary<region r>(mut builder: Builder<region r>, read source
         if ret.is_scalar(Scalar.Bool) {
             builder.emit(Operation.Call(FunctionId(target.module_index, target.index), alloc.vec.from_array([l.slot, r.slot])), Scalar.Bool, at)
             try finish_byte_comparison(mut builder, left, right, at)
+            return
+        }
+        if op != b"==" && op != b"!=" && op != b"<" && op != b"<=" && op != b">" && op != b">=" {
+            // An arithmetic or bitwise operator on a product calls its overload; the result is the method's Output.
+            builder.emit_value(Operation.Call(FunctionId(target.module_index, target.index), alloc.vec.from_array([l.slot, r.slot])), ret, at)
+            if owns_value(checked, builder.types, ret) { try builder.protect(ret, at) }
+            let result = try builder.pop_value(at)
+            if operator_borrows(builder, parameters[1usize]) { drop_unbound_operand(mut builder, right, at) }
+            if operator_borrows(builder, parameters[0usize]) { drop_unbound_operand(mut builder, left, at) }
+            builder.values.push(result)
             return
         }
         let present(payload) = builder.types.optional_payload_of(ret) else { throw LoweringError.Inconsistent(at) }
@@ -2513,7 +2549,14 @@ pub parent fn lower_call<region r>(mut builder: Builder<region r>, read sources:
                 }
                 arguments = reordered
             }
-            builder.emit_value(Operation.Construct(product, take arguments), result, item.span)
+            if arguments.is_empty() && !checked[product.module_index].products[product.index].fields.is_empty() {
+                // `MaybeUninit<T>.uninit()`/`zeroed()` have no payload argument: a zero payload
+                // stands for the uninitialized one (any bit pattern is a valid MaybeUninit).
+                let zero = try emit_zero_value(mut builder, checked, result, item.span)
+                builder.values.push(zero)
+            } else {
+                builder.emit_value(Operation.Construct(product, take arguments), result, item.span)
+            }
             if owns_value(checked, builder.types, result) { try builder.protect(result, item.span) }
             for tr in temp_borrowed_roots.as_slice() {
                 builder.blocks[builder.current].instructions.push(Instruction(Operation.DropOwned(tr), item.span))

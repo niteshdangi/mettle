@@ -440,6 +440,56 @@ fn unit_annotation_payload<region r>(read context: Context<region r>, declaratio
     none
 }
 
+// A result written `F.Assoc` or `F.(I).Assoc` over a generic parameter names the associated
+// type of the argument's implementation of the bound interface that declares `Assoc`.
+fn projection_unit_result<region r>(read context: Context<region r>, declaration_module: usize,
+    read generic: GenericSignature, read actual_types: [GenericArgument], target_node: SyntaxNode): DataType? {
+    let decl_src = source_file(context.sources, declaration_module)
+    let decl_parsed = read decl_src.syntax
+    let decl_bytes = decl_src.bytes.as_slice()
+    let arity = target_node.children.end - target_node.children.begin
+    var base_node = target_node
+    var assoc_node = target_node
+    if target_node.kind.is(NodeKind.TypeName) && arity == 2u32 {
+        base_node = node(decl_parsed, child(decl_parsed, target_node, 0u32))
+        assoc_node = node(decl_parsed, child(decl_parsed, target_node, 1u32))
+    } else if target_node.kind.is(NodeKind.TypeProjection) && arity == 3u32 {
+        let base = node(decl_parsed, child(decl_parsed, target_node, 0u32))
+        if !base.kind.is(NodeKind.TypeName) || base.children.end - base.children.begin != 1u32 { return none }
+        base_node = node(decl_parsed, child(decl_parsed, base, 0u32))
+        assoc_node = node(decl_parsed, child(decl_parsed, target_node, 2u32))
+    } else { return none }
+    let success(base_name) = take capture name(decl_bytes, decl_parsed, base_node) else { return none }
+    let success(assoc_name) = take capture name(decl_bytes, decl_parsed, assoc_node) else { return none }
+    var slot_opt: usize? = none
+    for ni in 0usize..generic.names.len() {
+        if generic.names[ni].as_slice() == base_name.as_slice() { slot_opt = present(ni); break }
+    }
+    let present(slot) = slot_opt else { return none }
+    if slot >= actual_types.len() || slot >= generic.bounds.len() { return none }
+    let present(pointee) = generic_arg_pointee(context.types.store, actual_types[slot]) else { return none }
+    let target = match pointee {
+        Pointee.Product(product) => interfaces.Target.Product(product),
+        Pointee.Enumeration(enumeration) => interfaces.Target.Enumeration(enumeration),
+        Pointee.Scalar(scalar) => interfaces.Target.Scalar(scalar),
+        _ => { return none }
+    }
+    // An async body's future carries its exact output type.
+    if let interfaces.Target.Product(product) = target, assoc_name.as_slice() == b"Output",
+        let present(info) = context.declarations[product.module_index].coroutines.get(product.index) {
+        return present(info.2)
+    }
+    for obligation in generic_obligations(generic.bounds[slot]) {
+        let table = read context.declarations[obligation.contract.module_index].interfaces
+        let success(assoc_slot) = capture table.associated_index(obligation.contract.index, assoc_name, target_node.span) else { continue }
+        let success(instance) = capture table.erasure_instance(obligation.contract.index, target, target_node.span) else { continue }
+        if table.deferred_associated_type(instance, assoc_slot).is_present() ||
+            table.deferred_associated_default(instance, assoc_slot).is_present() { continue }
+        return present(table.associated_value_type(context.types.store, instance, assoc_slot))
+    }
+    none
+}
+
 internal fn resolve_generic_unit_result<region r>(read context: Context<region r>, mut body: Body,
     declaration: FunctionDeclaration, read generic: GenericSignature, read actual_types: [GenericArgument],
     expected_value: ValueType?, span: Span, annotation: NodeId? = none): (DataType?, ValueType) throws CheckError {
@@ -602,6 +652,9 @@ internal fn resolve_generic_unit_result<region r>(read context: Context<region r
             return (context.types.store.find_outcome_data(outcome), ValueType.Outcome(outcome))
         }
     }
+    if found_res.is_none() && ptr_acc.is_none() {
+        found_res = projection_unit_result(context, declaration.module_index, generic, actual_types, target_node)
+    }
     if found_res.is_none() && !is_optional && ptr_acc.is_none() {
         // A borrowed nominal result (`mut T from r`, `read T from r`) is a place of that product.
         let mutable_borrow = (try sourced_borrow(decl_bytes, decl_parsed, res_node, b"mut")).is_present()
@@ -616,6 +669,16 @@ internal fn resolve_generic_unit_result<region r>(read context: Context<region r
                 let success(present(NominalType.Product(p))) = capture annotation_nominal(context.sources, context.declarations,
                     context.package_mounts[context.sources[declaration.module_index].package_index], context.libraries, declaration.module_index, payload) {
                 borrowed_product = present(p)
+            }
+            if borrowed_product.is_none(),
+                let present(projected) = projection_unit_result(context, declaration.module_index, generic, actual_types, payload) {
+                // `read F.(I).Assoc from r` over a generic parameter: a place of the projected type.
+                let projected_pointee = context.types.store.pointee_form(projected.id())
+                if let Pointee.Product(p) = projected_pointee { borrowed_product = present(p) }
+                else if let present(place_tid) = context.types.store.find_place(projected_pointee,
+                    if mutable_borrow { PointerAccess.Mut } else { PointerAccess.Read }) {
+                    found_res = present(DataType.Store(place_tid))
+                }
             }
             if let present(p) = borrowed_product {
                 found_res = present(if mutable_borrow { context.types.store.place(Pointee.Product(p), PointerAccess.Mut) }
@@ -1706,13 +1769,16 @@ fn direct_callback_argument<region r>(read context: Context<region r>, mut body:
         let has_mode = node(parsed, child(parsed, item, 0u32)).kind.is(NodeKind.Modifier)
         let offset = has_mode as u32
         var mode_taking = taking
+        // Only an explicit `take fn` closure owns its captures; satisfying a `take fn`
+        // bound alone consumes the environment, whose plain captures stay views.
+        var capture_taking = false
         if has_mode {
             let mode = node(parsed, child(parsed, item, 0u32)).span
             let mode_sp = read bytes[mode.begin as usize..mode.end as usize]
             if mode_sp == b"take" && !taking {
                 throw CheckError(CheckPhase.Type, item.span, "callable does not satisfy its declared invocation mode")
             }
-            if mode_sp == b"take" { mode_taking = true }
+            if mode_sp == b"take" { mode_taking = true; capture_taking = true }
             if mode_sp != b"take" && mode_sp != b"mut" && mode_sp != b"read" && mode_sp != b"unsafe" {
                 throw unsupported(mode)
             }
@@ -1848,10 +1914,10 @@ fn direct_callback_argument<region r>(read context: Context<region r>, mut body:
                     _ => { continue }
                 }
                 let is_owned = context.owns_value(captured.scalar)
-                let moved = mode_taking && is_owned
+                let moved = capture_taking && is_owned
                 if moved {
                     let _ = try take_owned_place(context, mut body, cap_node, cap_node, true, true)
-                } else if !mode_taking && (is_owned || written_captures.contains(cap_name)) {
+                } else if !capture_taking && (is_owned || written_captures.contains(cap_name)) {
                     if is_param { let _ = body.addressed_parameters.insert(src_slot + 0usize) }
                     else { let _ = body.addressed_locals.insert(src_slot + 0usize) }
                 }
@@ -1872,7 +1938,7 @@ fn direct_callback_argument<region r>(read context: Context<region r>, mut body:
             let present(base_dt) = capture_data_type(context, mut body, val) else { throw unsupported(node(parsed, cap_node).span) }
             let is_owned = context.owns_value(captured.scalar)
             let is_written = written_captures.contains(cap_name)
-            let cap_dt = if !mode_taking && (is_owned || is_written) && context.types.store.as_place(base_dt).is_none() {
+            let cap_dt = if !capture_taking && (is_owned || is_written) && context.types.store.as_place(base_dt).is_none() {
                 let acc = if is_written { PointerAccess.Mut } else { PointerAccess.Read }
                 if let present(sc) = base_dt.scalar() { context.types.store.place(Pointee.Scalar(sc), acc) }
                 else if let present(p) = context.types.store.product_of(base_dt) { context.types.store.place(Pointee.Product(p), acc) }
@@ -1880,7 +1946,7 @@ fn direct_callback_argument<region r>(read context: Context<region r>, mut body:
                 else if let present(a) = context.types.store.array_of(base_dt) { context.types.store.place(Pointee.Array(a), acc) }
                 else { base_dt }
             } else { base_dt }
-            let cap_writable = captured.writable || mode_taking
+            let cap_writable = captured.writable || capture_taking
             capture_specs.push(ClosureCaptureSpec(cap_name.as_slice().to_vec(), cap_dt, cap_writable))
         }
         let result = if root_pos >= offset + 2u32 {

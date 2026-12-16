@@ -1139,7 +1139,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                 try require_type(context.types.store, mut body, present(ValueType.Integer(iv)), ValueType.Concrete(sc), inner_span)
                 present(ValueType.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(sc)))))
             },
-            present(ValueType.Product(p) | ValueType.MutReceiverResult(p)) =>
+            present(ValueType.Product(p) | ValueType.MutReceiverResult(p) | ValueType.RegionProduct(p, _)) =>
                 present(ValueType.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Product(p))))),
             present(ValueType.ReadProduct(p)) =>
                 if from_mut_indexed { present(ValueType.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Product(p))))) }
@@ -1357,7 +1357,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                 let pt = match actual {
                     ValueType.Concrete(s) => present(Pointee.Scalar(s)),
                     ValueType.Integer(_) => present(Pointee.Scalar(body.integers.known(actual).or(Scalar.I32))),
-                    ValueType.Product(p) | ValueType.ReadProduct(p) => present(Pointee.Product(p)),
+                    ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.RegionProduct(p, _) => present(Pointee.Product(p)),
                     ValueType.Enumeration(e) => present(Pointee.Enumeration(e)),
                     ValueType.Optional(cp) => present(Pointee.from_optional(cp)),
                     ValueType.Array(arr) => present(Pointee.Scalar(arr.element)),

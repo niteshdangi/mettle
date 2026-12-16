@@ -1337,7 +1337,10 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
             } else if item.kind.is(NodeKind.Unary) {
                 let spelling = try operator(source, item)
                 let inner = child(parsed, item, 0)
-                if spelling == b"-" { builder.work.push(Work.Negate(span)) }
+                if spelling == b"-" || spelling == b"!", let present(Binding.EnumComparison(target)) = fact.binding {
+                    builder.work.push(Work.UnaryOperator(FunctionId(target.module_index, target.index), span))
+                }
+                else if spelling == b"-" { builder.work.push(Work.Negate(span)) }
                 else if spelling == b"!" { builder.work.push(Work.Complement(span)) }
                 else if let present(Binding.TakeLocal(slot)) = fact.binding { builder.work.push(Work.MoveLocal(slot)) }
                 else if (spelling == b"mut" || spelling == b"read"), parsed.nodes[inner.index as usize].kind.is(NodeKind.Name),

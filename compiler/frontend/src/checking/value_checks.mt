@@ -39,6 +39,29 @@ internal fn is_immutable_static_decl<region r>(read context: Context<region r>, 
     false
 }
 
+// A unary operator on a product selects its core.ops overload (`Not.not` or `Neg.neg`).
+fn unary_operator_overload<region r>(read context: Context<region r>, value: ValueType, read iface_name: List<u8>,
+    read method_name: List<u8>, at: Span): FunctionId? {
+    let present(core_root) = context.libraries.get(b"core".to_vec()) else { return none }
+    let present(ops_mod) = declared_module(context.sources, *core_root, b"ops".to_vec()) else { return none }
+    let present(nominal) = context.declarations[ops_mod.index].type_names.get(iface_name) else { return none }
+    let NominalType.Interface(contract) = *nominal else { return none }
+    let product = match value {
+        ValueType.Product(p) | ValueType.ReadProduct(p) => present(p),
+        ValueType.Store(tid) => {
+            let (inner, _, _) = store_unwrap_view(context, tid)
+            store_product_id(context, inner)
+        },
+        _ => none
+    }
+    let present(p) = product else { return none }
+    match capture context.declarations[contract.module_index].interfaces.select(
+        contract.index, interfaces.Target.Product(p), List<Pointee>(), method_name, at) {
+        success(fn_id) => present(fn_id),
+        failure(_) => none
+    }
+}
+
 fn resolve_local_binding(read body: Body, read spelling: List<u8>): super.super.Local? {
     if let present(symbol) = body.symbols.get(spelling) {
         let visible = body.visible[*symbol]
@@ -735,6 +758,22 @@ fn check_read_operand<region r>(read context: Context<region r>, mut body: Body,
     let value = try expression(context, mut body, operand0, reachable, true,
         false, expected_value, false, false, true)
     let _ = mark_borrowed_deref_field_chain(parsed, mut body, operand0, false)
+    // A specialized generic body holds a `mut [u8]` parameter as a byte-slice pointer;
+    // `read` of such a safe view is the byte slice itself, as `read *p` is.
+    if let present(ValueType.ByteSlicePointer(_)) = value {
+        let keeps_pointer = if let present(ValueType.ByteSlicePointer(_)) = expected_value { true } else { false }
+        let safe = if keeps_pointer { false } else if body.unsafe_context { true }
+            else { try super.places.safe_view_operand(context, body, operand0) }
+        if safe {
+            let result = if let present(ValueType.TrackedSlice(se, backing)) = expected_value, !ValueType.TrackedSlice(se, backing).is_plain_view() {
+                present(ValueType.TrackedSlice(se, backing))
+            } else if let present(exp) = expected_value, exp.is_text() {
+                present(exp)
+            } else { present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) }
+            body.record(id, Fact(result, present(Binding.RawToByteSlice(operand0)), none))
+            return result
+        }
+    }
     let viewed = match value {
         present(ValueType.Product(product)) => present(ValueType.ReadProduct(product)),
         present(ValueType.Array(arr)) => {
@@ -1068,7 +1107,14 @@ fn check_unary<region r>(read context: Context<region r>, mut body: Body, item: 
             }
             if spelling == b"!" {
                 let value = try expression(context, mut body, child(parsed, item, 0), reachable)
-                if let present(actual) = value, value_is_non_scalar(context, actual) { throw unsupported(item.span) }
+                if let present(actual) = value, value_is_non_scalar(context, actual) {
+                    let present(fn_id) = unary_operator_overload(context, actual, b"Not".to_vec(), b"not".to_vec(), item.span) else {
+                        throw unsupported(item.span)
+                    }
+                    let res = present(ValueType.from_data(context.types.store, context.declarations[fn_id.module_index].functions[fn_id.index].result))
+                    body.record(id, Fact(res, present(Binding.EnumComparison(fn_id)), none))
+                    return res
+                }
                 if let present(type_value) = value, let present(concrete) = value_scalar(context, mut body, type_value),
                     (concrete.is(Scalar.Unit) || concrete.is(Scalar.Char) || concrete.is_float()) {
                     throw CheckError(CheckPhase.Type, item.span, "operation requires a resolved bool or integer type")
@@ -1105,7 +1151,14 @@ fn check_unary<region r>(read context: Context<region r>, mut body: Body, item: 
             return value
         } else {
             let value = try expression(context, mut body, child(parsed, item, 0), reachable)
-            if let present(actual) = value, value_is_non_scalar(context, actual) { throw unsupported(item.span) }
+            if let present(actual) = value, value_is_non_scalar(context, actual) {
+                let present(fn_id) = unary_operator_overload(context, actual, b"Neg".to_vec(), b"neg".to_vec(), item.span) else {
+                    throw unsupported(item.span)
+                }
+                let res = present(ValueType.from_data(context.types.store, context.declarations[fn_id.module_index].functions[fn_id.index].result))
+                body.record(id, Fact(res, present(Binding.EnumComparison(fn_id)), none))
+                return res
+            }
             if value.is_present() { body.negations.push(NodeId(id.index)) }
             value
         }

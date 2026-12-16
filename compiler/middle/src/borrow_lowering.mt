@@ -3291,6 +3291,24 @@ fn unary(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, re
     if let present(fact) = facts.expression(id), fact.integer.is_present() {
         return try literal(mut state, facts, mut types, id, item.span)
     }
+    // `-x` or `!x` on a product calls its Neg or Not overload.
+    if let present(Binding.EnumComparison(target)) = binding_of(facts, id), target.module_index < context.offsets.len() {
+        let fn_idx = context.offsets[target.module_index] + target.index
+        if fn_idx < context.signatures.len() && context.signatures[fn_idx].parameters.len() == 1usize {
+            let present(out) = fact_type(mut types, facts, id) else { throw Unsupported(item.span, 2072u32) }
+            let p0_ty = context.signatures[fn_idx].parameters[0usize].ty
+            let p0_mode = context.signatures[fn_idx].parameters[0usize].mode
+            let v0 = try argument(mut state, source, facts, context, mut types, operand, p0_ty, p0_mode, false)
+            var call_operands = List<BorrowValue>()
+            { let copied0 = v0; call_operands.push(copied0) }
+            let call_val = state.emit(BorrowOp.Call, out, ValueAccess.Owned, take call_operands, none, item.span)
+            if state.live {
+                let at = state.last()
+                state.function.blocks[state.current].instructions[at].callee = present(fn_idx + 0usize)
+            }
+            return call_val
+        }
+    }
     let value = try expression(mut state, source, facts, context, mut types, operand)
     let copied0 = value
     let out_ty = fact_type(mut types, facts, id).or(value.ty)

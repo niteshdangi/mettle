@@ -286,8 +286,7 @@ pub fn try_copy_text_in<A: Allocator>(read value: Text, take allocator: A): Shar
                                     layout))
         core.ptr.copy(core.slice.data(bytes), data, bytes.len())
     }
-    let slice = slice_ptr_mut(data, bytes.len())
-    let text = unsafe { core.mem.transmute<ptr<mut Text>>(slice) }
+    let text = unsafe { core.mem.transmute<ptr<mut Text>>(slice_ptr_mut(data, bytes.len())) }
     Shared(text, h, a)
 }
 

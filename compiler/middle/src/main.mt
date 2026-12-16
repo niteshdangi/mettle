@@ -246,6 +246,8 @@ copy enum Work {
     // After `*` on a scalar view (a call returning `read S from self`): load the viewed scalar.
     LoadView(Span),
     Evaluate(NodeId), Binary(NodeId), Negate(Span), Complement(Span), Cast(NodeId), Call(NodeId, usize), Chain(NodeId, u32),
+    // `-x` or `!x` on a product: call its Neg or Not overload on the operand just lowered.
+    UnaryOperator(FunctionId, Span),
     CallWithArrays(NodeId, bool), StackSlice(NodeId, NodeId), FormatRecipe(NodeId), ByteArrayView(u32, bool, ProductId?, Span),
     ByteSliceReborrow(u32, usize, bool, ProductId?, Span),
     PointerMethod(NodeId), PtrIntrinsic(NodeId), ListIndex(ProductId, NodeId, NodeId, bool, Span), ToVec(FunctionId, NodeId, Span), IntegerMethod(IntegerMethod, Span), IntegerBigEndianBytes(Span),
@@ -1995,6 +1997,7 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
             },
             Work.Binary(_) => try lower_value_work(mut builder, task, sources, source, parsed, expressions, checked),
             Work.Negate(_) => try lower_value_work(mut builder, task, sources, source, parsed, expressions, checked),
+            Work.UnaryOperator(_, _) => try lower_value_work(mut builder, task, sources, source, parsed, expressions, checked),
             Work.Complement(span) => {
                 let operand = try builder.pop_value(span)
                 let scalar = try operand.scalar(span)
