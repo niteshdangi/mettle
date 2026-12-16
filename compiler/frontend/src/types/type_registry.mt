@@ -82,12 +82,12 @@ extend TypeRegistry {
 
     pub fn product_type(id: ProductId): TypeId? {
         if let present(found) = self.products.get((id.module_index, id.index)) { return present(*found) }
-        none
+        self.store.product_id_type(id)
     }
 
     pub fn enumeration_type(id: EnumId): TypeId? {
         if let present(found) = self.enumerations.get((id.module_index, id.index)) { return present(*found) }
-        none
+        self.store.enumeration_id_type(id)
     }
 }
 
@@ -293,6 +293,97 @@ pub fn annotate_modules(read sources: List<SourceModule>, read declarations: Lis
         let root = node(parsed, NodeId(0u32))
         var scope = TypeScope.empty()
         try annotate_node(sources, declarations, package_mounts, libraries, mut registry, owner, mut scope, root)
+        var is_library = false
+        for lib_entry in libraries {
+            if sources[lib_entry.value].package_index == sources[owner].package_index { is_library = true; break }
+        }
+        if !is_library, let present(module_root) = parsed.root {
+            var validation_scope = TypeScope.empty()
+            try validate_module_parameters(sources, declarations, package_mounts, libraries, mut registry,
+                owner, mut validation_scope, node(parsed, module_root))
+        }
+    }
+}
+
+fn validate_module_parameters(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry, owner: usize,
+    mut scope: TypeScope, item: SyntaxNode): Unit throws CheckError {
+    let source = source_file(sources, owner)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    if item.kind.is(NodeKind.Parameter) {
+        let count = item.children.end - item.children.begin
+        if count >= 2u32 {
+            let first = node(parsed, child(parsed, item, 0u32))
+            let name_node = if first.kind.is(NodeKind.Modifier) && count >= 3u32 {
+                node(parsed, child(parsed, item, 1u32))
+            } else { first }
+            var ann_pos = count
+            while ann_pos > 0u32 {
+                ann_pos -= 1u32
+                let candidate = node(parsed, child(parsed, item, ann_pos))
+                if is_type_node(candidate.kind) {
+                    try check_tuple_prefix_sized(sources, declarations, mounts, libraries, mut registry, owner, scope, candidate, name_node.span)
+                    try check_associated_family_arguments(sources, declarations, mounts, libraries, mut registry, owner, scope, candidate, name_node.span)
+                    break
+                }
+            }
+        }
+        return
+    }
+    let opens_scope = item.kind.is(NodeKind.Function) || item.kind.is(NodeKind.Product) ||
+        item.kind.is(NodeKind.Enumeration) || item.kind.is(NodeKind.Extension) ||
+        item.kind.is(NodeKind.Interface)
+    if opens_scope {
+        var inner = scope.duplicate()
+        for position in item.children.begin..item.children.end {
+            let part = node(parsed, parsed.children[position as usize])
+            if part.kind.is(NodeKind.GenericParameters) {
+                try bind_generic_parameters(sources, declarations, mounts, libraries, mut registry, owner, mut inner, part)
+            } else if part.kind.is(NodeKind.Constraints) {
+                for cp in part.children.begin..part.children.end {
+                    let clause = node(parsed, parsed.children[cp as usize])
+                    if clause.children.end - clause.children.begin != 2u32 { continue }
+                    let subj = node(parsed, child(parsed, clause, 0u32))
+                    let blist = node(parsed, child(parsed, clause, 1u32))
+                    if !subj.kind.is(NodeKind.TypeName) || subj.children.end - subj.children.begin != 1u32 || !blist.kind.is(NodeKind.Bounds) { continue }
+                    let spelling = read bytes[subj.span.begin as usize..subj.span.end as usize]
+                    var adds_copy = false
+                    for bi in blist.children.begin..blist.children.end {
+                        let bound = node(parsed, parsed.children[bi as usize])
+                        if read bytes[bound.span.begin as usize..bound.span.end as usize] == b"Copy" { adds_copy = true; break }
+                    }
+                    if adds_copy, let present(prev) = inner.find(spelling), !registry.store.is_copy(prev) {
+                        let empty_assumptions = List<TypeId>()
+                        let sized = registry.store.is_sized(prev, empty_assumptions.as_slice())
+                        let updated = registry.store.declare_parameter(spelling.to_vec(), true, sized)
+                        inner.bind(spelling, updated)
+                    }
+                }
+            }
+        }
+        for position in item.children.begin..item.children.end {
+            let part = node(parsed, parsed.children[position as usize])
+            if part.kind.is(NodeKind.Parameters) || part.kind.is(NodeKind.Parameter) ||
+                part.kind.is(NodeKind.Members) || part.kind.is(NodeKind.ModuleBody) ||
+                part.kind.is(NodeKind.Function) || part.kind.is(NodeKind.Product) ||
+                part.kind.is(NodeKind.Enumeration) || part.kind.is(NodeKind.Extension) ||
+                part.kind.is(NodeKind.Interface) || part.kind.is(NodeKind.Block) {
+                try validate_module_parameters(sources, declarations, mounts, libraries, mut registry, owner, mut inner, part)
+            }
+        }
+        return
+    }
+    for position in item.children.begin..item.children.end {
+        let part = node(parsed, parsed.children[position as usize])
+        if part.kind.is(NodeKind.Module) || part.kind.is(NodeKind.ModuleBody) ||
+            part.kind.is(NodeKind.Members) || part.kind.is(NodeKind.Parameters) ||
+            part.kind.is(NodeKind.Parameter) || part.kind.is(NodeKind.Function) ||
+            part.kind.is(NodeKind.Product) || part.kind.is(NodeKind.Enumeration) ||
+            part.kind.is(NodeKind.Extension) || part.kind.is(NodeKind.Interface) ||
+            part.kind.is(NodeKind.Block) {
+            try validate_module_parameters(sources, declarations, mounts, libraries, mut registry, owner, mut scope, part)
+        }
     }
 }
 
@@ -320,8 +411,145 @@ fn bind_generic_parameters(read sources: List<SourceModule>, read declarations: 
                 }
             }
             registry.store.declare_const_parameter(spelling.as_slice().to_vec(), value_type)
-        } else { registry.store.declare_parameter(spelling.as_slice().to_vec(), false, true) }
+        } else {
+            var is_unsized = false
+            var is_copy = false
+            for part_pos in parameter.children.begin + 1u32..parameter.children.end {
+                let part = node(parsed, parsed.children[part_pos as usize])
+                if !part.kind.is(NodeKind.Bounds) { continue }
+                for b_pos in part.children.begin..part.children.end {
+                    let bound = node(parsed, parsed.children[b_pos as usize])
+                    let b_text = read bytes[bound.span.begin as usize..bound.span.end as usize]
+                    if b_text == b"unsized" { is_unsized = true }
+                    else if b_text == b"Copy" { is_copy = true }
+                }
+            }
+            registry.store.declare_parameter(spelling.as_slice().to_vec(), is_copy, !is_unsized)
+        }
         scope.bind(spelling.as_slice(), ty)
+    }
+}
+
+fn check_tuple_prefix_sized(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry, owner: usize,
+    read scope: TypeScope, annotation: SyntaxNode, span: Span): Unit throws CheckError {
+    let parsed = read source_file(sources, owner).syntax
+    var current = annotation
+    while current.kind.is(NodeKind.TypeGroup) || current.kind.is(NodeKind.TypeSources) ||
+        current.kind.is(NodeKind.TypeBorrow) || current.kind.is(NodeKind.TypePinned) {
+        if current.children.begin >= current.children.end { return }
+        current = node(parsed, child(parsed, current, 0u32))
+    }
+    if !current.kind.is(NodeKind.TypeTuple) { return }
+    let count = current.children.end - current.children.begin
+    if count < 2u32 { return }
+    let empty_assumptions = List<TypeId>()
+    for idx in 0u32..(count - 1u32) {
+        let elem = node(parsed, child(parsed, current, idx))
+        if let success(ty) = capture resolve_type(sources, declarations, mounts, libraries, mut registry, owner, scope, elem) {
+            if !ty.is_unknown() && !registry.store.is_sized(ty, empty_assumptions.as_slice()) {
+                throw CheckError(CheckPhase.Type, span,
+                    "by-value use of a possibly unsized type parameter requires a Sized bound")
+            }
+        }
+        try check_tuple_prefix_sized(sources, declarations, mounts, libraries, mut registry, owner, scope, elem, span)
+    }
+    try check_tuple_prefix_sized(sources, declarations, mounts, libraries, mut registry, owner, scope,
+        node(parsed, child(parsed, current, count - 1u32)), span)
+}
+
+fn bad_family_arguments(span: Span): CheckError {
+    CheckError(CheckPhase.Type, span, "associated family arguments do not satisfy their declared constraints")
+}
+
+fn check_associated_family_arguments(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry, owner: usize,
+    read scope: TypeScope, annotation: SyntaxNode, span: Span): Unit throws CheckError {
+    let source = source_file(sources, owner)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    var current = annotation
+    while current.kind.is(NodeKind.TypeGroup) || current.kind.is(NodeKind.TypeSources) ||
+        current.kind.is(NodeKind.TypeBorrow) || current.kind.is(NodeKind.TypePinned) ||
+        current.kind.is(NodeKind.TypeOptional) {
+        if current.children.begin >= current.children.end { return }
+        current = node(parsed, child(parsed, current, 0u32))
+    }
+    let (projection, args_opt) = if current.kind.is(NodeKind.TypeApply) && current.children.end - current.children.begin == 2u32 {
+        let base = node(parsed, child(parsed, current, 0u32))
+        if !base.kind.is(NodeKind.TypeProjection) { return }
+        (base, present(node(parsed, child(parsed, current, 1u32))))
+    } else if current.kind.is(NodeKind.TypeProjection) {
+        let pcount = current.children.end - current.children.begin
+        if pcount == 4u32 { (current, present(node(parsed, child(parsed, current, 3u32)))) }
+        else { (current, none) }
+    } else { return }
+    let proj_count = projection.children.end - projection.children.begin
+    if proj_count != 3u32 && proj_count != 4u32 { return }
+    let iface_node = node(parsed, child(parsed, projection, 1u32))
+    let iface_head = if iface_node.kind.is(NodeKind.TypeApply) && iface_node.children.end > iface_node.children.begin {
+        node(parsed, child(parsed, iface_node, 0u32))
+    } else { iface_node }
+    let success(present(NominalType.Interface(iface_id))) = capture annotation_nominal(sources, declarations,
+        mounts, libraries, owner, iface_head) else { return }
+    let assoc_node = node(parsed, child(parsed, projection, 2u32))
+    if !assoc_node.kind.is(NodeKind.Name) { return }
+    let assoc_name = try name(bytes, parsed, assoc_node)
+    let present(binder_id) = declarations[iface_id.module_index].interfaces.associated_family_binder(iface_id.index, assoc_name) else { return }
+    let iface_source = source_file(sources, iface_id.module_index)
+    let iface_parsed = read iface_source.syntax
+    let iface_bytes = iface_source.bytes.as_slice()
+    let binder = node(iface_parsed, binder_id)
+    let param_count = binder.children.end - binder.children.begin
+    let present(args_node) = args_opt else {
+        if param_count > 0u32 { throw bad_family_arguments(span) }
+        return
+    }
+    let arg_count = args_node.children.end - args_node.children.begin
+    if arg_count != param_count { throw bad_family_arguments(span) }
+    for idx in 0u32..param_count {
+        let param = node(iface_parsed, child(iface_parsed, binder, idx))
+        let arg = node(parsed, child(parsed, args_node, idx))
+        let word = operator_word(iface_bytes, iface_parsed, param)
+        if word == b"region" {
+            if !arg.kind.is(NodeKind.TypeRegionArgument) { throw bad_family_arguments(span) }
+            continue
+        }
+        if word == b"const" {
+            if arg.kind.is(NodeKind.TypeConstArgument) { continue }
+            if arg.kind.is(NodeKind.TypeName) && arg.children.end - arg.children.begin == 1u32 {
+                let spelling = read bytes[arg.span.begin as usize..arg.span.end as usize]
+                if let present(tid) = scope.find(spelling), registry.store.is_const_parameter(tid) { continue }
+            }
+            throw bad_family_arguments(span)
+        }
+        if arg.kind.is(NodeKind.TypeRegionArgument) || arg.kind.is(NodeKind.TypeConstArgument) { throw bad_family_arguments(span) }
+        let written = if arg.kind.is(NodeKind.TypeArgument) && arg.children.end > arg.children.begin {
+            node(parsed, child(parsed, arg, arg.children.end - arg.children.begin - 1u32))
+        } else { arg }
+        let actual_ty = match capture resolve_type(sources, declarations, mounts, libraries, mut registry, owner, scope, written) {
+            success(t) => t,
+            failure(_) => TypeId.unknown()
+        }
+        for part_pos in param.children.begin + 1u32..param.children.end {
+            let part = node(iface_parsed, iface_parsed.children[part_pos as usize])
+            if !part.kind.is(NodeKind.Bounds) { continue }
+            for b_pos in part.children.begin..part.children.end {
+                let bound = node(iface_parsed, iface_parsed.children[b_pos as usize])
+                let b_text = read iface_bytes[bound.span.begin as usize..bound.span.end as usize]
+                if b_text == b"Copy" {
+                    if !actual_ty.is_unknown() && !registry.store.is_copy(actual_ty) { throw bad_family_arguments(span) }
+                } else if bound.kind.is(NodeKind.TypeCallable) {
+                    let empty = TypeScope.empty()
+                    if let success(expected_ty) = capture resolve_type(sources, declarations, mounts, libraries,
+                        mut registry, iface_id.module_index, empty, bound) {
+                        if !expected_ty.is_unknown() && !actual_ty.is_unknown() && !expected_ty.same(actual_ty) {
+                            throw bad_family_arguments(span)
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -331,6 +559,14 @@ fn annotate_node(read sources: List<SourceModule>, read declarations: List<Decla
     let source = source_file(sources, owner)
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
+    if item.kind.is(NodeKind.Parameter) && item.children.end - item.children.begin >= 2u32 {
+        let param_name = node(parsed, child(parsed, item, 0u32))
+        let param_ann = node(parsed, child(parsed, item, item.children.end - item.children.begin - 1u32))
+        if is_type_node(param_ann.kind) {
+            try check_tuple_prefix_sized(sources, declarations, mounts, libraries, mut registry, owner, scope, param_ann, param_name.span)
+            try check_associated_family_arguments(sources, declarations, mounts, libraries, mut registry, owner, scope, param_ann, param_name.span)
+        }
+    }
     if is_type_node(item.kind) {
         if !registry.annotations[owner].contains_key(item.span.begin) {
             match capture resolve_type(sources, declarations, mounts, libraries, mut registry, owner, scope, item) {

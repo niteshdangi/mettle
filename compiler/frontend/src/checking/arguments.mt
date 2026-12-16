@@ -480,8 +480,7 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
                 if arguments.children.end - arguments.children.begin != 1u32 {
                     throw CheckError(CheckPhase.Type, arguments.span, "constructor argument count does not match its fields")
                 }
-                let field = read context.layouts[product.module_index][product.index].fields[0usize]
-                if !field.exported && !inside_module(context.sources, context.owner.module_index, product.module_index) {
+                if !(try super.places.product_field_visible(context, product, 0usize, context.owner.module_index)) {
                     throw CheckError(CheckPhase.Name, callee.span, "constructor has a private product field")
                 }
                 operand = ungroup(parsed, child(parsed, arguments, 0u32))
@@ -591,6 +590,7 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
         let erased_param = param_byte_view || param_text ||
             (if let present(PointerAccess.Read) = context.types.store.byte_slice_pointer_of(parameter) { true } else { false }) ||
             context.types.store.tracked_slice_of(parameter).is_present() ||
+            context.types.store.region_product_of(parameter).is_present() ||
             (if !native_bridge_view, let DataType.Store(tid) = parameter {
                 context.types.store.is_view(tid) || context.types.store.is_slice(tid) || context.types.store.is_optional(tid)
             } else { false })
@@ -676,7 +676,11 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
             _ => false
         }
     } else { false }
-    let matching_read = pointer_read || actual_ptr_read || product_value_match || mut_byte_slice_match || read_byte_slice_match || read_byte_product_match || slice_or_mut_bytes_match || match (actual, parameter, product_place, read_product_place) {
+    let region_product_match = if let present((expected, _)) = context.types.store.region_product_of(parameter),
+        let present(ValueType.Product(found) | ValueType.ReadProduct(found) | ValueType.RegionProduct(found, _)) = actual {
+        found.is(expected)
+    } else { false }
+    let matching_read = pointer_read || actual_ptr_read || product_value_match || mut_byte_slice_match || read_byte_slice_match || read_byte_product_match || slice_or_mut_bytes_match || region_product_match || match (actual, parameter, product_place, read_product_place) {
         (present(ValueType.MutReceiverResult(found)), _, present(expected), _) =>
             found.module_index == expected.module_index && found.index == expected.index,
         (present(ValueType.RegionProduct(found, _)), _, present(expected), _) =>
@@ -731,6 +735,7 @@ internal fn raw_witness_call<region r>(read context: Context<region r>, mut body
     if !dereference.kind.is(NodeKind.Unary) || body.required_constant { return false }
     let operator = try operator_span(parsed, dereference)
     if read context.source.bytes[operator.begin as usize..operator.end as usize] != b"*" { return false }
+    if context.owner.index >= context.declarations[context.owner.module_index].functions.len() { return false }
     let caller = read context.declarations[context.owner.module_index].functions[context.owner.index]
     if caller.parameters.len() != 1usize { return false }
     let present(owner) = context.types.store.mut_product_place(caller.parameters[0usize]) else { return false }

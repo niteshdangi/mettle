@@ -182,9 +182,10 @@ internal fn specialize_consuming_method<region r>(read context: Context<region r
     reachable: bool): ValueType? throws CheckError {
     let source = context.source
     let parsed = read source.syntax
-    let owner = context.owner.module_index
-    let member = node(parsed, declaration)
-    let shape = try interfaces.method_shape(source.bytes.as_slice(), parsed, member)
+    let def_source = source_file(context.sources, definition.module_index)
+    let def_parsed = read def_source.syntax
+    let member = node(def_parsed, declaration)
+    let shape = try interfaces.method_shape(def_source.bytes.as_slice(), def_parsed, member)
     let (contract, method_body, template) = try consuming_generic_default(context.sources, context.declarations,
         context.package_mounts, context.libraries, definition, shape)
     if arguments.children.end - arguments.children.begin != 1u32 {
@@ -215,7 +216,7 @@ internal fn specialize_consuming_method<region r>(read context: Context<region r
         if !owned_product_value(context.types.store, context.declarations, context.layouts, *product) { throw unsupported(span) }
         *product
     } else { other_type }
-    body.specializations.push(Specialization(id, FunctionDeclaration(owner, declaration.index as usize),
+    body.specializations.push(Specialization(id, FunctionDeclaration(definition.module_index, declaration.index as usize),
         SpecializationArguments.ConsumingMethod(method_body, self_type, other_type, result, definition, instance_index,
             take shape.locals), if temporary { SpecializedEffect.ConsumingReceiver } else { SpecializedEffect.Plain }))
     present(ValueType.Product(result))
@@ -313,7 +314,7 @@ fn check_forward_argument(read store: mettle_types.TypeStore, read source: Sourc
 
 fn check_forwarding_default(read store: mettle_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     read layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
-    owner: usize, read contracts: Map<List<u8>, NodeId>, read shape: interfaces.MethodShape,
+    owner: usize, interface_index: usize, read contracts: Map<List<u8>, NodeId>, read shape: interfaces.MethodShape,
     read parameters: List<DataType>, result: DataType, error: DataType?): Unit throws CheckError {
     let present(body) = shape.body else { return }
     let source = source_file(sources, owner)
@@ -351,10 +352,34 @@ fn check_forwarding_default(read store: mettle_types.TypeStore, read sources: Li
         throw unsupported(subject.span)
     }
     let method = node(parsed, child(parsed, callee, 1u32))
-    let present(target) = contracts.get(try name(bytes, parsed, method)) else {
+    let method_name = try name(bytes, parsed, method)
+    var found_target: (usize, NodeId)? = none
+    if let present(t) = contracts.get(method_name) {
+        found_target = present((owner, *t))
+    } else {
+        var queue = List<(usize, usize)>()
+        for edge in declarations[owner].interfaces.parents(interface_index) {
+            queue.push((edge.contract.module_index, edge.contract.index))
+        }
+        var qi = 0usize
+        while qi < queue.len() && found_target.is_none() {
+            let (pm, pi) = queue[qi]
+            qi += 1usize
+            if let present(pcontracts) = declarations[pm].interfaces.typed_methods(pi),
+                let present(t) = pcontracts.get(method_name) {
+                found_target = present((pm, *t))
+                break
+            }
+            for edge in declarations[pm].interfaces.parents(pi) {
+                queue.push((edge.contract.module_index, edge.contract.index))
+            }
+        }
+    }
+    let present((called_owner, target_node)) = found_target else {
         throw CheckError(CheckPhase.Type, method.span, "method is not declared by this interface")
     }
-    let called = try interfaces.method_shape(bytes, parsed, node(parsed, *target))
+    let called_source = source_file(sources, called_owner)
+    let called = try interfaces.method_shape(called_source.bytes.as_slice(), called_source.syntax, node(called_source.syntax, target_node))
     if called.receiver_mode as u32 == interfaces.Receiver.Static as u32 ||
         called.receiver_mode as u32 == interfaces.Receiver.Take as u32 || called.unsafe_call ||
         called.region_binder.is_present() {
@@ -365,7 +390,7 @@ fn check_forwarding_default(read store: mettle_types.TypeStore, read sources: Li
         throw CheckError(CheckPhase.Ownership, subject.span, "mutable method requires mutable self")
     }
     let (expected, returned, called_error, result_source) = try typed_interface_signature(store, sources, declarations, layouts, mounts, libraries,
-        owner, none, called)
+        called_owner, none, called)
     if result_source.is_present() { throw unsupported(expression.span) }
     if let present(effect) = called_error {
         if !propagates || error.is_none() || !effect.is(error.or_panic()) {
@@ -427,6 +452,7 @@ internal fn check_safe_typed_contracts(read store: mettle_types.TypeStore, read 
                     }
                     continue
                 }
+                if shape.type_binder.is_present() { continue }
                 let (parameters, result, error, result_source) = try typed_interface_signature(store, sources, declarations, layouts, mounts, libraries,
                     owner, none, shape)
                 if result_source.is_present() {
@@ -446,7 +472,7 @@ internal fn check_safe_typed_contracts(read store: mettle_types.TypeStore, read 
                     }
                     continue
                 }
-                try check_forwarding_default(store, sources, declarations, layouts, mounts, libraries, owner, contracts, shape,
+                try check_forwarding_default(store, sources, declarations, layouts, mounts, libraries, owner, index, contracts, shape,
                     parameters, result, error)
             }
         }

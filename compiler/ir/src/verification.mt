@@ -61,6 +61,9 @@ pub parent fn compatible_operand(read program: Program, expected: DataType, actu
             if !access_ok { return false }
             if ep.pointee.identity_key() == ap.pointee.identity_key() ||
                 types.pointee_value_type(ep.pointee).is(types.pointee_value_type(ap.pointee)) { return true }
+            let ptr_expected = if let Pointee.Store(inner) = ep.pointee { types.pointer_of(DataType.Store(inner)).is_present() } else { false }
+            let ptr_actual = if let Pointee.Store(inner) = ap.pointee { types.pointer_of(DataType.Store(inner)).is_present() } else { false }
+            if (ptr_expected && ap.is_scalar_pointee(Scalar.Usize)) || (ptr_actual && ep.is_scalar_pointee(Scalar.Usize)) { return true }
             let raw_expected = match ep.pointee { Pointee.Scalar(Scalar.U8) | Pointee.Scalar(Scalar.Unit) => true, _ => false }
             let raw_actual = match ap.pointee { Pointee.Scalar(Scalar.U8) | Pointee.Scalar(Scalar.Unit) => true, _ => false }
             return raw_expected || raw_actual

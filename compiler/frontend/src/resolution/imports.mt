@@ -1,5 +1,6 @@
 import alloc.hash_map.Map
 import alloc.vec.List
+import core.iter.Iterator
 import mettle_foundation.Span
 import mettle_syntax.{ NodeKind, SyntaxNode }
 import mettle_types.TypeStore
@@ -170,10 +171,10 @@ fn import_binding(read sources: List<SourceModule>, mut declarations: List<Decla
     var changed = false
     if let present(target) = namespace {
         let conflict = if let present(prior) = binding.namespace {
-            binding.namespace_origin != origin || prior != target
+            binding.namespace_origin < 4294967294u32 && (binding.namespace_origin != origin || prior != target)
         } else { sources[from].modules.contains_key(bound) }
         if conflict { throw CheckError(CheckPhase.Name, span, "duplicate explicit import binding") }
-        changed = binding.namespace.is_none()
+        changed = binding.namespace.is_none() || binding.namespace_origin >= 4294967294u32
         binding.namespace = present(target)
         binding.namespace_origin = origin
         binding.namespace_exported = exported
@@ -181,32 +182,33 @@ fn import_binding(read sources: List<SourceModule>, mut declarations: List<Decla
     }
     if let present(target) = function {
         let conflict = if let present(prior) = binding.function {
-            binding.function_origin != origin || prior.module_index != target.module_index || prior.index != target.index
-        } else { binding.constant.is_present() || declarations[from].names.contains_key(bound) ||
-            declarations[from].constant_names.contains_key(bound) }
+            binding.function_origin < 4294967294u32 &&
+                (binding.function_origin != origin || prior.module_index != target.module_index || prior.index != target.index)
+        } else { (binding.constant.is_present() && binding.constant_origin < 4294967294u32) ||
+            declarations[from].names.contains_key(bound) || declarations[from].constant_names.contains_key(bound) }
         if conflict { throw CheckError(CheckPhase.Name, span, "duplicate explicit import binding") }
-        changed = changed || binding.function.is_none()
+        changed = changed || binding.function.is_none() || binding.function_origin >= 4294967294u32
         binding.function = present(target)
         binding.function_origin = origin
         binding.function_exported = exported
     }
     if let present(target) = nominal {
         let conflict = if let present(prior) = binding.nominal {
-            binding.nominal_origin != origin || !prior.is(target)
+            binding.nominal_origin < 4294967294u32 && (binding.nominal_origin != origin || !prior.is(target))
         } else { declarations[from].type_names.contains_key(bound) }
         if conflict { throw CheckError(CheckPhase.Name, span, "duplicate explicit import binding") }
-        changed = changed || binding.nominal.is_none()
+        changed = changed || binding.nominal.is_none() || binding.nominal_origin >= 4294967294u32
         binding.nominal = present(target)
         binding.nominal_origin = origin
         binding.nominal_exported = exported
     }
     if let present(target) = constant {
         let conflict = if let present(prior) = binding.constant {
-            binding.constant_origin != origin || prior != target
-        } else { binding.function.is_present() || declarations[from].names.contains_key(bound) ||
-            declarations[from].constant_names.contains_key(bound) }
+            binding.constant_origin < 4294967294u32 && (binding.constant_origin != origin || prior != target)
+        } else { (binding.function.is_present() && binding.function_origin < 4294967294u32) ||
+            declarations[from].names.contains_key(bound) || declarations[from].constant_names.contains_key(bound) }
         if conflict { throw CheckError(CheckPhase.Name, span, "duplicate explicit import binding") }
-        changed = changed || binding.constant.is_none()
+        changed = changed || binding.constant.is_none() || binding.constant_origin >= 4294967294u32
         binding.constant = present(target)
         binding.constant_origin = origin
         binding.constant_exported = exported
@@ -241,6 +243,148 @@ fn import_binding(read sources: List<SourceModule>, mut declarations: List<Decla
     (true, changed)
 }
 
+fn import_glob(read sources: List<SourceModule>, mut declarations: List<Declarations>,
+    read constants: List<Constant>, from: usize, scope: usize, exported: bool): bool {
+    let accessible = inside_module(sources, from, scope)
+    var mod_entries = List<(List<u8>, usize, bool)>()
+    {
+        var keys = sources[scope].modules.keys()
+        while let present(key) = keys.next() {
+            let link = *sources[scope].modules.get(key).or_panic()
+            let is_pub = if let ModuleVisibility.Public = link.visibility { true } else { false }
+            if visible_at(sources, scope, from, link.visibility) && (!exported || is_pub) {
+                mod_entries.push((key.as_slice().to_vec(), link.index, is_pub))
+            }
+        }
+    }
+    var fn_entries = List<(List<u8>, FunctionDeclaration)>()
+    {
+        var keys = declarations[scope].names.keys()
+        while let present(key) = keys.next() {
+            let idx = *declarations[scope].names.get(key).or_panic()
+            let vis = declarations[scope].function_headers[idx].visibility
+            if visible_at(sources, scope, from, vis) && (!exported || vis.exported()) {
+                fn_entries.push((key.as_slice().to_vec(), FunctionDeclaration(scope, idx)))
+            }
+        }
+    }
+    var type_entries = List<(List<u8>, NominalType)>()
+    {
+        var keys = declarations[scope].type_names.keys()
+        while let present(key) = keys.next() {
+            let target = *declarations[scope].type_names.get(key).or_panic()
+            let vis = target.visibility(declarations)
+            if visible_at(sources, scope, from, vis) && (!exported || vis.exported()) {
+                type_entries.push((key.as_slice().to_vec(), target))
+            }
+        }
+    }
+    var const_entries = List<(List<u8>, usize)>()
+    {
+        var keys = declarations[scope].constant_names.keys()
+        while let present(key) = keys.next() {
+            let idx = *declarations[scope].constant_names.get(key).or_panic()
+            let vis = constants[idx].visibility
+            if visible_at(sources, scope, from, vis) && (!exported || vis.exported()) {
+                const_entries.push((key.as_slice().to_vec(), idx))
+            }
+        }
+    }
+    var changed = false
+    for entry in take mod_entries {
+        let (bound, target, is_pub) = take entry
+        if sources[from].modules.contains_key(bound) { continue }
+        var binding = if let present(prev) = declarations[from].imports.get(bound) { *prev }
+            else { Imported(none, none, none, none, 0u32, 0u32, 0u32, 0u32, false, false, false, false, false, none, 0u32) }
+        var updated = false
+        if let present(prior) = binding.namespace {
+            if binding.namespace_origin >= 4294967294u32 && prior != target && binding.namespace_origin != 4294967295u32 {
+                binding.namespace_origin = 4294967295u32
+                updated = true
+            }
+        } else {
+            binding.namespace = present(target)
+            binding.namespace_origin = 4294967294u32
+            binding.namespace_exported = exported
+            binding.namespace_public_target = is_pub
+            updated = true
+        }
+        if updated {
+            let _ = declarations[from].imports.insert(take bound, take binding)
+            changed = true
+        }
+    }
+    for (bound, target) in take fn_entries {
+        if declarations[from].names.contains_key(bound) || declarations[from].constant_names.contains_key(bound) { continue }
+        var binding = if let present(prev) = declarations[from].imports.get(bound) { *prev }
+            else { Imported(none, none, none, none, 0u32, 0u32, 0u32, 0u32, false, false, false, false, false, none, 0u32) }
+        if binding.constant.is_present() && binding.constant_origin < 4294967294u32 { continue }
+        var updated = false
+        if let present(prior) = binding.function {
+            if binding.function_origin >= 4294967294u32 &&
+                (prior.module_index != target.module_index || prior.index != target.index) &&
+                binding.function_origin != 4294967295u32 {
+                binding.function_origin = 4294967295u32
+                updated = true
+            }
+        } else {
+            binding.function = present(target)
+            binding.function_origin = 4294967294u32
+            binding.function_exported = exported
+            updated = true
+        }
+        if updated {
+            let _ = declarations[from].imports.insert(take bound, take binding)
+            changed = true
+        }
+    }
+    for (bound, target) in take type_entries {
+        if declarations[from].type_names.contains_key(bound) { continue }
+        var binding = if let present(prev) = declarations[from].imports.get(bound) { *prev }
+            else { Imported(none, none, none, none, 0u32, 0u32, 0u32, 0u32, false, false, false, false, false, none, 0u32) }
+        var updated = false
+        if let present(prior) = binding.nominal {
+            if binding.nominal_origin >= 4294967294u32 && !prior.is(target) && binding.nominal_origin != 4294967295u32 {
+                binding.nominal_origin = 4294967295u32
+                updated = true
+            }
+        } else {
+            binding.nominal = present(target)
+            binding.nominal_origin = 4294967294u32
+            binding.nominal_exported = exported
+            updated = true
+        }
+        if updated {
+            let _ = declarations[from].imports.insert(take bound, take binding)
+            changed = true
+        }
+    }
+    for (bound, target) in take const_entries {
+        if declarations[from].names.contains_key(bound) || declarations[from].constant_names.contains_key(bound) { continue }
+        var binding = if let present(prev) = declarations[from].imports.get(bound) { *prev }
+            else { Imported(none, none, none, none, 0u32, 0u32, 0u32, 0u32, false, false, false, false, false, none, 0u32) }
+        if binding.function.is_present() && binding.function_origin < 4294967294u32 { continue }
+        var updated = false
+        if let present(prior) = binding.constant {
+            if binding.constant_origin >= 4294967294u32 && prior != target && binding.constant_origin != 4294967295u32 {
+                binding.constant_origin = 4294967295u32
+                updated = true
+            }
+        } else {
+            binding.constant = present(target)
+            binding.constant_origin = 4294967294u32
+            binding.constant_exported = exported
+            updated = true
+        }
+        if updated {
+            let _ = declarations[from].imports.insert(take bound, take binding)
+            changed = true
+        }
+    }
+    let _ = accessible
+    changed
+}
+
 fn resolve_imports(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     read constants: List<Constant>,
     read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>, from: usize, macro_paths: bool): (bool, Span?) throws CheckError {
@@ -261,6 +405,14 @@ fn resolve_imports(read sources: List<SourceModule>, mut declarations: List<Decl
         }
         if item.children.end - item.children.begin > declaration.offset + 1u32 {
             let selection = node(parsed, child(parsed, item, declaration.offset + 1u32))
+            if selection.kind.is(NodeKind.ImportGlob) {
+                let present(scope) = try import_scope(sources, declarations, mounts, libraries, from, path, path.children.end, macro_paths) else {
+                    if unresolved.is_none() { unresolved = present(item.span) }
+                    continue
+                }
+                if import_glob(sources, mut declarations, constants, from, scope, declaration.exported) { changed = true }
+                continue
+            }
             if selection.kind.is(NodeKind.ImportGroup) {
                 let present(scope) = try import_scope(sources, declarations, mounts, libraries, from, path, path.children.end, macro_paths) else {
                     if unresolved.is_none() { unresolved = present(item.span) }

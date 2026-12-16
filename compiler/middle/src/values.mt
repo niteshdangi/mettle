@@ -365,6 +365,10 @@ pub parent fn lower_assignment<region r>(mut builder: Builder<region r>, read so
             }
         }
         let base = try storage_place(mut builder, source, parsed, checked, expressions, signature, child(parsed, parsed.nodes[target.index as usize], 0usize), true)
+        if let present(parent_fact) = expressions.expression(parent_id), let present(Binding.Local(root)) = parent_fact.binding {
+            if spelling != b"=" { builder.emit_field_event_read(root, member, parsed.nodes[target.index as usize].span) }
+            builder.emit_field_event_assign(root, member, at)
+        }
         var raw_right = try builder.take_value(right, at)
         if spelling != b"=" {
             let fty = try field_data_type(mut builder.types, checked[owner.module_index].products[owner.index].fields[member].field_type, at)
@@ -402,6 +406,13 @@ pub parent fn lower_assignment<region r>(mut builder: Builder<region r>, read so
             target = child(parsed, parsed.nodes[target.index as usize], 0usize)
         }
         let base = try storage_place(mut builder, source, parsed, checked, expressions, signature, child(parsed, parsed.nodes[target.index as usize], 0usize), true)
+        var p_id = child(parsed, parsed.nodes[target.index as usize], 0usize)
+        while parsed.nodes[p_id.index as usize].kind.is(NodeKind.Group) {
+            p_id = child(parsed, parsed.nodes[p_id.index as usize], 0usize)
+        }
+        if let present(pf) = expressions.expression(p_id), let present(Binding.Local(root)) = pf.binding {
+            builder.emit_field_event_assign(root, member, at)
+        }
         let raw_right = try builder.take_value(right, at)
         builder.emit(Operation.Ext(ExtOp(17u8, 0u8, 1u8, Scalar.Unit, owner.module_index, owner.index, base.slot, raw_right.slot, member)), Scalar.Unit, at)
         return
@@ -418,7 +429,21 @@ pub parent fn lower_assignment<region r>(mut builder: Builder<region r>, read so
             let scalar = try right.scalar(at)
             builder.emit_value(Operation.StaticAddress(StaticId(slot)), builder.types.place(Pointee.Scalar(scalar), PointerAccess.Mut), at)
             try builder.pop_value(at)
-        } else if let present(Binding.ProjectPlace(_, _) | Binding.Project(_, _)) = fact.binding {
+        } else if let present(Binding.ProjectPlace(_, member) | Binding.Project(_, member)) = fact.binding {
+            var target = child(parsed, item, 0usize)
+            while parsed.nodes[target.index as usize].kind.is(NodeKind.Group) {
+                target = child(parsed, parsed.nodes[target.index as usize], 0usize)
+            }
+            if parsed.nodes[target.index as usize].kind.is(NodeKind.Field) {
+                var p_id = child(parsed, parsed.nodes[target.index as usize], 0usize)
+                while parsed.nodes[p_id.index as usize].kind.is(NodeKind.Group) {
+                    p_id = child(parsed, parsed.nodes[p_id.index as usize], 0usize)
+                }
+                if let present(pf) = expressions.expression(p_id), let present(Binding.Local(root)) = pf.binding {
+                    if spelling != b"=" { builder.emit_field_event_read(root, member, parsed.nodes[target.index as usize].span) }
+                    builder.emit_field_event_assign(root, member, at)
+                }
+            }
             try storage_place(mut builder, source, parsed, checked, expressions, signature, child(parsed, item, 0usize), true)
         } else if parsed.nodes[child(parsed, item, 0usize).index as usize].kind.is(NodeKind.Field) {
             let base_f = child(parsed, item, 0usize)
@@ -426,6 +451,14 @@ pub parent fn lower_assignment<region r>(mut builder: Builder<region r>, read so
             let owner_place = try storage_place(mut builder, source, parsed, checked, expressions, signature, child(parsed, f_node, 0usize), true)
             if let present(ff) = expressions.expression(base_f),
                 let present(Binding.Project(owner, member) | Binding.ProjectPlace(owner, member) | Binding.LoadField(owner, member)) = ff.binding {
+                var p_id = child(parsed, f_node, 0usize)
+                while parsed.nodes[p_id.index as usize].kind.is(NodeKind.Group) {
+                    p_id = child(parsed, parsed.nodes[p_id.index as usize], 0usize)
+                }
+                if let present(pf) = expressions.expression(p_id), let present(Binding.Local(root)) = pf.binding {
+                    if spelling != b"=" { builder.emit_field_event_read(root, member, f_node.span) }
+                    builder.emit_field_event_assign(root, member, at)
+                }
                 var raw_right = try builder.take_value(right, at)
                 if spelling != b"=" {
                     let fty = try field_data_type(mut builder.types, checked[owner.module_index].products[owner.index].fields[member].field_type, at)
@@ -447,8 +480,10 @@ pub parent fn lower_assignment<region r>(mut builder: Builder<region r>, read so
         if spelling != b"=" || through_alias {
             let target = parsed.nodes[lhs.index as usize].span
             builder.blocks[builder.current].locals.push(LocalEvent.Read(slot, target))
+            builder.emit_whole_read(slot, target)
         }
         builder.blocks[builder.current].locals.push(LocalEvent.Assign(slot, at))
+        builder.emit_whole_assign(slot, at)
     }
     let value = if spelling == b"=" { right } else {
         let left = try builder.load(destination, at)

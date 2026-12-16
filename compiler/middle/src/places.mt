@@ -886,21 +886,22 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
                     let skipped = builder.edge(missed)
                     builder.close(Terminator.BranchOptionalCell(product, raw_in.slot, take taken, take skipped))
                     builder.enter(matched, 1usize)
+                    let _ = try builder.pop_value(span)
+                } else if let present(r) = raw_in.root {
+                    builder.emit(Operation.OwnedOptionalPresent(r), Scalar.Bool, span)
+                    let present_tag = try builder.pop_value(span)
+                    let matched = builder.continuation(none, span)
+                    builder.branch(present_tag.slot, matched, missed)
+                    builder.enter(matched)
                 } else {
                     let present(payload) = builder.types.optional_payload_of(raw_in.value_type) else { throw LoweringError.Inconsistent(span) }
-                    let input = if let present(r) = raw_in.root {
-                        builder.emit_value(Operation.MoveOwned(r), raw_in.value_type, span)
-                        let moved = try builder.pop_value(span)
-                        builder.blocks[builder.current].instructions.push(Instruction(Operation.InitOwned(r, moved.slot), span))
-                        moved
-                    } else { raw_in }
                     let matched = builder.continuation(present(builder.types.copy_value_type(payload)), span)
                     let taken = builder.edge(matched)
                     let skipped = builder.edge(missed)
-                    builder.close(Terminator.SwitchOptional(payload, input.slot, take taken, take skipped))
+                    builder.close(Terminator.SwitchOptional(payload, raw_in.slot, take taken, take skipped))
                     builder.enter(matched)
+                    let _ = try builder.pop_value(span)
                 }
-                let _ = try builder.pop_value(span)
                 builder.emit(Operation.Boolean(want_present), Scalar.Bool, span)
                 let yes = builder.edge(joined)
                 builder.close(Terminator.Jump(take yes))
@@ -952,18 +953,47 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
             if let present(Binding.OutcomeCheck(_, want_ok)) = fact.binding {
                 let raw_in = try builder.pop_value(span)
                 let present(outcome) = builder.types.outcome_of(raw_in.value_type) else { throw LoweringError.Inconsistent(span) }
-                let input = if let present(r) = raw_in.root {
-                    builder.emit_value(Operation.MoveOwned(r), raw_in.value_type, span)
-                    let moved = try builder.pop_value(span)
-                    builder.blocks[builder.current].instructions.push(Instruction(Operation.InitOwned(r, moved.slot), span))
-                    moved
-                } else { raw_in }
                 let joined = builder.continuation(present(DataType.from_scalar(Scalar.Bool)), span)
-                let ok_blk = builder.continuation(present(builder.types.effect_value_type(outcome.ok)), span)
-                let err_blk = builder.continuation(present(builder.types.effect_value_type(outcome.err)), span)
+                let ok_ty = builder.types.effect_value_type(outcome.ok)
+                let err_ty = builder.types.effect_value_type(outcome.err)
+                if let present(r) = raw_in.root {
+                    let ok_root = if owns_value(checked, builder.types, ok_ty) { builder.new_root(ok_ty).root } else { none }
+                    let err_root = if owns_value(checked, builder.types, err_ty) { builder.new_root(err_ty).root } else { none }
+                    let ok_blk = builder.continuation(if ok_root.is_present() { none } else { present(ok_ty) }, span)
+                    let err_blk = builder.continuation(if err_root.is_present() { none } else { present(err_ty) }, span)
+                    let ok_edge = builder.edge(ok_blk)
+                    let err_edge = builder.edge(err_blk)
+                    builder.close(Terminator.SwitchOwnedOutcome(outcome, r, ok_root, err_root, take ok_edge, take err_edge))
+                    builder.enter(ok_blk)
+                    let ok_v = if let present(oroot) = ok_root {
+                        builder.emit_value(Operation.MoveOwned(oroot), ok_ty, span)
+                        try builder.pop_value(span)
+                    } else { try builder.pop_value(span) }
+                    builder.emit_value(Operation.ConstructOutcome(outcome, false, ok_v.slot), raw_in.value_type, span)
+                    let ok_rebuilt = try builder.pop_value(span)
+                    builder.blocks[builder.current].instructions.push(Instruction(Operation.InitOwned(r, ok_rebuilt.slot), span))
+                    builder.emit(Operation.Boolean(want_ok), Scalar.Bool, span)
+                    let yes = builder.edge(joined)
+                    builder.close(Terminator.Jump(take yes))
+                    builder.enter(err_blk)
+                    let err_v = if let present(eroot) = err_root {
+                        builder.emit_value(Operation.MoveOwned(eroot), err_ty, span)
+                        try builder.pop_value(span)
+                    } else { try builder.pop_value(span) }
+                    builder.emit_value(Operation.ConstructOutcome(outcome, true, err_v.slot), raw_in.value_type, span)
+                    let err_rebuilt = try builder.pop_value(span)
+                    builder.blocks[builder.current].instructions.push(Instruction(Operation.InitOwned(r, err_rebuilt.slot), span))
+                    builder.emit(Operation.Boolean(!want_ok), Scalar.Bool, span)
+                    let no = builder.edge(joined)
+                    builder.close(Terminator.Jump(take no))
+                    builder.enter(joined)
+                    return
+                }
+                let ok_blk = builder.continuation(present(ok_ty), span)
+                let err_blk = builder.continuation(present(err_ty), span)
                 let ok_edge = builder.edge(ok_blk)
                 let err_edge = builder.edge(err_blk)
-                builder.close(Terminator.SwitchOutcome(outcome, input.slot, take ok_edge, take err_edge))
+                builder.close(Terminator.SwitchOutcome(outcome, raw_in.slot, take ok_edge, take err_edge))
                 builder.enter(ok_blk)
                 let _ = try builder.pop_value(span)
                 builder.emit(Operation.Boolean(want_ok), Scalar.Bool, span)

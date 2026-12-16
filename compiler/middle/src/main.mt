@@ -29,7 +29,7 @@ import intrinsics.{ lower_bytes_eq, lower_pointer_method, lower_ptr_intrinsic, s
 import expressions.{ evaluate, schedule_erasure };
 import control_flow.{ lower_if_guard, lower_if_optional, lower_for_start, lower_for_array,
     lower_for_windows, lower_loop_body, lower_while_single, lower_while_clause, lower_while_guard, lower_transfer };
-import borrow_lowering.{ lower_borrow_program, lower_borrow_program_with_reused };
+import borrow_lowering.{ enrich_async_coro_fields, lower_borrow_program, lower_borrow_program_with_reused, restore_async_coro_fields };
 import mettle_ir.borrow_effects.FunctionEffects;
 import mettle_ir.borrow_loans.{ check_program, check_program_with_summaries };
 import mettle_ir.borrow_check.LoanViolation;
@@ -289,6 +289,10 @@ type Builder<region r> {
     owned: List<OwnedRoot>
     split_targets: Set<usize>
     split_locals: Map<usize, (usize, usize, usize)>
+    field_tracks: Map<usize, (usize, usize)>
+    declared_locals: Set<usize>
+    next_track_slot: usize
+    has_field_events: bool
     format_roots: List<usize>
     cell_products: Set<(usize, usize)>
     async_state: AsyncState?
@@ -413,6 +417,8 @@ extend<region r> Builder<region r> {
         while self.locals.len() > size {
             let binding = self.locals.pop().or_panic()
             if binding.id < self.local_indices.len() { self.local_indices[binding.id] = none }
+            let _ = self.field_tracks.remove(binding.id)
+            let _ = self.declared_locals.remove(binding.id)
             // A `read` binding can share its owner's root; leaving the binding's scope must not drop the owner.
             var aliased = false
             if let present(root) = binding.value.root {
@@ -421,6 +427,65 @@ extend<region r> Builder<region r> {
                 }
             }
             if reachable && !aliased { self.drop_value(binding.value, span) }
+        }
+    }
+
+    mut fn register_field_tracks(slot: usize, count: usize): usize {
+        let base = self.next_track_slot
+        self.next_track_slot += count
+        let _ = self.field_tracks.insert(slot, (base, count))
+        self.has_field_events = true
+        base
+    }
+
+    mut fn emit_field_event_read(slot: usize, member: usize, span: Span): Unit {
+        if let present(info) = self.field_tracks.get(slot) {
+            let (base, count) = *info
+            if member < count {
+                self.blocks[self.current].locals.push(LocalEvent.Read(base + member, span))
+                self.has_field_events = true
+            }
+        }
+    }
+
+    mut fn emit_field_event_assign(slot: usize, member: usize, span: Span): Unit {
+        if let present(info) = self.field_tracks.get(slot) {
+            let (base, count) = *info
+            if member < count {
+                self.blocks[self.current].locals.push(LocalEvent.Assign(base + member, span))
+                self.has_field_events = true
+            }
+        }
+    }
+
+    mut fn emit_field_event_move(slot: usize, member: usize, span: Span): Unit {
+        if let present(info) = self.field_tracks.get(slot) {
+            let (base, count) = *info
+            if member < count {
+                self.blocks[self.current].locals.push(LocalEvent.Read(base + member, span))
+                self.blocks[self.current].locals.push(LocalEvent.Move(base + member))
+                self.has_field_events = true
+            }
+        }
+    }
+
+    mut fn emit_whole_read(slot: usize, span: Span): Unit {
+        if let present(info) = self.field_tracks.get(slot) {
+            let (base, count) = *info
+            for m in 0usize..count {
+                self.blocks[self.current].locals.push(LocalEvent.Read(base + m, span))
+            }
+            self.has_field_events = true
+        }
+    }
+
+    mut fn emit_whole_assign(slot: usize, span: Span): Unit {
+        if let present(info) = self.field_tracks.get(slot) {
+            let (base, count) = *info
+            for m in 0usize..count {
+                self.blocks[self.current].locals.push(LocalEvent.Assign(base + m, span))
+            }
+            self.has_field_events = true
         }
     }
 
@@ -1563,7 +1628,9 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
     let split_targets = places.split_bindings(source, parsed, expressions, signature.local_count)
     let cell_products = places.collect_cell_products(sources, checked)
     var builder = Builder(List<PendingBlock>(), 0usize, List<Value>(), List<LocalValue>(), take local_indices,
-        List<Work>(), List<LoopFrame>(), none, List<OwnedRoot>(), take split_targets, Map<usize, (usize, usize, usize)>(), List<usize>(), take cell_products, none, none, DataType.from_scalar(Scalar.Unit), mut store)
+        List<Work>(), List<LoopFrame>(), none, List<OwnedRoot>(), take split_targets, Map<usize, (usize, usize, usize)>(),
+        Map<usize, (usize, usize)>(), Set<usize>(), 0x4000_0000usize, false,
+        List<usize>(), take cell_products, none, none, DataType.from_scalar(Scalar.Unit), mut store)
     let _ = builder.add_block(List<DataType>(), span)
     match take async_setup {
         present((plan, coro_id, poll_enum, body_error, body_params, body_result)) => {
@@ -1672,6 +1739,9 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                 if let present((_, _)) = builder.types.scalar_place(value.value_type) {
                     let loaded = try builder.load(value, at)
                     builder.values.push(loaded)
+                } else if let present(pointer) = builder.types.pointer_of(value.value_type) {
+                    let elem_dt = builder.types.pointee_value_type(pointer.pointee)
+                    builder.emit_value(Operation.Ext(ExtOp.make(5u8, elem_dt, value.slot)), elem_dt, at)
                 } else { builder.values.push(value) }
             },
             Work.Erase(argument, at) => {
@@ -2236,7 +2306,7 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
         builder.current = block
         try builder.finish(Value(0usize, builder.failure_error, none), true, span)
     }
-    if expressions.has_place_takes() || !builder.owned.is_empty() { try verify_initialization(builder.blocks) }
+    if expressions.has_place_takes() || !builder.owned.is_empty() || builder.has_field_events { try verify_initialization(builder.blocks) }
     var blocks = List<Block>()
     for pending in take builder.blocks {
         let present(terminator) = take pending.terminator else { throw LoweringError.Inconsistent(pending.span) }
@@ -2381,6 +2451,7 @@ fn report_borrows_with_queries(read sources: List<SourceModule>, mut checked: Li
     read prev_summaries: BorrowSummaryCache, record_summaries: bool): BorrowSummaryCache throws LoweringError {
     if checked.is_empty() { return BorrowSummaryCache.new() }
     var store = core.mem.replace(mut checked[0usize].types, mettle_types.TypeStore.new())
+    let coro_saved = enrich_async_coro_fields(sources, checked, mut store)
     var gaps = List<Span>()
     var offsets = List<usize>()
     var program = lower_borrow_program_with_reused(sources, checked, mut store, mut gaps, reused_fns, mut offsets)
@@ -2413,6 +2484,7 @@ fn report_borrows_with_queries(read sources: List<SourceModule>, mut checked: Li
         }
     }
     if remap_failed {
+        restore_async_coro_fields(take coro_saved, mut store)
         checked[0usize].types = take store
         throw LoweringError.BorrowGap(Span(0, 0, 0))
     }
@@ -2422,6 +2494,7 @@ fn report_borrows_with_queries(read sources: List<SourceModule>, mut checked: Li
         report_lowering_issue(sources, "borrow checker cannot translate this yet", 0u32, gaps[index])
     }
     if !errors.is_empty() {
+        restore_async_coro_fields(take coro_saved, mut store)
         checked[0usize].types = take store
         // With METTLE_LOWERING_NOTES set, list every rejection, not only the first, so one run
         // shows all of them; the first is still the error thrown.
@@ -2433,6 +2506,7 @@ fn report_borrows_with_queries(read sources: List<SourceModule>, mut checked: Li
         throw LoweringError.Borrow(errors[0usize].span, errors[0usize].violation)
     }
     if !gaps.is_empty() {
+        restore_async_coro_fields(take coro_saved, mut store)
         checked[0usize].types = take store
         throw LoweringError.BorrowGap(gaps[0usize])
     }
@@ -2452,6 +2526,7 @@ fn report_borrows_with_queries(read sources: List<SourceModule>, mut checked: Li
             }
         }
     } else {
+        restore_async_coro_fields(take coro_saved, mut store)
         checked[0usize].types = take store
     }
     take next_cache
@@ -2499,6 +2574,7 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
     if sources.len() != checked.len() { throw LoweringError.Inconsistent(Span(0, 0, 0)) }
     try report_borrows(sources, mut checked)
     var modules = List<Module>()
+    var optional_products = List<(usize, usize)>()
     var entry: FunctionId? = none
     let arrays = static_array_ids(checked)
     var store = if checked.is_empty() { mettle_types.TypeStore.new() }
@@ -2678,7 +2754,39 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
                 continue
             }
             if !product.value_eligible && !product.read_eligible && product.region_field.is_none() {
-                products.push(none)
+                var opt_fields = with_capacity<DataType>(product.fields.len())
+                var opt_ok = true
+                for field in product.fields.as_slice() {
+                    match capture field_data_type(mut store, field.field_type, span) {
+                        success(fdt) => {
+                            if fdt.is_scalar(Scalar.Never) || store.is_ordering(fdt) || store.read_atomic_of(fdt).is_present() ||
+                                store.is_raw_byte_pointer(fdt) || store.optional_cell_of(fdt).is_present() ||
+                                store.exclusive_byte_descriptor_of(fdt).is_present() || store.is_va_list(fdt) ||
+                                (product.copyable && owns_value(checked, store, fdt)) {
+                                opt_ok = false
+                                break
+                            }
+                            opt_fields.push(fdt)
+                        },
+                        failure(_) => { opt_ok = false; break }
+                    }
+                }
+                if !opt_ok {
+                    products.push(none)
+                    continue
+                }
+                let destructor = if let present(id) = product.destructor, id.module_index < checked.len(),
+                    id.index < checked[id.module_index].bodies.len(), checked[id.module_index].bodies[id.index].expression_count() != 0usize {
+                    present(FunctionId(id.module_index, id.index))
+                } else { none }
+                if destructor.is_present() && product.copyable {
+                    products.push(none)
+                    continue
+                }
+                let mi = index
+                let pi = product_idx
+                optional_products.push((mi, pi))
+                products.push(present(Product(take opt_fields, span, false, none, product.copyable, destructor)))
                 continue
             }
             var fields = with_capacity<DataType>(product.fields.len())
@@ -2766,6 +2874,64 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
             enumerations.push(present(Enumeration(item.representation, take tags, take variants, item.copyable, span)))
         }
         modules.push(Module(take functions, take products, take enumerations))
+    }
+    var pruned = true
+    while pruned {
+        pruned = false
+        for pair in optional_products.as_slice() {
+            let mi = pair.0
+            let pi = pair.1
+            let keep = {
+                if let present(prod) = modules[mi].products[pi].as_view() {
+                    var ok = true
+                    for field in prod.fields.as_slice() {
+                        if let present(t) = store.product_of(field) {
+                            if let present(inner) = modules[t.module_index].products[t.index].as_view() {
+                                if inner.byte_tail || inner.region_field.is_present() || (prod.copyable && !inner.copyable) { ok = false; break }
+                            } else { ok = false; break }
+                        } else if let present(t) = store.enumeration_of(field) {
+                            if modules[t.module_index].enumerations[t.index].is_none() { ok = false; break }
+                        } else if let present((t, _)) = store.region_product_of(field) {
+                            if modules[t.module_index].products[t.index].is_none() { ok = false; break }
+                        } else if let present(t) = store.read_byte_product_of(field) {
+                            if let present(inner) = modules[t.module_index].products[t.index].as_view() {
+                                if !inner.byte_tail { ok = false; break }
+                            } else { ok = false; break }
+                        } else if let present((pt, acc)) = store.place_of(field) {
+                            match pt {
+                                Pointee.Scalar(_) => {},
+                                Pointee.Product(t) => { if modules[t.module_index].products[t.index].is_none() { ok = false; break } },
+                                Pointee.Enumeration(t) => {
+                                    if let PointerAccess.Mut = acc { ok = false; break }
+                                    if modules[t.module_index].enumerations[t.index].is_none() { ok = false; break }
+                                },
+                                _ => { ok = false; break }
+                            }
+                        } else if let present(payload) = store.optional_payload_of(field) {
+                            match payload {
+                                CopyPayload.Product(t) => { if modules[t.module_index].products[t.index].is_none() { ok = false; break } },
+                                CopyPayload.Enumeration(t) => { if modules[t.module_index].enumerations[t.index].is_none() { ok = false; break } },
+                                _ => {}
+                            }
+                        } else if store.pointer_of(field).is_present() || store.byte_slice_pointer_of(field).is_present() ||
+                            store.callable_of(field).is_present() || store.erased_of(field).is_present() ||
+                            store.array_of(field).is_present() || store.outcome_of(field).is_present() ||
+                            store.text_backing_of(field).is_present() || store.tracked_slice_of(field).is_present() ||
+                            store.mutable_bytes_of(field).is_present() || field.scalar().is_present() {
+                        } else if let DataType.Store(id) = field {
+                            if !store.contains(id) || mettle_types.store.layout.object_layout(store, id).is_none() || (prod.copyable && !store.is_copy(id)) {
+                                ok = false; break
+                            }
+                        } else { ok = false; break }
+                    }
+                    ok
+                } else { true }
+            }
+            if !keep {
+                modules[mi].products[pi] = none
+                pruned = true
+            }
+        }
     }
     var callables = List<mettle_types.CallableSignature>()
     var static_arrays = List<StaticArray>()

@@ -755,6 +755,17 @@ internal fn bind_variant_payload<region r>(read context: Context<region r>, mut 
             }
             return none
         }
+        if let present(outcome) = context.types.store.outcome_of(payload) {
+            let sub_arity = subpattern.children.end - subpattern.children.begin
+            if sub_arity != 2u32 { throw unsupported(subpattern.span) }
+            let sub_tag = node(parsed, child(parsed, subpattern, 0u32)).span
+            let sp = read bytes[sub_tag.begin as usize..sub_tag.end as usize]
+            if sp != b"success" && sp != b"failure" { throw unsupported(subpattern.span) }
+            let branch_payload = if sp == b"failure" { outcome.err } else { outcome.ok }
+            let _ = try bind_variant_payload(context, mut body, subpattern, context.types.store.effect_value_type(branch_payload), true, false,
+                register_bindings, read_payload)
+            return none
+        }
         if let DataType.Store(tid) = payload {
             if let present(nested) = store_enum_id(context, tid) {
                 let _ = try pattern_variant(context, mut body, id, nested, true, read_payload, register_bindings)
@@ -769,6 +780,17 @@ internal fn bind_variant_payload<region r>(read context: Context<region r>, mut 
                     let _ = try bind_variant_payload(context, mut body, subpattern, store_to_data_type(context, opt_tid), true, false,
                         register_bindings, read_payload)
                 }
+                return none
+            }
+            if let present((ok_tid, err_tid)) = context.types.store.outcome_parts(tid) {
+                let sub_arity = subpattern.children.end - subpattern.children.begin
+                if sub_arity != 2u32 { throw unsupported(subpattern.span) }
+                let sub_tag = node(parsed, child(parsed, subpattern, 0u32)).span
+                let sp = read bytes[sub_tag.begin as usize..sub_tag.end as usize]
+                if sp != b"success" && sp != b"failure" { throw unsupported(subpattern.span) }
+                let pay_tid = if sp == b"failure" { err_tid } else { ok_tid }
+                let _ = try bind_variant_payload(context, mut body, subpattern, store_to_data_type(context, pay_tid), true, false,
+                    register_bindings, read_payload)
                 return none
             }
             if context.types.store.is_sum(tid) {
@@ -1049,7 +1071,8 @@ fn check_tagged_match<region r>(read context: Context<region r>, mut body: Body,
                     }
                     throw CheckError(CheckPhase.Ownership, node(parsed, branch).span, "a readonly match payload cannot escape its arm")
                 }
-                if has_source {
+                if has_source && !body.required_constant &&
+                    context.owner.index < context.declarations[context.owner.module_index].functions.len() {
                     let fn_sig = read context.declarations[context.owner.module_index].functions[context.owner.index]
                     if fn_sig.result_source != present(source_index) {
                         if returning || fn_sig.result_source.is_none() {
@@ -2118,7 +2141,9 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
     if !taking, let present((storage, payload)) = try optional_cell_match(context, body, scrutinee) {
         let source = if let CellSource.Parameter(index) = storage { present(index) } else { none }
         let returning = if let present(tail) = body.cell_return_match { tail.index == id.index } else { false }
-        if returning && source != context.declarations[context.owner.module_index].functions[context.owner.index].result_source {
+        if returning && !body.required_constant &&
+            context.owner.index < context.declarations[context.owner.module_index].functions.len() &&
+            source != context.declarations[context.owner.module_index].functions[context.owner.index].result_source {
             throw CheckError(CheckPhase.Region, item.span, "returned cell payload must come from the declared input source")
         }
         body.record(scrutinee, Fact(none, present(Binding.ReadOptionalCell(storage, payload)), none))

@@ -475,11 +475,11 @@ fn check_read_operand<region r>(read context: Context<region r>, mut body: Body,
     if dereference.kind.is(NodeKind.Unary) {
         let op = try operator_span(parsed, dereference)
         if read bytes[op.begin as usize..op.end as usize] == b"*" {
-            if !body.unsafe_context {
-                throw CheckError(CheckPhase.Unsafe, op, "operation requires an unsafe block or unsafe function")
-            }
             let operand = child(parsed, dereference, 0u32)
             let value = try expression(context, mut body, operand, reachable)
+            if !body.unsafe_context && !(try super.places.safe_view_operand(context, body, operand)) {
+                throw CheckError(CheckPhase.Unsafe, op, "operation requires an unsafe block or unsafe function")
+            }
             if let present(ValueType.RawBytePointer(present(product), origin)) = value {
                 let result = present(ValueType.ReadByteProduct(product))
                 body.record(id, Fact(result, present(Binding.ByteReborrow(operand, product, origin)), none))
@@ -564,7 +564,8 @@ fn check_read_operand<region r>(read context: Context<region r>, mut body: Body,
     }
     if let present(expected) = expected_value, let present(operand_type) = expected.receiver_borrow_operand() {
         let operand = child(parsed, item, 0u32)
-        if let present(place) = try checked_place(context, mut body, operand) {
+        if let present(place) = try checked_place(context, mut body, operand),
+            !body.required_constant && context.owner.index < context.declarations[context.owner.module_index].functions.len() {
             let function = read context.declarations[context.owner.module_index].functions[context.owner.index]
             if let present(source) = function.result_source,
                 let present((_, cell_access)) = context.types.store.optional_cell_of(function.parameters[source]),
@@ -595,7 +596,15 @@ fn check_read_operand<region r>(read context: Context<region r>, mut body: Body,
             if !valid_source {
                 throw CheckError(CheckPhase.Ownership, item.span, "returned read place must come from the receiver")
             }
-            try require_value_type(context, mut body, place.target.scalar, operand_type, item.span)
+            let already_expected = if let present(actual_scalar) = place.target.scalar {
+                store_unify(context, mut body, actual_scalar, expected) || match (actual_scalar, expected) {
+                    (ValueType.ReadProduct(a) | ValueType.MutReceiverResult(a), ValueType.ReadProduct(b)) => a.is(b),
+                    _ => false
+                }
+            } else { false }
+            if !already_expected {
+                try require_value_type(context, mut body, place.target.scalar, operand_type, item.span)
+            }
             let result = present(expected)
             body.record(id, Fact(result, present(Binding.BorrowReceiver(operand)), none))
             return result
@@ -603,7 +612,13 @@ fn check_read_operand<region r>(read context: Context<region r>, mut body: Body,
         let ev = try expression(context, mut body, operand, reachable, false, false, none, false, false, true)
         if let present(actual_ev) = ev {
             let _ = mark_borrowed_deref_field_chain(parsed, mut body, operand, false)
-            try require_value_type(context, mut body, ev, operand_type, item.span)
+            let already_expected = store_unify(context, mut body, actual_ev, expected) || match (actual_ev, expected) {
+                (ValueType.ReadProduct(a) | ValueType.MutReceiverResult(a), ValueType.ReadProduct(b)) => a.is(b),
+                _ => false
+            }
+            if !already_expected {
+                try require_value_type(context, mut body, ev, operand_type, item.span)
+            }
             let result = present(expected)
             body.record(id, Fact(result, none, none))
             return result
@@ -660,7 +675,7 @@ fn check_mut_operand<region r>(read context: Context<region r>, mut body: Body, 
                     context.types.store.mutable_bytes_of(DataType.Store(tid)).is_present() ||
                     (if let present(PointerAccess.Mut) = context.types.store.byte_slice_pointer_of(DataType.Store(tid)) { true } else { false }) ||
                     (if let present((SliceElement.Byte, _)) = context.types.store.tracked_slice_of(DataType.Store(tid)) { true } else { false }) ||
-                    (if let present((_, _, true)) = store_deref_info(context, tid) { store_is_bytes(context, store_unwrap_view(context, tid).0) } else { false })
+                    (if let present((pointee, _, true)) = store_deref_info(context, tid) { store_is_bytes(context, pointee) } else { false })
                 },
                 _ => false
             }
@@ -699,6 +714,16 @@ fn check_mut_operand<region r>(read context: Context<region r>, mut body: Body, 
                 let res = if expected_value.is_present() { expected_value } else { present(ValueType.MutableBytes(SliceBacking.Anonymous)) }
                 body.record(inner_id, Fact(res, none, none))
                 body.record(id, Fact(res, none, none))
+                return res
+            }
+            if let present(ValueType.ErasedPointer(access, shape)) = pv {
+                if let PointerAccess.Read = access {
+                    throw CheckError(CheckPhase.Ownership, item.span, "mut view requires a mutable place")
+                }
+                let res = present(ValueType.Erased(shape))
+                let bind = present(Binding.Ext(26u8, 3u8, ptr_id, NodeId(0u32), NodeId(0u32)))
+                body.record(inner_id, Fact(res, bind, none))
+                body.record(id, Fact(res, bind, none))
                 return res
             }
             if let present(ValueType.Store(tid)) = pv,
@@ -805,6 +830,7 @@ fn check_mut_operand<region r>(read context: Context<region r>, mut body: Body, 
 fn default_is_taken<region r>(read context: Context<region r>, span: Span): bool {
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
+    if context.owner.index >= context.declarations[context.owner.module_index].functions.len() { return false }
     let signature = read context.declarations[context.owner.module_index].functions[context.owner.index]
     let function = node(parsed, signature.declaration)
     for pos in function.children.begin..function.children.end {
@@ -846,7 +872,8 @@ fn check_unary<region r>(read context: Context<region r>, mut body: Body, item: 
                 if !body.required_constant, node(parsed, root).kind.is(NodeKind.Name),
                     let present(place) = try checked_place(context, mut body, operand),
                     let present(value) = place.target.scalar, !value_is_non_scalar(context, value) {
-                    if let Binding.Parameter(index) = place.target.binding {
+                    if let Binding.Parameter(index) = place.target.binding,
+                        !body.required_constant && context.owner.index < context.declarations[context.owner.module_index].functions.len() {
                         let parameter = context.declarations[context.owner.module_index].functions[context.owner.index].parameters[index]
                         if let present((_, _)) = context.types.store.scalar_place(parameter) {
                             throw CheckError(CheckPhase.Ownership, node(parsed, root).span,
@@ -989,6 +1016,14 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
             present(elements.count)
         } else if let present(ValueType.Array(array)) = base {
             if !scalar_index {
+                let allows_unsized = projecting || byte_view || match expected_value {
+                    present(ValueType.TrackedSlice(_, _) | ValueType.MutableBytes(_) | ValueType.Text(_)) => true,
+                    present(ValueType.Store(etid)) => context.types.store.is_view(etid),
+                    _ => false
+                }
+                if !allows_unsized {
+                    throw CheckError(CheckPhase.Type, item.span, "unsized value requires a view or a metadata-supporting owner")
+                }
                 let (bounds, _) = try check_slice_range(context, mut body, subscript_node, reachable, base)
                 let view = present(if array.element.is(Scalar.U8) { ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) }
                     else { ValueType.TrackedSlice(SliceElement.Scalar(array.element), SliceBacking.Anonymous) })
@@ -1006,6 +1041,14 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
         } else if let present(ValueType.Store(tid)) = base,
             let present((_, present(length), _)) = store_index_info(context, tid) {
             if !scalar_index {
+                let allows_unsized = projecting || byte_view || match expected_value {
+                    present(ValueType.TrackedSlice(_, _) | ValueType.MutableBytes(_) | ValueType.Text(_)) => true,
+                    present(ValueType.Store(etid)) => context.types.store.is_view(etid),
+                    _ => false
+                }
+                if !allows_unsized {
+                    throw CheckError(CheckPhase.Type, item.span, "unsized value requires a view or a metadata-supporting owner")
+                }
                 let (bounds, view) = try check_slice_range(context, mut body, subscript_node, reachable, base)
                 body.record(id, Fact(view, present(bounds), none))
                 return view
@@ -1088,6 +1131,30 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
                             }
                         }
                         present(val_vt)
+                    } else if let present(app) = header.application.as_view(), app.arguments.len() >= 2usize,
+                        scalar_index,
+                        context.declarations[app.origin.module_index].products[app.origin.index].name.as_slice() == b"Table" {
+                        map_key_expected = present(ValueType.Concrete(Scalar.Usize))
+                        let present(d) = context.declarations[product.module_index].inherent_methods.get((0u8, product.index, b"get".to_vec())) else {
+                            if has_generic_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
+                                context.libraries, product, b"get".to_vec(), false) {
+                                body.product_demand = present(ProductDemand.GenericMethod(product, b"get".to_vec(), item.span))
+                            }
+                            throw unsupported(item.span)
+                        }
+                        let present(fi) = context.declarations[d.module_index].definition_ids[d.index] else {
+                            throw unsupported(item.span)
+                        }
+                        let get_res = context.declarations[d.module_index].functions[fi].result
+                        let elem_vt = if let present(cp) = context.types.store.optional_payload_of(get_res) {
+                            ValueType.from_data(context.types.store, context.types.store.copy_value_type(cp))
+                        } else if let present(pay_tid) = context.types.store.optional_payload(get_res.id()) {
+                            store_value_type(context, pay_tid)
+                        } else {
+                            throw unsupported(item.span)
+                        }
+                        binding = present(Binding.MapIndex(FunctionId(d.module_index, fi), child(parsed, item, 0u32), subscript))
+                        present(elem_vt)
                     } else if header.name.as_slice() == b"ArgsOs" {
                         let std_os = context.declarations[product.module_index].type_names.get(b"OsString".to_vec())
                         if scalar_index { binding = present(Binding.Ext(31u8, 0u8, child(parsed, item, 0u32), subscript, NodeId(0u32))) }
@@ -1097,6 +1164,22 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
                         else { throw unsupported(item.span) }
                     } else {
                         if !scalar_index {
+                            for m_idx in 0usize..context.declarations.len() {
+                                if let present(nominal) = context.declarations[m_idx].type_names.get(b"IndexRange".to_vec()),
+                                    let NominalType.Interface(contract) = *nominal,
+                                    let success(fn_id) = capture context.declarations[contract.module_index].interfaces.select(
+                                        contract.index, interfaces.Target.Product(product), List<Pointee>(), b"index_range".to_vec(), item.span) {
+                                    let sig = read context.declarations[fn_id.module_index].functions[fn_id.index]
+                                    let valid_bounds = sig.parameters.len() == 3usize &&
+                                        sig.parameters[1usize].is_scalar(Scalar.Usize) &&
+                                        if let present(eid) = context.types.store.enumeration_of(sig.parameters[2usize]) {
+                                            context.declarations[eid.module_index].enumerations[eid.index].name.as_slice() == b"RangeEnd"
+                                        } else { false }
+                                    if !valid_bounds {
+                                        throw CheckError(CheckPhase.Type, item.span, "range indexing protocol requires bounds usize and core.ops.RangeEnd")
+                                    }
+                                }
+                            }
                             throw CheckError(CheckPhase.Type, item.span, "range indexing requires an array, slice or a type implementing core.ops.IndexRange")
                         }
                         if value.is_text() && scalar_index {
@@ -1119,7 +1202,14 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
             }
         } else { none }
         if subscript_node.kind.is(NodeKind.Range) {
-            if let present(ValueType.MutableBytes(_)) = base { throw unsupported(subscript_node.span) }
+            let allows_unsized = projecting || byte_view || match expected_value {
+                present(ValueType.TrackedSlice(_, _) | ValueType.MutableBytes(_) | ValueType.Text(_)) => true,
+                present(ValueType.Store(tid)) => context.types.store.is_view(tid),
+                _ => false
+            }
+            if !allows_unsized {
+                throw CheckError(CheckPhase.Type, item.span, "unsized value requires a view or a metadata-supporting owner")
+            }
             let (bounds, view) = try check_slice_range(context, mut body, subscript_node, reachable, base)
             body.record(id, Fact(view, present(bounds), none))
             return view
@@ -1131,7 +1221,8 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
         }
         let symbolic_extent = if !context.type_arguments.is_empty(),
             let present(fact) = body.expressions[ungroup(parsed, base_id).index as usize - body.first],
-            let present(Binding.Parameter(slot)) = fact.binding {
+            let present(Binding.Parameter(slot)) = fact.binding,
+            !body.required_constant && context.owner.index < context.declarations[context.owner.module_index].parameter_owners.len() {
             let owner = read context.declarations[context.owner.module_index]
             let header = read owner.function_headers[owner.parameter_owners[context.owner.index]]
             if let present(generic) = header.generics.as_view(), slot < generic.parameters.len(),
@@ -1155,7 +1246,8 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
     var binding: Binding? = none
     let scalar = {
         if item.kind.is(NodeKind.Name) && !context.type_arguments.is_empty() &&
-            resolve_local_binding(body, try name(bytes, parsed, item)).is_none() {
+            resolve_local_binding(body, try name(bytes, parsed, item)).is_none(),
+            !body.required_constant && context.owner.index < context.declarations[context.owner.module_index].parameter_owners.len() {
             let spelling = try name(bytes, parsed, item)
             let owner = read context.declarations[context.owner.module_index]
             let header = read owner.function_headers[owner.parameter_owners[context.owner.index]]
@@ -1308,6 +1400,9 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                     } else { value }
                 } else { value }
                 let result = present(value)
+                if body.safe_view_nodes.contains(ungroup(parsed, base).index) {
+                    let _ = body.safe_view_nodes.insert(id.index + 0u32)
+                }
                 body.record(id, Fact(result, present(Binding.Project(product, field_index)), none))
                 return result
             }

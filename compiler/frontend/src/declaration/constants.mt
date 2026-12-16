@@ -164,11 +164,40 @@ enum EvalValue {
     Unit,
     Enum(usize, List<u8>, u128, List<EvalValue>),
     NamedEnum(usize, List<u8>, u128, List<List<u8>>, List<EvalValue>),
-    Product(List<List<u8>>, List<EvalValue>),
+    Product(List<List<u8>>, List<EvalValue>, (usize, NodeId)?),
     Tuple(List<EvalValue>),
     Array(List<EvalValue>),
     Optional(bool, List<EvalValue>),
-    Outcome(bool, List<EvalValue>)
+    Outcome(bool, List<EvalValue>),
+    LocalView(bool, List<EvalValue>)
+}
+
+fn contains_local_view(read val: EvalValue): bool {
+    match val {
+        EvalValue.LocalView(_, _) => true,
+        EvalValue.Enum(_, _, _, fields) => contains_local_view_list(fields),
+        EvalValue.NamedEnum(_, _, _, _, fields) => contains_local_view_list(fields),
+        EvalValue.Product(_, fields, _) => contains_local_view_list(fields),
+        EvalValue.Tuple(fields) => contains_local_view_list(fields),
+        EvalValue.Array(fields) => contains_local_view_list(fields),
+        EvalValue.Optional(_, fields) => contains_local_view_list(fields),
+        EvalValue.Outcome(_, fields) => contains_local_view_list(fields),
+        _ => false
+    }
+}
+
+fn contains_local_view_list(read fields: List<EvalValue>): bool {
+    for item in fields.as_slice() {
+        if contains_local_view(item) { return true }
+    }
+    false
+}
+
+type EvalState {
+    values: List<Value?>
+    eval_cache: List<EvalValue?>
+    visiting: List<bool>
+    steps: usize
 }
 
 // Values compared structurally by `==` and `!=` rather than as bits.
@@ -205,12 +234,12 @@ fn clone_eval(read value: EvalValue): EvalValue {
             for item in fields.as_slice() { copied.push(clone_eval(item)) }
             EvalValue.Outcome(ok, take copied)
         },
-        EvalValue.Product(names, fields) => {
+        EvalValue.Product(names, fields, drop_info) => {
             var c_names = with_capacity<List<u8>>(names.len())
             for nm in names.as_slice() { c_names.push(nm.as_slice().to_vec()) }
             var copied = with_capacity<EvalValue>(fields.len())
             for item in fields.as_slice() { copied.push(clone_eval(item)) }
-            EvalValue.Product(take c_names, take copied)
+            EvalValue.Product(take c_names, take copied, drop_info)
         },
         EvalValue.Tuple(fields) => {
             var copied = with_capacity<EvalValue>(fields.len())
@@ -226,6 +255,11 @@ fn clone_eval(read value: EvalValue): EvalValue {
             var copied = with_capacity<EvalValue>(payload.len())
             for item in payload.as_slice() { copied.push(clone_eval(item)) }
             EvalValue.Optional(present_flag, take copied)
+        },
+        EvalValue.LocalView(writable, inner) => {
+            var copied = with_capacity<EvalValue>(inner.len())
+            for item in inner.as_slice() { copied.push(clone_eval(item)) }
+            EvalValue.LocalView(writable, take copied)
         }
     }
 }
@@ -391,7 +425,38 @@ fn find_const_in_scope(read sources: List<SourceModule>, read declarations: List
     none
 }
 
-fn find_product_field_names(read sources: List<SourceModule>, scope: usize, read prod_name: [u8]): List<List<u8>>? throws CheckError {
+fn find_non_const_fn(read sources: List<SourceModule>, scope: usize, read fn_name: [u8]): bool throws CheckError {
+    let source = source_file(sources, scope)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    for decl in sources[scope].items.as_slice() {
+        let item = node(parsed, decl.id)
+        if !item.kind.is(NodeKind.Function) { continue }
+        var offset = decl.offset
+        let count = item.children.end - item.children.begin
+        var is_const = false
+        while offset < count {
+            let part = node(parsed, child(parsed, item, offset))
+            if part.kind.is(NodeKind.Visibility) { offset += 1u32; continue }
+            if part.kind.is(NodeKind.Modifier) {
+                if read bytes[part.span.begin as usize..part.span.end as usize] == b"const" { is_const = true }
+                offset += 1u32
+                continue
+            }
+            break
+        }
+        if is_const || offset >= count { continue }
+        let id_node = node(parsed, child(parsed, item, offset))
+        if id_node.kind.is(NodeKind.Name),
+            let success(sp) = take capture name(bytes, parsed, id_node),
+            sp.as_slice() == fn_name {
+            return true
+        }
+    }
+    false
+}
+
+fn find_product_field_names(read sources: List<SourceModule>, scope: usize, read prod_name: [u8]): (List<List<u8>>, (usize, NodeId)?)? throws CheckError {
     let source = source_file(sources, scope)
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
@@ -410,6 +475,7 @@ fn find_product_field_names(read sources: List<SourceModule>, scope: usize, read
             let success(sp) = capture name(bytes, parsed, id_node),
             sp.as_slice() == prod_name {
             var fields = List<List<u8>>()
+            var drop_info: (usize, NodeId)? = none
             var fi = offset + 1u32
             if fi < count && node(parsed, child(parsed, item, fi)).kind.is(NodeKind.GenericParameters) { fi += 1u32 }
             if fi < count {
@@ -424,11 +490,14 @@ fn find_product_field_names(read sources: List<SourceModule>, scope: usize, read
                             if f_off < f_cnt {
                                 fields.push(try name(bytes, parsed, node(parsed, child(parsed, fn_node, f_off))))
                             }
+                        } else if fn_node.kind.is(NodeKind.Destructor) && fn_node.children.end > fn_node.children.begin {
+                            let body_id = parsed.children[(fn_node.children.end - 1u32) as usize]
+                            drop_info = present((scope, body_id))
                         }
                     }
                 }
             }
-            return present(take fields)
+            return present((take fields, drop_info))
         }
     }
     none
@@ -514,7 +583,7 @@ fn bind_eval_pattern(read source: SourceFile, pat_id: NodeId, read value: EvalVa
     if pat.kind.is(NodeKind.PatternTuple) {
         let fields = match value {
             EvalValue.Tuple(f) => f.as_slice(),
-            EvalValue.Product(_, f) => f.as_slice(),
+            EvalValue.Product(_, f, _) => f.as_slice(),
             _ => throw CheckError(CheckPhase.Type, pat.span, "tuple pattern requires a tuple or product value")
         }
         let n = (pat.children.end - pat.children.begin) as usize
@@ -550,7 +619,7 @@ fn match_eval_pattern(read sources: List<SourceModule>, read source: SourceFile,
     if pat.kind.is(NodeKind.PatternTuple) {
         let fields = match value {
             EvalValue.Tuple(f) => f.as_slice(),
-            EvalValue.Product(_, f) => f.as_slice(),
+            EvalValue.Product(_, f, _) => f.as_slice(),
             _ => { return false }
         }
         let n = (pat.children.end - pat.children.begin) as usize
@@ -715,14 +784,13 @@ fn match_literal_node(read sources: List<SourceModule>, read source: SourceFile,
 }
 
 fn eval_constant(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
-    mut values: List<Value?>, mut eval_cache: List<EvalValue?>, mut visiting: List<bool>,
-    index: usize, at: Span, depth: usize, mut steps: usize): EvalValue throws CheckError {
-    if let present(cached) = eval_cache[index].as_view() {
+    mut state: EvalState, index: usize, at: Span, depth: usize): EvalValue throws CheckError {
+    if let present(cached) = state.eval_cache[index].as_view() {
         return clone_eval(cached)
     }
-    if visiting[index] {
+    if state.visiting[index] {
         let decl = declarations[index]
-        var message = if decl.is_static { "cycle in required static initialization" } else { "cycle in constant evaluation" }
+        var message = "cycle in required static initialization"
         var report_span = at
         let src = source_file(sources, decl.module_index)
         for item_ref in sources[decl.module_index].items.as_slice() {
@@ -731,11 +799,7 @@ fn eval_constant(read sources: List<SourceModule>, read declarations: List<Const
                 item_node.children.end > item_node.children.begin &&
                 src.syntax.children[(item_node.children.end - 1u32) as usize].index == decl.initializer.index {
                 report_span = item_node.span
-                message = if item_node.kind.is(NodeKind.Static) {
-                    "cycle in required static initialization"
-                } else {
-                    "cycle in constant evaluation"
-                }
+                message = "cycle in required static initialization"
                 break
             }
             if item_node.kind.is(NodeKind.Extension) && item_node.children.end > item_node.children.begin {
@@ -756,23 +820,21 @@ fn eval_constant(read sources: List<SourceModule>, read declarations: List<Const
         }
         throw CheckError(CheckPhase.Constant, report_span, message)
     }
-    visiting[index] = true
+    state.visiting[index] = true
     let declaration = declarations[index]
     let result = if let present(array) = declaration.elements {
         var elems = with_capacity<EvalValue>(array.count)
         if array.repeat {
             let src = source_file(sources, declarations[array.start].module_index)
             let sp = node(src.syntax, declarations[array.start].initializer).span
-            let elem = try eval_constant(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                array.start, sp, depth, mut steps)
+            let elem = try eval_constant(sources, declarations, bodies, mut state, array.start, sp, depth)
             for _ in 0usize..array.count { elems.push(clone_eval(read elem)) }
         } else {
             for pos in 0usize..array.count {
                 let elem_idx = array.start + pos
                 let src = source_file(sources, declarations[elem_idx].module_index)
                 let sp = node(src.syntax, declarations[elem_idx].initializer).span
-                elems.push(try eval_constant(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                    elem_idx, sp, depth, mut steps))
+                elems.push(try eval_constant(sources, declarations, bodies, mut state, elem_idx, sp, depth))
             }
         }
         EvalValue.Array(take elems)
@@ -781,55 +843,1020 @@ fn eval_constant(read sources: List<SourceModule>, read declarations: List<Const
         var returning = List<EvalValue>()
         let is_deferred = if let ConstantType.Deferred(_) = declaration.ty { true } else { false }
         let const_idx = if is_deferred { none } else { present(index) }
-        try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-            const_idx, declaration.module_index, declaration.initializer, mut env, mut returning, depth, mut steps)
+        try eval_node(sources, declarations, bodies, mut state,
+            const_idx, declaration.module_index, declaration.initializer, mut env, mut returning, depth)
     }
-    visiting[index] = false
+    state.visiting[index] = false
+    if depth == 0usize {
+        if match result { EvalValue.LocalView(_, _) => true, _ => false } {
+            throw CheckError(CheckPhase.Constant, at,
+                "constant pointer is dangling, misaligned or out of bounds")
+        }
+        if contains_local_view(read result) {
+            throw CheckError(CheckPhase.Constant, at,
+                "constant result cannot retain a pointer or view of local storage")
+        }
+    }
     if let present(pub_val) = eval_to_public(read result) {
-        values[index] = present(pub_val)
+        state.values[index] = present(pub_val)
     }
-    eval_cache[index] = present(clone_eval(read result))
+    state.eval_cache[index] = present(clone_eval(read result))
     result
 }
 
-fn eval_node(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
-    mut values: List<Value?>, mut eval_cache: List<EvalValue?>, mut visiting: List<bool>,
-    const_index: usize?, module_index: usize, id: NodeId,
-    mut env: List<(List<u8>, EvalValue)>, mut returning: List<EvalValue>,
-    depth: usize, mut steps: usize): EvalValue throws CheckError {
+fn eval_drop_scope(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
+    mut state: EvalState, mut env: List<(List<u8>, EvalValue)>, mark: usize, depth: usize): Unit throws CheckError {
+    var idx = env.len()
+    while idx > mark {
+        idx -= 1usize
+        let item = clone_eval(read env[idx].1)
+        if let EvalValue.Product(_, _, drop_opt) = item, let present(drop_info) = drop_opt {
+            var drop_env = List<(List<u8>, EvalValue)>()
+            drop_env.push((b"self".to_vec(), clone_eval(read env[idx].1)))
+            var drop_ret = List<EvalValue>()
+            let _ = try eval_node(sources, declarations, bodies, mut state,
+                none, drop_info.0, drop_info.1, mut drop_env, mut drop_ret, depth + 1usize)
+        }
+    }
+    env.truncate(mark)
+}
+
+fn eval_field(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
+    mut state: EvalState, const_index: usize?, module_index: usize, id: NodeId,
+    mut env: List<(List<u8>, EvalValue)>, mut returning: List<EvalValue>, depth: usize): EvalValue throws CheckError {
     let source = source_file(sources, module_index)
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
     let item = node(parsed, id)
-    if steps == 0usize {
-        throw CheckError(CheckPhase.Limit, item.span, "constant evaluation exceeded the step budget")
-    }
-    steps -= 1usize
-    let fact_opt = if let present(ci) = const_index, ci < bodies.len() {
-        bodies[ci].expression(id)
-    } else { none }
+    let fact_opt = if let present(ci) = const_index, ci < bodies.len() { bodies[ci].expression(id) } else { none }
     if let present(fact) = fact_opt {
-        if let present(bits) = fact.integer {
-            return EvalValue.Bits(fact.scalar.or(Scalar.I32), bits)
+        if let present(Binding.Constant(target)) = fact.binding {
+            return try eval_constant(sources, declarations, bodies, mut state, target, item.span, depth)
         }
-        if let present(Binding.TypeIdentity(identity)) = fact.binding {
-            return EvalValue.Identity(identity)
-        }
-        if let present(Binding.EnumVariant(bits)) = fact.binding {
-            let m = if let present(eid) = fact.enumeration { eid.module_index } else { module_index }
-            let var_name = if item.kind.is(NodeKind.Field) {
-                try name(bytes, parsed, node(parsed, child(parsed, item, 1u32)))
-            } else { List<u8>() }
-            return EvalValue.Enum(m, take var_name, bits, List<EvalValue>())
+        if let present(Binding.Project(_, member) | Binding.ProjectPlace(_, member)) = fact.binding {
+            let base = try eval_node(sources, declarations, bodies, mut state,
+                const_index, module_index, child(parsed, item, 0u32), mut env, mut returning, depth)
+            return match base {
+                EvalValue.Tuple(fields) => clone_eval(read fields[member]),
+                EvalValue.Product(_, fields, _) => clone_eval(read fields[member]),
+                _ => throw CheckError(CheckPhase.Type, item.span, "cannot project field in constant")
+            }
         }
     }
+    let base_id = child(parsed, item, 0u32)
+    let base_node = node(parsed, base_id)
+    let member_node = node(parsed, child(parsed, item, 1u32))
+    let member_raw = read bytes[member_node.span.begin as usize..member_node.span.end as usize]
+    if base_node.kind.is(NodeKind.Name) {
+        let base_sp = try name(bytes, parsed, base_node)
+        if let present(scalar) = primitive_scalar(base_sp.as_slice()), scalar.integer_width() != 0u32 {
+            let width = scalar.integer_width()
+            if member_raw == b"BITS" || member_raw == b"`BITS`" { return EvalValue.Bits(Scalar.U32, width as u128) }
+            if member_raw == b"MAX" || member_raw == b"`MAX`" {
+                return EvalValue.Bits(scalar, scalar.integer_mask() >> (scalar.is_signed() as u32))
+            }
+            if member_raw == b"MIN" || member_raw == b"`MIN`" {
+                let v = if scalar.is_signed() { 1u128 << (width - 1u32) } else { 0u128 }
+                return EvalValue.Bits(scalar, v)
+            }
+        }
+        if base_sp.as_slice() == b"char" {
+            if member_raw == b"MAX" || member_raw == b"`MAX`" { return EvalValue.Bits(Scalar.Char, 0x10ffffu128) }
+            if member_raw == b"MIN" || member_raw == b"`MIN`" { return EvalValue.Bits(Scalar.Char, 0u128) }
+        }
+        if let present(scalar) = primitive_scalar(base_sp.as_slice()), scalar.is_float() {
+            let f64_ty = scalar.is(Scalar.F64)
+            if member_raw == b"MIN" { return EvalValue.Bits(scalar, if f64_ty { 0xffefffffffffffffu64 as u128 } else { 0xff7fffffu64 as u128 }) }
+            if member_raw == b"MAX" { return EvalValue.Bits(scalar, if f64_ty { 0x7fefffffffffffffu64 as u128 } else { 0x7f7fffffu64 as u128 }) }
+            if member_raw == b"EPSILON" { return EvalValue.Bits(scalar, if f64_ty { 0x3cb0000000000000u64 as u128 } else { 0x34000000u64 as u128 }) }
+            if member_raw == b"MIN_POSITIVE" { return EvalValue.Bits(scalar, if f64_ty { 0x0010000000000000u64 as u128 } else { 0x00800000u64 as u128 }) }
+            if member_raw == b"NAN" { return EvalValue.Bits(scalar, if f64_ty { 0x7ff8000000000000u64 as u128 } else { 0x7fc00000u64 as u128 }) }
+            if member_raw == b"INFINITY" { return EvalValue.Bits(scalar, if f64_ty { 0x7ff0000000000000u64 as u128 } else { 0x7f800000u64 as u128 }) }
+            if member_raw == b"NEG_INFINITY" { return EvalValue.Bits(scalar, if f64_ty { 0xfff0000000000000u64 as u128 } else { 0xff800000u64 as u128 }) }
+            if member_raw == b"DIGITS" { return EvalValue.Bits(Scalar.U32, if f64_ty { 15u128 } else { 6u128 }) }
+            if member_raw == b"MANTISSA_DIGITS" { return EvalValue.Bits(Scalar.U32, if f64_ty { 53u128 } else { 24u128 }) }
+            if member_raw == b"RADIX" { return EvalValue.Bits(Scalar.U32, 2u128) }
+            if member_raw == b"MIN_EXP" { return EvalValue.Bits(Scalar.I32, (if f64_ty { (-1021i32) as u32 } else { (-125i32) as u32 }) as u128) }
+            if member_raw == b"MAX_EXP" { return EvalValue.Bits(Scalar.I32, if f64_ty { 1024u128 } else { 128u128 }) }
+            if member_raw == b"MIN_10_EXP" { return EvalValue.Bits(Scalar.I32, (if f64_ty { (-307i32) as u32 } else { (-37i32) as u32 }) as u128) }
+            if member_raw == b"MAX_10_EXP" { return EvalValue.Bits(Scalar.I32, if f64_ty { 308u128 } else { 38u128 }) }
+        }
+        let member_name = try name(bytes, parsed, member_node)
+        if let present(disc) = try find_enum_variant(sources, module_index, base_sp.as_slice(), member_name.as_slice()) {
+            return EvalValue.Enum(module_index, take member_name, disc, List<EvalValue>())
+        }
+    }
+    let base_val = capture eval_node(sources, declarations, bodies, mut state,
+        const_index, module_index, base_id, mut env, mut returning, depth)
+    if let success(base) = take base_val {
+        match base {
+            EvalValue.Tuple(fields) => {
+                let (_, idx) = try integer(member_raw, member_node.span)
+                if idx as usize >= fields.len() { throw CheckError(CheckPhase.Type, member_node.span, "tuple index out of bounds") }
+                return clone_eval(read fields[idx as usize])
+            },
+            EvalValue.Product(fnames, fields, _) => {
+                let mname = try name(bytes, parsed, member_node)
+                for fi in 0usize..fnames.len() {
+                    if fnames[fi].as_slice() == mname.as_slice() {
+                        return clone_eval(read fields[fi])
+                    }
+                }
+                if let success((_, idx)) = capture integer(member_raw, member_node.span), (idx as usize) < fields.len() {
+                    return clone_eval(read fields[idx as usize])
+                }
+                throw CheckError(CheckPhase.Name, member_node.span, "unknown constant product field")
+            },
+            EvalValue.Text(m, sp) => {
+                if member_raw == b"bytes" {
+                    var d = Diagnostics()
+                    let sbytes = source_file(sources, m).bytes.as_slice()
+                    let decoded = text_literal(read sbytes[sp.begin as usize..sp.end as usize], sp, mut d).or(List<u8>())
+                    return EvalValue.Bytes(take decoded)
+                }
+                throw CheckError(CheckPhase.Type, item.span, "unsupported field access in constant")
+            },
+            _ => throw CheckError(CheckPhase.Type, item.span, "unsupported field access in constant")
+        }
+    }
+    var mods = List<List<u8>>()
+    var cur = base_node
+    while cur.kind.is(NodeKind.Field) {
+        mods.push(try name(bytes, parsed, node(parsed, child(parsed, cur, 1u32))))
+        cur = node(parsed, child(parsed, cur, 0u32))
+    }
+    if cur.kind.is(NodeKind.Name) {
+        mods.push(try name(bytes, parsed, cur))
+        mods.reverse()
+        var scope = module_index
+        var resolved = true
+        let member_name = try name(bytes, parsed, member_node)
+        for i in 0usize..mods.len() {
+            if let present(next_scope) = resolve_module_step(sources, scope, mods[i].as_slice()) {
+                scope = next_scope
+            } else if i + 1usize == mods.len(),
+                let present(disc) = try find_enum_variant(sources, scope, mods[i].as_slice(), member_name.as_slice()) {
+                return EvalValue.Enum(scope, take member_name, disc, List<EvalValue>())
+            } else {
+                resolved = false
+                break
+            }
+        }
+        if resolved, let present(target) = try find_const_in_scope(sources, declarations, scope, member_name.as_slice()) {
+            return try eval_constant(sources, declarations, bodies, mut state, target, item.span, depth)
+        }
+        if mods.len() == 1usize {
+            let owner_word = mods[0usize].as_slice()
+            let src_m = source_file(sources, module_index)
+            let pm = read src_m.syntax
+            let bm = src_m.bytes.as_slice()
+            var assoc_target: usize? = none
+            for decl_ref in sources[module_index].items.as_slice() {
+                let ext = node(pm, decl_ref.id)
+                if !ext.kind.is(NodeKind.Extension) || ext.children.end <= ext.children.begin { continue }
+                let ext_target = node(pm, child(pm, ext, decl_ref.offset))
+                let target_matches = owner_word == b"Self" ||
+                    read bm[ext_target.span.begin as usize..ext_target.span.end as usize] == owner_word
+                if !target_matches { continue }
+                let members = node(pm, pm.children[(ext.children.end - 1u32) as usize])
+                for mp in members.children.begin..members.children.end {
+                    let mnode = node(pm, pm.children[mp as usize])
+                    if !mnode.kind.is(NodeKind.Constant) || mnode.children.end <= mnode.children.begin { continue }
+                    var co = 0u32
+                    let cc = mnode.children.end - mnode.children.begin
+                    while co < cc {
+                        let part = node(pm, child(pm, mnode, co))
+                        if !part.kind.is(NodeKind.Visibility) && !part.kind.is(NodeKind.Attribute) && !part.kind.is(NodeKind.Modifier) { break }
+                        co += 1u32
+                    }
+                    if co + 2u32 < cc {
+                        let cname_node = node(pm, child(pm, mnode, co))
+                        if let success(sp) = capture name(bm, pm, cname_node), sp.as_slice() == member_name.as_slice() {
+                            let init_id = child(pm, mnode, co + 2u32)
+                            for ci in 0usize..declarations.len() {
+                                if declarations[ci].module_index == module_index && declarations[ci].initializer.index == init_id.index {
+                                    assoc_target = present(ci)
+                                    break
+                                }
+                            }
+                            if assoc_target.is_present() { break }
+                        }
+                    }
+                }
+                if assoc_target.is_present() { break }
+            }
+            if let present(target) = assoc_target {
+                return try eval_constant(sources, declarations, bodies, mut state, target, item.span, depth)
+            }
+        }
+    }
+    throw CheckError(CheckPhase.Name, item.span, "unresolved field in constant")
+}
+
+fn eval_index(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
+    mut state: EvalState, const_index: usize?, module_index: usize, id: NodeId,
+    mut env: List<(List<u8>, EvalValue)>, mut returning: List<EvalValue>, depth: usize): EvalValue throws CheckError {
+    let source = source_file(sources, module_index)
+    let parsed = read source.syntax
+    let item = node(parsed, id)
+    let fact_opt = if let present(ci) = const_index, ci < bodies.len() { bodies[ci].expression(id) } else { none }
+    if let present(fact) = fact_opt, let present(Binding.ConstantArrayIndex(target)) = fact.binding {
+        let idx_val = try eval_node(sources, declarations, bodies, mut state,
+            const_index, module_index, child(parsed, item, 1u32), mut env, mut returning, depth)
+        let (_, offset) = try eval_bits(read idx_val, node(parsed, child(parsed, item, 1u32)).span)
+        let present(array) = declarations[target].elements else { panic("missing checked array extent") }
+        if offset >= array.count as u128 {
+            throw CheckError(CheckPhase.Constant, item.span, "array index out of bounds")
+        }
+        let _ = try eval_constant(sources, declarations, bodies, mut state, target, item.span, depth)
+        return try eval_constant(sources, declarations, bodies, mut state, array.start + offset as usize, item.span, depth)
+    }
+    let base = try eval_node(sources, declarations, bodies, mut state,
+        const_index, module_index, child(parsed, item, 0u32), mut env, mut returning, depth)
+    let idx_val = try eval_node(sources, declarations, bodies, mut state,
+        const_index, module_index, child(parsed, item, 1u32), mut env, mut returning, depth)
+    let (_, offset) = try eval_bits(read idx_val, node(parsed, child(parsed, item, 1u32)).span)
+    match base {
+        EvalValue.Array(elems) => {
+            if offset >= elems.len() as u128 {
+                throw CheckError(CheckPhase.Constant, item.span, "array index out of bounds")
+            }
+            clone_eval(read elems[offset as usize])
+        },
+        EvalValue.Bytes(bs) => {
+            if offset >= bs.len() as u128 {
+                throw CheckError(CheckPhase.Constant, node(parsed, child(parsed, item, 1u32)).span, "array index out of bounds")
+            }
+            EvalValue.Bits(Scalar.U8, bs[offset as usize] as u128)
+        },
+        _ => throw CheckError(CheckPhase.Type, item.span, "cannot index non-array in constant")
+    }
+}
+
+fn eval_unary(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
+    mut state: EvalState, const_index: usize?, module_index: usize, id: NodeId,
+    mut env: List<(List<u8>, EvalValue)>, mut returning: List<EvalValue>, depth: usize): EvalValue throws CheckError {
+    let source = source_file(sources, module_index)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    let item = node(parsed, id)
+    let span = try operator_span(parsed, item)
+    let operator = read bytes[span.begin as usize..span.end as usize]
+    let op_node = child(parsed, item, 0u32)
+    let val = try eval_node(sources, declarations, bodies, mut state,
+        const_index, module_index, op_node, mut env, mut returning, depth)
+    if operator == b"take" { return val }
+    if operator == b"read" || operator == b"mut" {
+        if depth > 0usize {
+            var inner_node = node(parsed, op_node)
+            while inner_node.kind.is(NodeKind.Group) {
+                inner_node = node(parsed, child(parsed, inner_node, 0u32))
+            }
+            if inner_node.kind.is(NodeKind.Name) {
+                let sp = try name(bytes, parsed, inner_node)
+                if resolve_env(env, sp.as_slice()).is_present() {
+                    return EvalValue.LocalView(operator == b"mut", alloc.vec.from_array([take val]))
+                }
+            }
+        }
+        return val
+    }
+    if operator == b"*" {
+        return match take val {
+            EvalValue.LocalView(_, inner) => {
+                if !inner.is_empty() { clone_eval(read inner[0usize]) } else { EvalValue.Unit }
+            },
+            _ => throw CheckError(CheckPhase.Feature, item.span, "unsupported pointer dereference in constant")
+        }
+    }
+    let (scalar, bits) = try eval_bits(read val, item.span)
+    let is_open = if let EvalValue.OpenInt(_) = val { true } else { false }
+    let op_scalar = if let present(ci) = const_index, ci < bodies.len(),
+        let present(f) = bodies[ci].expression(op_node), let present(s) = f.scalar { s }
+        else if is_open && operator == b"-" { Scalar.I128 }
+        else { scalar }
+    if operator == b"!" {
+        EvalValue.Bits(op_scalar, if op_scalar.is(Scalar.Bool) { (bits == 0u128) as u128 }
+            else { bits ^ op_scalar.integer_mask() })
+    } else if op_scalar.is(Scalar.F32) {
+        EvalValue.Bits(Scalar.F32, bits ^ 0x80000000u128)
+    } else if op_scalar.is(Scalar.F64) {
+        EvalValue.Bits(Scalar.F64, bits ^ 0x8000000000000000u128)
+    } else {
+        EvalValue.Bits(op_scalar, try checked_signed_bits(op_scalar, 0i128.checked_sub(signed_number(op_scalar, bits)), item.span))
+    }
+}
+
+fn eval_cast(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
+    mut state: EvalState, const_index: usize?, module_index: usize, id: NodeId,
+    mut env: List<(List<u8>, EvalValue)>, mut returning: List<EvalValue>, depth: usize): EvalValue throws CheckError {
+    let source = source_file(sources, module_index)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    let item = node(parsed, id)
+    let fact_opt = if let present(ci) = const_index, ci < bodies.len() { bodies[ci].expression(id) } else { none }
+    let op_node = child(parsed, item, 0u32)
+    let val = try eval_node(sources, declarations, bodies, mut state,
+        const_index, module_index, op_node, mut env, mut returning, depth)
+    let target_node = node(parsed, child(parsed, item, 1u32))
+    let is_local_view = match val { EvalValue.LocalView(_, _) => true, _ => false }
+    if target_node.kind.is(NodeKind.TypePointer) && is_local_view {
+        return val
+    }
+    let target = if let present(fact) = fact_opt, let present(s) = fact.scalar { s }
+        else { try scalar_type(bytes, target_node) }
+    let (scalar, bits) = try eval_bits(read val, item.span)
+    let op_scalar = if let present(ci) = const_index, ci < bodies.len(),
+        let present(f) = bodies[ci].expression(op_node), let present(s) = f.scalar { s } else { scalar }
+    if op_scalar.is_float() || target.is_float() {
+        let out = if op_scalar.is(Scalar.F32) && target.is(Scalar.F64) {
+            (f32.from_bits(bits as u32) as f64).to_bits() as u128
+        } else if op_scalar.is(Scalar.F64) && target.is(Scalar.F32) {
+            (f64.from_bits(bits as u64) as f32).to_bits() as u128
+        } else if op_scalar.is(target) {
+            bits
+        } else if target.is(Scalar.F32) {
+            (if op_scalar.is_signed() { signed_number(op_scalar, bits) as f32 } else { bits as f32 }).to_bits() as u128
+        } else if target.is(Scalar.F64) {
+            (if op_scalar.is_signed() { signed_number(op_scalar, bits) as f64 } else { bits as f64 }).to_bits() as u128
+        } else {
+            let value = if op_scalar.is(Scalar.F32) { f32.from_bits(bits as u32) as f64 } else { f64.from_bits(bits as u64) }
+            if target.is_signed() { (value as i128) as u128 & target.integer_mask() }
+            else { (value as u128) & target.integer_mask() }
+        }
+        EvalValue.Bits(target, out)
+    } else {
+        let extended = if op_scalar.is_signed() { signed_number(op_scalar, bits) as u128 } else { bits }
+        EvalValue.Bits(target, if target.is(Scalar.Char) { extended } else { extended & target.integer_mask() })
+    }
+}
+
+fn narrow_open_local(read bytes: [u8], read parsed: Parsed, operand_id: NodeId, bits: u128, target: Scalar,
+    mut env: List<(List<u8>, EvalValue)>): Unit throws CheckError {
+    if target.integer_width() == 0u32 { return }
+    var cur = node(parsed, operand_id)
+    while cur.kind.is(NodeKind.Group) { cur = node(parsed, child(parsed, cur, 0u32)) }
+    if !cur.kind.is(NodeKind.Name) { return }
+    let spelling = try name(bytes, parsed, cur)
+    if let present(slot) = resolve_env(env, spelling.as_slice()), let EvalValue.OpenInt(_) = env[slot].1 {
+        let max_val = if target.is_signed() { target.integer_mask() >> 1u32 } else { target.integer_mask() }
+        if bits > max_val { throw overflow(cur.span) }
+        env[slot].1 = EvalValue.Bits(target, bits & target.integer_mask())
+    }
+}
+
+fn eval_binary(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
+    mut state: EvalState, const_index: usize?, module_index: usize, id: NodeId,
+    mut env: List<(List<u8>, EvalValue)>, mut returning: List<EvalValue>, depth: usize): EvalValue throws CheckError {
+    let source = source_file(sources, module_index)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    let item = node(parsed, id)
+    let span = try operator_span(parsed, item)
+    let operator = read bytes[span.begin as usize..span.end as usize]
+    let left_id = child(parsed, item, 0u32)
+    let right_id = child(parsed, item, 1u32)
+    let left = try eval_node(sources, declarations, bodies, mut state,
+        const_index, module_index, left_id, mut env, mut returning, depth)
+    if !returning.is_empty() { return EvalValue.Unit }
+    let short_circuit = if let EvalValue.Bits(_, lbits) = left {
+        (operator == b"&&" && lbits == 0u128) || (operator == b"||" && lbits != 0u128)
+    } else { false }
+    if short_circuit { return left }
+    let right = try eval_node(sources, declarations, bodies, mut state,
+        const_index, module_index, right_id, mut env, mut returning, depth)
+    if !returning.is_empty() { return EvalValue.Unit }
+    if (operator == b"==" || operator == b"!=") && is_aggregate_eval(left) {
+        let eq = try eval_equal(sources, read left, read right, item.span)
+        return EvalValue.Bits(Scalar.Bool, (eq == (operator == b"==")) as u128)
+    }
+    let (ls, lbits) = try eval_bits(read left, item.span)
+    let (rs, rbits) = try eval_bits(read right, item.span)
+    let l_open = if let EvalValue.OpenInt(_) = left { true } else { false }
+    let r_open = if let EvalValue.OpenInt(_) = right { true } else { false }
+    let is_ord_cmp = operator == b"==" || operator == b"!=" || operator == b"<" ||
+        operator == b"<=" || operator == b">" || operator == b">="
+    if is_ord_cmp {
+        if l_open && !r_open { try narrow_open_local(bytes, parsed, left_id, lbits, rs, mut env) }
+        else if r_open && !l_open { try narrow_open_local(bytes, parsed, right_id, rbits, ls, mut env) }
+    }
+    let l_scalar = if let present(ci) = const_index, ci < bodies.len(),
+        let present(f) = bodies[ci].expression(left_id), let present(s) = f.scalar { s }
+        else if l_open && !r_open { rs }
+        else { ls }
+    let r_scalar = if let present(ci) = const_index, ci < bodies.len(),
+        let present(f) = bodies[ci].expression(right_id), let present(s) = f.scalar { s }
+        else if r_open && !l_open { ls }
+        else { rs }
+    let res_bits = try evaluated_binary(operator, l_scalar, r_scalar, lbits, rbits, item.span, depth)
+    let is_cmp = is_ord_cmp || operator == b"&&" || operator == b"||"
+    if !is_cmp && l_open && r_open {
+        EvalValue.OpenInt(res_bits)
+    } else {
+        let res_scalar = if is_cmp { Scalar.Bool } else { l_scalar }
+        EvalValue.Bits(res_scalar, res_bits)
+    }
+}
+
+fn eval_block(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
+    mut state: EvalState, const_index: usize?, module_index: usize, id: NodeId,
+    mut env: List<(List<u8>, EvalValue)>, mut returning: List<EvalValue>, depth: usize): EvalValue throws CheckError {
+    let source = source_file(sources, module_index)
+    let parsed = read source.syntax
+    let item = node(parsed, id)
+    let mark = env.len()
+    var result = EvalValue.Unit
+    for pos in item.children.begin..item.children.end {
+        let stmt_id = parsed.children[pos as usize]
+        let stmt = node(parsed, stmt_id)
+        let val = try eval_node(sources, declarations, bodies, mut state,
+            const_index, module_index, stmt_id, mut env, mut returning, depth)
+        if !returning.is_empty() {
+            let copied = clone_eval(read returning[0usize])
+            try eval_drop_scope(sources, declarations, bodies, mut state, mut env, mark, depth)
+            return copied
+        }
+        result = if pos + 1u32 == item.children.end && !stmt.semicolon { take val } else { EvalValue.Unit }
+    }
+    try eval_drop_scope(sources, declarations, bodies, mut state, mut env, mark, depth)
+    result
+}
+
+fn eval_assign(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
+    mut state: EvalState, const_index: usize?, module_index: usize, id: NodeId,
+    mut env: List<(List<u8>, EvalValue)>, mut returning: List<EvalValue>, depth: usize): EvalValue throws CheckError {
+    let source = source_file(sources, module_index)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    let item = node(parsed, id)
+    let span = try operator_span(parsed, item)
+    let operator = read bytes[span.begin as usize..span.end as usize]
+    let lhs = node(parsed, child(parsed, item, 0u32))
+    if lhs.kind.is(NodeKind.Unary) {
+        let uop_span = try operator_span(parsed, lhs)
+        if read bytes[uop_span.begin as usize..uop_span.end as usize] == b"*" {
+            let ptr_val = try eval_node(sources, declarations, bodies, mut state,
+                const_index, module_index, child(parsed, lhs, 0u32), mut env, mut returning, depth)
+            if match ptr_val { EvalValue.LocalView(writable, _) => !writable, _ => false } {
+                throw CheckError(CheckPhase.Constant, item.span, "constant write requires exclusive access")
+            }
+            let _ = try eval_node(sources, declarations, bodies, mut state,
+                const_index, module_index, child(parsed, item, 1u32), mut env, mut returning, depth)
+            return EvalValue.Unit
+        }
+    }
+    if !lhs.kind.is(NodeKind.Name) {
+        throw CheckError(CheckPhase.Feature, lhs.span, "constant assignment requires a local variable")
+    }
+    let spelling = try name(bytes, parsed, lhs)
+    let present(slot) = resolve_env(env, spelling.as_slice()) else {
+        throw CheckError(CheckPhase.Name, lhs.span, "unresolved local variable in constant")
+    }
+    let rhs = try eval_node(sources, declarations, bodies, mut state,
+        const_index, module_index, child(parsed, item, 1u32), mut env, mut returning, depth)
+    if operator == b"=" {
+        env[slot].1 = take rhs
+    } else {
+        let l_open = if let EvalValue.OpenInt(_) = env[slot].1 { true } else { false }
+        let r_open = if let EvalValue.OpenInt(_) = rhs { true } else { false }
+        let (ls, lbits) = try eval_bits(read env[slot].1, item.span)
+        let (rs, rbits) = try eval_bits(read rhs, item.span)
+        let eff_ls = if l_open && !r_open { rs } else { ls }
+        let eff_rs = if r_open && !l_open { eff_ls } else { rs }
+        let op = read operator[0usize..operator.len() - 1usize]
+        let updated = try evaluated_binary(op, eff_ls, eff_rs, lbits, rbits, item.span, depth)
+        env[slot].1 = if l_open && r_open { EvalValue.OpenInt(updated) } else { EvalValue.Bits(eff_ls, updated) }
+    }
+    EvalValue.Unit
+}
+
+fn eval_while(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
+    mut state: EvalState, const_index: usize?, module_index: usize, id: NodeId,
+    mut env: List<(List<u8>, EvalValue)>, mut returning: List<EvalValue>, depth: usize): EvalValue throws CheckError {
+    let parsed = read source_file(sources, module_index).syntax
+    let item = node(parsed, id)
+    let cond_id = child(parsed, item, 0u32)
+    let body_id = child(parsed, item, 1u32)
+    loop {
+        let cond = try eval_node(sources, declarations, bodies, mut state,
+            const_index, module_index, cond_id, mut env, mut returning, depth)
+        let (_, bits) = try eval_bits(read cond, item.span)
+        if bits == 0u128 { break }
+        let _ = try eval_node(sources, declarations, bodies, mut state,
+            const_index, module_index, body_id, mut env, mut returning, depth)
+        if !returning.is_empty() { break }
+    }
+    EvalValue.Unit
+}
+
+fn eval_loop(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
+    mut state: EvalState, const_index: usize?, module_index: usize, id: NodeId,
+    mut env: List<(List<u8>, EvalValue)>, mut returning: List<EvalValue>, depth: usize): EvalValue throws CheckError {
+    let parsed = read source_file(sources, module_index).syntax
+    let item = node(parsed, id)
+    let body_id = child(parsed, item, 0u32)
+    loop {
+        let _ = try eval_node(sources, declarations, bodies, mut state,
+            const_index, module_index, body_id, mut env, mut returning, depth)
+        if returning.len() == 3usize {
+            let _ = returning.pop()
+            let _ = returning.pop()
+            return returning.pop().or(EvalValue.Unit)
+        }
+        if !returning.is_empty() { break }
+    }
+    EvalValue.Unit
+}
+
+fn eval_for(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
+    mut state: EvalState, const_index: usize?, module_index: usize, id: NodeId,
+    mut env: List<(List<u8>, EvalValue)>, mut returning: List<EvalValue>, depth: usize): EvalValue throws CheckError {
+    let source = source_file(sources, module_index)
+    let parsed = read source.syntax
+    let item = node(parsed, id)
+    let pat_id = child(parsed, item, 0u32)
+    let iter_id = child(parsed, item, 1u32)
+    let body_id = child(parsed, item, 2u32)
+    let iter_val = try eval_node(sources, declarations, bodies, mut state,
+        const_index, module_index, iter_id, mut env, mut returning, depth)
+    if !returning.is_empty() { return EvalValue.Unit }
+    match take iter_val {
+        EvalValue.Array(elems) => {
+            for ei in 0usize..elems.len() {
+                let mark = env.len()
+                if try match_eval_pattern(sources, source, module_index, pat_id, read elems[ei], mut env) {
+                    let _ = try eval_node(sources, declarations, bodies, mut state,
+                        const_index, module_index, body_id, mut env, mut returning, depth)
+                }
+                env.truncate(mark)
+                if returning.len() == 3usize {
+                    let _ = returning.pop()
+                    let _ = returning.pop()
+                    return returning.pop().or(EvalValue.Unit)
+                }
+                if !returning.is_empty() { break }
+            }
+            EvalValue.Unit
+        },
+        _ => throw CheckError(CheckPhase.Feature, item.span, "unsupported for iterable in native required constant")
+    }
+}
+
+fn eval_if(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
+    mut state: EvalState, const_index: usize?, module_index: usize, id: NodeId,
+    mut env: List<(List<u8>, EvalValue)>, mut returning: List<EvalValue>, depth: usize): EvalValue throws CheckError {
+    let source = source_file(sources, module_index)
+    let parsed = read source.syntax
+    let item = node(parsed, id)
+    let mark = env.len()
+    let cond_id = child(parsed, item, 0u32)
+    let cond_node = node(parsed, cond_id)
+    var matched = true
+    if cond_node.kind.is(NodeKind.Conditions) {
+        for ci in cond_node.children.begin..cond_node.children.end {
+            let cid = parsed.children[ci as usize]
+            let cnode = node(parsed, cid)
+            if cnode.kind.is(NodeKind.Condition) {
+                let subj = try eval_node(sources, declarations, bodies, mut state,
+                    const_index, module_index, child(parsed, cnode, 1u32), mut env, mut returning, depth)
+                if !(try match_eval_pattern(sources, source, module_index, child(parsed, cnode, 0u32), read subj, mut env)) {
+                    matched = false
+                    break
+                }
+            } else {
+                let cv = try eval_node(sources, declarations, bodies, mut state,
+                    const_index, module_index, cid, mut env, mut returning, depth)
+                let (_, b) = try eval_bits(read cv, cnode.span)
+                if b == 0u128 { matched = false; break }
+            }
+        }
+    } else if cond_node.kind.is(NodeKind.Condition) {
+        let subj = try eval_node(sources, declarations, bodies, mut state,
+            const_index, module_index, child(parsed, cond_node, 1u32), mut env, mut returning, depth)
+        matched = try match_eval_pattern(sources, source, module_index, child(parsed, cond_node, 0u32), read subj, mut env)
+    } else {
+        let cv = try eval_node(sources, declarations, bodies, mut state,
+            const_index, module_index, cond_id, mut env, mut returning, depth)
+        let (_, b) = try eval_bits(read cv, cond_node.span)
+        matched = b != 0u128
+    }
+    let result = if matched {
+        try eval_node(sources, declarations, bodies, mut state,
+            const_index, module_index, child(parsed, item, 1u32), mut env, mut returning, depth)
+    } else if item.children.end - item.children.begin == 3u32 {
+        try eval_node(sources, declarations, bodies, mut state,
+            const_index, module_index, child(parsed, item, 2u32), mut env, mut returning, depth)
+    } else { EvalValue.Unit }
+    env.truncate(mark)
+    result
+}
+
+fn eval_match(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
+    mut state: EvalState, const_index: usize?, module_index: usize, id: NodeId,
+    mut env: List<(List<u8>, EvalValue)>, mut returning: List<EvalValue>, depth: usize): EvalValue throws CheckError {
+    let source = source_file(sources, module_index)
+    let parsed = read source.syntax
+    let item = node(parsed, id)
+    let subj = try eval_node(sources, declarations, bodies, mut state,
+        const_index, module_index, child(parsed, item, 0u32), mut env, mut returning, depth)
+    for ai in (item.children.begin + 1u32)..item.children.end {
+        let arm = node(parsed, parsed.children[ai as usize])
+        if !arm.kind.is(NodeKind.Arm) { continue }
+        let mark = env.len()
+        if try match_eval_pattern(sources, source, module_index, child(parsed, arm, 0u32), read subj, mut env) {
+            let count = arm.children.end - arm.children.begin
+            var guard_ok = true
+            if count == 3u32 {
+                let gv = try eval_node(sources, declarations, bodies, mut state,
+                    const_index, module_index, child(parsed, arm, 1u32), mut env, mut returning, depth)
+                let (_, gb) = try eval_bits(read gv, node(parsed, child(parsed, arm, 1u32)).span)
+                guard_ok = gb != 0u128
+            }
+            if guard_ok {
+                let body_id = child(parsed, arm, count - 1u32)
+                let res = try eval_node(sources, declarations, bodies, mut state,
+                    const_index, module_index, body_id, mut env, mut returning, depth)
+                env.truncate(mark)
+                return res
+            }
+        }
+        env.truncate(mark)
+    }
+    throw CheckError(CheckPhase.Constant, item.span, "non-exhaustive constant match")
+}
+
+fn eval_call(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
+    mut state: EvalState, const_index: usize?, module_index: usize, id: NodeId,
+    mut env: List<(List<u8>, EvalValue)>, mut returning: List<EvalValue>, depth: usize): EvalValue throws CheckError {
+    let source = source_file(sources, module_index)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    let item = node(parsed, id)
+    let fact_opt = if let present(ci) = const_index, ci < bodies.len() { bodies[ci].expression(id) } else { none }
+    let callee = node(parsed, child(parsed, item, 0u32))
+    let arguments = node(parsed, child(parsed, item, 1u32))
+    if let present(fact) = fact_opt, let present(Binding.Abort) = fact.binding {
+        throw CheckError(CheckPhase.Constant, item.span, "unreachable_unchecked reached during constant evaluation")
+    }
+    if callee.kind.is(NodeKind.Field) {
+        let m = node(parsed, child(parsed, callee, 1u32))
+        let msp = read bytes[m.span.begin as usize..m.span.end as usize]
+        let b0 = node(parsed, child(parsed, callee, 0u32))
+        if b0.kind.is(NodeKind.Field),
+            read bytes[node(parsed, child(parsed, b0, 0u32)).span.begin as usize..node(parsed, child(parsed, b0, 0u32)).span.end as usize] == b"core" {
+            let mid = read bytes[node(parsed, child(parsed, b0, 1u32)).span.begin as usize..node(parsed, child(parsed, b0, 1u32)).span.end as usize]
+            if mid == b"panic" && msp == b"panic" {
+                throw CheckError(CheckPhase.Constant, item.span, "panic during constant evaluation")
+            }
+            if mid == b"hint" {
+                if msp == b"assert_unchecked" && arguments.children.end - arguments.children.begin == 1u32 {
+                    let cond = try eval_node(sources, declarations, bodies, mut state,
+                        const_index, module_index, child(parsed, arguments, 0u32), mut env, mut returning, depth)
+                    let (_, bits) = try eval_bits(read cond, item.span)
+                    if bits == 0u128 {
+                        throw CheckError(CheckPhase.Constant, item.span, "assert_unchecked precondition is false")
+                    }
+                    return EvalValue.Bits(Scalar.Unit, 0u128)
+                }
+                if msp == b"cold_path" {
+                    return EvalValue.Bits(Scalar.Unit, 0u128)
+                }
+            }
+        }
+    }
+    if let present(fact) = fact_opt, let present(Binding.IntegerMethod(method)) = fact.binding {
+        let recv_id = child(parsed, callee, 0u32)
+        let recv = try eval_node(sources, declarations, bodies, mut state,
+            const_index, module_index, recv_id, mut env, mut returning, depth)
+        let (scalar, left) = try eval_bits(read recv, item.span)
+        if let IntegerMethod.TrailingZeros = method {
+            return EvalValue.Bits(Scalar.U32, (if left == 0u128 { scalar.integer_width() } else { left.trailing_zeros() }) as u128)
+        }
+        let arg = try eval_node(sources, declarations, bodies, mut state,
+            const_index, module_index, child(parsed, arguments, 0u32), mut env, mut returning, depth)
+        let (_, bits) = try eval_bits(read arg, item.span)
+        let value = match method {
+            IntegerMethod.WrappingAdd => left.wrapping_add(bits),
+            IntegerMethod.WrappingSub => left.wrapping_sub(bits),
+            IntegerMethod.WrappingMul => left.wrapping_mul(bits),
+            IntegerMethod.RotateRight => {
+                let width = scalar.integer_width()
+                let count = bits as u32 % width
+                if count == 0u32 { left } else { (left >> count) | (left << (width - count)) }
+            },
+            IntegerMethod.TrailingZeros => 0u128
+        }
+        return EvalValue.Bits(scalar, value & scalar.integer_mask())
+    }
+    var arg_vals = with_capacity<EvalValue>((arguments.children.end - arguments.children.begin) as usize)
+    var arg_names = with_capacity<List<u8>?>((arguments.children.end - arguments.children.begin) as usize)
+    for ai in arguments.children.begin..arguments.children.end {
+        let raw_arg = parsed.children[ai as usize]
+        let arg_node = node(parsed, raw_arg)
+        let expr_id = if arg_node.kind.is(NodeKind.NamedArgument) {
+            arg_names.push(present(try name(bytes, parsed, node(parsed, child(parsed, arg_node, 0u32)))))
+            child(parsed, arg_node, 1u32)
+        } else {
+            arg_names.push(none)
+            raw_arg
+        }
+        arg_vals.push(try eval_node(sources, declarations, bodies, mut state,
+            const_index, module_index, expr_id, mut env, mut returning, depth))
+    }
+    let path = if callee.kind.is(NodeKind.GenericApply) { node(parsed, child(parsed, callee, 0u32)) } else { callee }
+    if path.kind.is(NodeKind.Field) {
+        let base_id = child(parsed, path, 0u32)
+        let base_node = node(parsed, base_id)
+        let mem_node = node(parsed, child(parsed, path, 1u32))
+        let msp = read bytes[mem_node.span.begin as usize..mem_node.span.end as usize]
+        if (msp == b"checked_add" || msp == b"checked_sub" || msp == b"checked_mul") && arg_vals.len() == 1usize {
+            if let success(recv) = take capture eval_node(sources, declarations, bodies, mut state,
+                const_index, module_index, base_id, mut env, mut returning, depth),
+                let success((sc, lbits)) = capture eval_bits(read recv, item.span),
+                sc.integer_width() != 0u32 {
+                let (_, rbits) = try eval_bits(read arg_vals[0usize], item.span)
+                let op = if msp == b"checked_add" { b"+" } else if msp == b"checked_sub" { b"-" } else { b"*" }
+                return match capture evaluated_binary(op, sc, sc, lbits, rbits, item.span, depth) {
+                    success(res) => EvalValue.Optional(true, alloc.vec.from_array([EvalValue.Bits(sc, res)])),
+                    failure(_) => EvalValue.Optional(false, List<EvalValue>())
+                }
+            }
+        }
+        if base_node.kind.is(NodeKind.Field) && msp == b"new" && arg_vals.len() == 1usize {
+            let kind_node = node(parsed, child(parsed, base_node, 1u32))
+            let kw = read bytes[kind_node.span.begin as usize..kind_node.span.end as usize]
+            let parent_node = node(parsed, child(parsed, base_node, 0u32))
+            if parent_node.kind.is(NodeKind.Field),
+                read bytes[node(parsed, child(parsed, parent_node, 1u32)).span.begin as usize..node(parsed, child(parsed, parent_node, 1u32)).span.end as usize] == b"atomic",
+                let present(sc) = atomic_scalar_from_name(kw) {
+                let (_, bits) = try eval_bits(read arg_vals[0usize], item.span)
+                let masked = if sc.is(Scalar.Bool) { (bits != 0u128) as u128 } else { bits & sc.integer_mask() }
+                return EvalValue.Bits(sc, masked)
+            }
+        }
+        if (msp == b"from_ref" || msp == b"from_mut") && arg_vals.len() == 1usize,
+            try is_ptr_or_nonnull_base(bytes, parsed, base_node) {
+            let is_mut = msp == b"from_mut"
+            let arg0 = arg_vals.pop().or_panic()
+            return match take arg0 {
+                EvalValue.LocalView(w, inner) => EvalValue.LocalView(w && is_mut, take inner),
+                other => other
+            }
+        }
+        if base_node.kind.is(NodeKind.Name) && arg_vals.len() == 1usize {
+            let bsp = read bytes[base_node.span.begin as usize..base_node.span.end as usize]
+            if (bsp == b"f32" || bsp == b"f64") && msp == b"from_bits" {
+                let (_, bits) = try eval_bits(read arg_vals[0usize], item.span)
+                return EvalValue.Bits(if bsp == b"f32" { Scalar.F32 } else { Scalar.F64 }, bits)
+            }
+            if let present(sc) = primitive_scalar(bsp), sc.integer_width() != 0u32 && (msp == b"from_be" || msp == b"from_le") {
+                let (_, bits) = try eval_bits(read arg_vals[0usize], item.span)
+                let masked = bits & sc.integer_mask()
+                let out_bits = if msp == b"from_be" {
+                    let byte_count = (sc.integer_width() / 8u32) as usize
+                    var swapped = 0u128
+                    for bi in 0usize..byte_count {
+                        let byte_val = (masked >> ((bi * 8usize) as u32)) & 0xffu128
+                        swapped = swapped | (byte_val << (((byte_count - 1usize - bi) * 8usize) as u32))
+                    }
+                    swapped
+                } else { masked }
+                return EvalValue.Bits(sc, out_bits)
+            }
+        }
+        if base_node.kind.is(NodeKind.Name) {
+            let base_name = try name(bytes, parsed, base_node)
+            let mem_name = try name(bytes, parsed, mem_node)
+            if let present(disc) = try find_enum_variant(sources, module_index, base_name.as_slice(), mem_name.as_slice()) {
+                var all_named = !arg_names.is_empty()
+                var unwrapped_names = List<List<u8>>()
+                for nm in arg_names.as_slice() {
+                    if let present(n) = nm.as_view() { unwrapped_names.push(n.as_slice().to_vec()) }
+                    else { all_named = false; break }
+                }
+                if all_named && unwrapped_names.len() == arg_vals.len() {
+                    return EvalValue.NamedEnum(module_index, take mem_name, disc, take unwrapped_names, take arg_vals)
+                }
+                return EvalValue.Enum(module_index, take mem_name, disc, take arg_vals)
+            }
+        }
+    }
+    var target_scope = module_index
+    var fn_leaf = path
+    if path.kind.is(NodeKind.Field) {
+        var mods = List<List<u8>>()
+        var cur = node(parsed, child(parsed, path, 0u32))
+        while cur.kind.is(NodeKind.Field) {
+            mods.push(try name(bytes, parsed, node(parsed, child(parsed, cur, 1u32))))
+            cur = node(parsed, child(parsed, cur, 0u32))
+        }
+        if cur.kind.is(NodeKind.Name) {
+            mods.push(try name(bytes, parsed, cur))
+            mods.reverse()
+            var sc = module_index
+            var mod_ok = true
+            for seg in mods.as_slice() {
+                if let present(next_sc) = resolve_module_step(sources, sc, seg.as_slice()) { sc = next_sc }
+                else { mod_ok = false; break }
+            }
+            if mod_ok {
+                target_scope = sc
+                fn_leaf = node(parsed, child(parsed, path, 1u32))
+            }
+        }
+    }
+    if fn_leaf.kind.is(NodeKind.Name) {
+        let target_name = try name(bytes, parsed, fn_leaf)
+        if let present((fn_mod, fn_node)) = try find_const_fn(sources, target_scope, target_name.as_slice()) {
+            return try eval_const_fn_call(sources, declarations, bodies, mut state,
+                fn_mod, fn_node, read arg_vals, read arg_names, item.span, mut returning, depth)
+        }
+        if try find_non_const_fn(sources, target_scope, target_name.as_slice()) {
+            throw CheckError(CheckPhase.Constant, item.span, "call to non-const function in a constant expression")
+        }
+        match take try find_product_field_names(sources, target_scope, target_name.as_slice()) {
+            present((field_names, drop_info)) => {
+                return try eval_product_ctor(take field_names, take arg_vals, read arg_names, drop_info, item.span)
+            },
+            none => {}
+        }
+    }
+    if let present(fact) = fact_opt, let present(Binding.Construct(_)) = fact.binding {
+        return EvalValue.Product(List<List<u8>>(), take arg_vals, none)
+    }
+    if let present(fact) = fact_opt, let present(Binding.ConstructVariant(ord)) = fact.binding {
+        let m = if let present(eid) = fact.enumeration { eid.module_index } else { module_index }
+        let vn = if path.kind.is(NodeKind.Field) { try name(bytes, parsed, node(parsed, child(parsed, path, 1u32))) } else { List<u8>() }
+        return EvalValue.Enum(m, take vn, ord as u128, take arg_vals)
+    }
+    throw CheckError(CheckPhase.Feature, item.span, "unsupported call in native required constant")
+}
+
+fn atomic_scalar_from_name(read word: [u8]): Scalar? {
+    if read word == b"AtomicBool" { present(Scalar.Bool) }
+    else if read word == b"AtomicU8" { present(Scalar.U8) }
+    else if read word == b"AtomicI8" { present(Scalar.I8) }
+    else if read word == b"AtomicU16" { present(Scalar.U16) }
+    else if read word == b"AtomicI16" { present(Scalar.I16) }
+    else if read word == b"AtomicU32" { present(Scalar.U32) }
+    else if read word == b"AtomicI32" { present(Scalar.I32) }
+    else if read word == b"AtomicU64" { present(Scalar.U64) }
+    else if read word == b"AtomicI64" { present(Scalar.I64) }
+    else if read word == b"AtomicUsize" { present(Scalar.Usize) }
+    else if read word == b"AtomicIsize" { present(Scalar.Isize) }
+    else { none }
+}
+
+fn is_ptr_or_nonnull_base(read bytes: [u8], read parsed: Parsed, base_node: SyntaxNode): bool throws CheckError {
+    var cur = base_node
+    if cur.kind.is(NodeKind.GenericApply) {
+        cur = node(parsed, child(parsed, cur, 0u32))
+    }
+    if cur.kind.is(NodeKind.Name) {
+        return (try name(bytes, parsed, cur)).as_slice() == b"NonNull"
+    }
+    if cur.kind.is(NodeKind.Field) {
+        let leaf = (try name(bytes, parsed, node(parsed, child(parsed, cur, 1u32))))
+        if leaf.as_slice() == b"NonNull" { return true }
+        if leaf.as_slice() == b"ptr" {
+            let parent = node(parsed, child(parsed, cur, 0u32))
+            if parent.kind.is(NodeKind.Name) && (try name(bytes, parsed, parent)).as_slice() == b"core" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn eval_const_fn_call(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
+    mut state: EvalState, fn_mod: usize, fn_node: SyntaxNode,
+    read arg_vals: List<EvalValue>, read arg_names: List<List<u8>?>,
+    call_span: Span, mut returning: List<EvalValue>, depth: usize): EvalValue throws CheckError {
+    if depth >= 32usize {
+        throw CheckError(CheckPhase.Limit, call_span, "const fn call depth limit exceeded")
+    }
+    let fn_src = source_file(sources, fn_mod)
+    let fn_parsed = read fn_src.syntax
+    let fn_bytes = fn_src.bytes.as_slice()
+    let fn_cnt = fn_node.children.end - fn_node.children.begin
+    var off = 0u32
+    while off < fn_cnt {
+        let p = node(fn_parsed, child(fn_parsed, fn_node, off))
+        if p.kind.is(NodeKind.Attribute) || p.kind.is(NodeKind.Visibility) || p.kind.is(NodeKind.Modifier) { off += 1u32 } else { break }
+    }
+    off += 1u32
+    if off < fn_cnt && node(fn_parsed, child(fn_parsed, fn_node, off)).kind.is(NodeKind.GenericParameters) { off += 1u32 }
+    let params_node = node(fn_parsed, child(fn_parsed, fn_node, off))
+    let body_id = child(fn_parsed, fn_node, fn_cnt - 1u32)
+    var fn_env = List<(List<u8>, EvalValue)>()
+    var ai = 0usize
+    for pi in params_node.children.begin..params_node.children.end {
+        let pnode = node(fn_parsed, fn_parsed.children[pi as usize])
+        let pname = try name(fn_bytes, fn_parsed, node(fn_parsed, child(fn_parsed, pnode, 0u32)))
+        var matched_idx: usize? = none
+        for j in 0usize..arg_names.len() {
+            if let present(nm) = arg_names[j].as_view(), nm.as_slice() == pname.as_slice() {
+                matched_idx = present(j)
+                break
+            }
+        }
+        if matched_idx.is_none() && ai < arg_vals.len() && arg_names[ai].is_none() {
+            matched_idx = present(ai)
+        }
+        let raw_val: EvalValue? = if let present(idx) = matched_idx {
+            present(clone_eval(read arg_vals[idx]))
+        } else {
+            let pcount = pnode.children.end - pnode.children.begin
+            if pcount >= 2u32, node(fn_parsed, child(fn_parsed, pnode, pcount - 1u32)).kind.is(NodeKind.DefaultValue) {
+                var def_ret = List<EvalValue>()
+                present(try eval_node(sources, declarations, bodies, mut state,
+                    none, fn_mod, child(fn_parsed, pnode, pcount - 1u32), mut fn_env, mut def_ret, depth + 1usize))
+            } else { none }
+        }
+        match take raw_val {
+            present(rv) => {
+                var bound_val = take rv
+                if pnode.children.end - pnode.children.begin >= 2u32,
+                    let success(ps) = capture scalar_type(fn_bytes, node(fn_parsed, child(fn_parsed, pnode, 1u32))) {
+                    match read bound_val {
+                        EvalValue.OpenInt(b) => { bound_val = EvalValue.Bits(ps, b & ps.integer_mask()) },
+                        EvalValue.Bits(s, b) => {
+                            if s.is(Scalar.I128) || s.is(Scalar.U128) {
+                                bound_val = EvalValue.Bits(ps, b & ps.integer_mask())
+                            }
+                        },
+                        _ => {}
+                    }
+                }
+                fn_env.push((take pname, take bound_val))
+            },
+            none => {}
+        }
+        ai += 1usize
+    }
+    var fn_ret = List<EvalValue>()
+    let body_res = try eval_node(sources, declarations, bodies, mut state,
+        none, fn_mod, body_id, mut fn_env, mut fn_ret, depth + 1usize)
+    if fn_ret.len() == 2usize {
+        returning.clear()
+        returning.push(EvalValue.Unit)
+        returning.push(fn_ret.pop().or_panic())
+        return EvalValue.Unit
+    }
+    match take fn_ret.pop() {
+        present(ret_v) => { return take ret_v },
+        none => {}
+    }
+    body_res
+}
+
+fn eval_product_ctor(take field_names: List<List<u8>>, take arg_vals: List<EvalValue>,
+    read arg_names: List<List<u8>?>, drop_info: (usize, NodeId)?, call_span: Span): EvalValue throws CheckError {
+    var has_named = false
+    for nm in arg_names.as_slice() { if nm.is_present() { has_named = true; break } }
+    if !has_named {
+        return EvalValue.Product(take field_names, take arg_vals, drop_info)
+    }
+    var ordered = with_capacity<EvalValue>(field_names.len())
+    for fi in 0usize..field_names.len() {
+        var found_idx: usize? = none
+        for j in 0usize..arg_names.len() {
+            if let present(nm) = arg_names[j].as_view(), nm.as_slice() == field_names[fi].as_slice() {
+                found_idx = present(j)
+                break
+            }
+        }
+        if found_idx.is_none() && fi < arg_vals.len() && arg_names[fi].is_none() {
+            found_idx = present(fi)
+        }
+        if let present(idx) = found_idx { ordered.push(clone_eval(read arg_vals[idx])) }
+        else { throw CheckError(CheckPhase.Type, call_span, "missing product field in constant constructor") }
+    }
+    EvalValue.Product(take field_names, take ordered, drop_info)
+}
+
+fn eval_enum_variant_fact(read sources: List<SourceModule>, module_index: usize, item: SyntaxNode,
+    fact_enum: EnumId?, bits: u128): EvalValue throws CheckError {
+    let source = source_file(sources, module_index)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    let m = if let present(eid) = fact_enum { eid.module_index } else { module_index }
+    let var_name = if item.kind.is(NodeKind.Field) {
+        try name(bytes, parsed, node(parsed, child(parsed, item, 1u32)))
+    } else { List<u8>() }
+    EvalValue.Enum(m, take var_name, bits, List<EvalValue>())
+}
+
+fn eval_literal_node(read sources: List<SourceModule>, module_index: usize, item: SyntaxNode,
+    has_fact: bool): EvalValue throws CheckError {
+    let source = source_file(sources, module_index)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
     match item.kind {
-        NodeKind.Unit => EvalValue.Unit,
-        NodeKind.Boolean => EvalValue.Bits(Scalar.Bool, (bytes[item.span.begin as usize] == b't') as u128),
         NodeKind.Integer => {
             let (suffix, mag) = try integer(read bytes[item.span.begin as usize..item.span.end as usize], item.span)
             if let present(sc) = suffix { EvalValue.Bits(sc, mag) }
-            else if fact_opt.is_none() { EvalValue.OpenInt(mag) }
+            else if !has_fact { EvalValue.OpenInt(mag) }
             else { EvalValue.Bits(Scalar.I32, mag) }
         },
         NodeKind.Floating => {
@@ -846,7 +1873,7 @@ fn eval_node(read sources: List<SourceModule>, read declarations: List<Constant>
             }
             EvalValue.Bits(if is_byte { Scalar.U8 } else { Scalar.Char }, code as u128)
         },
-        NodeKind.Text => {
+        _ => {
             if parsed.tokens[item.tokens.begin as usize].kind.is(Kind.PrefixedText) {
                 var diagnostics = Diagnostics()
                 let present(decoded) = take byte_string(read bytes[item.span.begin as usize..item.span.end as usize],
@@ -857,13 +1884,18 @@ fn eval_node(read sources: List<SourceModule>, read declarations: List<Constant>
             } else {
                 EvalValue.Text(module_index, item.span)
             }
-        },
-        NodeKind.Group | NodeKind.DefaultValue | NodeKind.Unsafe =>
-            try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                const_index, module_index, child(parsed, item, 0u32), mut env, mut returning, depth, mut steps),
+        }
+    }
+}
+
+fn eval_control_node(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
+    mut state: EvalState, const_index: usize?, module_index: usize, item: SyntaxNode,
+    mut env: List<(List<u8>, EvalValue)>, mut returning: List<EvalValue>, depth: usize): EvalValue throws CheckError {
+    let parsed = read source_file(sources, module_index).syntax
+    match item.kind {
         NodeKind.Capture => {
-            let v = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                const_index, module_index, child(parsed, item, 0u32), mut env, mut returning, depth, mut steps)
+            let v = try eval_node(sources, declarations, bodies, mut state,
+                const_index, module_index, child(parsed, item, 0u32), mut env, mut returning, depth)
             if returning.len() == 2usize {
                 let err = returning.pop().or_panic()
                 returning.clear()
@@ -873,26 +1905,26 @@ fn eval_node(read sources: List<SourceModule>, read declarations: List<Constant>
             }
         },
         NodeKind.Success => {
-            let inner = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                const_index, module_index, child(parsed, item, 0u32), mut env, mut returning, depth, mut steps)
+            let inner = try eval_node(sources, declarations, bodies, mut state,
+                const_index, module_index, child(parsed, item, 0u32), mut env, mut returning, depth)
             EvalValue.Outcome(true, alloc.vec.from_array([take inner]))
         },
         NodeKind.Failure => {
-            let inner = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                const_index, module_index, child(parsed, item, 0u32), mut env, mut returning, depth, mut steps)
+            let inner = try eval_node(sources, declarations, bodies, mut state,
+                const_index, module_index, child(parsed, item, 0u32), mut env, mut returning, depth)
             EvalValue.Outcome(false, alloc.vec.from_array([take inner]))
         },
         NodeKind.Throw => {
-            let err = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                const_index, module_index, child(parsed, item, 0u32), mut env, mut returning, depth, mut steps)
+            let err = try eval_node(sources, declarations, bodies, mut state,
+                const_index, module_index, child(parsed, item, 0u32), mut env, mut returning, depth)
             returning.clear()
             returning.push(EvalValue.Unit)
             returning.push(take err)
             EvalValue.Unit
         },
         NodeKind.Try => {
-            let v = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                const_index, module_index, child(parsed, item, 0u32), mut env, mut returning, depth, mut steps)
+            let v = try eval_node(sources, declarations, bodies, mut state,
+                const_index, module_index, child(parsed, item, 0u32), mut env, mut returning, depth)
             if returning.len() == 2usize { return EvalValue.Unit }
             match read v {
                 EvalValue.Outcome(true, payload) => {
@@ -909,456 +1941,24 @@ fn eval_node(read sources: List<SourceModule>, read declarations: List<Constant>
             }
         },
         NodeKind.Present => {
-            let inner = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                const_index, module_index, child(parsed, item, 0u32), mut env, mut returning, depth, mut steps)
+            let inner = try eval_node(sources, declarations, bodies, mut state,
+                const_index, module_index, child(parsed, item, 0u32), mut env, mut returning, depth)
             EvalValue.Optional(true, alloc.vec.from_array([take inner]))
-        },
-        NodeKind.None => EvalValue.Optional(false, List<EvalValue>()),
-        NodeKind.Tuple => {
-            if item.children.begin == item.children.end { return EvalValue.Unit }
-            var elems = with_capacity<EvalValue>((item.children.end - item.children.begin) as usize)
-            for pos in item.children.begin..item.children.end {
-                elems.push(try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                    const_index, module_index, parsed.children[pos as usize], mut env, mut returning, depth, mut steps))
-            }
-            EvalValue.Tuple(take elems)
-        },
-        NodeKind.Array => {
-            var elems = with_capacity<EvalValue>((item.children.end - item.children.begin) as usize)
-            for pos in item.children.begin..item.children.end {
-                elems.push(try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                    const_index, module_index, parsed.children[pos as usize], mut env, mut returning, depth, mut steps))
-            }
-            EvalValue.Array(take elems)
-        },
-        NodeKind.Repeat => {
-            let elem = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                const_index, module_index, child(parsed, item, 0u32), mut env, mut returning, depth, mut steps)
-            let cnt_val = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                const_index, module_index, child(parsed, item, 1u32), mut env, mut returning, depth, mut steps)
-            let (_, count) = try eval_bits(read cnt_val, item.span)
-            var elems = with_capacity<EvalValue>(count as usize)
-            for _ in 0usize..(count as usize) {
-                if steps == 0usize { throw CheckError(CheckPhase.Limit, item.span, "constant evaluation exceeded the step budget") }
-                steps -= 1usize
-                elems.push(clone_eval(read elem))
-            }
-            EvalValue.Array(take elems)
-        },
-        NodeKind.Name => {
-            let spelling = try name(bytes, parsed, item)
-            if let present(slot) = resolve_env(env, spelling.as_slice()) {
-                return clone_eval(read env[slot].1)
-            }
-            if let present(fact) = fact_opt, let present(Binding.Constant(target)) = fact.binding {
-                return try eval_constant(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                    target, item.span, depth, mut steps)
-            }
-            if let present(target) = try find_const_in_scope(sources, declarations, module_index, spelling.as_slice()) {
-                return try eval_constant(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                    target, item.span, depth, mut steps)
-            }
-            throw CheckError(CheckPhase.Name, item.span, "unresolved constant value")
-        },
-        NodeKind.Field => {
-            if let present(fact) = fact_opt {
-                if let present(Binding.Constant(target)) = fact.binding {
-                    return try eval_constant(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                        target, item.span, depth, mut steps)
-                }
-                if let present(Binding.Project(_, member) | Binding.ProjectPlace(_, member)) = fact.binding {
-                    let base = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                        const_index, module_index, child(parsed, item, 0u32), mut env, mut returning, depth, mut steps)
-                    return match base {
-                        EvalValue.Tuple(fields) => clone_eval(read fields[member]),
-                        EvalValue.Product(_, fields) => clone_eval(read fields[member]),
-                        _ => throw CheckError(CheckPhase.Type, item.span, "cannot project field in constant")
-                    }
-                }
-            }
-            let base_id = child(parsed, item, 0u32)
-            let base_node = node(parsed, base_id)
-            let member_node = node(parsed, child(parsed, item, 1u32))
-            let member_raw = read bytes[member_node.span.begin as usize..member_node.span.end as usize]
-            if base_node.kind.is(NodeKind.Name) {
-                let base_sp = try name(bytes, parsed, base_node)
-                if let present(scalar) = primitive_scalar(base_sp.as_slice()), scalar.integer_width() != 0u32 {
-                    let width = scalar.integer_width()
-                    if member_raw == b"BITS" || member_raw == b"`BITS`" { return EvalValue.Bits(Scalar.U32, width as u128) }
-                    if member_raw == b"MAX" || member_raw == b"`MAX`" {
-                        return EvalValue.Bits(scalar, scalar.integer_mask() >> (scalar.is_signed() as u32))
-                    }
-                    if member_raw == b"MIN" || member_raw == b"`MIN`" {
-                        let v = if scalar.is_signed() { 1u128 << (width - 1u32) } else { 0u128 }
-                        return EvalValue.Bits(scalar, v)
-                    }
-                }
-                if base_sp.as_slice() == b"char" {
-                    if member_raw == b"MAX" || member_raw == b"`MAX`" { return EvalValue.Bits(Scalar.Char, 0x10ffffu128) }
-                    if member_raw == b"MIN" || member_raw == b"`MIN`" { return EvalValue.Bits(Scalar.Char, 0u128) }
-                }
-                if let present(scalar) = primitive_scalar(base_sp.as_slice()), scalar.is_float() {
-                    let f64_ty = scalar.is(Scalar.F64)
-                    if member_raw == b"MIN" { return EvalValue.Bits(scalar, if f64_ty { 0xffefffffffffffffu64 as u128 } else { 0xff7fffffu64 as u128 }) }
-                    if member_raw == b"MAX" { return EvalValue.Bits(scalar, if f64_ty { 0x7fefffffffffffffu64 as u128 } else { 0x7f7fffffu64 as u128 }) }
-                    if member_raw == b"EPSILON" { return EvalValue.Bits(scalar, if f64_ty { 0x3cb0000000000000u64 as u128 } else { 0x34000000u64 as u128 }) }
-                    if member_raw == b"MIN_POSITIVE" { return EvalValue.Bits(scalar, if f64_ty { 0x0010000000000000u64 as u128 } else { 0x00800000u64 as u128 }) }
-                    if member_raw == b"NAN" { return EvalValue.Bits(scalar, if f64_ty { 0x7ff8000000000000u64 as u128 } else { 0x7fc00000u64 as u128 }) }
-                    if member_raw == b"INFINITY" { return EvalValue.Bits(scalar, if f64_ty { 0x7ff0000000000000u64 as u128 } else { 0x7f800000u64 as u128 }) }
-                    if member_raw == b"NEG_INFINITY" { return EvalValue.Bits(scalar, if f64_ty { 0xfff0000000000000u64 as u128 } else { 0xff800000u64 as u128 }) }
-                    if member_raw == b"DIGITS" { return EvalValue.Bits(Scalar.U32, if f64_ty { 15u128 } else { 6u128 }) }
-                    if member_raw == b"MANTISSA_DIGITS" { return EvalValue.Bits(Scalar.U32, if f64_ty { 53u128 } else { 24u128 }) }
-                    if member_raw == b"RADIX" { return EvalValue.Bits(Scalar.U32, 2u128) }
-                    if member_raw == b"MIN_EXP" { return EvalValue.Bits(Scalar.I32, (if f64_ty { (-1021i32) as u32 } else { (-125i32) as u32 }) as u128) }
-                    if member_raw == b"MAX_EXP" { return EvalValue.Bits(Scalar.I32, if f64_ty { 1024u128 } else { 128u128 }) }
-                    if member_raw == b"MIN_10_EXP" { return EvalValue.Bits(Scalar.I32, (if f64_ty { (-307i32) as u32 } else { (-37i32) as u32 }) as u128) }
-                    if member_raw == b"MAX_10_EXP" { return EvalValue.Bits(Scalar.I32, if f64_ty { 308u128 } else { 38u128 }) }
-                }
-                let member_name = try name(bytes, parsed, member_node)
-                if let present(disc) = try find_enum_variant(sources, module_index, base_sp.as_slice(), member_name.as_slice()) {
-                    return EvalValue.Enum(module_index, take member_name, disc, List<EvalValue>())
-                }
-            }
-            let base_val = capture eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                const_index, module_index, base_id, mut env, mut returning, depth, mut steps)
-            if let success(base) = take base_val {
-                match base {
-                    EvalValue.Tuple(fields) => {
-                        let (_, idx) = try integer(member_raw, member_node.span)
-                        if idx as usize >= fields.len() { throw CheckError(CheckPhase.Type, member_node.span, "tuple index out of bounds") }
-                        return clone_eval(read fields[idx as usize])
-                    },
-                    EvalValue.Product(fnames, fields) => {
-                        let mname = try name(bytes, parsed, member_node)
-                        for fi in 0usize..fnames.len() {
-                            if fnames[fi].as_slice() == mname.as_slice() {
-                                return clone_eval(read fields[fi])
-                            }
-                        }
-                        if let success((_, idx)) = capture integer(member_raw, member_node.span), (idx as usize) < fields.len() {
-                            return clone_eval(read fields[idx as usize])
-                        }
-                        throw CheckError(CheckPhase.Name, member_node.span, "unknown constant product field")
-                    },
-                    EvalValue.Text(m, sp) => {
-                        if member_raw == b"bytes" {
-                            var d = Diagnostics()
-                            let sbytes = source_file(sources, m).bytes.as_slice()
-                            let decoded = text_literal(read sbytes[sp.begin as usize..sp.end as usize], sp, mut d).or(List<u8>())
-                            return EvalValue.Bytes(take decoded)
-                        }
-                        throw CheckError(CheckPhase.Type, item.span, "unsupported field access in constant")
-                    },
-                    _ => throw CheckError(CheckPhase.Type, item.span, "unsupported field access in constant")
-                }
-            }
-            // Try module path lookup for module.CONST or module.Enum.Variant
-            var mods = List<List<u8>>()
-            var cur = base_node
-            while cur.kind.is(NodeKind.Field) {
-                mods.push(try name(bytes, parsed, node(parsed, child(parsed, cur, 1u32))))
-                cur = node(parsed, child(parsed, cur, 0u32))
-            }
-            if cur.kind.is(NodeKind.Name) {
-                mods.push(try name(bytes, parsed, cur))
-                mods.reverse()
-                var scope = module_index
-                var resolved = true
-                let member_name = try name(bytes, parsed, member_node)
-                for i in 0usize..mods.len() {
-                    if let present(next_scope) = resolve_module_step(sources, scope, mods[i].as_slice()) {
-                        scope = next_scope
-                    } else if i + 1usize == mods.len(),
-                        let present(disc) = try find_enum_variant(sources, scope, mods[i].as_slice(), member_name.as_slice()) {
-                        return EvalValue.Enum(scope, take member_name, disc, List<EvalValue>())
-                    } else {
-                        resolved = false
-                        break
-                    }
-                }
-                if resolved, let present(target) = try find_const_in_scope(sources, declarations, scope, member_name.as_slice()) {
-                    return try eval_constant(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                        target, item.span, depth, mut steps)
-                }
-                if mods.len() == 1usize {
-                    let owner_word = mods[0usize].as_slice()
-                    let src_m = source_file(sources, module_index)
-                    let pm = read src_m.syntax
-                    let bm = src_m.bytes.as_slice()
-                    var assoc_target: usize? = none
-                    for decl_ref in sources[module_index].items.as_slice() {
-                        let ext = node(pm, decl_ref.id)
-                        if !ext.kind.is(NodeKind.Extension) || ext.children.end <= ext.children.begin { continue }
-                        let ext_target = node(pm, child(pm, ext, decl_ref.offset))
-                        let target_matches = owner_word == b"Self" ||
-                            read bm[ext_target.span.begin as usize..ext_target.span.end as usize] == owner_word
-                        if !target_matches { continue }
-                        let members = node(pm, pm.children[(ext.children.end - 1u32) as usize])
-                        for mp in members.children.begin..members.children.end {
-                            let mnode = node(pm, pm.children[mp as usize])
-                            if !mnode.kind.is(NodeKind.Constant) || mnode.children.end <= mnode.children.begin { continue }
-                            var co = 0u32
-                            let cc = mnode.children.end - mnode.children.begin
-                            while co < cc {
-                                let part = node(pm, child(pm, mnode, co))
-                                if !part.kind.is(NodeKind.Visibility) && !part.kind.is(NodeKind.Attribute) && !part.kind.is(NodeKind.Modifier) { break }
-                                co += 1u32
-                            }
-                            if co + 2u32 < cc {
-                                let cname_node = node(pm, child(pm, mnode, co))
-                                if let success(sp) = capture name(bm, pm, cname_node), sp.as_slice() == member_name.as_slice() {
-                                    let init_id = child(pm, mnode, co + 2u32)
-                                    for ci in 0usize..declarations.len() {
-                                        if declarations[ci].module_index == module_index && declarations[ci].initializer.index == init_id.index {
-                                            assoc_target = present(ci)
-                                            break
-                                        }
-                                    }
-                                    if assoc_target.is_present() { break }
-                                }
-                            }
-                        }
-                        if assoc_target.is_present() { break }
-                    }
-                    if let present(target) = assoc_target {
-                        return try eval_constant(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                            target, item.span, depth, mut steps)
-                    }
-                }
-            }
-            throw CheckError(CheckPhase.Name, item.span, "unresolved field in constant")
-        },
-        NodeKind.Index => {
-            if let present(fact) = fact_opt, let present(Binding.ConstantArrayIndex(target)) = fact.binding {
-                let idx_val = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                    const_index, module_index, child(parsed, item, 1u32), mut env, mut returning, depth, mut steps)
-                let (_, offset) = try eval_bits(read idx_val, node(parsed, child(parsed, item, 1u32)).span)
-                let present(array) = declarations[target].elements else { panic("missing checked array extent") }
-                if offset >= array.count as u128 {
-                    throw CheckError(CheckPhase.Constant, item.span, "array index out of bounds")
-                }
-                let _ = try eval_constant(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                    target, item.span, depth, mut steps)
-                return try eval_constant(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                    array.start + offset as usize, item.span, depth, mut steps)
-            }
-            let base = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                const_index, module_index, child(parsed, item, 0u32), mut env, mut returning, depth, mut steps)
-            let idx_val = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                const_index, module_index, child(parsed, item, 1u32), mut env, mut returning, depth, mut steps)
-            let (_, offset) = try eval_bits(read idx_val, node(parsed, child(parsed, item, 1u32)).span)
-            match base {
-                EvalValue.Array(elems) => {
-                    if offset >= elems.len() as u128 {
-                        throw CheckError(CheckPhase.Constant, item.span, "array index out of bounds")
-                    }
-                    clone_eval(read elems[offset as usize])
-                },
-                EvalValue.Bytes(bs) => {
-                    if offset >= bs.len() as u128 {
-                        throw CheckError(CheckPhase.Constant, node(parsed, child(parsed, item, 1u32)).span, "array index out of bounds")
-                    }
-                    EvalValue.Bits(Scalar.U8, bs[offset as usize] as u128)
-                },
-                _ => throw CheckError(CheckPhase.Type, item.span, "cannot index non-array in constant")
-            }
-        },
-        NodeKind.Unary => {
-            let span = try operator_span(parsed, item)
-            let operator = read bytes[span.begin as usize..span.end as usize]
-            let op_node = child(parsed, item, 0u32)
-            let val = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                const_index, module_index, op_node, mut env, mut returning, depth, mut steps)
-            let (scalar, bits) = try eval_bits(read val, item.span)
-            let is_open = if let EvalValue.OpenInt(_) = val { true } else { false }
-            let op_scalar = if let present(ci) = const_index, ci < bodies.len(),
-                let present(f) = bodies[ci].expression(op_node), let present(s) = f.scalar { s }
-                else if is_open && operator == b"-" { Scalar.I128 }
-                else { scalar }
-            if operator == b"!" {
-                EvalValue.Bits(op_scalar, if op_scalar.is(Scalar.Bool) { (bits == 0u128) as u128 }
-                    else { bits ^ op_scalar.integer_mask() })
-            } else if op_scalar.is(Scalar.F32) {
-                EvalValue.Bits(Scalar.F32, bits ^ 0x80000000u128)
-            } else if op_scalar.is(Scalar.F64) {
-                EvalValue.Bits(Scalar.F64, bits ^ 0x8000000000000000u128)
-            } else {
-                EvalValue.Bits(op_scalar, try checked_signed_bits(op_scalar, 0i128.checked_sub(signed_number(op_scalar, bits)), item.span))
-            }
-        },
-        NodeKind.Cast => {
-            let op_node = child(parsed, item, 0u32)
-            let val = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                const_index, module_index, op_node, mut env, mut returning, depth, mut steps)
-            let target = if let present(fact) = fact_opt, let present(s) = fact.scalar { s }
-                else { try scalar_type(bytes, node(parsed, child(parsed, item, 1u32))) }
-            let (scalar, bits) = try eval_bits(read val, item.span)
-            let op_scalar = if let present(ci) = const_index, ci < bodies.len(),
-                let present(f) = bodies[ci].expression(op_node), let present(s) = f.scalar { s } else { scalar }
-            if op_scalar.is_float() || target.is_float() {
-                let out = if op_scalar.is(Scalar.F32) && target.is(Scalar.F64) {
-                    (f32.from_bits(bits as u32) as f64).to_bits() as u128
-                } else if op_scalar.is(Scalar.F64) && target.is(Scalar.F32) {
-                    (f64.from_bits(bits as u64) as f32).to_bits() as u128
-                } else if op_scalar.is(target) {
-                    bits
-                } else if target.is(Scalar.F32) {
-                    (if op_scalar.is_signed() { signed_number(op_scalar, bits) as f32 } else { bits as f32 }).to_bits() as u128
-                } else if target.is(Scalar.F64) {
-                    (if op_scalar.is_signed() { signed_number(op_scalar, bits) as f64 } else { bits as f64 }).to_bits() as u128
-                } else {
-                    let value = if op_scalar.is(Scalar.F32) { f32.from_bits(bits as u32) as f64 } else { f64.from_bits(bits as u64) }
-                    if target.is_signed() { (value as i128) as u128 & target.integer_mask() }
-                    else { (value as u128) & target.integer_mask() }
-                }
-                EvalValue.Bits(target, out)
-            } else {
-                let extended = if op_scalar.is_signed() { signed_number(op_scalar, bits) as u128 } else { bits }
-                EvalValue.Bits(target, if target.is(Scalar.Char) { extended } else { extended & target.integer_mask() })
-            }
-        },
-        NodeKind.Binary => {
-            let span = try operator_span(parsed, item)
-            let operator = read bytes[span.begin as usize..span.end as usize]
-            let left_id = child(parsed, item, 0u32)
-            let right_id = child(parsed, item, 1u32)
-            let left = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                const_index, module_index, left_id, mut env, mut returning, depth, mut steps)
-            if !returning.is_empty() { return EvalValue.Unit }
-            let short_circuit = if let EvalValue.Bits(_, lbits) = left {
-                (operator == b"&&" && lbits == 0u128) || (operator == b"||" && lbits != 0u128)
-            } else { false }
-            if short_circuit { return left }
-            let right = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                const_index, module_index, right_id, mut env, mut returning, depth, mut steps)
-            if !returning.is_empty() { return EvalValue.Unit }
-            if (operator == b"==" || operator == b"!=") && is_aggregate_eval(left) {
-                let eq = try eval_equal(sources, read left, read right, item.span)
-                return EvalValue.Bits(Scalar.Bool, (eq == (operator == b"==")) as u128)
-            }
-            let (ls, lbits) = try eval_bits(read left, item.span)
-            let (rs, rbits) = try eval_bits(read right, item.span)
-            let l_open = if let EvalValue.OpenInt(_) = left { true } else { false }
-            let r_open = if let EvalValue.OpenInt(_) = right { true } else { false }
-            let l_scalar = if let present(ci) = const_index, ci < bodies.len(),
-                let present(f) = bodies[ci].expression(left_id), let present(s) = f.scalar { s }
-                else if l_open && !r_open { rs }
-                else { ls }
-            let r_scalar = if let present(ci) = const_index, ci < bodies.len(),
-                let present(f) = bodies[ci].expression(right_id), let present(s) = f.scalar { s }
-                else if r_open && !l_open { ls }
-                else { rs }
-            let res_bits = try evaluated_binary(operator, l_scalar, r_scalar, lbits, rbits, item.span, depth)
-            let is_cmp = operator == b"==" || operator == b"!=" || operator == b"<" ||
-                operator == b"<=" || operator == b">" || operator == b">=" ||
-                operator == b"&&" || operator == b"||"
-            if !is_cmp && l_open && r_open {
-                EvalValue.OpenInt(res_bits)
-            } else {
-                let res_scalar = if is_cmp { Scalar.Bool } else { l_scalar }
-                EvalValue.Bits(res_scalar, res_bits)
-            }
-        },
-        NodeKind.Block => {
-            let mark = env.len()
-            var result = EvalValue.Unit
-            for pos in item.children.begin..item.children.end {
-                let stmt_id = parsed.children[pos as usize]
-                let stmt = node(parsed, stmt_id)
-                let val = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                    const_index, module_index, stmt_id, mut env, mut returning, depth, mut steps)
-                if !returning.is_empty() {
-                    let copied = clone_eval(read returning[0usize])
-                    env.truncate(mark)
-                    return copied
-                }
-                result = if pos + 1u32 == item.children.end && !stmt.semicolon { take val } else { EvalValue.Unit }
-            }
-            env.truncate(mark)
-            result
-        },
-        NodeKind.Binding => {
-            let count = item.children.end - item.children.begin
-            if count >= 2u32 {
-                let last_id = child(parsed, item, count - 1u32)
-                if !node(parsed, last_id).kind.is(NodeKind.LetElse) {
-                    let init_val = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                        const_index, module_index, last_id, mut env, mut returning, depth, mut steps)
-                    try bind_eval_pattern(source, child(parsed, item, 0u32), read init_val, mut env)
-                }
-            }
-            EvalValue.Unit
-        },
-        NodeKind.Assign => {
-            let span = try operator_span(parsed, item)
-            let operator = read bytes[span.begin as usize..span.end as usize]
-            let lhs = node(parsed, child(parsed, item, 0u32))
-            if !lhs.kind.is(NodeKind.Name) {
-                throw CheckError(CheckPhase.Feature, lhs.span, "constant assignment requires a local variable")
-            }
-            let spelling = try name(bytes, parsed, lhs)
-            let present(slot) = resolve_env(env, spelling.as_slice()) else {
-                throw CheckError(CheckPhase.Name, lhs.span, "unresolved local variable in constant")
-            }
-            let rhs = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                const_index, module_index, child(parsed, item, 1u32), mut env, mut returning, depth, mut steps)
-            if operator == b"=" {
-                env[slot].1 = take rhs
-            } else {
-                let l_open = if let EvalValue.OpenInt(_) = env[slot].1 { true } else { false }
-                let r_open = if let EvalValue.OpenInt(_) = rhs { true } else { false }
-                let (ls, lbits) = try eval_bits(read env[slot].1, item.span)
-                let (rs, rbits) = try eval_bits(read rhs, item.span)
-                let eff_ls = if l_open && !r_open { rs } else { ls }
-                let eff_rs = if r_open && !l_open { eff_ls } else { rs }
-                let op = read operator[0usize..operator.len() - 1usize]
-                let updated = try evaluated_binary(op, eff_ls, eff_rs, lbits, rbits, item.span, depth)
-                env[slot].1 = if l_open && r_open { EvalValue.OpenInt(updated) } else { EvalValue.Bits(eff_ls, updated) }
-            }
-            EvalValue.Unit
         },
         NodeKind.Return => {
             let val = if item.children.begin == item.children.end { EvalValue.Unit }
                 else {
-                    try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                        const_index, module_index, child(parsed, item, 0u32), mut env, mut returning, depth, mut steps)
+                    try eval_node(sources, declarations, bodies, mut state,
+                        const_index, module_index, child(parsed, item, 0u32), mut env, mut returning, depth)
                 }
             returning.clear()
             returning.push(clone_eval(read val))
             val
         },
-        NodeKind.While => {
-            let cond_id = child(parsed, item, 0u32)
-            let body_id = child(parsed, item, 1u32)
-            loop {
-                let cond = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                    const_index, module_index, cond_id, mut env, mut returning, depth, mut steps)
-                let (_, bits) = try eval_bits(read cond, item.span)
-                if bits == 0u128 { break }
-                let _ = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                    const_index, module_index, body_id, mut env, mut returning, depth, mut steps)
-                if !returning.is_empty() { break }
-            }
-            EvalValue.Unit
-        },
-        NodeKind.Loop => {
-            let body_id = child(parsed, item, 0u32)
-            loop {
-                let _ = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                    const_index, module_index, body_id, mut env, mut returning, depth, mut steps)
-                if returning.len() == 3usize {
-                    let _ = returning.pop()
-                    let _ = returning.pop()
-                    return returning.pop().or(EvalValue.Unit)
-                }
-                if !returning.is_empty() { break }
-            }
-            EvalValue.Unit
-        },
-        NodeKind.Break => {
+        _ => {
             let val = if item.children.end > item.children.begin {
-                try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                    const_index, module_index, child(parsed, item, 0u32), mut env, mut returning, depth, mut steps)
+                try eval_node(sources, declarations, bodies, mut state,
+                    const_index, module_index, child(parsed, item, 0u32), mut env, mut returning, depth)
             } else { EvalValue.Unit }
             if returning.is_empty() {
                 returning.push(val)
@@ -1366,357 +1966,144 @@ fn eval_node(read sources: List<SourceModule>, read declarations: List<Constant>
                 returning.push(EvalValue.Unit)
             }
             EvalValue.Unit
+        }
+    }
+}
+
+fn eval_collection_node(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
+    mut state: EvalState, const_index: usize?, module_index: usize, item: SyntaxNode,
+    mut env: List<(List<u8>, EvalValue)>, mut returning: List<EvalValue>, depth: usize): EvalValue throws CheckError {
+    let parsed = read source_file(sources, module_index).syntax
+    match item.kind {
+        NodeKind.Tuple => {
+            if item.children.begin == item.children.end { return EvalValue.Unit }
+            var elems = with_capacity<EvalValue>((item.children.end - item.children.begin) as usize)
+            for pos in item.children.begin..item.children.end {
+                elems.push(try eval_node(sources, declarations, bodies, mut state,
+                    const_index, module_index, parsed.children[pos as usize], mut env, mut returning, depth))
+            }
+            EvalValue.Tuple(take elems)
         },
-        NodeKind.For => {
-            let pat_id = child(parsed, item, 0u32)
-            let iter_id = child(parsed, item, 1u32)
-            let body_id = child(parsed, item, 2u32)
-            let iter_val = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                const_index, module_index, iter_id, mut env, mut returning, depth, mut steps)
-            if !returning.is_empty() { return EvalValue.Unit }
-            match take iter_val {
-                EvalValue.Array(elems) => {
-                    for ei in 0usize..elems.len() {
-                        let mark = env.len()
-                        if try match_eval_pattern(sources, source, module_index, pat_id, read elems[ei], mut env) {
-                            let _ = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                                const_index, module_index, body_id, mut env, mut returning, depth, mut steps)
-                        }
-                        env.truncate(mark)
-                        if returning.len() == 3usize {
-                            let _ = returning.pop()
-                            let _ = returning.pop()
-                            return returning.pop().or(EvalValue.Unit)
-                        }
-                        if !returning.is_empty() { break }
-                    }
-                    EvalValue.Unit
-                },
-                _ => throw CheckError(CheckPhase.Feature, item.span, "unsupported for iterable in native required constant")
+        NodeKind.Array => {
+            var elems = with_capacity<EvalValue>((item.children.end - item.children.begin) as usize)
+            for pos in item.children.begin..item.children.end {
+                elems.push(try eval_node(sources, declarations, bodies, mut state,
+                    const_index, module_index, parsed.children[pos as usize], mut env, mut returning, depth))
             }
+            EvalValue.Array(take elems)
         },
-        NodeKind.If => {
-            let mark = env.len()
-            let cond_id = child(parsed, item, 0u32)
-            let cond_node = node(parsed, cond_id)
-            var matched = true
-            if cond_node.kind.is(NodeKind.Conditions) {
-                for ci in cond_node.children.begin..cond_node.children.end {
-                    let cid = parsed.children[ci as usize]
-                    let cnode = node(parsed, cid)
-                    if cnode.kind.is(NodeKind.Condition) {
-                        let subj = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                            const_index, module_index, child(parsed, cnode, 1u32), mut env, mut returning, depth, mut steps)
-                        if !(try match_eval_pattern(sources, source, module_index, child(parsed, cnode, 0u32), read subj, mut env)) {
-                            matched = false
-                            break
-                        }
-                    } else {
-                        let cv = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                            const_index, module_index, cid, mut env, mut returning, depth, mut steps)
-                        let (_, b) = try eval_bits(read cv, cnode.span)
-                        if b == 0u128 { matched = false; break }
-                    }
-                }
-            } else if cond_node.kind.is(NodeKind.Condition) {
-                let subj = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                    const_index, module_index, child(parsed, cond_node, 1u32), mut env, mut returning, depth, mut steps)
-                matched = try match_eval_pattern(sources, source, module_index, child(parsed, cond_node, 0u32), read subj, mut env)
-            } else {
-                let cv = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                    const_index, module_index, cond_id, mut env, mut returning, depth, mut steps)
-                let (_, b) = try eval_bits(read cv, cond_node.span)
-                matched = b != 0u128
+        _ => {
+            let elem = try eval_node(sources, declarations, bodies, mut state,
+                const_index, module_index, child(parsed, item, 0u32), mut env, mut returning, depth)
+            let cnt_val = try eval_node(sources, declarations, bodies, mut state,
+                const_index, module_index, child(parsed, item, 1u32), mut env, mut returning, depth)
+            let (_, count) = try eval_bits(read cnt_val, item.span)
+            var elems = with_capacity<EvalValue>(count as usize)
+            for _ in 0usize..(count as usize) {
+                if state.steps == 0usize { throw CheckError(CheckPhase.Limit, item.span, "constant evaluation exceeded the step budget") }
+                state.steps -= 1usize
+                elems.push(clone_eval(read elem))
             }
-            let result = if matched {
-                try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                    const_index, module_index, child(parsed, item, 1u32), mut env, mut returning, depth, mut steps)
-            } else if item.children.end - item.children.begin == 3u32 {
-                try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                    const_index, module_index, child(parsed, item, 2u32), mut env, mut returning, depth, mut steps)
-            } else { EvalValue.Unit }
-            env.truncate(mark)
-            result
+            EvalValue.Array(take elems)
+        }
+    }
+}
+
+fn eval_name_node(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
+    mut state: EvalState, fact_binding: Binding?, module_index: usize, item: SyntaxNode,
+    read env: List<(List<u8>, EvalValue)>, depth: usize): EvalValue throws CheckError {
+    let source = source_file(sources, module_index)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    let spelling = try name(bytes, parsed, item)
+    if let present(slot) = resolve_env(env, spelling.as_slice()) {
+        return clone_eval(read env[slot].1)
+    }
+    if let present(Binding.Constant(target)) = fact_binding {
+        return try eval_constant(sources, declarations, bodies, mut state, target, item.span, depth)
+    }
+    if let present(target) = try find_const_in_scope(sources, declarations, module_index, spelling.as_slice()) {
+        return try eval_constant(sources, declarations, bodies, mut state, target, item.span, depth)
+    }
+    throw CheckError(CheckPhase.Name, item.span, "unresolved constant value")
+}
+
+fn eval_binding_node(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
+    mut state: EvalState, const_index: usize?, module_index: usize, item: SyntaxNode,
+    mut env: List<(List<u8>, EvalValue)>, mut returning: List<EvalValue>, depth: usize): EvalValue throws CheckError {
+    let source = source_file(sources, module_index)
+    let parsed = read source.syntax
+    let count = item.children.end - item.children.begin
+    if count >= 2u32 {
+        let last_id = child(parsed, item, count - 1u32)
+        if !node(parsed, last_id).kind.is(NodeKind.LetElse) {
+            let init_val = try eval_node(sources, declarations, bodies, mut state,
+                const_index, module_index, last_id, mut env, mut returning, depth)
+            try bind_eval_pattern(source, child(parsed, item, 0u32), read init_val, mut env)
+        }
+    }
+    EvalValue.Unit
+}
+
+fn eval_node(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
+    mut state: EvalState, const_index: usize?, module_index: usize, id: NodeId,
+    mut env: List<(List<u8>, EvalValue)>, mut returning: List<EvalValue>, depth: usize): EvalValue throws CheckError {
+    let source = source_file(sources, module_index)
+    let parsed = read source.syntax
+    let item = node(parsed, id)
+    if state.steps == 0usize {
+        throw CheckError(CheckPhase.Limit, item.span, "constant evaluation exceeded the step budget")
+    }
+    state.steps -= 1usize
+    let fact_opt = if let present(ci) = const_index, ci < bodies.len() {
+        bodies[ci].expression(id)
+    } else { none }
+    if let present(fact) = fact_opt {
+        if let present(bits) = fact.integer {
+            return EvalValue.Bits(fact.scalar.or(Scalar.I32), bits)
+        }
+        if let present(Binding.TypeIdentity(identity)) = fact.binding {
+            return EvalValue.Identity(identity)
+        }
+        if let present(Binding.EnumVariant(bits)) = fact.binding {
+            return try eval_enum_variant_fact(sources, module_index, item, fact.enumeration, bits)
+        }
+    }
+    match item.kind {
+        NodeKind.Unit => EvalValue.Unit,
+        NodeKind.Boolean => EvalValue.Bits(Scalar.Bool, (source.bytes.as_slice()[item.span.begin as usize] == b't') as u128),
+        NodeKind.None => EvalValue.Optional(false, List<EvalValue>()),
+        NodeKind.Integer | NodeKind.Floating | NodeKind.Character | NodeKind.Byte | NodeKind.Text =>
+            try eval_literal_node(sources, module_index, item, fact_opt.is_present()),
+        NodeKind.Group | NodeKind.DefaultValue | NodeKind.Unsafe =>
+            try eval_node(sources, declarations, bodies, mut state,
+                const_index, module_index, child(parsed, item, 0u32), mut env, mut returning, depth),
+        NodeKind.Capture | NodeKind.Success | NodeKind.Failure | NodeKind.Throw | NodeKind.Try | NodeKind.Present | NodeKind.Return | NodeKind.Break =>
+            try eval_control_node(sources, declarations, bodies, mut state,
+                const_index, module_index, item, mut env, mut returning, depth),
+        NodeKind.Tuple | NodeKind.Array | NodeKind.Repeat =>
+            try eval_collection_node(sources, declarations, bodies, mut state,
+                const_index, module_index, item, mut env, mut returning, depth),
+        NodeKind.Name => {
+            let binding = if let present(fact) = fact_opt { fact.binding } else { none }
+            try eval_name_node(sources, declarations, bodies, mut state, binding, module_index, item, env, depth)
         },
-        NodeKind.Match => {
-            let subj = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                const_index, module_index, child(parsed, item, 0u32), mut env, mut returning, depth, mut steps)
-            for ai in (item.children.begin + 1u32)..item.children.end {
-                let arm = node(parsed, parsed.children[ai as usize])
-                if !arm.kind.is(NodeKind.Arm) { continue }
-                let mark = env.len()
-                if try match_eval_pattern(sources, source, module_index, child(parsed, arm, 0u32), read subj, mut env) {
-                    let count = arm.children.end - arm.children.begin
-                    var guard_ok = true
-                    if count == 3u32 {
-                        let gv = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                            const_index, module_index, child(parsed, arm, 1u32), mut env, mut returning, depth, mut steps)
-                        let (_, gb) = try eval_bits(read gv, node(parsed, child(parsed, arm, 1u32)).span)
-                        guard_ok = gb != 0u128
-                    }
-                    if guard_ok {
-                        let body_id = child(parsed, arm, count - 1u32)
-                        let res = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                            const_index, module_index, body_id, mut env, mut returning, depth, mut steps)
-                        env.truncate(mark)
-                        return res
-                    }
-                }
-                env.truncate(mark)
-            }
-            throw CheckError(CheckPhase.Constant, item.span, "non-exhaustive constant match")
-        },
-        NodeKind.Call => {
-            let callee = node(parsed, child(parsed, item, 0u32))
-            let arguments = node(parsed, child(parsed, item, 1u32))
-            if let present(fact) = fact_opt, let present(Binding.Abort) = fact.binding {
-                throw CheckError(CheckPhase.Constant, item.span, "unreachable_unchecked reached during constant evaluation")
-            }
-            if callee.kind.is(NodeKind.Field) {
-                let m = node(parsed, child(parsed, callee, 1u32))
-                let msp = read bytes[m.span.begin as usize..m.span.end as usize]
-                let b0 = node(parsed, child(parsed, callee, 0u32))
-                if b0.kind.is(NodeKind.Field),
-                    read bytes[node(parsed, child(parsed, b0, 1u32)).span.begin as usize..node(parsed, child(parsed, b0, 1u32)).span.end as usize] == b"hint",
-                    read bytes[node(parsed, child(parsed, b0, 0u32)).span.begin as usize..node(parsed, child(parsed, b0, 0u32)).span.end as usize] == b"core" {
-                    if msp == b"assert_unchecked" && arguments.children.end - arguments.children.begin == 1u32 {
-                        let cond = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                            const_index, module_index, child(parsed, arguments, 0u32), mut env, mut returning, depth, mut steps)
-                        let (_, bits) = try eval_bits(read cond, item.span)
-                        if bits == 0u128 {
-                            throw CheckError(CheckPhase.Constant, item.span, "assert_unchecked precondition is false")
-                        }
-                        return EvalValue.Bits(Scalar.Unit, 0u128)
-                    }
-                    if msp == b"cold_path" {
-                        return EvalValue.Bits(Scalar.Unit, 0u128)
-                    }
-                }
-            }
-            if let present(fact) = fact_opt, let present(Binding.IntegerMethod(method)) = fact.binding {
-                let recv_id = child(parsed, callee, 0u32)
-                let recv = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                    const_index, module_index, recv_id, mut env, mut returning, depth, mut steps)
-                let (scalar, left) = try eval_bits(read recv, item.span)
-                if let IntegerMethod.TrailingZeros = method {
-                    return EvalValue.Bits(Scalar.U32, (if left == 0u128 { scalar.integer_width() } else { left.trailing_zeros() }) as u128)
-                }
-                let arg = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                    const_index, module_index, child(parsed, arguments, 0u32), mut env, mut returning, depth, mut steps)
-                let (_, bits) = try eval_bits(read arg, item.span)
-                let value = match method {
-                    IntegerMethod.WrappingAdd => left.wrapping_add(bits),
-                    IntegerMethod.WrappingSub => left.wrapping_sub(bits),
-                    IntegerMethod.WrappingMul => left.wrapping_mul(bits),
-                    IntegerMethod.RotateRight => {
-                        let width = scalar.integer_width()
-                        let count = bits as u32 % width
-                        if count == 0u32 { left } else { (left >> count) | (left << (width - count)) }
-                    },
-                    IntegerMethod.TrailingZeros => 0u128
-                }
-                return EvalValue.Bits(scalar, value & scalar.integer_mask())
-            }
-            var arg_vals = with_capacity<EvalValue>((arguments.children.end - arguments.children.begin) as usize)
-            var arg_names = with_capacity<List<u8>?>((arguments.children.end - arguments.children.begin) as usize)
-            for ai in arguments.children.begin..arguments.children.end {
-                let raw_arg = parsed.children[ai as usize]
-                let arg_node = node(parsed, raw_arg)
-                let expr_id = if arg_node.kind.is(NodeKind.NamedArgument) {
-                    arg_names.push(present(try name(bytes, parsed, node(parsed, child(parsed, arg_node, 0u32)))))
-                    child(parsed, arg_node, 1u32)
-                } else {
-                    arg_names.push(none)
-                    raw_arg
-                }
-                arg_vals.push(try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                    const_index, module_index, expr_id, mut env, mut returning, depth, mut steps))
-            }
-            let path = if callee.kind.is(NodeKind.GenericApply) { node(parsed, child(parsed, callee, 0u32)) } else { callee }
-            if path.kind.is(NodeKind.Field) {
-                let base_node = node(parsed, child(parsed, path, 0u32))
-                let mem_node = node(parsed, child(parsed, path, 1u32))
-                let msp = read bytes[mem_node.span.begin as usize..mem_node.span.end as usize]
-                if base_node.kind.is(NodeKind.Name) && arg_vals.len() == 1usize {
-                    let bsp = read bytes[base_node.span.begin as usize..base_node.span.end as usize]
-                    if (bsp == b"f32" || bsp == b"f64") && msp == b"from_bits" {
-                        let (_, bits) = try eval_bits(read arg_vals[0usize], item.span)
-                        return EvalValue.Bits(if bsp == b"f32" { Scalar.F32 } else { Scalar.F64 }, bits)
-                    }
-                    if let present(sc) = primitive_scalar(bsp), sc.integer_width() != 0u32 && (msp == b"from_be" || msp == b"from_le") {
-                        let (_, bits) = try eval_bits(read arg_vals[0usize], item.span)
-                        let masked = bits & sc.integer_mask()
-                        let out_bits = if msp == b"from_be" {
-                            let byte_count = (sc.integer_width() / 8u32) as usize
-                            var swapped = 0u128
-                            for bi in 0usize..byte_count {
-                                let byte_val = (masked >> ((bi * 8usize) as u32)) & 0xffu128
-                                swapped = swapped | (byte_val << (((byte_count - 1usize - bi) * 8usize) as u32))
-                            }
-                            swapped
-                        } else { masked }
-                        return EvalValue.Bits(sc, out_bits)
-                    }
-                }
-                if base_node.kind.is(NodeKind.Name) {
-                    let base_name = try name(bytes, parsed, base_node)
-                    let mem_name = try name(bytes, parsed, mem_node)
-                    if let present(disc) = try find_enum_variant(sources, module_index, base_name.as_slice(), mem_name.as_slice()) {
-                        var all_named = !arg_names.is_empty()
-                        var unwrapped_names = List<List<u8>>()
-                        for nm in arg_names.as_slice() {
-                            if let present(n) = nm.as_view() { unwrapped_names.push(n.as_slice().to_vec()) }
-                            else { all_named = false; break }
-                        }
-                        if all_named && unwrapped_names.len() == arg_vals.len() {
-                            return EvalValue.NamedEnum(module_index, take mem_name, disc, take unwrapped_names, take arg_vals)
-                        }
-                        return EvalValue.Enum(module_index, take mem_name, disc, take arg_vals)
-                    }
-                }
-            }
-            // Resolve const fn or product constructor
-            var target_scope = module_index
-            var fn_leaf = path
-            if path.kind.is(NodeKind.Field) {
-                var mods = List<List<u8>>()
-                var cur = node(parsed, child(parsed, path, 0u32))
-                while cur.kind.is(NodeKind.Field) {
-                    mods.push(try name(bytes, parsed, node(parsed, child(parsed, cur, 1u32))))
-                    cur = node(parsed, child(parsed, cur, 0u32))
-                }
-                if cur.kind.is(NodeKind.Name) {
-                    mods.push(try name(bytes, parsed, cur))
-                    mods.reverse()
-                    var sc = module_index
-                    var mod_ok = true
-                    for seg in mods.as_slice() {
-                        if let present(next_sc) = resolve_module_step(sources, sc, seg.as_slice()) { sc = next_sc }
-                        else { mod_ok = false; break }
-                    }
-                    if mod_ok {
-                        target_scope = sc
-                        fn_leaf = node(parsed, child(parsed, path, 1u32))
-                    }
-                }
-            }
-            if fn_leaf.kind.is(NodeKind.Name) {
-                let target_name = try name(bytes, parsed, fn_leaf)
-                if let present((fn_mod, fn_node)) = try find_const_fn(sources, target_scope, target_name.as_slice()) {
-                    if depth >= 20usize {
-                        throw CheckError(CheckPhase.Limit, item.span, "const fn call depth limit exceeded")
-                    }
-                    let fn_src = source_file(sources, fn_mod)
-                    let fn_parsed = read fn_src.syntax
-                    let fn_bytes = fn_src.bytes.as_slice()
-                    let fn_cnt = fn_node.children.end - fn_node.children.begin
-                    var off = 0u32
-                    while off < fn_cnt {
-                        let p = node(fn_parsed, child(fn_parsed, fn_node, off))
-                        if p.kind.is(NodeKind.Attribute) || p.kind.is(NodeKind.Visibility) || p.kind.is(NodeKind.Modifier) { off += 1u32 } else { break }
-                    }
-                    off += 1u32
-                    if off < fn_cnt && node(fn_parsed, child(fn_parsed, fn_node, off)).kind.is(NodeKind.GenericParameters) { off += 1u32 }
-                    let params_node = node(fn_parsed, child(fn_parsed, fn_node, off))
-                    let body_id = child(fn_parsed, fn_node, fn_cnt - 1u32)
-                    var fn_env = List<(List<u8>, EvalValue)>()
-                    var ai = 0usize
-                    for pi in params_node.children.begin..params_node.children.end {
-                        let pnode = node(fn_parsed, fn_parsed.children[pi as usize])
-                        let pname = try name(fn_bytes, fn_parsed, node(fn_parsed, child(fn_parsed, pnode, 0u32)))
-                        var matched_idx: usize? = none
-                        for j in 0usize..arg_names.len() {
-                            if let present(nm) = arg_names[j].as_view(), nm.as_slice() == pname.as_slice() {
-                                matched_idx = present(j)
-                                break
-                            }
-                        }
-                        if matched_idx.is_none() && ai < arg_vals.len() && arg_names[ai].is_none() {
-                            matched_idx = present(ai)
-                        }
-                        let raw_val: EvalValue? = if let present(idx) = matched_idx {
-                            present(clone_eval(read arg_vals[idx]))
-                        } else {
-                            let pcount = pnode.children.end - pnode.children.begin
-                            if pcount >= 2u32, node(fn_parsed, child(fn_parsed, pnode, pcount - 1u32)).kind.is(NodeKind.DefaultValue) {
-                                var def_ret = List<EvalValue>()
-                                present(try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                                    none, fn_mod, child(fn_parsed, pnode, pcount - 1u32), mut fn_env, mut def_ret, depth + 1usize, mut steps))
-                            } else { none }
-                        }
-                        match take raw_val {
-                            present(rv) => {
-                                var bound_val = take rv
-                                if pnode.children.end - pnode.children.begin >= 2u32,
-                                    let success(ps) = capture scalar_type(fn_bytes, node(fn_parsed, child(fn_parsed, pnode, 1u32))) {
-                                    match read bound_val {
-                                        EvalValue.OpenInt(b) => { bound_val = EvalValue.Bits(ps, b & ps.integer_mask()) },
-                                        EvalValue.Bits(s, b) => {
-                                            if s.is(Scalar.I128) || s.is(Scalar.U128) {
-                                                bound_val = EvalValue.Bits(ps, b & ps.integer_mask())
-                                            }
-                                        },
-                                        _ => {}
-                                    }
-                                }
-                                fn_env.push((take pname, take bound_val))
-                            },
-                            none => {}
-                        }
-                        ai += 1usize
-                    }
-                    var fn_ret = List<EvalValue>()
-                    let body_res = try eval_node(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-                        none, fn_mod, body_id, mut fn_env, mut fn_ret, depth + 1usize, mut steps)
-                    if fn_ret.len() == 2usize {
-                        returning.clear()
-                        returning.push(EvalValue.Unit)
-                        returning.push(fn_ret.pop().or_panic())
-                        return EvalValue.Unit
-                    }
-                    match take fn_ret.pop() {
-                        present(ret_v) => { return take ret_v },
-                        none => {}
-                    }
-                    return body_res
-                }
-                match take try find_product_field_names(sources, target_scope, target_name.as_slice()) {
-                    present(field_names) => {
-                        var has_named = false
-                        for nm in arg_names.as_slice() { if nm.is_present() { has_named = true; break } }
-                        if !has_named {
-                            return EvalValue.Product(take field_names, take arg_vals)
-                        }
-                        var ordered = with_capacity<EvalValue>(field_names.len())
-                        for fi in 0usize..field_names.len() {
-                            var found_idx: usize? = none
-                            for j in 0usize..arg_names.len() {
-                                if let present(nm) = arg_names[j].as_view(), nm.as_slice() == field_names[fi].as_slice() {
-                                    found_idx = present(j)
-                                    break
-                                }
-                            }
-                            if found_idx.is_none() && fi < arg_vals.len() && arg_names[fi].is_none() {
-                                found_idx = present(fi)
-                            }
-                            if let present(idx) = found_idx { ordered.push(clone_eval(read arg_vals[idx])) }
-                            else { throw CheckError(CheckPhase.Type, item.span, "missing product field in constant constructor") }
-                        }
-                        return EvalValue.Product(take field_names, take ordered)
-                    },
-                    none => {}
-                }
-            }
-            if let present(fact) = fact_opt, let present(Binding.Construct(_)) = fact.binding {
-                return EvalValue.Product(List<List<u8>>(), take arg_vals)
-            }
-            if let present(fact) = fact_opt, let present(Binding.ConstructVariant(ord)) = fact.binding {
-                let m = if let present(eid) = fact.enumeration { eid.module_index } else { module_index }
-                let vn = if path.kind.is(NodeKind.Field) { try name(bytes, parsed, node(parsed, child(parsed, path, 1u32))) } else { List<u8>() }
-                return EvalValue.Enum(m, take vn, ord as u128, take arg_vals)
-            }
-            throw CheckError(CheckPhase.Feature, item.span, "unsupported call in native required constant")
-        },
+        NodeKind.Binding =>
+            try eval_binding_node(sources, declarations, bodies, mut state,
+                const_index, module_index, item, mut env, mut returning, depth),
+        NodeKind.Field => try eval_field(sources, declarations, bodies, mut state, const_index, module_index, id, mut env, mut returning, depth),
+        NodeKind.Index => try eval_index(sources, declarations, bodies, mut state, const_index, module_index, id, mut env, mut returning, depth),
+        NodeKind.Unary => try eval_unary(sources, declarations, bodies, mut state, const_index, module_index, id, mut env, mut returning, depth),
+        NodeKind.Cast => try eval_cast(sources, declarations, bodies, mut state, const_index, module_index, id, mut env, mut returning, depth),
+        NodeKind.Binary => try eval_binary(sources, declarations, bodies, mut state, const_index, module_index, id, mut env, mut returning, depth),
+        NodeKind.Block => try eval_block(sources, declarations, bodies, mut state, const_index, module_index, id, mut env, mut returning, depth),
+        NodeKind.Assign => try eval_assign(sources, declarations, bodies, mut state, const_index, module_index, id, mut env, mut returning, depth),
+        NodeKind.While => try eval_while(sources, declarations, bodies, mut state, const_index, module_index, id, mut env, mut returning, depth),
+        NodeKind.Loop => try eval_loop(sources, declarations, bodies, mut state, const_index, module_index, id, mut env, mut returning, depth),
+        NodeKind.For => try eval_for(sources, declarations, bodies, mut state, const_index, module_index, id, mut env, mut returning, depth),
+        NodeKind.If => try eval_if(sources, declarations, bodies, mut state, const_index, module_index, id, mut env, mut returning, depth),
+        NodeKind.Match => try eval_match(sources, declarations, bodies, mut state, const_index, module_index, id, mut env, mut returning, depth),
+        NodeKind.Call => try eval_call(sources, declarations, bodies, mut state, const_index, module_index, id, mut env, mut returning, depth),
         _ => throw CheckError(CheckPhase.Feature, item.span, "unsupported expression in native required constant")
     }
 }
@@ -1731,16 +2118,23 @@ pub fn evaluate(read sources: List<SourceModule>, read declarations: List<Consta
         values.push(none)
         eval_cache.push(none)
     }
+    var state = EvalState(take values, take eval_cache, take visiting, 2000000usize)
     for index in 0usize..declarations.len() {
-        var steps = 2000000usize
-        if eval_cache[index].as_view().is_present() { continue }
+        state.steps = 2000000usize
+        if state.eval_cache[index].as_view().is_present() { continue }
         let declaration = declarations[index]
-        if let ConstantType.StaticAtomic(_, _) | ConstantType.StaticOptionalCell(_, _) | ConstantType.StaticProduct(_, _) = declaration.ty { continue }
+        if let ConstantType.StaticAtomic(_, _) | ConstantType.StaticOptionalCell(_, _) = declaration.ty { continue }
         let span = node(source_file(sources, declaration.module_index).syntax, declaration.initializer).span
-        let _ = try eval_constant(sources, declarations, bodies, mut values, mut eval_cache, mut visiting,
-            index, span, 0usize, mut steps)
+        if let ConstantType.StaticProduct(_, _) = declaration.ty {
+            if let failure(err) = capture eval_constant(sources, declarations, bodies, mut state, index, span, 0usize) {
+                for vi in 0usize..state.visiting.len() { state.visiting[vi] = false }
+                if let CheckPhase.Constant | CheckPhase.Limit = err.phase { throw err }
+            }
+            continue
+        }
+        let _ = try eval_constant(sources, declarations, bodies, mut state, index, span, 0usize)
     }
-    take values
+    take state.values
 }
 
 internal fn scalar_expression<region r>(read context: super.super.Context<region r>, root: NodeId,
@@ -1807,9 +2201,9 @@ internal fn scalar_expression<region r>(read context: super.super.Context<region
     }
     var env = List<(List<u8>, EvalValue)>()
     var returning = List<EvalValue>()
-    var steps = 2000000usize
-    let value = match take capture eval_node(context.sources, context.constants, bodies, mut values, mut cache, mut visiting,
-        present(context.constants.len()), context.owner.module_index, root, mut env, mut returning, 0usize, mut steps) {
+    var state = EvalState(take values, take cache, take visiting, 2000000usize)
+    let value = match take capture eval_node(context.sources, context.constants, bodies, mut state,
+        present(context.constants.len()), context.owner.module_index, root, mut env, mut returning, 0usize) {
         success(value) => take value,
         failure(error) => {
             if let CheckPhase.Constant = error.phase {

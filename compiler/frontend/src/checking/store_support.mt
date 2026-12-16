@@ -47,6 +47,7 @@ internal fn value_type_to_store_id(read store: TypeStore, read integers: Integer
             } else { none }
         },
         ValueType.ByteSlicePointer(_) => if let present(id) = store.find_identity_slice(Pointee.Scalar(Scalar.U8)) { present(id.id()) } else { none },
+        ValueType.Array(a) => if let present(dt) = store.find_array_data(a) { present(dt.id()) } else { none },
         ValueType.Store(id) => present(id),
         _ => none
     }
@@ -515,6 +516,7 @@ internal fn store_types_compatible(read store: TypeStore, actual: TypeId, expect
         let ap = read store.pointer(actual)
         let ep = read store.pointer(expected)
         if mode_is_mut(ep.mode) && !mode_is_mut(ap.mode) { return false }
+        if let present(Scalar.Usize) = store_scalar(ep.payload), store.is_pointer(ap.payload) { return true }
         return store_types_storage_compatible(store, ap.payload, ep.payload)
     }
     if let present(e_pay) = store.optional_payload(expected) {
@@ -678,6 +680,7 @@ fn store_matches_legacy<region r>(read context: Context<region r>, mut body: Bod
             } else {
                 if acc_mut && !mode_is_mut(vp.mode) { return false }
             }
+            if store_is_expected, let present(Scalar.Usize) = store_scalar(vp.payload) { return true }
             if !store.is_pointer(vp.payload) { return false }
             let inner_tid = context.types.store.thin_pointer(inner_ptr).id()
             if store_is_expected {
@@ -734,6 +737,14 @@ fn store_matches_legacy<region r>(read context: Context<region r>, mut body: Bod
             if let present((pointee, is_ptr, is_mut)) = store_deref_info(context, tid), !is_ptr,
                 let present(pt_sc) = store_scalar(pointee), pt_sc.is(sc) {
                 return if store_is_expected { !is_mut || mutable } else { !mutable || is_mut }
+            }
+            false
+        },
+        ValueType.RawBytePointer(_, _) => {
+            if store.is_raw_byte_pointer(DataType.Store(tid)) { return true }
+            if let present(pt) = store.thin_pointer_parts(tid) {
+                let is_read = if let PointerAccess.Read = pt.access { true } else { false }
+                return is_read && pt.is_scalar_pointee(Scalar.U8)
             }
             false
         },

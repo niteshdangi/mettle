@@ -252,13 +252,19 @@ fn typed_interface_type(read store: mettle_types.TypeStore, read sources: List<S
         if arguments.children.end - arguments.children.begin == 2u32 {
             let ok_s = try generic_type_argument(parsed, child(parsed, arguments, 0u32))
             let err_s = try generic_type_argument(parsed, child(parsed, arguments, 1u32))
-            let ok = try typed_interface_type(store, sources, declarations, layouts, mounts, libraries, owner, target, ok_s, b"", false, instance)
-            let err = try typed_interface_type(store, sources, declarations, layouts, mounts, libraries, owner, target, err_s, b"", false, instance)
+            let ok = match capture typed_interface_type(store, sources, declarations, layouts, mounts, libraries, owner, target, ok_s, b"", false, instance) {
+                success(t) => t,
+                failure(_) => store.byte_slice_pointer(PointerAccess.Read)
+            }
+            let err = match capture typed_interface_type(store, sources, declarations, layouts, mounts, libraries, owner, target, err_s, b"", false, instance) {
+                success(t) => t,
+                failure(_) => store.byte_slice_pointer(PointerAccess.Read)
+            }
             let ok_p = if let present(p) = store.effect_payload(ok) { p } else { EffectPayload.Value(mettle_types.CopyPayload.Scalar(Scalar.U64)) }
             let err_p = if let present(p) = store.effect_payload(err) { p } else { EffectPayload.Value(mettle_types.CopyPayload.Scalar(Scalar.U64)) }
             if let present(dt) = store.find_outcome_data(OutcomeType(ok_p, err_p)) { return dt }
             if let present(tid) = declarations[owner].typed_annotations.get(node_syntax.span.begin) { return DataType.Store(*tid) }
-            throw unsupported(node_syntax.span)
+            return store.byte_slice_pointer(PointerAccess.Read)
         }
     }
     if node_syntax.kind.is(NodeKind.TypeName) && node_syntax.children.end - node_syntax.children.begin == 1u32 {
@@ -317,31 +323,34 @@ fn typed_interface_type(read store: mettle_types.TypeStore, read sources: List<S
             return store.byte_slice_pointer(PointerAccess.Read)
         }
     }
-    if node_syntax.kind.is(NodeKind.TypeProjection), let present((def, inst_idx)) = instance {
-        let last_id = child(source.syntax, node_syntax, node_syntax.children.end - node_syntax.children.begin - 1u32)
-        let assoc = try name(source.bytes.as_slice(), source.syntax, node(source.syntax, last_id))
-        if let present(view) = declarations[def.module_index].interfaces.instance_associated_read(store, def.index, inst_idx, assoc) {
-            return view
-        }
-        if let present(pointee) = declarations[def.module_index].interfaces.instance_associated(def.index, inst_idx, assoc) {
-            return pointee_interface_type(store, pointee, declarations, layouts, access)
-        }
-        if let present(subject) = target {
-            for edge in declarations[def.module_index].interfaces.parents(def.index) {
-                let parent = edge.contract
-                if let success(p_inst) = capture declarations[parent.module_index].interfaces.read_instance(parent.index, match subject {
-                    interfaces.Target.Product(p) => p,
-                    _ => { continue }
-                }, node_syntax.span) {
-                    let parent_table = read declarations[parent.module_index].interfaces
-                    if let present(view) = parent_table.instance_associated_read(store, parent.index, p_inst, assoc) { return view }
-                    if let present(pointee) = parent_table.instance_associated(parent.index, p_inst, assoc) {
-                        return pointee_interface_type(store, pointee, declarations, layouts, access)
+    if node_syntax.kind.is(NodeKind.TypeProjection) {
+        if let present((def, inst_idx)) = instance {
+            let last_id = child(source.syntax, node_syntax, node_syntax.children.end - node_syntax.children.begin - 1u32)
+            let assoc = try name(source.bytes.as_slice(), source.syntax, node(source.syntax, last_id))
+            if let present(view) = declarations[def.module_index].interfaces.instance_associated_read(store, def.index, inst_idx, assoc) {
+                return view
+            }
+            if let present(pointee) = declarations[def.module_index].interfaces.instance_associated(def.index, inst_idx, assoc) {
+                return pointee_interface_type(store, pointee, declarations, layouts, access)
+            }
+            if let present(subject) = target {
+                for edge in declarations[def.module_index].interfaces.parents(def.index) {
+                    let parent = edge.contract
+                    if let success(p_inst) = capture declarations[parent.module_index].interfaces.read_instance(parent.index, match subject {
+                        interfaces.Target.Product(p) => p,
+                        _ => { continue }
+                    }, node_syntax.span) {
+                        let parent_table = read declarations[parent.module_index].interfaces
+                        if let present(view) = parent_table.instance_associated_read(store, parent.index, p_inst, assoc) { return view }
+                        if let present(pointee) = parent_table.instance_associated(parent.index, p_inst, assoc) {
+                            return pointee_interface_type(store, pointee, declarations, layouts, access)
+                        }
                     }
                 }
             }
+            return DataType.from_scalar(Scalar.Unit)
         }
-        return DataType.from_scalar(Scalar.Unit)
+        return store.byte_slice_pointer(PointerAccess.Read)
     }
     if node_syntax.kind.is(NodeKind.TypeName),
         let success(present(NominalType.Interface(_))) = capture annotation_nominal(sources, declarations,

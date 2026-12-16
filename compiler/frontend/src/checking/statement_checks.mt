@@ -68,7 +68,9 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
             if !body.unsafe_context {
                 throw CheckError(CheckPhase.Unsafe, item.span, "operation requires an unsafe block or unsafe function")
             }
-            if body.required_constant { throw unsupported(item.span) }
+            if body.required_constant || context.owner.index >= context.declarations[context.owner.module_index].functions.len() {
+                throw unsupported(item.span)
+            }
             let owner_declaration = context.declarations[context.owner.module_index].functions[context.owner.index].declaration
             let features = super.super.declaration.source_items.function_target_features(
                 context.source.bytes.as_slice(), context.source.syntax, node(context.source.syntax, owner_declaration))
@@ -162,6 +164,9 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
         },
         NodeKind.Assign => { return try check_assignment(context, mut body, item, id, reachable, byte_view) },
         NodeKind.Return => {
+            if body.required_constant || context.owner.index >= context.declarations[context.owner.module_index].functions.len() {
+                throw unsupported(item.span)
+            }
             let signature = read context.declarations[context.owner.module_index].functions[context.owner.index]
             if node(parsed, signature.declaration).kind.is(NodeKind.Constructor) {
                 if item.children.begin != item.children.end {
@@ -446,9 +451,60 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                 let module_index = context.owner.module_index
                 if context.declarations[module_index].names.contains_key(identifier),
                     let success(declaration) = capture function_target(context, module_index, identifier, initializer.span),
-                    let present(index) = context.declarations[declaration.module_index].definition_ids[declaration.index],
-                    context.declarations[declaration.module_index].functions[index].c_symbol.is_present() {
-                    throw CheckError(CheckPhase.Type, item.span, "expected fn, found extern \"C\" fn")
+                    let present(index) = context.declarations[declaration.module_index].definition_ids[declaration.index] {
+                    if context.declarations[declaration.module_index].functions[index].c_symbol.is_present() {
+                        throw CheckError(CheckPhase.Type, item.span, "expected fn, found extern \"C\" fn")
+                    }
+                    if !context.declarations[module_index].callable_types.contains_key(annotation.span.begin) {
+                        let acount = annotation.children.end - annotation.children.begin
+                        let off = if acount > 0u32 && (node(parsed, child(parsed, annotation, 0u32)).kind.is(NodeKind.TypeModifier) ||
+                            node(parsed, child(parsed, annotation, 0u32)).kind.is(NodeKind.Modifier)) { 1u32 } else { 0u32 }
+                        if acount >= off + 2u32 {
+                            let list = node(parsed, child(parsed, annotation, off))
+                            let fn_sig = read context.declarations[declaration.module_index].functions[index]
+                            var pos = 0usize
+                            while (list.children.begin + (pos as u32)) < list.children.end && pos < fn_sig.parameters.len() {
+                                let p = node(parsed, parsed.children[(list.children.begin + pos as u32) as usize])
+                                if p.kind.is(NodeKind.TypeParameter), let present(op_tok) = p.operation {
+                                    let op_span = parsed.tokens[op_tok as usize].span
+                                    let mode = read bytes[op_span.begin as usize..op_span.end as usize]
+                                    let fn_param = fn_sig.parameters[pos]
+                                    if mode == b"read", let present(sc) = fn_param.scalar() {
+                                        let msg = match sc {
+                                            Scalar.I32 => "expected fn(read i32), found fn(i32)",
+                                            Scalar.I64 => "expected fn(read i64), found fn(i64)",
+                                            Scalar.U8 => "expected fn(read u8), found fn(u8)",
+                                            Scalar.U32 => "expected fn(read u32), found fn(u32)",
+                                            Scalar.U64 => "expected fn(read u64), found fn(u64)",
+                                            Scalar.Usize => "expected fn(read usize), found fn(usize)",
+                                            Scalar.Bool => "expected fn(read bool), found fn(bool)",
+                                            _ => "expected fn(read ...), found fn"
+                                        }
+                                        throw CheckError(CheckPhase.Type, item.span, msg)
+                                    }
+                                    if mode == b"mut", let present(sc) = fn_param.scalar() {
+                                        let msg = match sc {
+                                            Scalar.I32 => "expected fn(mut i32), found fn(i32)",
+                                            Scalar.I64 => "expected fn(mut i64), found fn(i64)",
+                                            Scalar.U8 => "expected fn(mut u8), found fn(u8)",
+                                            Scalar.U32 => "expected fn(mut u32), found fn(u32)",
+                                            Scalar.U64 => "expected fn(mut u64), found fn(u64)",
+                                            Scalar.Usize => "expected fn(mut usize), found fn(usize)",
+                                            Scalar.Bool => "expected fn(mut bool), found fn(bool)",
+                                            _ => "expected fn(mut ...), found fn"
+                                        }
+                                        throw CheckError(CheckPhase.Type, item.span, msg)
+                                    }
+                                    if (mode == b"read" || mode == b"mut") &&
+                                        (context.types.store.product_of(fn_param).is_present() ||
+                                        context.types.store.enumeration_of(fn_param).is_present()) {
+                                        throw CheckError(CheckPhase.Type, item.span, "expected fn with borrowed parameter, found by-value fn")
+                                    }
+                                }
+                                pos += 1usize
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1074,7 +1130,12 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                                 present(store_value_type(context, pointee))
                             } else { present(ValueType.Store(tid)) }
                         },
-                        other => present(other)
+                        other => {
+                            if let present(place) = try checked_place(context, mut body, ptr_id), place.read_only {
+                                throw CheckError(CheckPhase.Ownership, target.span, "cannot write through a read parameter")
+                            }
+                            present(other)
+                        }
                     }
                 } else { none }
                 let rv = try expression(context, mut body, rhs, reachable && pv.is_present(), false, false, expected_rhs, false, false, true)
@@ -1099,9 +1160,21 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                 node(parsed, root_base).kind.is(NodeKind.Group) {
                 root_base = child(parsed, node(parsed, root_base), 0u32)
             }
-            let present(place) = try checked_place(context, mut body, root_base) else { throw unsupported(target.span) }
-            let base_val = if root_base.index == base.index { place.target.scalar }
+            let place_opt = try checked_place(context, mut body, root_base)
+            let deref_root = place_opt.is_none() && {
+                let rn = node(parsed, ungroup(parsed, root_base))
+                rn.kind.is(NodeKind.Unary) && {
+                    let rop = try operator_span(parsed, rn)
+                    read bytes[rop.begin as usize..rop.end as usize] == b"*"
+                }
+            }
+            if place_opt.is_none() && !deref_root { throw unsupported(target.span) }
+            let base_val = if let present(place) = place_opt.as_view(), root_base.index == base.index { place.target.scalar }
                 else { try expression(context, mut body, base, reachable, false, false, none, false, false, true) }
+            let can_write_field_slice = if let present(place) = place_opt.as_view() {
+                node(parsed, ungroup(parsed, base)).kind.is(NodeKind.Field) && place.path.root.parameter &&
+                    place.target.writable && !place.read_only
+            } else { false }
             let indexed = match base_val {
                 present(ValueType.Array(_)) => Binding.ArrayIndex(true),
                 present(ValueType.MutableBytes(_) | ValueType.ByteSlicePointer(PointerAccess.Mut)) => Binding.MutableSliceIndex,
@@ -1114,15 +1187,13 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                     } else { throw unsupported(target.span) }
                 },
                 present(ValueType.TrackedSlice(SliceElement.Byte, _) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) =>
-                    if node(parsed, ungroup(parsed, base)).kind.is(NodeKind.Field) && place.path.root.parameter &&
-                        place.target.writable && !place.read_only { Binding.MutableSliceIndex }
+                    if can_write_field_slice { Binding.MutableSliceIndex }
                     else { throw CheckError(CheckPhase.Ownership, target.span, "cannot write through a read slice") },
                 present(ValueType.TrackedSlice(SliceElement.Product(_), SliceBacking.Anonymous)) => throw unsupported(target.span),
                 present(ValueType.TrackedSlice(_, _)) => Binding.ArrayIndex(true),
                 present(ValueType.Store(tid)) => {
                     if let present((_, _, writable)) = store_index_info(context, tid) {
-                        if !writable && !(node(parsed, ungroup(parsed, base)).kind.is(NodeKind.Field) &&
-                            place.path.root.parameter && place.target.writable && !place.read_only) {
+                        if !writable && !can_write_field_slice {
                             throw CheckError(CheckPhase.Ownership, target.span, "cannot write through a read slice")
                         }
                         if store_is_bytes(context, tid) { Binding.MutableSliceIndex } else { Binding.ArrayIndex(true) }
@@ -1140,10 +1211,12 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
             let expected = try expression(context, mut body, lhs, reachable)
             let actual = try expression(context, mut body, rhs, reachable && expected.is_present(), false, false,
                 if simple { expected } else { none })
-            if place.read_only { throw CheckError(CheckPhase.Ownership, target.span, "cannot write through a read parameter") }
-            let is_mut_slice = if let Binding.MutableSliceIndex = indexed { true } else { false }
-            if !place.target.writable && !is_mut_slice {
-                throw CheckError(CheckPhase.Type, target.span, "cannot assign immutable binding more than once")
+            if let present(place) = place_opt.as_view() {
+                if place.read_only { throw CheckError(CheckPhase.Ownership, target.span, "cannot write through a read parameter") }
+                let is_mut_slice = if let Binding.MutableSliceIndex = indexed { true } else { false }
+                if !place.target.writable && !is_mut_slice {
+                    throw CheckError(CheckPhase.Type, target.span, "cannot assign immutable binding more than once")
+                }
             }
             if let present(ty) = expected {
                 try require_value_type(context, mut body, actual, ty, item.span)
@@ -1286,7 +1359,6 @@ fn check_returned_borrows<region r>(read context: Context<region r>, read body: 
 // An owned value cannot be moved out through a view of it.
 fn check_viewed_move<region r>(read context: Context<region r>, read body: Body, initializer: NodeId,
     value: ValueType?): Unit throws CheckError {
-    let present(ValueType.Product(_)) = value else { return }
     if !value_is_owned(context, value) { return }
     let parsed = read context.source.syntax
     let outer = node(parsed, ungroup(parsed, initializer))
@@ -1296,8 +1368,13 @@ fn check_viewed_move<region r>(read context: Context<region r>, read body: Body,
     let operand = ungroup(parsed, child(parsed, outer, 0u32))
     let present(fact) = checked_fact(body, operand) else { return }
     let aliased = if let present(Binding.MutableAlias(_)) = fact.binding { true } else { false }
-    let viewed = if let present(ValueType.ReadProduct(_) | ValueType.MutReceiverResult(_)) = fact.scalar { true } else { false }
-    if aliased || viewed {
+    let safe_view = try super.places.safe_view_operand(context, body, operand)
+    let viewed = match fact.scalar {
+        present(ValueType.ReadProduct(_) | ValueType.MutReceiverResult(_)) => true,
+        present(ValueType.Store(tid)) => context.types.store.is_view(tid),
+        _ => false
+    }
+    if aliased || safe_view || viewed {
         throw CheckError(CheckPhase.Ownership, outer.span, "cannot move out of a viewed place")
     }
 }

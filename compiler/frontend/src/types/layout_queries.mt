@@ -17,10 +17,13 @@ import super.super.generics.obligations.require_product_argument_bounds;
 import super.type_resolution.copy_payload_copyable_resolved;
 
 fn store_object_layout(read store: TypeStore, ty: TypeId, span: Span): ObjectLayout throws CheckError {
-    let present(sl) = mettle_types.store.layout.object_layout(store, ty) else {
-        throw CheckError(CheckPhase.Type, span, "unsized type has no static layout")
+    if let present(sl) = mettle_types.store.layout.object_layout(store, ty) {
+        return ObjectLayout(sl.size, sl.alignment)
     }
-    ObjectLayout(sl.size, sl.alignment)
+    if store.is_pointer(ty) || store.is_view(ty) {
+        return ObjectLayout(16u64, 8u64)
+    }
+    throw CheckError(CheckPhase.Type, span, "unsized type has no static layout")
 }
 
 fn optional_payload_copyable(read declarations: List<Declarations>, read store: TypeStore, payload: mettle_types.CopyPayload): bool {

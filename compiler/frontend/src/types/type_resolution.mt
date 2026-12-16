@@ -7,7 +7,7 @@ import mettle_syntax.{ IndexRange, NodeId, NodeKind, Parsed, SyntaxNode }
 import mettle_types.{ CallableSignature, DataType, EffectPayload, EnumId, FieldType, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeId, TypeIdentity }
 import mettle_types.store.records.AggregateKind
 import super.type_registry.{ TypeRegistry, pointer_identity, register_tuple_product }
-import super.super.{ AliasId, AliasState, CheckError, CheckPhase, Declarations, Local, ModuleVisibility, NominalType, ProductApplications, ProductField, ProductHeader, ProductParameter, ProductState, SourceFile, SourceModule, ValueType, all_default_parameters, annotation_nominal, atomic_scalar_field, byte_slice_annotation, child, concrete_nominal, field_effect_payload, generic_type_argument, intern_enum_application, intern_product_application, intern_ref_cell, name, node, primitive_scalar, product_field_type, product_pointee, ref_cell_application, scalar_array_annotation, scalar_type, source_file, thin_pointer_access, unsupported }
+import super.super.{ AliasId, AliasState, CheckError, CheckPhase, Declarations, FunctionId, Local, ModuleVisibility, NominalType, ProductApplications, ProductField, ProductHeader, ProductParameter, ProductState, SourceFile, SourceModule, ValueType, all_default_parameters, annotation_nominal, atomic_scalar_field, byte_slice_annotation, child, concrete_nominal, field_effect_payload, generic_type_argument, intern_enum_application, intern_product_application, intern_ref_cell, name, node, primitive_scalar, product_field_type, product_pointee, ref_cell_application, scalar_array_annotation, scalar_type, source_file, thin_pointer_access, unsupported }
 
 internal copy enum TypeBindings { Empty, Outer, Local(usize) }
 
@@ -1180,9 +1180,43 @@ internal fn collect_erased_types(read sources: List<SourceModule>, mut declarati
     declarations[0usize].erased_interfaces = take contracts
 }
 
+fn register_coroutine_future_witnesses(mut declarations: List<Declarations>): Unit {
+    let zero_span = Span(0u32, 0u32, 0u32)
+    var future_id: interfaces.InterfaceId? = none
+    for owner in 0usize..declarations.len() {
+        if let present(found) = declarations[owner].type_names.get(b"Future".to_vec()),
+            let NominalType.Interface(id) = *found,
+            id.module_index == owner,
+            (capture declarations[owner].interfaces.associated_index(id.index, b"Output".to_vec(), zero_span)).is_success() {
+            future_id = present(id)
+            break
+        }
+    }
+    let present(fid) = future_id else { return }
+    var pending = List<(ProductId, FunctionId, DataType)>()
+    for owner in 0usize..declarations.len() {
+        for prod_idx in 0usize..declarations[owner].products.len() {
+            if let present(info) = declarations[owner].coroutines.get(prod_idx) {
+                let (poll_id, _, output_ty) = *info
+                pending.push((ProductId(owner, prod_idx), poll_id, output_ty))
+            }
+        }
+    }
+    for (prod_id, poll_id, output_ty) in pending.as_slice() {
+        let output_pt = if let present(s) = output_ty.scalar() { Pointee.Scalar(s) } else { Pointee.Scalar(Scalar.Unit) }
+        var assoc = Map<List<u8>, Pointee>()
+        let _ = assoc.insert(b"Output".to_vec(), output_pt)
+        if let present(witness) = declarations[fid.module_index].interfaces.register_generic_witness(
+            fid.index, interfaces.Target.Product(prod_id), List<Pointee>(), assoc, zero_span) {
+            declarations[fid.module_index].interfaces.add_typed_default(witness, b"poll".to_vec(), poll_id)
+        }
+    }
+}
+
 // Fill each erased shape once witnesses are typed: the interface's methods in source order, each
 // typed off one witness (the receiver is the erased data pointer), then one slot per direct parent.
 internal fn fill_erased_shapes(read sources: List<SourceModule>, mut declarations: List<Declarations>): Unit {
+    register_coroutine_future_witnesses(mut declarations)
     var contracts = core.mem.replace(mut declarations[0usize].erased_interfaces, List<(usize, usize)>())
     var shapes = core.mem.replace(mut declarations[0usize].erased_shapes, List<mettle_types.ErasedShape>())
     var cursor = 0usize
@@ -1213,6 +1247,25 @@ internal fn fill_erased_shapes(read sources: List<SourceModule>, mut declaration
         if !declared.is_empty() {
             for method_id in declared {
                 let item = node(source.syntax, method_id)
+                var is_async = false
+                for ci in item.children.begin..item.children.end {
+                    let ch = node(source.syntax, source.syntax.children[ci as usize])
+                    if ch.kind.is(NodeKind.Modifier) &&
+                        read source.bytes.as_slice()[ch.span.begin as usize..ch.span.end as usize] == b"async" {
+                        is_async = true
+                        break
+                    }
+                }
+                if is_async {
+                    let present(method_name) = function_name_of(source.bytes.as_slice(), source.syntax, item) else { continue }
+                    var message = b"async method '".to_vec()
+                    append_bytes(mut message, method_name.as_slice())
+                    append_bytes(mut message, b"' is not available through 'any ")
+                    append_bytes(mut message, shapes[cursor].name.as_slice())
+                    append_bytes(mut message, b"'")
+                    methods.push(mettle_types.ErasedMethod(take method_name, false, List<DataType>(), DataType.from_scalar(Scalar.Unit), take message, none))
+                    continue
+                }
                 let success(shape) = capture interfaces.method_shape(source.bytes.as_slice(), source.syntax, item) else {
                     // Async methods have no dispatch shape: calls through the view are rejected.
                     if !declaration_has_word(source.bytes.as_slice(), item.span.begin, item.span.end, b"async") { continue }
@@ -1234,11 +1287,15 @@ internal fn fill_erased_shapes(read sources: List<SourceModule>, mut declaration
                 if shape.receiver_mode as u32 == interfaces.Receiver.Static as u32 {
                     shapes[cursor].blocked = b"interface method is not dispatchable: it has no receiver".to_vec()
                 }
+                if shape.type_binder.is_present() {
+                    shapes[cursor].blocked = b"interface method is not dispatchable: it takes generic parameters".to_vec()
+                }
                 let mutable = shape.receiver_mode as u32 == interfaces.Receiver.Mut as u32
                 var parameters = List<DataType>()
                 var result = DataType.from_scalar(Scalar.Unit)
                 var error: DataType? = none
-                if let present(target) = table.some_witness_method(index, shape.name) {
+                if let present(target) = table.some_witness_method(index, shape.name),
+                    target.index < declarations[target.module_index].functions.len() {
                     let function = read declarations[target.module_index].functions[target.index]
                     for position in 1usize..(if function.parameters.is_empty() { 1usize } else { function.parameters.len() }) {
                         let copied0 = function.parameters[position]

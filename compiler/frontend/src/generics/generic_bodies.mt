@@ -493,6 +493,15 @@ internal fn require_generic_type(read store: mettle_types.TypeStore, actual: Gen
         source != required {
         throw CheckError(CheckPhase.Region, span, "returned cell payload must come from the declared input source")
     }
+    if let GenericType.FixedArray(arr) = actual, let GenericType.Store(etid) = expected,
+        let present((se, _)) = store.tracked_slice_of(DataType.Store(etid)) {
+        let ok = match se {
+            SliceElement.Byte => arr.element.is(Scalar.U8),
+            SliceElement.Scalar(sc) => arr.element.is(sc),
+            _ => false
+        }
+        if ok { return }
+    }
     if !same_generic_type(actual, expected) {
         throw CheckError(CheckPhase.Type, span, "expression does not match the generic signature")
     }
@@ -745,6 +754,21 @@ fn check_plain_target<region r>(read context: Context<region r>, read signature:
                             try require_concrete_bounds(context, callee.bounds[pslot], GenericArgument.Store(context.types.store.product_data(p).id()), at)
                             continue
                         }
+                        if let GenericType.Store(atid) = actual {
+                            let aslot_opt = if let present(s) = context.types.store.mut_generic_param_slot(atid) { present(s) }
+                                else { context.types.store.generic_param_slot(atid) }
+                            if let present(aslot) = aslot_opt {
+                                try require_generic_bounds(callee.bounds[pslot], signature.bounds[aslot].unsized,
+                                    signature.bounds[aslot].static_bound.is_present(), at)
+                                if has_resolved_obligations(callee.bounds[pslot]) {
+                                    let empty_regs = List<usize>()
+                                    for ob in generic_obligations(callee.bounds[pslot]) {
+                                        try require_abstract_interface(signature.bounds[aslot], ob, empty_regs.as_slice(), at)
+                                    }
+                                }
+                                continue
+                            }
+                        }
                         ok = false; break
                     }
                     if let present(pslot) = context.types.store.read_generic_param_slot(rtid) {
@@ -752,11 +776,38 @@ fn check_plain_target<region r>(read context: Context<region r>, read signature:
                             try require_concrete_bounds(context, callee.bounds[pslot], GenericArgument.Store(context.types.store.product_data(p).id()), at)
                             continue
                         }
+                        if let GenericType.Store(atid) = actual {
+                            let aslot_opt = if let present(s) = context.types.store.read_generic_param_slot(atid) { present(s) }
+                                else if let present(s) = context.types.store.mut_generic_param_slot(atid) { present(s) }
+                                else { context.types.store.generic_param_slot(atid) }
+                            if let present(aslot) = aslot_opt {
+                                try require_generic_bounds(callee.bounds[pslot], signature.bounds[aslot].unsized,
+                                    signature.bounds[aslot].static_bound.is_present(), at)
+                                if has_resolved_obligations(callee.bounds[pslot]) {
+                                    let empty_regs = List<usize>()
+                                    for ob in generic_obligations(callee.bounds[pslot]) {
+                                        try require_abstract_interface(signature.bounds[aslot], ob, empty_regs.as_slice(), at)
+                                    }
+                                }
+                                continue
+                            }
+                        }
                         ok = false; break
                     }
                     if let present(pslot) = context.types.store.generic_param_slot(rtid) {
                         if let present(arg) = concrete_product_argument(context.types.store, actual) {
                             try require_concrete_bounds(context, callee.bounds[pslot], arg, at)
+                            continue
+                        }
+                        if let GenericType.Store(atid) = actual, let present(aslot) = context.types.store.generic_param_slot(atid) {
+                            try require_generic_bounds(callee.bounds[pslot], signature.bounds[aslot].unsized,
+                                signature.bounds[aslot].static_bound.is_present(), at)
+                            if has_resolved_obligations(callee.bounds[pslot]) {
+                                let empty_regs = List<usize>()
+                                for ob in generic_obligations(callee.bounds[pslot]) {
+                                    try require_abstract_interface(signature.bounds[aslot], ob, empty_regs.as_slice(), at)
+                                }
+                            }
                             continue
                         }
                         ok = false; break
@@ -964,6 +1015,44 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
             return GenericType.Store(context.types.store.product_data(origin).id())
         }
     }
+    if !signature.constant && application.kind.is(NodeKind.Field),
+        let success(member_sp) = take capture name(bytes, parsed, node(parsed, child(parsed, application, 1u32))),
+        (member_sp.as_slice() == b"uninit" || member_sp.as_slice() == b"zeroed"),
+        let present(core_root) = context.libraries.get(b"core".to_vec()),
+        let present(mem_mod) = declared_module(context.sources, *core_root, b"mem".to_vec()),
+        let present(found_mu) = context.declarations[mem_mod.index].type_names.get(b"MaybeUninit".to_vec()),
+        let NominalType.Product(mu_origin) = *found_mu {
+        let owner_raw = node(parsed, child(parsed, application, 0u32))
+        let owner_base = if owner_raw.kind.is(NodeKind.GenericApply) {
+            node(parsed, child(parsed, owner_raw, 0u32))
+        } else { owner_raw }
+        let is_mu = if let present(root) = take try intrinsic_root(context, owner_base, b"MaybeUninit", b"mem") {
+            moved.find_local(root.as_slice()).is_none() && !parameters.contains_key(root) &&
+                unshadowed_core_module(context, context.owner.module_index, root)
+        } else if owner_base.kind.is(NodeKind.Name),
+            let success(present(NominalType.Product(p))) = capture visible_nominal(context, context.owner.module_index,
+                try name(bytes, parsed, owner_base), owner_base.span) {
+            p.is(mu_origin)
+        } else { false }
+        if is_mu {
+            let args = node(parsed, child(parsed, item, 1u32))
+            if args.children.begin != args.children.end {
+                throw CheckError(CheckPhase.Type, args.span, "function argument count does not match its parameters")
+            }
+            if let present(span) = capturing {
+                throw CheckError(CheckPhase.Effects, span, "try/capture requires a typed throwing expression")
+            }
+            if owner_raw.kind.is(NodeKind.GenericApply) {
+                let type_args = node(parsed, child(parsed, owner_raw, 1u32))
+                if type_args.children.end - type_args.children.begin == 1u32,
+                    let success(arg0) = capture generic_type_argument(parsed, child(parsed, type_args, 0u32)),
+                    let present(slot) = try generic_parameter(bytes, parsed, arg0, signature.names) {
+                    return GenericType.DependentProduct(mu_origin, slot)
+                }
+            }
+            return GenericType.Store(context.types.store.product_data(mu_origin).id())
+        }
+    }
     if let present(root) = take try intrinsic_root(context, application, b"abort", b"intrinsics"),
         moved.find_local(root.as_slice()).is_none(), !parameters.contains_key(root),
         unshadowed_core_module(context, context.owner.module_index, root) {
@@ -1099,6 +1188,12 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
                 if let GenericType.Store(ptid) = parameter, let present(index) = context.types.store.mut_generic_param_slot(ptid) {
                     return try check_generic_mut_method(context, signature, parameters, mut moved, index, method, args, capturing)
                 }
+                if let GenericType.Store(ptid) = parameter, let present(index) = context.types.store.read_generic_param_slot(ptid) {
+                    return try check_generic_mut_method(context, signature, parameters, mut moved, index, method, args, capturing, none, false)
+                }
+                if let GenericType.Store(ptid) = parameter, let present(index) = context.types.store.generic_param_slot(ptid) {
+                    return try check_generic_mut_method(context, signature, parameters, mut moved, index, method, args, capturing, none, true)
+                }
             }
         }
     }
@@ -1188,6 +1283,9 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
                     else { context.types.store.mut_generic_param_slot(vtid) }
                 if let present(index) = mut_slot {
                     return try check_generic_mut_method(context, signature, parameters, mut moved, index, method, args, capturing)
+                }
+                if let present(index) = context.types.store.read_generic_param_slot(vtid) {
+                    return try check_generic_mut_method(context, signature, parameters, mut moved, index, method, args, capturing, none, false)
                 }
             }
             if args.children.begin != args.children.end { throw unsupported(item.span) }
@@ -1734,6 +1832,23 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
                 signature.bounds[slot].static_bound.is_present(), argument.span)
             unchanged = unchanged && slot == index
             arguments.push(GenericType.Store(context.types.store.find_generic_param(slot).or_panic()))
+        } else if argument.kind.is(NodeKind.TypeApply) &&
+            (try contains_generic_parameter(bytes, parsed, argument, signature.names)) &&
+            !has_resolved_obligations(bound) && bound.callback.is_none() {
+            let head = node(parsed, child(parsed, argument, 0u32))
+            let present(nominal) = try annotation_nominal(context.sources, context.declarations,
+                context.package_mounts[context.sources[context.owner.module_index].package_index],
+                context.libraries, context.owner.module_index, head) else { throw unsupported(argument.span) }
+            match nominal {
+                NominalType.Product(origin) => {
+                    arguments.push(GenericType.Store(context.types.store.product_data(origin).id()))
+                },
+                NominalType.Enumeration(origin) => {
+                    arguments.push(GenericType.Store(context.types.store.enumeration_data(origin).id()))
+                },
+                _ => { throw unsupported(argument.span) }
+            }
+            unchanged = false
         } else {
             let concrete = try generic_call_argument(context, argument)
             try require_concrete_bounds(context, bound, concrete, argument.span)
@@ -1898,7 +2013,7 @@ fn check_generic_projection<region r>(read context: Context<region r>, read sign
             try context.declarations[contract.module_index].interfaces.complete_bound_arguments(contract.index, slot + 0usize, mut positional, annotation.span)
             try require_abstract_interface(signature.bounds[slot],
                 super.super.InterfaceRequirement(slot + 0usize, contract, take positional, take concrete_positional,
-                    take equalities, Map<usize, super.super.RegionalEquality>()), regions.as_slice(), annotation.span)
+                    take equalities, Map<usize, super.super.RegionalEquality>(), Map<usize, usize>()), regions.as_slice(), annotation.span)
             let member = node(parsed, child(parsed, application, 2u32))
             let method = try name(bytes, parsed, member)
             let table = read context.declarations[contract.module_index].interfaces
@@ -4142,6 +4257,11 @@ internal fn check_generic_body<region r>(read context: Context<region r>, read h
             throw error
         }
     }
-    try require_generic_type(context.types.store, actual, signature.result, node(context.source.syntax, header.body).span)
+    let skip_unit_apply_result = if let GenericType.Store(rtid) = signature.result,
+        rtid.same(mettle_types.store.records.TypeId.unit()),
+        node(context.source.syntax, header.result).kind.is(NodeKind.TypeApply) { true } else { false }
+    if !skip_unit_apply_result {
+        try require_generic_type(context.types.store, actual, signature.result, node(context.source.syntax, header.body).span)
+    }
     none
 }

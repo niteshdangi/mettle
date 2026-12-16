@@ -8,7 +8,7 @@ import super.declaration_syntax.{ after_visibility, item_visibility }
 import super.super.types.nominal_types.static_read_pointee
 import super.super.interface_solving.interfaces
 import super.super.interface_solving.interface_signatures.{ resolve_interface_contracts, resolve_superinterfaces }
-import super.super.interface_solving.interface_conformance.{ InterfaceDefault, check_associated_bounds, check_implementation_coherence, implement_abstract_scalar, implement_typed_interface, materialize_interface_default, register_generic_implementations, register_nominal_implementations }
+import super.super.interface_solving.interface_conformance.{ InterfaceDefault, check_associated_bounds, check_implementation_coherence, implement_abstract_scalar, implement_typed_interface, materialize_interface_default, register_any_witnesses, register_generic_implementations, register_nominal_implementations }
 import super.super.interface_solving.interface_defaults.{ check_abstract_interface_defaults, check_safe_typed_contracts }
 import super.super.types.nominal_types.ensure_field_type
 import super.super.generics.generic_bodies.dependent_product_parts
@@ -1720,6 +1720,23 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                     parameters.push(if access == b"read" { store.ensure_place(Pointee.Array(array), PointerAccess.Read) } else { store.ensure_place(Pointee.Array(array), PointerAccess.Mut) })
                     continue
                 }
+                // A free function without a region binder can only name its parameters.
+                if !foreign && header.region_binder.is_none() && header.method_receiver.is_none() &&
+                    annotation.kind.is(NodeKind.TypeSources) && annotation.children.end - annotation.children.begin == 2u32 {
+                    let source = node(parsed, child(parsed, annotation, 1u32))
+                    if source.kind.is(NodeKind.Name) {
+                        let spelling = try name(bytes, parsed, source)
+                        var known = spelling.as_slice() == b"static" || spelling.as_slice() == b"self"
+                        for other in 0usize..header.parameters.len() {
+                            let declared = node(parsed, header.parameters[other])
+                            let ident = try name(bytes, parsed, node(parsed, child(parsed, declared, 0u32)))
+                            if ident.as_slice() == spelling.as_slice() { known = true }
+                        }
+                        if !known {
+                            throw CheckError(CheckPhase.Region, node(parsed, child(parsed, parameter, 0u32)).span, "unknown region or view source")
+                        }
+                    }
+                }
                 if let present(binder_id) = header.region_binder, access == b"read" || access == b"" {
                     if let present(descriptor) = try region_product_type_mut(mut store, sources, declarations, layouts, module_mounts,
                         libraries, module_index, annotation, header.region_binder, present(parameters.len())) {
@@ -1732,21 +1749,6 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                             parameters.push(store.place(Pointee.Product(product), PointerAccess.Read))
                         } else { parameters.push(descriptor) }
                         continue
-                    }
-                    // A free function without a region binder can only name its parameters.
-                    if !foreign && header.region_binder.is_none() && header.method_receiver.is_none() &&
-                        annotation.kind.is(NodeKind.TypeSources) && annotation.children.end - annotation.children.begin == 2u32 {
-                        let source = node(parsed, child(parsed, annotation, 1u32))
-                        if source.kind.is(NodeKind.Name) {
-                            let spelling = try name(bytes, parsed, source)
-                            var known = spelling.as_slice() == b"static" || spelling.as_slice() == b"self"
-                            for other in 0usize..header.parameters.len() {
-                                let declared = node(parsed, header.parameters[other])
-                                let ident = try name(bytes, parsed, node(parsed, child(parsed, declared, 0u32)))
-                                if ident.as_slice() == spelling.as_slice() { known = true }
-                            }
-                            if !known { throw CheckError(CheckPhase.Region, source.span, "unknown region or view source") }
-                        }
                     }
                     if (access == b"read" || access == b"mut") && annotation.kind.is(NodeKind.TypeSources) &&
                         annotation.children.end - annotation.children.begin == 2u32 {
@@ -2372,6 +2374,7 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
             register_product_destructor(store, parsed, mut declarations, layouts, ProductId(module_index, index))
         }
     }
+    register_any_witnesses(store, sources, mut declarations, mounts, libraries)
     for request in interface_defaults.as_slice() {
         match capture materialize_interface_default(store, sources, mut declarations, layouts, mounts, libraries, request) {
             success(_) => {},
@@ -2381,5 +2384,15 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
     match capture check_abstract_interface_defaults(store, sources, declarations, layouts, mounts, libraries) {
         success(_) => {},
         failure(error) => { throw error }
+    }
+    for constant in constants.as_slice() {
+        if constant.is_static && !constant.mutable, let ConstantType.StaticProduct(ann_id, decl_span) = constant.ty {
+            let src = source_file(sources, constant.module_index)
+            let module_mounts = read mounts[sources[constant.module_index].package_index]
+            if (try ref_cell_application(sources, declarations, module_mounts, libraries,
+                constant.module_index, node(src.syntax, ann_id))).is_present() {
+                throw CheckError(CheckPhase.Type, decl_span, "immutable static storage requires a Shareable type")
+            }
+        }
     }
 }

@@ -452,21 +452,49 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
                 present(ValueType.ByteSlicePointer(_)) => present(ValueType.Concrete(Scalar.U8)),
                 present(ValueType.Text(_)) => present(ValueType.Concrete(Scalar.Char)),
                 present(ValueType.Store(tid)) => {
+                    let (inner_tid, _, is_view) = store_unwrap_view(context, tid)
                     if let present((elem_tid, _, _)) = store_index_info(context, tid) {
                         present(store_value_type(context, elem_tid))
-                    } else if store_is_text(context, tid) {
+                    } else if store_is_text(context, inner_tid) {
                         present(ValueType.Concrete(Scalar.Char))
-                    } else if let present(product) = store_product_id(context, tid) {
-                        let header = read context.declarations[product.module_index].products[product.index]
-                        if let present(app) = header.application.as_view(), !app.arguments.is_empty() {
-                            let is_set = context.declarations[app.origin.module_index].products[app.origin.index].name.as_slice() == b"Set"
-                            let arg0 = app.arguments[0usize]
-                            if context.types.store.identity_is_erased(arg0) || context.types.store.identity_slice_element(arg0).is_present() {
-                                present(ValueType.Concrete(Scalar.U8))
+                    } else if let present(product) = store_product_id(context, inner_tid) {
+                        let direct_iter = if !is_view {
+                            try iterator_witness_or_demand(context, mut body, product, source.span)
+                        } else { none }
+                        let via_iterable = if direct_iter.is_none() {
+                            let input_node = node(parsed, ungroup(parsed, input))
+                            let make_name = if input_node.kind.is(NodeKind.Unary),
+                                let success(op) = capture operator_span(parsed, input_node) {
+                                let w = read bytes[op.begin as usize..op.end as usize]
+                                if w == b"mut" { b"iter_mut".to_vec() }
+                                else if w == b"read" { b"iter".to_vec() }
+                                else { b"into_iter".to_vec() }
+                            } else if is_view {
+                                b"iter".to_vec()
                             } else {
-                                identity_to_value_type(context, arg0, is_set)
+                                b"into_iter".to_vec()
                             }
-                        } else { throw CheckError(CheckPhase.Type, item.span, "for requires a concrete range or array") }
+                            try iterable_witness_or_demand(context, mut body, product, take make_name, source.span)
+                        } else { none }
+                        if let present((next, payload)) = direct_iter {
+                            iterator = present(next)
+                            present(ValueType.from_data(context.types.store, payload))
+                        } else if let present((make_fn, next, payload)) = via_iterable {
+                            iterable_make = present(make_fn)
+                            iterator = present(next)
+                            present(ValueType.from_data(context.types.store, payload))
+                        } else {
+                            let header = read context.declarations[product.module_index].products[product.index]
+                            if let present(app) = header.application.as_view(), !app.arguments.is_empty() {
+                                let is_set = context.declarations[app.origin.module_index].products[app.origin.index].name.as_slice() == b"Set"
+                                let arg0 = app.arguments[0usize]
+                                if context.types.store.identity_is_erased(arg0) || context.types.store.identity_slice_element(arg0).is_present() {
+                                    present(ValueType.Concrete(Scalar.U8))
+                                } else {
+                                    identity_to_value_type(context, arg0, is_set)
+                                }
+                            } else { throw CheckError(CheckPhase.Type, item.span, "for requires a concrete range or array") }
+                        }
                     } else { throw CheckError(CheckPhase.Type, item.span, "for requires a concrete range or array") }
                 },
                 present(ValueType.RegionProduct(product, _)) => {
@@ -1021,7 +1049,7 @@ fn binary_rhs<region r>(read context: Context<region r>, mut body: Body, id: Nod
         (view_operand(parsed, bytes, child(parsed, item, 0)) || view_operand(parsed, bytes, child(parsed, item, 1))) {
         throw CheckError(CheckPhase.Type, item.span, "view comparisons require explicitly comparing the referenced values")
     }
-    if !body.required_constant && equality {
+    if !body.required_constant && (equality || spelling == b"<" || spelling == b"<=" || spelling == b">" || spelling == b">=") {
         let lhs_enum = match lhs {
             present(ValueType.Enumeration(id)) => present(id),
             present(ValueType.Store(tid)) => store_enum_id(context, tid),
@@ -1034,18 +1062,35 @@ fn binary_rhs<region r>(read context: Context<region r>, mut body: Body, id: Nod
         }
         if let present(left) = lhs_enum, let present(right) = rhs_enum, left.is(right),
             let present(core_root) = context.libraries.get(b"core".to_vec()),
-            let present(cmp) = declared_module(context.sources, *core_root, b"cmp".to_vec()),
-            let present(nominal) = context.declarations[cmp.index].type_names.get(b"PartialEq".to_vec()),
-            let NominalType.Interface(contract) = *nominal {
-            let method = if spelling == b"==" { b"eq".to_vec() } else { b"ne".to_vec() }
-            if let success(target) = capture context.declarations[contract.module_index].interfaces.select(contract.index,
-                interfaces.Target.Enumeration(left), List<Pointee>(), method, operator) {
-                let result = present(ValueType.Concrete(Scalar.Bool))
-                body.record(id, Fact(result, present(Binding.EnumComparison(target)), none))
-                return result
-            }
-            if value_is_owned(context, lhs) {
-                throw CheckError(CheckPhase.Type, operator, "enum does not implement PartialEq")
+            let present(cmp) = declared_module(context.sources, *core_root, b"cmp".to_vec()) {
+            if equality,
+                let present(nominal) = context.declarations[cmp.index].type_names.get(b"PartialEq".to_vec()),
+                let NominalType.Interface(contract) = *nominal {
+                let method = if spelling == b"==" { b"eq".to_vec() } else { b"ne".to_vec() }
+                if let success(target) = capture context.declarations[contract.module_index].interfaces.select(contract.index,
+                    interfaces.Target.Enumeration(left), List<Pointee>(), method, operator) {
+                    let result = present(ValueType.Concrete(Scalar.Bool))
+                    body.record(id, Fact(result, present(Binding.EnumComparison(target)), none))
+                    return result
+                }
+                if value_is_owned(context, lhs) {
+                    throw CheckError(CheckPhase.Type, operator, "enum does not implement PartialEq")
+                }
+            } else if !equality,
+                let present(nominal) = context.declarations[cmp.index].type_names.get(b"PartialOrd".to_vec()),
+                let NominalType.Interface(contract) = *nominal {
+                let method = if spelling == b"<" { b"lt".to_vec() } else if spelling == b"<=" { b"le".to_vec() }
+                    else if spelling == b">" { b"gt".to_vec() } else { b"ge".to_vec() }
+                let witness = if let success(t) = capture context.declarations[contract.module_index].interfaces.select(contract.index,
+                    interfaces.Target.Enumeration(left), List<Pointee>(), method, operator) { present(t) }
+                else if let success(t) = capture context.declarations[contract.module_index].interfaces.select(contract.index,
+                    interfaces.Target.Enumeration(left), List<Pointee>(), b"partial_cmp".to_vec(), operator) { present(t) }
+                else { none }
+                if let present(target) = witness {
+                    let result = present(ValueType.Concrete(Scalar.Bool))
+                    body.record(id, Fact(result, present(Binding.EnumComparison(target)), none))
+                    return result
+                }
             }
         }
     }
@@ -1309,7 +1354,7 @@ internal fn check_body<region r>(read context: Context<region r>, root: NodeId, 
 internal fn check_body_with_detail<region r>(read context: Context<region r>, root: NodeId, expected: ValueType,
     required_constant: bool, unsafe_context: bool, asynchronous: bool, mut detail: alloc.string.String): CheckedDefinition throws CheckError {
     let parsed = read context.source.syntax
-    let result_source = if required_constant { none }
+    let result_source = if required_constant || context.owner.index >= context.declarations[context.owner.module_index].functions.len() { none }
         else { context.declarations[context.owner.module_index].functions[context.owner.index].result_source }
     let slice_result = if let ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) = expected { true } else { false }
     let byte_result = if let ValueType.ReadByteProduct(_) = expected { true } else { slice_result }
@@ -1366,7 +1411,8 @@ internal fn check_body_with_detail<region r>(read context: Context<region r>, ro
         }
     }
     let span = node(parsed, root).span
-    if let present(ValueType.VaList) = result {
+    if let present(ValueType.VaList) = result,
+        !required_constant && context.owner.index < context.declarations[context.owner.module_index].functions.len() {
         // The seed reports an escaping cursor at its function, from the `fn` keyword.
         let function = node(parsed, context.declarations[context.owner.module_index].functions[context.owner.index].declaration)
         throw CheckError(CheckPhase.Ownership, super.super.declaration.declaration_syntax.function_keyword_span(context.source.bytes.as_slice(), parsed, function),
@@ -1674,6 +1720,7 @@ fn iterator_witness_or_demand<region r>(read context: Context<region r>, mut bod
 fn iterable_witness_or_demand<region r>(read context: Context<region r>, mut body: Body,
     product: mettle_types.ProductId, take make_name: List<u8>, span: Span): (FunctionId, FunctionId, DataType)? throws CheckError {
     if is_builtin_for_shape(context, product) { return none }
+    let taking = make_name.as_slice() == b"into_iter"
     var make_fn: FunctionId? = none
     if let present(decl) = context.declarations[product.module_index].inherent_methods.get((0u8, product.index, make_name.as_slice().to_vec())),
         let present(fi) = context.declarations[decl.module_index].definition_ids[decl.index] {
@@ -1681,20 +1728,31 @@ fn iterable_witness_or_demand<region r>(read context: Context<region r>, mut bod
     }
     if make_fn.is_none() {
         let w0 = try context.declarations[context.owner.module_index].interfaces.safe_instance_method(
-            product, make_name.as_slice().to_vec(), span, false)
+            product, make_name.as_slice().to_vec(), span, taking)
         if let present(interfaces.InstanceMethod.Concrete(fn_id)) = w0 {
             make_fn = present(fn_id)
         } else if product.module_index != context.owner.module_index {
             let w1 = try context.declarations[product.module_index].interfaces.safe_instance_method(
-                product, make_name.as_slice().to_vec(), span, false)
+                product, make_name.as_slice().to_vec(), span, taking)
             if let present(interfaces.InstanceMethod.Concrete(fn_id)) = w1 {
                 make_fn = present(fn_id)
+            }
+        }
+        if make_fn.is_none() {
+            for mod_i in 0usize..context.declarations.len() {
+                if mod_i == context.owner.module_index || mod_i == product.module_index { continue }
+                let wm = try context.declarations[mod_i].interfaces.safe_instance_method(
+                    product, make_name.as_slice().to_vec(), span, taking)
+                if let present(interfaces.InstanceMethod.Concrete(fn_id)) = wm {
+                    make_fn = present(fn_id)
+                    break
+                }
             }
         }
     }
     if make_fn.is_none() {
         if has_generic_extension_member(context.types.store, context.sources, context.declarations,
-            context.package_mounts, context.libraries, product, make_name.as_slice().to_vec(), false) {
+            context.package_mounts, context.libraries, product, make_name.as_slice().to_vec(), taking) {
             body.product_demand = present(ProductDemand.GenericMethod(product, take make_name, span))
             throw unsupported(span)
         }
@@ -1729,14 +1787,24 @@ fn view_operand(read parsed: Parsed, read bytes: [u8], id: NodeId): bool {
 
 // Whether the product implements core.cmp.PartialEq (equality) or PartialOrd (ordering).
 fn comparison_declared<region r>(read context: Context<region r>, product: mettle_types.ProductId, equality: bool, span: Span): bool {
-    let present(core_root) = context.libraries.get(b"core".to_vec()) else { return true }
-    let present(cmp) = declared_module(context.sources, *core_root, b"cmp".to_vec()) else { return true }
     let interface_name = if equality { b"PartialEq".to_vec() } else { b"PartialOrd".to_vec() }
-    let present(nominal) = context.declarations[cmp.index].type_names.get(interface_name) else { return true }
-    let NominalType.Interface(contract) = *nominal else { return true }
     let method = if equality { b"eq".to_vec() } else { b"lt".to_vec() }
-    (capture context.declarations[contract.module_index].interfaces.select(contract.index,
-        interfaces.Target.Product(product), List<Pointee>(), method, span)).is_success()
+    if let present(core_root) = context.libraries.get(b"core".to_vec()),
+        let present(cmp) = declared_module(context.sources, *core_root, b"cmp".to_vec()),
+        let present(nominal) = context.declarations[cmp.index].type_names.get(interface_name),
+        let NominalType.Interface(contract) = *nominal {
+        return (capture context.declarations[contract.module_index].interfaces.select(contract.index,
+            interfaces.Target.Product(product), List<Pointee>(), method, span)).is_success()
+    }
+    for m_idx in 0usize..context.declarations.len() {
+        if let present(nominal) = context.declarations[m_idx].type_names.get(interface_name),
+            let NominalType.Interface(contract) = *nominal,
+            (capture context.declarations[contract.module_index].interfaces.select(contract.index,
+                interfaces.Target.Product(product), List<Pointee>(), method, span)).is_success() {
+            return true
+        }
+    }
+    false
 }
 
 fn ordering_witness<region r>(read context: Context<region r>, product: mettle_types.ProductId, method: List<u8>, span: Span): FunctionId? {

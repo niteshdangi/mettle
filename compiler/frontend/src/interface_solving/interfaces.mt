@@ -108,7 +108,7 @@ pub fn method_shape(read bytes: [u8], read parsed: Parsed, item: SyntaxNode): Me
         if !part.kind.is(NodeKind.Modifier) { break }
         let spelling = read bytes[part.span.begin as usize..part.span.end as usize]
         if spelling == b"unsafe" && !unsafe_call { unsafe_call = true }
-        else if spelling == b"const" {}
+        else if spelling == b"const" || spelling == b"async" {}
         else if (spelling == b"mut" || spelling == b"static" || spelling == b"take") &&
             receiver_mode as u32 == Receiver.Read as u32 {
             receiver_mode = if spelling == b"mut" { Receiver.Mut }
@@ -217,6 +217,7 @@ type Interface {
     generic_methods: Map<List<u8>, NodeId>
     associated: Map<List<u8>, usize>
     associated_families: List<bool>
+    associated_family_binders: List<NodeId?>
     associated_bounds: List<(usize, NodeId)>
     associated_defaults: List<NodeId?>
     ordinary: Map<InstanceKey, usize>
@@ -238,7 +239,12 @@ pub fn unsafe_extension(read bytes: [u8], read parsed: Parsed, declaration: Acti
 
 copy enum AssociatedValue { Deferred(NodeId), Default(usize, NodeId), Resolved(Pointee), ReadProduct(ProductId), BorrowedText }
 
-type Instance { arguments: List<Pointee>; types: List<AssociatedValue?>; methods: Map<List<u8>, FunctionId> }
+type Instance {
+    arguments: List<Pointee>
+    types: List<AssociatedValue?>
+    methods: Map<List<u8>, FunctionId>
+    inherited_methods: Map<List<u8>, FunctionId>
+}
 
 extend Instance {
     fn associated_type(index: usize): Pointee {
@@ -331,7 +337,7 @@ extend Interface {
     fn selected(read key: InstanceKey, span: Span): usize throws CheckError {
         if let present(index) = self.ordinary.get(key) { return *index }
         if let present(index) = self.fallbacks.get(key) { return *index }
-        throw CheckError(CheckPhase.Type, span, "type does not implement this interface")
+        throw CheckError(CheckPhase.Type, span, "unsatisfied interface obligation: type does not implement this interface")
     }
 }
 
@@ -344,13 +350,18 @@ fn type_identifier(read parsed: Parsed, annotation: SyntaxNode): SyntaxNode thro
     identifier
 }
 
-fn associated_region_binder(read bytes: [u8], read parsed: Parsed, binder: SyntaxNode): Unit throws CheckError {
-    if binder.children.end - binder.children.begin != 1u32 { throw unsupported(binder.span) }
-    let parameter = node(parsed, child(parsed, binder, 0u32))
-    let present(operation) = parameter.operation else { throw unsupported(parameter.span) }
-    let span = parsed.tokens[operation as usize].span
-    if read bytes[span.begin as usize..span.end as usize] != b"region" ||
-        parameter.children.end - parameter.children.begin != 1u32 { throw unsupported(parameter.span) }
+fn associated_region_binder(read bytes: [u8], read parsed: Parsed, binder: SyntaxNode): bool throws CheckError {
+    if binder.children.end - binder.children.begin == 1u32 {
+        let parameter = node(parsed, child(parsed, binder, 0u32))
+        if let present(operation) = parameter.operation {
+            let span = parsed.tokens[operation as usize].span
+            if read bytes[span.begin as usize..span.end as usize] == b"region" &&
+                parameter.children.end - parameter.children.begin == 1u32 {
+                return true
+            }
+        }
+    }
+    false
 }
 
 fn application(read bytes: [u8], read parsed: Parsed, annotation: SyntaxNode
@@ -589,6 +600,7 @@ extend Table {
         }
         var associated = Map<List<u8>, usize>()
         var associated_families = List<bool>()
+        var associated_family_binders = List<NodeId?>()
         var associated_bounds = List<(usize, NodeId)>()
         var associated_defaults = List<NodeId?>()
         for index in members.children.begin..members.children.end {
@@ -598,12 +610,14 @@ extend Table {
             let position = associated.len()
             var offset = 1u32
             var family = false
+            var family_binder: NodeId? = none
             if offset < count {
-                let part = node(parsed, child(parsed, member, offset))
+                let part_id = child(parsed, member, offset)
+                let part = node(parsed, part_id)
                 if part.kind.is(NodeKind.GenericParameters) {
-                    try associated_region_binder(bytes, parsed, part)
+                    family = try associated_region_binder(bytes, parsed, part)
+                    family_binder = present(part_id)
                     offset += 1u32
-                    family = true
                 }
             }
             var default_id: NodeId? = none
@@ -628,6 +642,7 @@ extend Table {
                 throw CheckError(CheckPhase.Name, member.span, "duplicate associated type declaration")
             }
             associated_families.push(family)
+            associated_family_binders.push(family_binder)
             associated_defaults.push(default_id)
         }
         var methods = Map<List<u8>, Contract>()
@@ -817,7 +832,7 @@ extend Table {
         }
         self.declarations.push(Interface(visibility, unsafe_interface, take type_parameters, take generics, take methods, take typed_methods,
             take abstract_methods,
-            take consuming_methods, take generic_methods, take associated, take associated_families, take associated_bounds,
+            take consuming_methods, take generic_methods, take associated, take associated_families, take associated_family_binders, take associated_bounds,
             take associated_defaults,
             Map<InstanceKey, usize>(), Map<InstanceKey, usize>(),
             take parent_annotations, List<Parent>(), false, false, take method_declarations, take constants))
@@ -910,16 +925,100 @@ extend Table {
         read self.declarations[index].consuming_methods
     }
 
+    pub fn associated_family_binder(index: usize, read spelling: List<u8>): NodeId? {
+        let present(slot) = self.declarations[index].associated.get(spelling) else { return none }
+        self.declarations[index].associated_family_binders[*slot]
+    }
+
     pub mut fn add_typed_default(instance: usize, take name: List<u8>, function: FunctionId): Unit {
         let _ = self.instances[instance].methods.insert(take name, function)
     }
 
+    pub mut fn add_inherited_method(instance: usize, take name: List<u8>, function: FunctionId): Unit {
+        let _ = self.instances[instance].inherited_methods.insert(take name, function)
+    }
+
+    pub fn instance_index_for(interface_index: usize, target: Target): usize? {
+        let definition = read self.declarations[interface_index]
+        var arguments = List<Pointee>()
+        for parameter in definition.parameters.as_slice() {
+            if parameter.self_default { arguments.push(target.pointee()) } else { return none }
+        }
+        let key = target.key(arguments.as_slice())
+        if let present(index) = definition.ordinary.get(key) { return present(*index) }
+        if let present(index) = definition.fallbacks.get(key) { return present(*index) }
+        none
+    }
+
     pub fn witness_method(instance: usize, read name: List<u8>): FunctionId? {
-        if let present(method) = self.instances[instance].methods.get(name) { present(*method) } else { none }
+        if let present(method) = self.instances[instance].methods.get(name) { return present(*method) }
+        if let present(method) = self.instances[instance].inherited_methods.get(name) { return present(*method) }
+        none
     }
 
     pub mut fn set_typed_methods(read implementation: Implementation, take methods: Map<List<u8>, FunctionId>): Unit {
-        self.instances[implementation.index].methods = take methods
+        let iface_idx = implementation.definition.index
+        let owner_mod = implementation.definition.module_index
+        let target = implementation.target
+        let inst_idx = implementation.index
+        self.instances[inst_idx].methods = take methods
+        // Pull methods from same-module superinterfaces already registered for `target`.
+        var parent_indices = List<usize>()
+        for edge in self.declarations[iface_idx].parents.as_slice() {
+            if edge.contract.module_index == owner_mod { parent_indices.push(edge.contract.index) }
+        }
+        var visited = List<usize>()
+        var cursor = 0usize
+        while cursor < parent_indices.len() {
+            let p_idx = parent_indices[cursor]
+            cursor += 1usize
+            var seen = false
+            for v in visited.as_slice() { if v == p_idx { seen = true; break } }
+            if seen { continue }
+            let p_visited = p_idx
+            visited.push(p_visited)
+            for edge in self.declarations[p_idx].parents.as_slice() {
+                if edge.contract.module_index == owner_mod { parent_indices.push(edge.contract.index) }
+            }
+            if let present(p_inst) = self.instance_index_for(p_idx, target) {
+                var inherited = List<(List<u8>, FunctionId)>()
+                for entry in self.instances[p_inst].methods {
+                    inherited.push((entry.key.as_slice().to_vec(), entry.value))
+                }
+                for entry in self.instances[p_inst].inherited_methods {
+                    inherited.push((entry.key.as_slice().to_vec(), entry.value))
+                }
+                for i in 0usize..inherited.len() {
+                    let _ = self.instances[inst_idx].inherited_methods.insert(inherited[i].0.as_slice().to_vec(), inherited[i].1)
+                }
+            }
+        }
+        // Push methods to any same-module subinterfaces already registered for `target`.
+        var own_methods = List<(List<u8>, FunctionId)>()
+        for entry in self.instances[inst_idx].methods {
+            own_methods.push((entry.key.as_slice().to_vec(), entry.value))
+        }
+        for entry in self.instances[inst_idx].inherited_methods {
+            own_methods.push((entry.key.as_slice().to_vec(), entry.value))
+        }
+        if !own_methods.is_empty() {
+            for sub_idx in 0usize..self.declarations.len() {
+                if sub_idx == iface_idx { continue }
+                var inherits = false
+                for edge in self.declarations[sub_idx].parents.as_slice() {
+                    if edge.contract.module_index == owner_mod && edge.contract.index == iface_idx {
+                        inherits = true
+                        break
+                    }
+                }
+                if !inherits { continue }
+                if let present(sub_inst) = self.instance_index_for(sub_idx, target) {
+                    for i in 0usize..own_methods.len() {
+                        let _ = self.instances[sub_inst].inherited_methods.insert(own_methods[i].0.as_slice().to_vec(), own_methods[i].1)
+                    }
+                }
+            }
+        }
     }
 
     pub mut fn register(read bytes: [u8], read parsed: Parsed, declaration: ActiveItem, target: Target,
@@ -1005,12 +1104,12 @@ extend Table {
             let count = member.children.end - member.children.begin
             if count < 2u32 { throw unsupported(member.span) }
             let binder = node(parsed, child(parsed, member, 1u32))
-            let family = binder.kind.is(NodeKind.GenericParameters)
-            if family != definition.associated_families[*slot] {
+            let has_generics = binder.kind.is(NodeKind.GenericParameters)
+            let is_region_family = if has_generics { try associated_region_binder(bytes, parsed, binder) } else { false }
+            if is_region_family != definition.associated_families[*slot] {
                 throw CheckError(CheckPhase.Type, member.span, "associated family region parameter count does not match")
             }
-            if family { try associated_region_binder(bytes, parsed, binder) }
-            let offset = 1u32 + family as u32
+            let offset = 1u32 + has_generics as u32
             if count != offset + 1u32 { throw unsupported(member.span) }
             let value = node(parsed, child(parsed, member, offset))
             if !value.kind.is(NodeKind.DefaultType) { throw unsupported(value.span) }
@@ -1035,20 +1134,20 @@ extend Table {
         let slot = index
         if fallback { let _ = definition.fallbacks.insert(take key, slot) }
         else { let _ = definition.ordinary.insert(take key, slot) }
-        self.instances.push(Instance(take arguments, take types, Map<List<u8>, FunctionId>()))
+        self.instances.push(Instance(take arguments, take types, Map<List<u8>, FunctionId>(), Map<List<u8>, FunctionId>()))
         Implementation(InterfaceId(module_index, interface_index), target, index, members, item.span)
     }
 
     pub mut fn register_generic_witness(interface_index: usize, target: Target, take supplied: List<Pointee>,
-        read assoc_values: Map<List<u8>, Pointee>, span: Span): Unit {
+        read assoc_values: Map<List<u8>, Pointee>, span: Span): usize? {
         let definition = mut self.declarations[interface_index]
         var arguments = take supplied
         match capture definition.complete_arguments(target, mut arguments, span) {
             success(_) => {},
-            failure(_) => { return }
+            failure(_) => { return none }
         }
         let key = target.key(arguments.as_slice())
-        if definition.ordinary.contains_key(key) || definition.fallbacks.contains_key(key) { return }
+        if definition.ordinary.contains_key(key) || definition.fallbacks.contains_key(key) { return none }
         var types = List<AssociatedValue?>()
         for _ in 0usize..definition.associated.len() { types.push(none) }
         for entry in assoc_values {
@@ -1060,8 +1159,10 @@ extend Table {
             if types[slot].is_none() { types[slot] = present(AssociatedValue.Resolved(Pointee.Scalar(Scalar.Unit))) }
         }
         let index = self.instances.len()
-        let _ = definition.ordinary.insert(take key, index)
-        self.instances.push(Instance(take arguments, take types, Map<List<u8>, FunctionId>()))
+        let key_idx = index
+        let _ = definition.ordinary.insert(take key, key_idx)
+        self.instances.push(Instance(take arguments, take types, Map<List<u8>, FunctionId>(), Map<List<u8>, FunctionId>()))
+        present(index)
     }
 
     fn implementation_type(read store: mettle_types.TypeStore, read bytes: [u8], read parsed: Parsed, annotation: SyntaxNode,
@@ -1192,6 +1293,10 @@ extend Table {
         let key = target.key(arguments.as_slice())
         if !definition.methods.contains_key(method) && !definition.typed_methods.contains_key(method) &&
             !definition.abstract_methods.contains_key(method) {
+            if let success(instance) = capture definition.selected(key, span),
+                let present(function) = self.witness_method(instance, method) {
+                return function
+            }
             throw CheckError(CheckPhase.Name, span, "method is not declared by this interface")
         }
         let success(instance) = capture definition.selected(key, span) else {
@@ -1458,7 +1563,7 @@ extend Table {
         let fallback = definition.fallbacks.get(key)
         if let present(index) = fallback, self.instances[*index].satisfies(equalities) { return }
         if ordinary.is_none() && fallback.is_none() {
-            throw CheckError(CheckPhase.Type, span, "type does not implement this interface")
+            throw CheckError(CheckPhase.Type, span, "unsatisfied interface obligation: type does not implement this interface")
         }
         throw CheckError(CheckPhase.Type, span, "interface witness does not satisfy the required associated type equality")
     }
@@ -1496,8 +1601,31 @@ extend Table {
 
     pub fn instance_methods(instance: usize): read Map<List<u8>, FunctionId> from self { read self.instances[instance].methods }
 
+    pub fn instance_inherited_methods(instance: usize): read Map<List<u8>, FunctionId> from self { read self.instances[instance].inherited_methods }
+
+    pub fn product_instances_with_associated(interface_index: usize, read assoc_name: List<u8>): List<(ProductId, Pointee)> {
+        var out = List<(ProductId, Pointee)>()
+        let definition = read self.declarations[interface_index]
+        let present(slot) = definition.associated.get(assoc_name) else { return out }
+        for entry in definition.ordinary {
+            if entry.key.0 == 1u8 && entry.key.3.is_empty() {
+                if let present(AssociatedValue.Resolved(pt)) = self.instances[entry.value].types[*slot] {
+                    out.push((ProductId(entry.key.1, entry.key.2), pt))
+                }
+            }
+        }
+        for entry in definition.fallbacks {
+            if entry.key.0 == 1u8 && entry.key.3.is_empty() {
+                if let present(AssociatedValue.Resolved(pt)) = self.instances[entry.value].types[*slot] {
+                    out.push((ProductId(entry.key.1, entry.key.2), pt))
+                }
+            }
+        }
+        out
+    }
+
     pub fn read_method(instance: usize, read method: List<u8>): FunctionId {
-        *self.instances[instance].methods.get(method).or_panic()
+        self.witness_method(instance, method).or_panic()
     }
 
     pub fn associated_index(interface_index: usize, read spelling: List<u8>, span: Span): usize throws CheckError {
@@ -1505,6 +1633,21 @@ extend Table {
             throw CheckError(CheckPhase.Name, span, "associated type is not declared by this interface")
         }
         *index
+    }
+
+    pub fn associated_name(interface_index: usize, slot: usize): List<u8> {
+        for entry in self.declarations[interface_index].associated {
+            if entry.value == slot { return entry.key.as_slice().to_vec() }
+        }
+        List<u8>()
+    }
+
+    pub fn associated_is_borrowed(instance: usize, slot: usize): bool {
+        match self.instances[instance].types[slot] {
+            present(AssociatedValue.ReadProduct(_)) | present(AssociatedValue.BorrowedText) => true,
+            present(AssociatedValue.Resolved(Pointee.Scalar(scalar))) => scalar.is(Scalar.Unit),
+            _ => false
+        }
     }
 
     pub fn associated_equality(interface_index: usize, read bytes: [u8], read parsed: Parsed,

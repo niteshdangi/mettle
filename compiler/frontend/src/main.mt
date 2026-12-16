@@ -485,6 +485,7 @@ type InterfaceRequirement {
     concrete_positional: Map<usize, Pointee>
     equalities: Map<usize, Pointee>
     read_equalities: Map<usize, RegionalEquality>
+    param_equalities: Map<usize, usize>
 }
 
 copy enum AssociatedEquality { Associated(usize), Concrete(Pointee) }
@@ -1273,7 +1274,13 @@ extend Body {
     }
 
     mut fn record(id: NodeId, fact: Fact): Unit {
-        self.expressions[id.index as usize - self.first] = present(fact)
+        let slot = id.index as usize - self.first
+        if fact.binding.is_none(), let present(prev) = self.expressions[slot],
+            let present(Binding.Construct(prod)) = prev.binding {
+            self.expressions[slot] = present(Fact(fact.scalar, present(Binding.Construct(prod)), fact.integer))
+            return
+        }
+        self.expressions[slot] = present(fact)
     }
 
 }
@@ -1492,9 +1499,16 @@ extend<region r> Context<region r> {
         let origin = scope.parameter_owners[self.owner.index]
         let present(index) = scope.parameters[origin].get(spelling) else { return none }
         let index = *index
-        if !self.type_arguments.is_empty() {
+        if !self.type_arguments.is_empty() && origin < scope.function_headers.len() {
             let header = read scope.function_headers[origin]
-            if let GenericType.DirectCallback(slot, _) = header.generics.as_view().or_panic().parameters[index],
+            let param_idx: usize? = if header.method_receiver.is_present() {
+                if index > 0usize { present(index - 1usize) } else { none }
+            } else { present(index) }
+            if let present(pidx) = param_idx,
+                let present(sig) = header.generics.as_view(),
+                pidx < sig.parameters.len(),
+                let GenericType.DirectCallback(slot, _) = sig.parameters[pidx],
+                slot < self.type_arguments.len(),
                 let GenericArgument.DirectCallback(target) = self.type_arguments[slot] {
                 return present(Local(none, Binding.DirectCallbackParameter(target), false))
             }

@@ -10,11 +10,12 @@ import super.super.types.type_resolution.copy_payload_from_pointee
 import super.super.declaration.declaration_syntax.{ generic_parameter, required_parameter_count }
 import super.super.generics.obligations.{ dependent_copy_product, dependent_enum_instance, require_concrete_bounds }
 import super.patterns.coerce_placeholder_value
+import super.places.{ field_value_base, place_is_borrowed, safe_view_operand }
 import super.arguments.{ call_argument_value, place_argument }
 import super.super.generics.specialization.{ check_generic_apply_param, resolve_generic_unit_result, substitute_value }
 import super.erasure.{ erased_effect, erased_method, erased_method_in, store_erased_shape }
 import super.receiver_calls.{ ReceiverCall, check_receiver_call, check_sort_call }
-import super.store_support.{ copy_payload_to_store_id, generic_arg_erased, generic_arg_is_slice, generic_arg_is_text, generic_arg_optional_payload, generic_arg_pointee, generic_arg_product, generic_arg_scalar, generic_arg_slice_element, identity_to_generic_arg, identity_to_value_type, mode_is_mut, mode_is_read, require_value_type, slice_element_to_pointee, store_deref_info, store_enum_id, store_generic_arg, store_index_info, store_is_text, store_product_id, store_scalar, store_to_data_type, store_tuple_components, store_unify, store_unwrap_view, store_value_type, value_is_non_scalar, value_scalar, value_type_to_store_id }
+import super.store_support.{ copy_payload_to_store_id, generic_arg_erased, generic_arg_is_slice, generic_arg_is_text, generic_arg_optional_payload, generic_arg_pointee, generic_arg_product, generic_arg_scalar, generic_arg_slice_element, identity_to_generic_arg, identity_to_value_type, mode_is_mut, mode_is_read, require_value_type, slice_element_to_pointee, store_deref_info, store_enum_id, store_generic_arg, store_index_info, store_is_text, store_product_id, store_scalar, store_to_data_type, store_tuple_components, store_unify, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar, value_type_to_store_id }
 import super.super.interface_solving.interfaces
 import super.super.resolution.name_lookup.same_type_identity
 import super.super.resolution.intrinsics.intrinsic_root
@@ -794,6 +795,9 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
         else {
         let base_bytes = read bytes[base.span.begin as usize..base.span.end as usize]
         if base_bytes == b"Self" {
+            if body.required_constant || context.owner.index >= context.declarations[scope].functions.len() {
+                throw unsupported(base.span)
+            }
             let fn_params = read context.declarations[scope].functions[context.owner.index].parameters
             if fn_params.is_empty() { throw unsupported(base.span) }
             if let present((p, _)) = context.types.store.product_place(fn_params[0usize]) { interfaces.Target.Product(p) } else if let present((s, _)) = context.types.store.scalar_place(fn_params[0usize]) { interfaces.Target.Scalar(s) } else if let present((e, place_access)) = context.types.store.enumeration_place(fn_params[0usize]), let PointerAccess.Read = place_access { interfaces.Target.Enumeration(e) } else if let present(s) = fn_params[0usize].scalar() { interfaces.Target.Scalar(s) } else if let present(p) = context.types.store.product_of(fn_params[0usize]) { interfaces.Target.Product(p) } else if let present(e) = context.types.store.enumeration_of(fn_params[0usize]) { interfaces.Target.Enumeration(e)             } else if let present(p) = context.types.store.read_byte_product_of(fn_params[0usize]) { interfaces.Target.Product(p) } else {
@@ -844,7 +848,8 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                     throw CheckError(CheckPhase.Type, callee.span, "unresolved interface witness method")
                 }
         } else {
-            let found_ti: usize? = if !context.type_arguments.is_empty() {
+            let found_ti: usize? = if !context.type_arguments.is_empty() && !body.required_constant &&
+                context.owner.index < context.declarations[scope].parameter_owners.len() {
                 let origin = context.declarations[scope].parameter_owners[context.owner.index]
                 if origin < context.declarations[scope].function_headers.len(),
                     let present(gen_sig) = context.declarations[scope].function_headers[origin].generics.as_view() {
@@ -973,6 +978,25 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
         }
         let annotation = node(parsed, child(parsed, callee, 1u32))
         let method = try name(bytes, parsed, node(parsed, child(parsed, callee, 2u32)))
+        if annotation.kind.is(NodeKind.TypeApply) &&
+            context.declarations[scope].member_substitutions.get(context.owner.index).is_none() {
+            let iface_args = node(parsed, child(parsed, annotation, 1u32))
+            for offset in iface_args.children.begin..iface_args.children.end {
+                let raw_id = parsed.children[offset as usize]
+                let raw = node(parsed, raw_id)
+                if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
+                if raw.kind.is(NodeKind.TypeArgument) && raw.children.end - raw.children.begin == 2u32 { continue }
+                let arg_id = if raw.kind.is(NodeKind.TypeArgument) && raw.children.end - raw.children.begin == 1u32 {
+                    child(parsed, raw, 0u32)
+                } else { raw_id }
+                let arg_node = node(parsed, arg_id)
+                if arg_node.kind.is(NodeKind.TypeApply) &&
+                    context.declarations[scope].product_applications.get(arg_node.span.begin).is_none() {
+                    body.product_demand = present(ProductDemand.GenericApplyProduct(scope, arg_id, arg_node.span))
+                    throw unsupported(arg_node.span)
+                }
+            }
+        }
         let selected_target = match take capture interface_application(context.sources, context.declarations,
             context.mounts, context.libraries, scope, annotation) {
             success((contract, supplied)) => {
@@ -993,7 +1017,49 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                     }
                 }
             },
-            failure(_) => none
+            failure(_) => {
+                // Fallback when a parameterized interface arg (e.g. From<Heap<Text, A>>) uses an enclosing member type parameter:
+                // peek the single call argument's resolved type to select the concrete witness.
+                var fallback: FunctionId? = none
+                if annotation.kind.is(NodeKind.TypeApply) && arguments.children.end - arguments.children.begin == 1u32 {
+                    let head = node(parsed, child(parsed, annotation, 0u32))
+                    if head.kind.is(NodeKind.TypeName),
+                        let success(present(NominalType.Interface(contract))) = capture super.super.types.nominal_types.annotation_nominal(
+                            context.sources, context.declarations, context.mounts, context.libraries, scope, head) {
+                        var arg_id = ungroup(parsed, child(parsed, arguments, 0u32))
+                        if node(parsed, arg_id).kind.is(NodeKind.Unary) {
+                            arg_id = ungroup(parsed, child(parsed, node(parsed, arg_id), 0u32))
+                        }
+                        if node(parsed, arg_id).kind.is(NodeKind.Name),
+                            let success(arg_sp) = capture name(bytes, parsed, node(parsed, arg_id)) {
+                          if let present(loc) = context.resolve(body, arg_sp) {
+                            let pt_opt: Pointee? = match loc.scalar {
+                                present(ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.ReadByteProduct(p)) => present(Pointee.Product(p)),
+                                present(ValueType.Enumeration(e)) => present(Pointee.Enumeration(e)),
+                                present(ValueType.Concrete(s)) => present(Pointee.Scalar(s)),
+                                present(ValueType.Store(tid)) => {
+                                    let (inner, _, _) = store_unwrap_view(context, tid)
+                                    if let present(p) = store_product_id(context, inner) { present(Pointee.Product(p)) }
+                                    else if let present(e) = store_enum_id(context, inner) { present(Pointee.Enumeration(e)) }
+                                    else if let present(s) = store_scalar(inner) { present(Pointee.Scalar(s)) }
+                                    else { none }
+                                },
+                                _ => none
+                            }
+                            if let present(pt) = pt_opt {
+                                var supplied = List<Pointee>()
+                                supplied.push(pt)
+                                if let success(fn_id) = capture context.declarations[contract.module_index].interfaces.select(
+                                    contract.index, target, take supplied, method, callee.span) {
+                                    fallback = present(fn_id)
+                                }
+                            }
+                          }
+                        }
+                    }
+                }
+                fallback
+            }
         }
         if let present(fn_id) = selected_target { fn_id }
         else if method.as_slice() == b"clone" && arguments.children.end - arguments.children.begin == 1u32 {
@@ -1121,7 +1187,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
             throw CheckError(CheckPhase.Constant, callee.span, "only const functions can be called in a constant expression")
         }
         FunctionId(method.module_index, index)
-    } else if let present(method) = try static_method_path(context, mut body, callee, expected_value) {
+    } else if let present(method) = try static_method_or_infer(context, mut body, callee, arguments, expected_value) {
         let present(index) = context.declarations[method.module_index].definition_ids[method.index] else {
             let header = read context.declarations[method.module_index].function_headers[method.index]
             if let present(signature) = header.generics.as_view() {
@@ -1206,7 +1272,8 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
             context.declarations[target.module_index].products[target.index].parameters.len() == 1usize {
             let resolved_opt = capture generated_constructor(context, nominal, callee.span, expected_value)
             if let failure(_) = resolved_opt {
-                if !context.type_arguments.is_empty() {
+                if !context.type_arguments.is_empty() && !body.required_constant &&
+                    context.owner.index < context.declarations[context.owner.module_index].parameter_owners.len() {
                     let hdr_idx = context.declarations[context.owner.module_index].parameter_owners[context.owner.index]
                     if hdr_idx < context.declarations[context.owner.module_index].function_headers.len(),
                         let present(gsig) = context.declarations[context.owner.module_index].function_headers[hdr_idx].generics.as_view() {
@@ -1383,7 +1450,8 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                         }
                     }
                 }
-                if !context.type_arguments.is_empty() {
+                if !context.type_arguments.is_empty() && !body.required_constant &&
+                    context.owner.index < context.declarations[context.owner.module_index].parameter_owners.len() {
                     let hdr_idx = context.declarations[context.owner.module_index].parameter_owners[context.owner.index]
                     if hdr_idx < context.declarations[context.owner.module_index].function_headers.len(),
                         let present(gsig) = context.declarations[context.owner.module_index].function_headers[hdr_idx].generics.as_view() {
@@ -1434,11 +1502,10 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
             if arguments.children.end - arguments.children.begin != fields.len() as u32 {
                 throw CheckError(CheckPhase.Type, item.span, "constructor argument count does not match its fields")
             }
-            let accessible = inside_module(context.sources, context.owner.module_index, product.module_index)
             var completes = true
             for field_index in 0usize..fields.len() {
                 let field = read fields[field_index]
-                if !accessible && !field.exported {
+                if !(try super.places.product_field_visible(context, product, field_index, context.owner.module_index)) {
                     throw CheckError(CheckPhase.Name, callee.span, "constructor has a private product field")
                 }
                 let argument = child(parsed, arguments, field_index as u32)
@@ -1460,6 +1527,9 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                 let present(place) = try checked_place(context, mut body, operand) else { throw unsupported(span) }
                 if place.borrowed_field || !place.path.root.parameter || !place.path.fields.is_empty() { throw unsupported(span) }
                 let param_idx = place.path.root.index
+                if body.required_constant || context.owner.index >= context.declarations[context.owner.module_index].functions.len() {
+                    throw unsupported(span)
+                }
                 let parameter = context.declarations[context.owner.module_index].functions[context.owner.index].parameters[param_idx]
                 let present(writer_prod) = context.types.store.mut_product_place(parameter) else { throw unsupported(span) }
                 try loan_place(mut body, place, argument, operand, span, reachable && completes, LoanMode.Exclusive)
@@ -1488,6 +1558,9 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                 let present(place) = try checked_place(context, mut body, operand) else { throw unsupported(span) }
                 if place.borrowed_field { throw unsupported(span) }
                 let origin = if place.path.root.parameter {
+                    if body.required_constant || context.owner.index >= context.declarations[context.owner.module_index].functions.len() {
+                        throw unsupported(span)
+                    }
                     let parameter = context.declarations[context.owner.module_index].functions[context.owner.index].parameters[place.path.root.index]
                     let present(_) = context.types.store.mut_product_place(parameter) else { throw unsupported(span) }
                     SliceBacking.Parameter(place.path.root.index)
@@ -1516,6 +1589,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                     if item.kind.is(NodeKind.Unary) { operand = ungroup(parsed, child(parsed, item, 0u32)) }
                     let origin = if let present(fact) = checked_fact(body, operand),
                         let present(Binding.Parameter(index)) = fact.binding,
+                        !body.required_constant && context.owner.index < context.declarations[context.owner.module_index].functions.len(),
                         context.types.store.is_receiver_borrow(context.declarations[context.owner.module_index].functions[context.owner.index].parameters[index]) {
                         SliceBacking.Parameter(index)
                     } else { SliceBacking.Anonymous }
@@ -1538,15 +1612,16 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
             }
                 let expected = try value_field_type(context.types.store, field.field_type, span)
                 let owner = read context.declarations[context.owner.module_index]
-                let function = read owner.functions[context.owner.index]
+                let has_owner_fn = !body.required_constant && context.owner.index < owner.functions.len()
                 let actual = if field_index == 0usize && first_value.is_present() {
                     first_value
-                } else if owner.interface_defaults.contains_key(context.owner.index) &&
-                    function.result.is(context.types.store.product_data(product)),
+                } else if has_owner_fn && owner.interface_defaults.contains_key(context.owner.index) &&
+                    owner.functions[context.owner.index].result.is(context.types.store.product_data(product)),
                     node(parsed, argument).kind.is(NodeKind.Name),
+                    context.owner.index < owner.parameter_owners.len(),
                     let present(slot) = owner.parameters[owner.parameter_owners[context.owner.index]].get(
-                        try name(bytes, parsed, node(parsed, argument))), *slot < function.parameters.len(),
-                    let present(input_type) = context.types.store.product_of(function.parameters[*slot]),
+                        try name(bytes, parsed, node(parsed, argument))), *slot < owner.functions[context.owner.index].parameters.len(),
+                    let present(input_type) = context.types.store.product_of(owner.functions[context.owner.index].parameters[*slot]),
                     let ValueType.Product(inner) = expected, inner.is(input_type) {
                     try take_owned_place(context, mut body, argument, argument, reachable && completes)
                 } else {
@@ -1595,6 +1670,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
         }
         if callee.kind.is(NodeKind.Name) && identifier.as_slice() == b"from_valid_bytes" &&
             arguments.children.end - arguments.children.begin == 1u32,
+            !body.required_constant && context.owner.index < context.declarations[scope].functions.len(),
             let present(found_str) = context.declarations[scope].type_names.get(b"String".to_vec()),
             let NominalType.Product(str_origin) = *found_str,
             let present(ret_str) = context.types.store.product_of(context.declarations[scope].functions[context.owner.index].result),
@@ -2381,7 +2457,7 @@ fn layout_operand_type<region r>(read context: Context<region r>, annotation: Sy
     while ann.kind.is(NodeKind.TypeGroup) { ann = node(parsed, child(parsed, ann, 0u32)) }
     if ann.kind.is(NodeKind.TypeName) && ann.children.end - ann.children.begin == 1u32 {
         let sp = try name(bytes, parsed, node(parsed, child(parsed, ann, 0u32)))
-        if !context.type_arguments.is_empty() {
+        if !context.type_arguments.is_empty() && context.owner.index < context.declarations[context.owner.module_index].parameter_owners.len() {
             let scope = read context.declarations[context.owner.module_index]
             let origin = scope.parameter_owners[context.owner.index]
             if origin < scope.function_headers.len(),
@@ -2777,6 +2853,7 @@ fn stable_read_result<region r>(read context: Context<region r>, read body: Body
     if let present(root) = body.mutable_arguments.get(source.index) {
         match *root {
             super.super.MutArgument.Parameter(index) => {
+                if context.owner.index >= context.declarations[context.owner.module_index].functions.len() { return none }
                 let parameter = context.declarations[context.owner.module_index].functions[context.owner.index].parameters[index]
                 present(if context.types.store.is_receiver_borrow(parameter) { SliceBacking.Parameter(index) } else { SliceBacking.Anonymous })
             },
@@ -2790,7 +2867,8 @@ fn read_argument_backing<region r>(read context: Context<region r>, read body: B
     if let present(source) = body.mutable_arguments.get(id.index) {
         match *source {
             super.super.MutArgument.Parameter(index) => {
-                if context.types.store.is_receiver_borrow(context.declarations[context.owner.module_index].functions[context.owner.index].parameters[index]) {
+                if context.owner.index < context.declarations[context.owner.module_index].functions.len() &&
+                    context.types.store.is_receiver_borrow(context.declarations[context.owner.module_index].functions[context.owner.index].parameters[index]) {
                     return SliceBacking.Parameter(index)
                 }
             },
@@ -2817,6 +2895,8 @@ fn value_region_parameter(value: ValueType): usize? {
 
 fn value_with_backing(value: ValueType, backing: SliceBacking): ValueType? {
     if let ValueType.RegionProduct(id, _) = value { return present(ValueType.RegionProduct(id, backing)) }
+    if let ValueType.ExclusiveByteDescriptor(id, _) = value { return present(ValueType.ExclusiveByteDescriptor(id, backing)) }
+    if let ValueType.MutableBytes(_) = value { return present(ValueType.MutableBytes(backing)) }
     if let present((element, _)) = value.slice() { return present(ValueType.TrackedSlice(element, backing)) }
     if let ValueType.Text(SliceBacking.Parameter(_)) = value {
         return if let SliceBacking.Temporary(_) = backing { none } else { present(ValueType.Text(backing)) }
@@ -2986,7 +3066,8 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
     let callee_source = source_file(context.sources, target.module_index)
     let callee_features = super.super.declaration.source_items.function_target_features(
         callee_source.bytes.as_slice(), callee_source.syntax, node(callee_source.syntax, signature.declaration))
-    if !callee_features.is_empty() {
+    if !callee_features.is_empty() && !body.required_constant &&
+        context.owner.index < context.declarations[context.owner.module_index].functions.len() {
         let caller_decl = context.declarations[context.owner.module_index].functions[context.owner.index].declaration
         let caller_features = super.super.declaration.source_items.function_target_features(
             context.source.bytes.as_slice(), context.source.syntax, node(context.source.syntax, caller_decl))
@@ -3193,6 +3274,8 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
         }
         if let present(source) = context.types.store.region_parameter_of(parameter) {
             let consumes_descriptor = if let present((_, SliceBacking.Parameter(_))) = context.types.store.region_product_of(parameter) { true } else { false }
+            let param_wants_mut_bytes = context.types.store.mutable_bytes_of(parameter).is_present()
+            let param_wants_read_bytes = if let present((SliceElement.Byte, _)) = context.types.store.tracked_slice_of(parameter) { true } else { false }
             let actual = if format_slot < signature.format_parameters.len() && signature.format_parameters[format_slot] == index {
                 format_slot += 1usize
                 try format_argument(context, mut body, argument, parameter)
@@ -3215,7 +3298,44 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
                 value
             }
             if let present(value) = actual {
-                let present(backing) = call_backing_for_value(context.types.store, parameter, value) else {
+                var resolved_backing = call_backing_for_value(context.types.store, parameter, value)
+                if resolved_backing.is_none() && (param_wants_read_bytes || param_wants_mut_bytes) {
+                    let is_u8_array = match value {
+                        ValueType.Array(a) => a.element.is(Scalar.U8),
+                        ValueType.Store(tid) => {
+                            if let present((etid, _)) = context.types.store.array_parts(store_unwrap_view(context, tid).0) {
+                                if let present(Scalar.U8) = store_scalar(etid) { true } else { false }
+                            } else { false }
+                        },
+                        _ => false
+                    }
+                    if is_u8_array {
+                        var base_expr = ungroup(parsed, argument)
+                        let outer_arg = node(parsed, base_expr)
+                        if outer_arg.kind.is(NodeKind.Unary),
+                            let success(op) = capture operator_span(parsed, outer_arg) {
+                            let op_bytes = read bytes[op.begin as usize..op.end as usize]
+                            if op_bytes == b"read" || op_bytes == b"mut" {
+                                base_expr = ungroup(parsed, child(parsed, outer_arg, 0u32))
+                            }
+                        }
+                        if let present(place) = try checked_place(context, mut body, base_expr) {
+                            if param_wants_mut_bytes && (!place.target.writable || place.read_only) {
+                                throw CheckError(CheckPhase.Ownership, span, "mut view requires a mutable place")
+                            }
+                            let mode = if param_wants_mut_bytes { LoanMode.Exclusive } else { LoanMode.Shared }
+                            try loan_place(mut body, place, argument, base_expr, span, reachable && completes, mode)
+                            let view = if param_wants_mut_bytes {
+                                ValueType.MutableBytes(SliceBacking.Anonymous)
+                            } else {
+                                ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)
+                            }
+                            body.record(argument, Fact(present(view), present(Binding.ByteArrayArgument(param_wants_mut_bytes, none)), none))
+                            resolved_backing = present(SliceBacking.Anonymous)
+                        }
+                    }
+                }
+                let present(backing) = resolved_backing else {
                     throw CheckError(CheckPhase.Type, span, "argument does not match the region parameter type")
                 }
                 if let SliceBacking.Temporary(_) = backing, supplied != signature.parameters.len() {
@@ -3234,6 +3354,38 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
         }
         let scoped_bytes = supplied == signature.parameters.len() &&
             !context.types.store.is_receiver_borrow(signature.result) && context.types.store.region_backing_of(signature.result).is_none()
+        // A `take` parameter consumes its argument even for Copy elements indexed out of a viewed place.
+        if declared_mode(context, target, param_index + 0usize, b"take") == present(true) {
+            var arg_inner = ungroup(parsed, argument)
+            let arg_outer = node(parsed, arg_inner)
+            if arg_outer.kind.is(NodeKind.Unary),
+                let success(op) = capture operator_span(parsed, arg_outer),
+                read bytes[op.begin as usize..op.end as usize] == b"take" {
+                arg_inner = ungroup(parsed, child(parsed, arg_outer, 0u32))
+            }
+            let arg_node = node(parsed, arg_inner)
+            if arg_node.kind.is(NodeKind.Index) && !node(parsed, child(parsed, arg_node, 1u32)).kind.is(NodeKind.Range) {
+                let idx_base = ungroup(parsed, child(parsed, arg_node, 0u32))
+                if let present(place) = try checked_place(context, mut body, idx_base) {
+                    let viewed_base = (try place_is_borrowed(context, body, idx_base, place)) ||
+                        (try safe_view_operand(context, body, idx_base)) ||
+                        match place.target.scalar {
+                        present(ValueType.TrackedSlice(_, _) | ValueType.MutableBytes(_) | ValueType.ReadProduct(_) | ValueType.ReadByteProduct(_) | ValueType.ByteSlicePointer(_)) => true,
+                        present(ValueType.Store(tid)) => context.types.store.is_view(tid) || context.types.store.is_slice(tid),
+                        _ => false
+                    }
+                    if viewed_base {
+                        let copy_elem = !value_is_owned(context, present(ValueType.from_data(context.types.store, parameter)))
+                        throw CheckError(CheckPhase.Ownership, arg_node.span,
+                            if copy_elem {
+                                "cannot move out of a viewed place; a `take` argument consumes its value, so copy it into a binding first"
+                            } else {
+                                "cannot move out of a viewed place"
+                            })
+                    }
+                }
+            }
+        }
         // Only `take` consumes; other arguments borrow a value that needs no drop.
         let borrowed = if let present(product) = context.types.store.product_of(parameter) {
             declared_mode(context, target, param_index + 0usize, b"take") == present(false) &&
@@ -3460,6 +3612,22 @@ fn call_backing_for_value(read store: mettle_types.TypeStore, formal: DataType, 
         }
         return none
     }
+    if let present((id, _)) = store.exclusive_byte_descriptor_of(formal) {
+        if let ValueType.ExclusiveByteDescriptor(found, backing) = actual {
+            return if id.is(found) { present(backing) } else { none }
+        }
+        if let ValueType.Store(tid) = actual, let present((found, backing)) = store.exclusive_byte_descriptor_of(DataType.Store(tid)) {
+            return if id.is(found) { present(backing) } else { none }
+        }
+        return none
+    }
+    if store.mutable_bytes_of(formal).is_present() {
+        if let ValueType.MutableBytes(backing) = actual { return present(backing) }
+        if let ValueType.Store(tid) = actual, let present(backing) = store.mutable_bytes_of(DataType.Store(tid)) {
+            return present(backing)
+        }
+        return none
+    }
     if let present((element, _)) = store.tracked_slice_of(formal) {
         if let present((found, backing)) = actual.slice(), element.is(found) {
             return present(backing)
@@ -3468,6 +3636,126 @@ fn call_backing_for_value(read store: mettle_types.TypeStore, formal: DataType, 
             return present(backing)
         }
         return none
+    }
+    none
+}
+
+fn static_method_or_infer<region r>(read context: Context<region r>, mut body: Body, callee: SyntaxNode,
+    arguments: SyntaxNode, expected_value: ValueType?): FunctionDeclaration? throws CheckError {
+    match capture static_method_path(context, mut body, callee, expected_value) {
+        success(found) => found,
+        failure(err) => {
+            if body.product_demand.is_none(), let CheckPhase.Feature = err.phase,
+                callee.kind.is(NodeKind.Field), arguments.children.end > arguments.children.begin,
+                let present(inferred) = try infer_generic_static_method(context, mut body, callee, arguments) {
+                return present(inferred)
+            }
+            throw err
+        }
+    }
+}
+
+fn infer_generic_static_method<region r>(read context: Context<region r>, mut body: Body, callee: SyntaxNode,
+    arguments: SyntaxNode): FunctionDeclaration? throws CheckError {
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    let base = node(parsed, child(parsed, callee, 0u32))
+    if try field_value_base(context, body, base) { return none }
+    let (owner_scope, owner_node) = if base.kind.is(NodeKind.Field) {
+        (try module_target(context, body, node(parsed, child(parsed, base, 0u32)), base.span),
+            node(parsed, child(parsed, base, 1u32)))
+    } else { (context.owner.module_index, base) }
+    let present(origin) = try constructor_target(context, owner_scope, try name(bytes, parsed, owner_node), owner_node.span) else { return none }
+    let pdecl = read context.declarations[origin.module_index].products[origin.index]
+    if pdecl.parameters.len() != 1usize || pdecl.application.is_present() { return none }
+    let member = node(parsed, child(parsed, callee, 1u32))
+    let member_sp = try name(bytes, parsed, member)
+    let argc = arguments.children.end - arguments.children.begin
+    let arg_idx: u32 = if argc == 1u32 { 0u32 }
+        else if argc == 2u32 && member_sp.as_slice() == b"with_capacity" { 1u32 }
+        else { return none }
+    let arg_id = child(parsed, arguments, arg_idx)
+    let present(arg_val) = try peek_static_arg_value(context, mut body, arg_id) else { return none }
+    let present(identity) = generic_arg_from_value(context, mut body, arg_val) else { return none }
+    let present(actual) = dependent_product_instance(context.declarations, origin, identity) else {
+        body.product_demand = present(ProductDemand.UnaryDefault(origin, identity, callee.span))
+        throw unsupported(callee.span)
+    }
+    if let present(found) = try inherent_method_declaration(context, InherentOwner.Product(actual), member, false) {
+        return present(found)
+    }
+    if has_generic_extension_member(context.types.store, context.sources, context.declarations,
+        context.package_mounts, context.libraries, actual, member_sp.as_slice().to_vec(), false) {
+        body.product_demand = present(ProductDemand.GenericMethod(actual, take member_sp, callee.span))
+        throw unsupported(callee.span)
+    }
+    none
+}
+
+fn peek_static_arg_value<region r>(read context: Context<region r>, mut body: Body, expr_id: NodeId): ValueType? throws CheckError {
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    var inner_id = ungroup(parsed, expr_id)
+    let outer = node(parsed, inner_id)
+    if outer.kind.is(NodeKind.Unary), let success(op) = capture operator_span(parsed, outer) {
+        let op_bytes = read bytes[op.begin as usize..op.end as usize]
+        if op_bytes == b"take" || op_bytes == b"read" || op_bytes == b"mut" {
+            inner_id = ungroup(parsed, child(parsed, outer, 0u32))
+        }
+    }
+    let item = node(parsed, inner_id)
+    if item.kind.is(NodeKind.Name), let success(sp) = capture name(bytes, parsed, item) {
+        if let present(loc) = context.resolve(body, sp) {
+            return loc.scalar
+        }
+    }
+    if item.kind.is(NodeKind.Call) {
+        let sub_callee = node(parsed, child(parsed, item, 0u32))
+        let sub_args = node(parsed, child(parsed, item, 1u32))
+        if sub_callee.kind.is(NodeKind.Field) {
+            if let success(present(decl)) = capture static_method_or_infer(context, mut body, sub_callee, sub_args, none),
+                let present(idx) = context.declarations[decl.module_index].definition_ids[decl.index] {
+                return present(ValueType.from_result(context.types.store, context.declarations[decl.module_index].functions[idx].result))
+            }
+            if body.product_demand.is_present() { throw unsupported(item.span) }
+        }
+        let (mod_i, id_node) = if sub_callee.kind.is(NodeKind.Field),
+            let success(mi) = capture module_target(context, body, node(parsed, child(parsed, sub_callee, 0u32)), sub_callee.span) {
+            (mi, node(parsed, child(parsed, sub_callee, 1u32)))
+        } else if sub_callee.kind.is(NodeKind.Name) {
+            (context.owner.module_index, sub_callee)
+        } else { return none }
+        if let success(sp) = capture name(bytes, parsed, id_node) {
+            if let success(present(prod)) = capture constructor_target(context, mod_i, sp.as_slice().to_vec(), id_node.span),
+                context.declarations[prod.module_index].products[prod.index].parameters.is_empty() {
+                return present(ValueType.Product(prod))
+            }
+            if let success(decl) = capture function_target(context, mod_i, sp.as_slice().to_vec(), id_node.span),
+                let present(idx) = context.declarations[decl.module_index].definition_ids[decl.index] {
+                return present(ValueType.from_result(context.types.store, context.declarations[decl.module_index].functions[idx].result))
+            }
+        }
+        return none
+    }
+    if item.kind.is(NodeKind.Repeat) || item.kind.is(NodeKind.Array) {
+        let repeat = item.kind.is(NodeKind.Repeat)
+        let count = if repeat {
+            let count_node = node(parsed, child(parsed, item, 1u32))
+            if let success(c) = capture super.super.const_array_count(context, context.owner.module_index, count_node) { c } else { return none }
+        } else { (item.children.end - item.children.begin) as usize }
+        if count == 0usize { return none }
+        let elem = node(parsed, child(parsed, item, 0u32))
+        if elem.kind.is(NodeKind.Integer) {
+            let raw = read bytes[elem.span.begin as usize..elem.span.end as usize]
+            let sc = if raw.len() >= 2usize && read raw[raw.len() - 2usize..raw.len()] == b"u8" { Scalar.U8 }
+                else if raw.len() >= 3usize && read raw[raw.len() - 3usize..raw.len()] == b"i32" { Scalar.I32 }
+                else if raw.len() >= 3usize && read raw[raw.len() - 3usize..raw.len()] == b"u32" { Scalar.U32 }
+                else if raw.len() >= 3usize && read raw[raw.len() - 3usize..raw.len()] == b"i64" { Scalar.I64 }
+                else if raw.len() >= 3usize && read raw[raw.len() - 3usize..raw.len()] == b"u64" { Scalar.U64 }
+                else if raw.len() >= 5usize && read raw[raw.len() - 5usize..raw.len()] == b"usize" { Scalar.Usize }
+                else { Scalar.I32 }
+            return present(ValueType.Array(mettle_types.ScalarArray(sc, count)))
+        }
     }
     none
 }

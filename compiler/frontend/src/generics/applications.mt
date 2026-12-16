@@ -15,7 +15,8 @@ import super.super.{ AliasId, AliasState, CheckError, Constant, ConstantType, De
     SourceModule, child, name, node, source_file, unsupported };
 import super.super.types.nominal_types.{ annotation_nominal, atomic_name, atomic_scalar_field, optional_cell_annotation, product_member,
     product_pointee, ref_cell_application, sourced_borrow };
-import super.super.declaration.declaration_syntax.{ contains_generic_parameter, enumeration, parameter_annotation, scalar_array_annotation };
+import super.super.declaration.declaration_syntax.{ contains_generic_parameter, enumeration, parameter_annotation, scalar_array_annotation, thin_pointer_access };
+import super.generic_bodies.generic_type_argument;
 import super.super.resolution.name_lookup.imported_module;
 import super.super.resolution.intrinsics.operator_span;
 import super.super.BinaryProductKey;
@@ -336,7 +337,18 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
             } else if target.kind.is(NodeKind.TypeSlice) {
                 FieldType.Store(registry.store.byte_slice_pointer(access).id())
             } else if target.kind.is(NodeKind.TypePointer) {
-                FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, access, Pointee.Scalar(Scalar.Usize)))
+                let inner_access = try thin_pointer_access(definition.bytes.as_slice(), definition.syntax, target)
+                let inner_target = node(definition.syntax, child(definition.syntax, target, 0u32))
+                let inner_pointee = if inner_target.kind.is(NodeKind.TypeName) && inner_target.children.end - inner_target.children.begin == 1u32,
+                    let present(argument) = substitutions.get((try name(definition.bytes.as_slice(), definition.syntax, node(definition.syntax, child(definition.syntax, inner_target, 0u32))))) {
+                    let arg = *argument
+                    if let present(pt) = registry.store.identity_pointee(arg) { pt } else { Pointee.Store(arg.id()) }
+                } else {
+                    try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
+                        mut applications, substitutions, TypeWork.Target(owner, inner_target, TypeBindings.Outer, depth + 1usize, false))
+                }
+                let inner_ptr = pointer_identity(sources, declarations, libraries, mut registry, inner_access, inner_pointee)
+                FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, access, Pointee.Store(inner_ptr)))
             } else {
                 let pointee = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
                     mut applications, substitutions, TypeWork.Target(owner, target, TypeBindings.Outer, depth + 1usize, false))
@@ -393,7 +405,13 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                     _ => { throw unsupported(inner.span) }
                 }
             }
-        } else if let present((pointee, _)) = try sourced_borrow(definition.bytes.as_slice(), definition.syntax, annotation, b"read") {
+        } else if let present((pointee, origin)) = try sourced_borrow(definition.bytes.as_slice(), definition.syntax, annotation, b"read") {
+            let app = applications.pending[owner][slot].application.as_view().or_panic()
+            let template = read declarations[owner].products[app.origin.index]
+            let binder = if template.regions.len() == 1usize && !template.c_layout {
+                let spelling = try name(definition.bytes.as_slice(), definition.syntax, origin)
+                if let present(index) = template.regions.get(spelling) { present(*index) } else { none }
+            } else { none }
             let is_text = if pointee.kind.is(NodeKind.TypeName),
                 let present(NominalType.Text) = try annotation_nominal(sources, declarations, mounts[sources[owner].package_index], libraries, owner, pointee) {
                 true
@@ -421,6 +439,9 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                     registry.store.field_erased_pointer(PointerAccess.Read, shape)
                 } else if arg.is_unknown() || registry.store.identity_is_text(arg) || registry.store.identity_slice_element(arg).is_present() {
                     FieldType.Store(registry.store.byte_slice_pointer(PointerAccess.Read).id())
+                } else if let present(Pointee.Product(product)) = registry.store.identity_pointee(arg) {
+                    if let present(index) = binder { registry.store.field_region_product(product, index, PointerAccess.Read) }
+                    else { FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Read, Pointee.Product(product))) }
                 } else if let present(pt) = registry.store.identity_pointee(arg) {
                     FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Read, pt))
                 } else {
@@ -428,7 +449,9 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                 }
             } else if let success(pt) = capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
                 mut applications, substitutions, TypeWork.Target(owner, pointee, TypeBindings.Outer, depth + 1usize, false)) {
-                FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Read, pt))
+                if let Pointee.Product(product) = pt, let present(index) = binder {
+                    registry.store.field_region_product(product, index, PointerAccess.Read)
+                } else { FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Read, pt)) }
             } else {
                 FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Read, Pointee.Scalar(Scalar.U8)))
             }
@@ -543,6 +566,17 @@ internal fn collect_application_roots(read sources: List<SourceModule>, mut decl
     while let present(annotation) = work.pop() {
         if annotation.kind.is(NodeKind.TypeOptional) && annotation.children.end > annotation.children.begin {
             work.push(node(parsed, child(parsed, annotation, 0u32)))
+            continue
+        }
+        if annotation.kind.is(NodeKind.TypeOutcome) && annotation.children.end - annotation.children.begin == 2u32 {
+            let args = node(parsed, child(parsed, annotation, 1u32))
+            if args.kind.is(NodeKind.TypeArguments) {
+                for pos in args.children.begin..args.children.end {
+                    if let success(arg_ann) = capture generic_type_argument(parsed, parsed.children[pos as usize]) {
+                        work.push(arg_ann)
+                    }
+                }
+            }
             continue
         }
         if annotation.kind.is(NodeKind.TypeTuple) {

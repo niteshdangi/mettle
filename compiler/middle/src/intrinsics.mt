@@ -5303,10 +5303,12 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
         } else if let present((_, _)) = builder.types.product_place(res_ty) {
             builder.emit_value(Operation.Ext(ExtOp.make(3u8, res_ty, ptr_val.slot)), res_ty, span)
         } else if let present(p) = builder.types.product_of(res_ty), owns_value(checked, builder.types, res_ty) {
-            let rp = builder.types.place(Pointee.Product(p), PointerAccess.Read)
+            let access = if let present(pt) = builder.types.pointer_of(ptr_val.value_type) { pt.access } else { PointerAccess.Read }
+            let rp = builder.types.place(Pointee.Product(p), access)
             builder.emit_value(Operation.Ext(ExtOp.make(3u8, rp, ptr_val.slot)), rp, span)
         } else if let present(e) = builder.types.enumeration_of(res_ty), owns_value(checked, builder.types, res_ty) {
-            let re = builder.types.place(Pointee.Enumeration(e), PointerAccess.Read)
+            let access = if let present(pt) = builder.types.pointer_of(ptr_val.value_type) { pt.access } else { PointerAccess.Read }
+            let re = builder.types.place(Pointee.Enumeration(e), access)
             builder.emit_value(Operation.Ext(ExtOp.make(3u8, re, ptr_val.slot)), re, span)
         } else {
             builder.emit_value(Operation.Ext(ExtOp.make(5u8, res_ty, ptr_val.slot)), res_ty, span)

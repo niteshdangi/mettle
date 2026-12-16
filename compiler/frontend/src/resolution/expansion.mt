@@ -6,7 +6,7 @@ import mettle_foundation.{ Phase, Span }
 import mettle_syntax.{ Kind, NodeId, NodeKind, Parsed, SyntaxNode }
 import mettle_syntax.macros.{ Edit, Expansion, ExpansionError, Origin }
 import mettle_types.TypeStore
-import super.super.{ CheckError, CheckPhase, Declarations, MacroId, SourceFile, SourceModule, child, declared_module, implicit_module, imported_module, module_step, name, node, parent_scope, source_file, unsupported, inside_module }
+import super.super.{ CheckError, CheckPhase, Declarations, MacroId, ModuleVisibility, SourceFile, SourceModule, child, declared_module, implicit_module, imported_module, module_step, name, node, parent_scope, source_file, unsupported, inside_module, visible_at }
 import super.derives.{ append_derives, append_member_extension }
 import super.imports.{ collect_scopes, macro_binding, parent_macro_access }
 import super.super.declaration.source_items.{ cfg_attribute, module_declarations }
@@ -318,6 +318,32 @@ fn resolve_local_macro(read source: SourceFile, read local_macros: Map<List<u8>,
     matched
 }
 
+fn file_module_boundaries(read sources: List<SourceModule>, file: usize): List<(u32, usize)> throws CheckError {
+    var boundaries = List<(u32, usize)>()
+    boundaries.push((0u32, file))
+    let source = source_file(sources, file)
+    var pending = List<usize>()
+    let root = file
+    pending.push(root)
+    while let present(owner) = pending.pop() {
+        for declaration in try module_declarations(sources, owner) {
+            let present(body) = declaration.body else { continue }
+            let present(link) = declared_module(sources, owner, declaration.name) else { throw unsupported(declaration.span) }
+            let span = node(source.syntax, body).span
+            boundaries.push((span.begin, link.index))
+            boundaries.push((span.end, owner))
+            pending.push(link.index)
+        }
+    }
+    boundaries.sort_by_key(fn(read boundary: (u32, usize)): u32 { boundary.0 })
+    boundaries
+}
+
+fn module_at_offset(read boundaries: List<(u32, usize)>, offset: u32): usize {
+    let pos = boundaries.partition_point(fn(read boundary: (u32, usize)): bool { boundary.0 <= offset })
+    if pos == 0usize { boundaries[0usize].1 } else { boundaries[pos - 1usize].1 }
+}
+
 fn macro_reference_scopes(read sources: List<SourceModule>, file: usize, read origins: [Origin]): List<(u32, usize)> throws CheckError {
     var references = List<(u32, usize)>()
     var boundaries = List<(u32, usize)>()
@@ -329,27 +355,158 @@ fn macro_reference_scopes(read sources: List<SourceModule>, file: usize, read or
             throw unsupported(site)
         }
         if boundaries.is_empty() {
-            boundaries.push((0u32, file))
-            let source = source_file(sources, file)
-            var pending = List<usize>()
-            let root = file
-            pending.push(root)
-            while let present(owner) = pending.pop() {
-                for declaration in try module_declarations(sources, owner) {
-                    let present(body) = declaration.body else { continue }
-                    let present(link) = declared_module(sources, owner, declaration.name) else { throw unsupported(declaration.span) }
-                    let span = node(source.syntax, body).span
-                    boundaries.push((span.begin, link.index))
-                    boundaries.push((span.end, owner))
-                    pending.push(link.index)
-                }
-            }
-            boundaries.sort_by_key(fn(read boundary: (u32, usize)): u32 { boundary.0 })
+            boundaries = try file_module_boundaries(sources, file)
         }
-        let spelling = boundaries.partition_point(fn(read boundary: (u32, usize)): bool { boundary.0 <= authored.begin })
-        references.push((origin.start as u32, boundaries[spelling - 1usize].1))
+        references.push((origin.start as u32, module_at_offset(boundaries, authored.begin)))
     }
     references
+}
+
+fn find_nominal_field_visibility(read sources: List<SourceModule>, type_scope: usize,
+    read type_name: [u8], read field_name: [u8]): ModuleVisibility? throws CheckError {
+    let owner = source_file(sources, type_scope)
+    let parsed = read owner.syntax
+    let bytes = owner.bytes.as_slice()
+    for decl in sources[type_scope].items.as_slice() {
+        let item = node(parsed, decl.id)
+        if !item.kind.is(NodeKind.Product) && !item.kind.is(NodeKind.Union) { continue }
+        var matched_type = false
+        for pos in item.children.begin + decl.offset..item.children.end {
+            let part = node(parsed, parsed.children[pos as usize])
+            if part.kind.is(NodeKind.Visibility) || part.kind.is(NodeKind.Modifier) { continue }
+            if part.kind.is(NodeKind.Name) {
+                matched_type = (try name(bytes, parsed, part)).as_slice() == type_name
+            }
+            break
+        }
+        if !matched_type { continue }
+        for pos in item.children.begin..item.children.end {
+            let members = node(parsed, parsed.children[pos as usize])
+            if !members.kind.is(NodeKind.Members) { continue }
+            for fpos in members.children.begin..members.children.end {
+                let field = node(parsed, parsed.children[fpos as usize])
+                if !field.kind.is(NodeKind.FieldDeclaration) { continue }
+                var vis = ModuleVisibility.Private
+                for cpos in field.children.begin..field.children.end {
+                    let part = node(parsed, parsed.children[cpos as usize])
+                    if part.kind.is(NodeKind.Attribute) { continue }
+                    if part.kind.is(NodeKind.Visibility) {
+                        let raw = read bytes[part.span.begin as usize..part.span.end as usize]
+                        if raw == b"pub" { vis = ModuleVisibility.Public }
+                        else if raw == b"internal" { vis = ModuleVisibility.Internal }
+                        else if raw.len() >= 3usize && read raw[0usize..3usize] == b"pub" { vis = ModuleVisibility.Parent }
+                        continue
+                    }
+                    if part.kind.is(NodeKind.Name) {
+                        if (try name(bytes, parsed, part)).as_slice() == field_name {
+                            return present(vis)
+                        }
+                    }
+                    break
+                }
+            }
+        }
+        return none
+    }
+    none
+}
+
+fn check_macro_captured_field_authority(read sources: List<SourceModule>, file: usize,
+    read expansion: Expansion, read references: List<(u32, usize)>, mut detail: String): Unit throws CheckError {
+    if expansion.origins.is_empty() { return }
+    let expanded = mettle_syntax.parse(expansion.bytes.as_slice(), file as u32)
+    let bytes = expansion.bytes.as_slice()
+    var cached_boundaries = List<(u32, usize)>()
+    for call_node in expanded.nodes.as_slice() {
+        if !call_node.kind.is(NodeKind.Call) || call_node.children.end - call_node.children.begin < 2u32 { continue }
+        let args = node(expanded, expanded.children[(call_node.children.end - 1u32) as usize])
+        if !args.kind.is(NodeKind.Arguments) { continue }
+        var has_named = false
+        for apos in args.children.begin..args.children.end {
+            if node(expanded, expanded.children[apos as usize]).kind.is(NodeKind.NamedArgument) {
+                has_named = true
+                break
+            }
+        }
+        if !has_named { continue }
+        var callee = node(expanded, child(expanded, call_node, 0u32))
+        if callee.kind.is(NodeKind.GenericApply) && callee.children.end > callee.children.begin {
+            callee = node(expanded, child(expanded, callee, 0u32))
+        }
+        if !callee.kind.is(NodeKind.Name) { continue }
+        var target_scope_opt: usize? = none
+        for entry in references.as_slice() {
+            if entry.0 == callee.span.begin {
+                target_scope_opt = present(entry.1)
+                break
+            }
+        }
+        if target_scope_opt.is_none() {
+            let callee_begin = callee.span.begin as usize
+            let cidx = expansion.origins.partition_point(fn(read o: Origin): bool {
+                o.start <= callee_begin
+            })
+            if cidx > 0usize {
+                let callee_origin = expansion.origins[cidx - 1usize]
+                let origin_file = callee_origin.spelling.source as usize
+                if callee_origin.invocation.is_present() && origin_file < sources.len() {
+                    let mod_scope = if origin_file == file {
+                        if cached_boundaries.is_empty() {
+                            cached_boundaries = try file_module_boundaries(sources, file)
+                        }
+                        module_at_offset(cached_boundaries, callee_origin.spelling.begin)
+                    } else {
+                        let other_bounds = try file_module_boundaries(sources, origin_file)
+                        module_at_offset(other_bounds, callee_origin.spelling.begin)
+                    }
+                    target_scope_opt = present(mod_scope)
+                }
+            }
+        }
+        let present(target_scope) = target_scope_opt else { continue }
+        let type_spelling = try name(bytes, expanded, callee)
+        for apos in args.children.begin..args.children.end {
+            let arg = node(expanded, expanded.children[apos as usize])
+            if !arg.kind.is(NodeKind.NamedArgument) || arg.children.end == arg.children.begin { continue }
+            let field_node = node(expanded, child(expanded, arg, 0u32))
+            if !field_node.kind.is(NodeKind.Name) { continue }
+            let field_spelling = try name(bytes, expanded, field_node)
+            let present(vis) = try find_nominal_field_visibility(sources, target_scope,
+                type_spelling.as_slice(), field_spelling.as_slice()) else { continue }
+            if vis.exported() { continue }
+            let field_begin = field_node.span.begin as usize
+            let origin_idx = expansion.origins.partition_point(fn(read o: Origin): bool {
+                o.start <= field_begin
+            })
+            if origin_idx == 0usize { continue }
+            let origin = expansion.origins[origin_idx - 1usize]
+            if origin.invocation.is_none() { continue }
+            let origin_file = origin.spelling.source as usize
+            if origin_file >= sources.len() { continue }
+            let field_module = if origin_file == file {
+                if cached_boundaries.is_empty() {
+                    cached_boundaries = try file_module_boundaries(sources, file)
+                }
+                module_at_offset(cached_boundaries, origin.spelling.begin)
+            } else {
+                let other_bounds = try file_module_boundaries(sources, origin_file)
+                module_at_offset(other_bounds, origin.spelling.begin)
+            }
+            if !visible_at(sources, target_scope, field_module, vis) {
+                let delta = (field_node.span.begin as usize - origin.start) as u32
+                let field_span = if delta == 0u32 { origin.spelling } else {
+                    let b = origin.spelling.begin + delta
+                    let len = field_node.span.end - field_node.span.begin
+                    let e = if b + len <= origin.spelling.end { b + len } else { origin.spelling.end }
+                    if b <= origin.spelling.end { Span(origin.spelling.source, b, e) } else { origin.spelling }
+                }
+                detail.push_str("private or restricted field '")
+                detail.push_str(String.from_utf8_lossy(field_spelling.as_slice()).as_text())
+                detail.push_str("' is inaccessible")
+                throw CheckError(CheckPhase.Name, field_span, "private or restricted field is inaccessible")
+            }
+        }
+    }
 }
 
 pub fn expand_modules(read sources: List<SourceModule>, read mounts: List<Map<List<u8>, usize>>,
@@ -473,6 +630,7 @@ pub fn expand_modules(read sources: List<SourceModule>, read mounts: List<Map<Li
         }
         let expansion = expanded.or_panic()
         let references = try macro_reference_scopes(sources, expansions.len(), expansion.origins.as_slice())
+        try check_macro_captured_field_authority(sources, expansions.len(), expansion, references, mut detail)
         expansions.push(present((take expansion, take references)))
     }
     expansions

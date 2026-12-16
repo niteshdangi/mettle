@@ -2,8 +2,8 @@ import alloc.hash_map.{ Map, Set };
 import alloc.vec.{ List, with_capacity };
 import core.iter.Iterator;
 import core.text.Text;
-import mettle_foundation.Phase;
-import mettle_syntax.{ NodeId, NodeKind };
+import mettle_foundation.{ Phase, Span };
+import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode };
 import mettle_types.{ CallableSignature, DataType, EnumId, InlineHint, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement };
 import mettle_types.TypeIdentity;
 import mettle_types.store.records.TypeId;
@@ -15,11 +15,143 @@ import super.super.{ ActiveItem, AliasId, AliasState, AsyncKind, CheckError, Che
     Declarations, DefaultArguments, Enumeration, Function, FunctionDeclaration, FunctionHeader, FunctionId, ImportItem, Imported,
     MacroId, ModuleVisibility, NominalType, ProductField, ProductHeader, ProductParameter, SourceModule, TypeAlias, child, integer,
     library_root, name, node, primitive_scalar, root_node, scalar_type, source_file, unsupported };
-import super.super.types.nominal_types.{ atomic_annotation, nominal_header, optional_cell_annotation, product_header, static_read_pointee };
+import super.super.types.nominal_types.{ atomic_annotation, atomic_name, nominal_header, optional_cell_annotation, product_header, static_read_pointee };
 import super.declaration_syntax.{ enumeration, foreign_functions, item_visibility, parameter_annotation, signature_header };
 import super.super.generics.generic_bodies.generic_type_argument;
 import super.super.resolution.name_lookup.{ declared_module, mounted_module };
 import super.super.BinaryProductKey;
+
+fn scalar_atomic_annotation(read sources: List<SourceModule>, read mounts: Map<List<u8>, usize>,
+    read libraries: Map<List<u8>, usize>, owner: usize, annotation: SyntaxNode): Scalar? throws CheckError {
+    if !annotation.kind.is(NodeKind.TypeName) || annotation.children.end - annotation.children.begin != 4u32 { return none }
+    if try atomic_name(sources, mounts, libraries, owner, annotation, b"AtomicBool") { present(Scalar.Bool) }
+    else if try atomic_name(sources, mounts, libraries, owner, annotation, b"AtomicU8") { present(Scalar.U8) }
+    else if try atomic_name(sources, mounts, libraries, owner, annotation, b"AtomicI8") { present(Scalar.I8) }
+    else if try atomic_name(sources, mounts, libraries, owner, annotation, b"AtomicU16") { present(Scalar.U16) }
+    else if try atomic_name(sources, mounts, libraries, owner, annotation, b"AtomicI16") { present(Scalar.I16) }
+    else if try atomic_name(sources, mounts, libraries, owner, annotation, b"AtomicU32") { present(Scalar.U32) }
+    else if try atomic_name(sources, mounts, libraries, owner, annotation, b"AtomicI32") { present(Scalar.I32) }
+    else if try atomic_name(sources, mounts, libraries, owner, annotation, b"AtomicU64") { present(Scalar.U64) }
+    else if try atomic_name(sources, mounts, libraries, owner, annotation, b"AtomicI64") { present(Scalar.I64) }
+    else if try atomic_name(sources, mounts, libraries, owner, annotation, b"AtomicUsize") { present(Scalar.Usize) }
+    else if try atomic_name(sources, mounts, libraries, owner, annotation, b"AtomicIsize") { present(Scalar.Isize) }
+    else { none }
+}
+
+fn check_interface_async_heap_methods(read bytes: [u8], read parsed: Parsed, item: SyntaxNode): Unit throws CheckError {
+    for part_index in item.children.begin..item.children.end {
+        let members = node(parsed, parsed.children[part_index as usize])
+        if !members.kind.is(NodeKind.Members) { continue }
+        for position in members.children.begin..members.children.end {
+            let member = node(parsed, parsed.children[position as usize])
+            if !member.kind.is(NodeKind.Function) { continue }
+            var async_heap = false
+            var t = member.tokens.begin
+            while t < member.tokens.end {
+                let tok = parsed.tokens[t as usize].span
+                let text = read bytes[tok.begin as usize..tok.end as usize]
+                if text == b"fn" { break }
+                if text == b"async" && t + 3u32 < member.tokens.end {
+                    let t1 = parsed.tokens[(t + 1u32) as usize].span
+                    let t2 = parsed.tokens[(t + 2u32) as usize].span
+                    let t3 = parsed.tokens[(t + 3u32) as usize].span
+                    if read bytes[t1.begin as usize..t1.end as usize] == b"(" &&
+                        read bytes[t2.begin as usize..t2.end as usize] == b"heap" &&
+                        read bytes[t3.begin as usize..t3.end as usize] == b")" {
+                        async_heap = true
+                        break
+                    }
+                }
+                t += 1u32
+            }
+            if !async_heap { continue }
+            var bad_receiver = false
+            for child_pos in member.children.begin..member.children.end {
+                let part = node(parsed, parsed.children[child_pos as usize])
+                if part.kind.is(NodeKind.Modifier) {
+                    let text = read bytes[part.span.begin as usize..part.span.end as usize]
+                    if text == b"static" || text == b"take" {
+                        bad_receiver = true
+                        break
+                    }
+                }
+            }
+            if bad_receiver {
+                throw CheckError(CheckPhase.Signature, Span(member.span.source, member.span.end, member.span.end),
+                    "an `async(heap)` method needs a read or mut receiver")
+            }
+        }
+    }
+}
+
+fn collect_array_product_targets(read bytes: [u8], read parsed: Parsed, id: NodeId,
+    read type_names: Map<List<u8>, NominalType>, scope_index: usize,
+    require_array: bool, in_array: bool, mut out: List<usize>): Unit {
+    let ann = node(parsed, id)
+    if ann.kind.is(NodeKind.TypeArray) && ann.children.end - ann.children.begin == 2u32 {
+        let extent = node(parsed, child(parsed, ann, 1u32))
+        if read bytes[extent.span.begin as usize..extent.span.end as usize] == b"0" { return }
+        collect_array_product_targets(bytes, parsed, child(parsed, ann, 0u32), type_names, scope_index, require_array, true, mut out)
+        return
+    }
+    if ann.kind.is(NodeKind.TypeTuple) {
+        for pos in ann.children.begin..ann.children.end {
+            collect_array_product_targets(bytes, parsed, parsed.children[pos as usize], type_names, scope_index, require_array, in_array, mut out)
+        }
+        return
+    }
+    if ann.kind.is(NodeKind.TypeName) && ann.children.end - ann.children.begin == 1u32 && (!require_array || in_array) {
+        let ident = node(parsed, child(parsed, ann, 0u32))
+        let spelling = read bytes[ident.span.begin as usize..ident.span.end as usize]
+        if let present(found) = type_names.get(spelling.to_vec()) {
+            if let NominalType.Product(pid) = *found, pid.module_index == scope_index {
+                out.push(pid.index)
+            }
+        }
+    }
+}
+
+fn check_recursive_array_products(read bytes: [u8], read parsed: Parsed, read products: List<ProductHeader>,
+    read type_names: Map<List<u8>, NominalType>, scope_index: usize): Unit throws CheckError {
+    for prod_index in 0usize..products.len() {
+        if !products[prod_index].parameters.is_empty() { continue }
+        let prod_node = node(parsed, products[prod_index].declaration)
+        if !prod_node.kind.is(NodeKind.Product) { continue }
+        for part_pos in prod_node.children.begin..prod_node.children.end {
+            let members = node(parsed, parsed.children[part_pos as usize])
+            if !members.kind.is(NodeKind.Members) { continue }
+            for field_pos in members.children.begin..members.children.end {
+                let field = node(parsed, parsed.children[field_pos as usize])
+                if !field.kind.is(NodeKind.FieldDeclaration) || field.children.end == field.children.begin { continue }
+                let ann_id = parsed.children[(field.children.end - 1u32) as usize]
+                var work = List<usize>()
+                collect_array_product_targets(bytes, parsed, ann_id, type_names, scope_index, true, false, mut work)
+                if work.is_empty() { continue }
+                var visited = Set<usize>()
+                while let present(cur) = work.pop() {
+                    if cur == prod_index {
+                        throw CheckError(CheckPhase.Type, field.span, "recursive by-value product has no finite layout")
+                    }
+                    let cur_key = cur
+                    if !visited.insert(cur_key) { continue }
+                    if cur >= products.len() || !products[cur].parameters.is_empty() { continue }
+                    let cur_node = node(parsed, products[cur].declaration)
+                    if !cur_node.kind.is(NodeKind.Product) { continue }
+                    for cp in cur_node.children.begin..cur_node.children.end {
+                        let cm = node(parsed, parsed.children[cp as usize])
+                        if !cm.kind.is(NodeKind.Members) { continue }
+                        for fp in cm.children.begin..cm.children.end {
+                            let cf = node(parsed, parsed.children[fp as usize])
+                            if !cf.kind.is(NodeKind.FieldDeclaration) || cf.children.end == cf.children.begin { continue }
+                            let cann = parsed.children[(cf.children.end - 1u32) as usize]
+                            collect_array_product_targets(bytes, parsed, cann, type_names, scope_index, false, false, mut work)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 internal fn collect(mut store: mettle_types.TypeStore, read sources: List<SourceModule>, index: usize, mut constants: List<Constant>, mut static_count: usize, read mounts: Map<List<u8>, usize>,
     read libraries: Map<List<u8>, usize>, macro_only: bool): Declarations throws CheckError {
@@ -84,6 +216,7 @@ internal fn collect(mut store: mettle_types.TypeStore, read sources: List<Source
             if item.children.end - item.children.begin > offset + 1u32 {
                 let selection = node(parsed, child(parsed, item, offset + 1u32))
                 if !selection.kind.is(NodeKind.ImportAlias) &&
+                    !selection.kind.is(NodeKind.ImportGlob) &&
                     (!selection.kind.is(NodeKind.ImportGroup) || selection.children.begin == selection.children.end) {
                     throw unsupported(item.span)
                 }
@@ -136,6 +269,7 @@ internal fn collect(mut store: mettle_types.TypeStore, read sources: List<Source
             continue
         }
         if item.kind.is(NodeKind.Interface) {
+            try check_interface_async_heap_methods(bytes, parsed, item)
             let (identifier, slot) = try interface_table.declare(bytes, parsed, declaration, has_parent)
             if type_names.insert(take identifier, NominalType.Interface(interfaces.InterfaceId(index, slot))).is_present() {
                 throw CheckError(CheckPhase.Name, item.span, "duplicate type")
@@ -299,6 +433,11 @@ internal fn collect(mut store: mettle_types.TypeStore, read sources: List<Source
                     static_count += 1usize
                     continue
                 }
+                if let present(scalar) = try scalar_atomic_annotation(sources, mounts, libraries, index, annotation) {
+                    constants.push(Constant(index, initializer, ConstantType.StaticScalar(scalar, static_count), visibility, none, true, true))
+                    static_count += 1usize
+                    continue
+                }
                 if let present(scalar) = primitive_scalar(read bytes[annotation.span.begin as usize..annotation.span.end as usize]),
                     annotation.kind.is(NodeKind.TypeName) {
                     if !scalar.has_scalar_storage() { throw unsupported(annotation.span) }
@@ -420,6 +559,9 @@ internal fn collect(mut store: mettle_types.TypeStore, read sources: List<Source
         }
         headers.push(take header)
         parameters.push(take scope)
+    }
+    if !macro_only {
+        try check_recursive_array_products(bytes, parsed, products, type_names, index)
     }
     Declarations(List<Function>(), Map<u32, Set<usize>>(), Map<(usize, u32), FunctionId>(), take headers, List<usize?>(), List<usize>(),
         take products, Map<u32, ProductId>(), Map<u32, EnumId>(), Map<(usize, (usize, usize, usize)), ProductId>(), Map<BinaryProductKey, ProductId>(),

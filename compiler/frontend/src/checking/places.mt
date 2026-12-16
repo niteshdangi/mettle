@@ -9,7 +9,7 @@ import super.super.{ Binding, Body, CellSource, CheckError, CheckPhase, CheckedP
     NominalType, SourceFile, ValueType, child, integer_magnitude, name, node, place_key, primitive_scalar, source_file, unsupported, value_field_type };
 import super.super.types.nominal_types.signature_type;
 import super.super.generics.generic_bodies.require_call_safety;
-import super.super.resolution.name_lookup.{ constant_target, inside_module, module_target, visible_nominal };
+import super.super.resolution.name_lookup.{ constant_target, inside_module, module_target, visible_at, visible_nominal };
 import super.super.resolution.intrinsics.{ macro_reference_scope, operator_span };
 import super.body_checking.expression;
 import super.store_support.{ mode_is_mut, store_field_info, store_product_id, store_scalar, store_value_type, value_is_owned };
@@ -27,6 +27,39 @@ internal fn require_borrow_field(value: ValueType, span: Span): Unit throws Chec
         },
         _ => { throw unsupported(span) }
     }
+}
+
+internal fn product_field_visible<region r>(read context: Context<region r>, product: ProductId,
+    index: usize, scope: usize): bool throws CheckError {
+    let fields = read context.layouts[product.module_index][product.index].fields
+    if index >= fields.len() { return false }
+    let member = read fields[index]
+    let header = read context.declarations[product.module_index].products[product.index]
+    let owner_module = if let present(app) = header.application.as_view() {
+        app.origin.module_index
+    } else { product.module_index }
+    if !member.exported {
+        return inside_module(context.sources, scope, owner_module)
+    }
+    let def_source = source_file(context.sources, owner_module)
+    let def_parsed = read def_source.syntax
+    if member.declaration.index as usize >= def_parsed.nodes.len() { return true }
+    let decl = node(def_parsed, member.declaration)
+    if !decl.kind.is(NodeKind.FieldDeclaration) { return true }
+    var offset = 0u32
+    let total = decl.children.end - decl.children.begin
+    while offset < total && node(def_parsed, child(def_parsed, decl, offset)).kind.is(NodeKind.Attribute) {
+        offset += 1u32
+    }
+    if offset >= total { return true }
+    let first = node(def_parsed, child(def_parsed, decl, offset))
+    if !first.kind.is(NodeKind.Visibility) {
+        return inside_module(context.sources, scope, owner_module)
+    }
+    let has_parent = context.sources[owner_module].parent.is_present()
+    let visibility = try super.super.declaration.declaration_syntax.item_visibility(
+        def_source.bytes.as_slice(), def_parsed, first, has_parent, decl.span)
+    visible_at(context.sources, owner_module, scope, visibility)
 }
 
 internal fn product_field_index<region r>(read context: Context<region r>, product: ProductId, field: SyntaxNode): usize throws CheckError {
@@ -55,7 +88,7 @@ internal fn product_field_index<region r>(read context: Context<region r>, produ
     for index in 0usize..fields.len() {
         let member = read fields[index]
         if member.name != spelling { continue }
-        if !member.exported && !inside_module(context.sources, scope, product.module_index) {
+        if !(try product_field_visible(context, product, index, scope)) {
             throw CheckError(CheckPhase.Name, field.span, "private or restricted field")
         }
         return index
@@ -198,6 +231,9 @@ internal fn safe_view_operand<region r>(read context: Context<region r>, read bo
         return body.safe_view_locals.contains(slot)
     }
     let present(Binding.Parameter(_)) = present(entry.binding) else { return false }
+    if body.required_constant || context.owner.index >= context.declarations[context.owner.module_index].functions.len() {
+        return false
+    }
     let signature = read context.declarations[context.owner.module_index].functions[context.owner.index]
     let function = node(parsed, signature.declaration)
     for pos in function.children.begin..function.children.end {
@@ -214,7 +250,13 @@ internal fn safe_view_operand<region r>(read context: Context<region r>, read bo
                 if annotation.children.begin == annotation.children.end { return false }
                 annotation = node(parsed, child(parsed, annotation, 0u32))
             }
-            return annotation.kind.is(NodeKind.TypeBorrow)
+            if annotation.kind.is(NodeKind.TypeBorrow) { return true }
+            if let present(operation) = parameter.operation, !annotation.kind.is(NodeKind.TypePointer) {
+                let word = parsed.tokens[operation as usize].span
+                let mode_bytes = read bytes[word.begin as usize..word.end as usize]
+                if mode_bytes == b"mut" || mode_bytes == b"read" { return true }
+            }
+            return false
         }
     }
     false
@@ -230,7 +272,8 @@ internal fn product_field<region r>(read context: Context<region r>, product: Pr
 
 internal fn constructor_field<region r>(read context: Context<region r>, read body: Body,
     item: SyntaxNode): (ProductId, usize, ValueType)? throws CheckError {
-    if body.required_constant || !item.kind.is(NodeKind.Field) { return none }
+    if body.required_constant || !item.kind.is(NodeKind.Field) ||
+        context.owner.index >= context.declarations[context.owner.module_index].functions.len() { return none }
     let signature = read context.declarations[context.owner.module_index].functions[context.owner.index]
     if signature.result_source.is_present() { return none }
     let present(product) = context.types.store.mut_product_place(signature.result) else { return none }
@@ -264,14 +307,26 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
     }
     let present(root) = place_key(found.binding) else { return none }
     let delayed = !root.parameter && body.delayed_locals.contains(root.index)
+    var mut_byte_self = false
     var read_only = if !found.writable, let present(ValueType.ReadProduct(_)) = found.scalar { true }
     else if !found.writable, let present(ValueType.Store(tid)) = found.scalar,
         context.types.store.is_view(tid) && !mode_is_mut(context.types.store.view(tid).mode) { true }
     else if root.parameter {
-        let fn_params = read context.declarations[context.owner.module_index].functions[context.owner.index].parameters
+        let decls = read context.declarations[context.owner.module_index]
+        if body.required_constant || context.owner.index >= decls.functions.len() { return none }
+        let fn_params = read decls.functions[context.owner.index].parameters
         if root.index >= fn_params.len() { return none }
         let parameter = fn_params[root.index]
         if let present(_) = context.types.store.mut_product_place(parameter) { false }
+        else if root.index == 0usize && context.types.store.read_byte_product_of(parameter).is_present() &&
+            context.owner.index < decls.parameter_owners.len() && {
+                let hdr_idx = decls.parameter_owners[context.owner.index]
+                hdr_idx < decls.function_headers.len() && (if let present(mr) = decls.function_headers[hdr_idx].method_receiver,
+                    let super.super.interfaces.Receiver.Mut = mr.access { true } else { false })
+            } {
+            mut_byte_self = true
+            false
+        }
         else { context.types.store.is_read_place(parameter) || context.types.store.is_receiver_borrow(parameter) || value_is_owned(context, found.scalar) ||
             context.types.store.read_atomic_of(parameter).is_present() }
     } else if delayed { false }
@@ -280,7 +335,7 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
         !value_is_owned(context, present(ValueType.Product(id))) { false }
     else { !found.writable && value_is_owned(context, found.scalar) }
     var path = PlacePath(root, List<usize>())
-    var target = found
+    var target = if mut_byte_self { Local(found.scalar, found.binding, true) } else { found }
     var borrowed_field = false
     body.record(cursor, Fact(target.scalar, present(target.binding), none))
     while let present(step) = steps.pop() {
@@ -606,6 +661,9 @@ internal fn place_is_borrowed<region r>(read context: Context<region r>, read bo
     id: NodeId, read place: CheckedPlace): bool throws CheckError {
     if place.borrowed_field { return true }
     if place.path.root.parameter {
+        if body.required_constant || context.owner.index >= context.declarations[context.owner.module_index].functions.len() {
+            return body.default_argument
+        }
         let parameter = context.declarations[context.owner.module_index].functions[context.owner.index].parameters[place.path.root.index]
         return body.default_argument || context.types.store.stored_type(parameter).is_present()
     }
@@ -706,6 +764,9 @@ internal fn take_owned_place<region r>(read context: Context<region r>, mut body
             throw CheckError(CheckPhase.Ownership, source.span, "cannot move out of a viewed place")
         }
         if key.parameter {
+            if context.owner.index >= context.declarations[context.owner.module_index].functions.len() {
+                throw CheckError(CheckPhase.Ownership, source.span, "cannot move out of a viewed place")
+            }
             let parameter = context.declarations[context.owner.module_index].functions[context.owner.index].parameters[key.index]
             if body.default_argument || context.types.store.stored_type(parameter).is_present() {
                 throw CheckError(CheckPhase.Ownership, source.span, "cannot move out of a viewed place")

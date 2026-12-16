@@ -116,7 +116,9 @@ fn native_backing_of(read types: TypeStore, ty: TypeId): SliceBacking? {
 }
 
 fn is_native_view_or_erased(read types: TypeStore, ty: TypeId): bool {
-    types.erased_of(DataType.Store(ty)).is_present() || native_backing_of(types, ty).is_present()
+    let dt = DataType.Store(ty)
+    types.erased_of(dt).is_present() || native_backing_of(types, ty).is_present() ||
+        types.byte_slice_pointer_of(dt).is_present() || types.read_byte_product_of(dt).is_present()
 }
 
 fn view_free_in(ty: TypeId, read types: TypeStore, mut active: List<TypeId>): bool {
@@ -179,7 +181,8 @@ fn static_only_in(ty: TypeId, read types: TypeStore, mut active: List<TypeId>, r
         let bound = types.erased(ty).bound
         return static_region(types, bound) || (region_free && bound.is_unspecified())
     }
-    if types.erased_of(DataType.Store(ty)).is_present() {
+    let dt = DataType.Store(ty)
+    if types.erased_of(dt).is_present() || types.byte_slice_pointer_of(dt).is_present() || types.read_byte_product_of(dt).is_present() {
         return region_free
     }
     if let present(backing) = native_backing_of(types, ty) {
@@ -199,7 +202,7 @@ fn static_only_in(ty: TypeId, read types: TypeStore, mut active: List<TypeId>, r
     { let copied0 = ty; active.push(copied0) }
     let aggregate = read types.product(ty)
     var fixed = true
-    if is_kind(types, ty, AggregateKind.Coroutine) {
+    if is_kind(types, ty, AggregateKind.Coroutine) || aggregate.name.as_slice() == b"Coroutine" {
         fixed = false
     } else if owning_handle(ty, types) && !aggregate.generic_arguments.is_empty() {
         fixed = static_only_in(aggregate.generic_arguments[0usize], types, mut active, region_free)
@@ -300,7 +303,7 @@ fn region_named(read types: TypeStore, lifetime: RegionId, read name: [u8]): boo
 }
 
 pub fn view_region_is(read types: TypeStore, view: TypeId, read name: [u8]): bool {
-    region_named(types, types.view(view).lifetime, name)
+    types.is_view(view) && region_named(types, types.view(view).lifetime, name)
 }
 
 fn view_or_erased_region(read types: TypeStore, ty: TypeId): RegionId {
@@ -444,21 +447,24 @@ pub fn static_input_contents(read function: BorrowFunction, read types: TypeStor
 // The source path of a value repacked between a concrete and an opaque type.
 pub fn repack_path(read types: TypeStore, source: TypeId, target: TypeId, read path: Path, opaque: TypeId): Path {
     if source.index == target.index { return path.duplicate() }
-    if source.index == opaque.index {
+    if source.index == opaque.index && types.is_product(source) && !types.product(source).fields.is_empty() {
         let inner = repack_path(types, types.product(source).fields[0usize].ty, target, path, opaque)
         return inner.under(Projection.field(0u32))
     }
-    if target.index == opaque.index {
+    if target.index == opaque.index && types.is_product(target) && !types.product(target).fields.is_empty() {
         if path.is_empty() { return Path.root() }
         let rest = path.skip(1usize)
         return repack_path(types, source, types.product(target).fields[0usize].ty, rest, opaque)
     }
     if !path.is_empty() && types.is_product(source) && types.is_product(target) {
         let field = path.steps[0usize]
-        let rest = path.skip(1usize)
-        let inner = repack_path(types, types.product(source).fields[field.index as usize].ty,
-            types.product(target).fields[field.index as usize].ty, rest, opaque)
-        return inner.under(field)
+        if (field.index as usize) < types.product(source).fields.len() &&
+            (field.index as usize) < types.product(target).fields.len() {
+            let rest = path.skip(1usize)
+            let inner = repack_path(types, types.product(source).fields[field.index as usize].ty,
+                types.product(target).fields[field.index as usize].ty, rest, opaque)
+            return inner.under(field)
+        }
     }
     path.duplicate()
 }
@@ -499,7 +505,8 @@ pub fn destructor_uses(read types: TypeStore, root: TypeId, read path: Path, con
             continue
         }
         if !types.is_product(ty) { return false }
-        if is_kind(types, ty, AggregateKind.Array) && !types.product(ty).array_count.is_unknown() {
+        if is_kind(types, ty, AggregateKind.Array) && !types.product(ty).array_count.is_unknown() &&
+            !types.product(ty).components.is_empty() {
             ty = types.product(ty).components[0usize]
         }
         if !types.is_product(ty) { return false }

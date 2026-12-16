@@ -59,7 +59,7 @@ pub parent fn describe_name(read source: SourceFile, error: CheckError, mut out:
         }
         if !next_word {
             if value && path.as_text() == "self" { break }
-            if raw != b"." || !(importing || function || value || unknown_type) { break }
+            if raw != b"." || !(importing || function || value || unknown_type || immutable || uninitialized || moved) { break }
             next_word = true
             continue
         }

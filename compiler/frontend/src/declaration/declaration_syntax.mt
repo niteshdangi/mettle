@@ -1048,6 +1048,30 @@ fn const_array_count_guarded<region r>(read context: Context<region r>, module_i
     var item = extent
     while item.kind.is(NodeKind.Group) || item.kind.is(NodeKind.DefaultValue) { item = node(parsed, child(parsed, item, 0u32)) }
     if item.kind.is(NodeKind.Integer) { return try literal_array_count(bytes, item) }
+    if item.kind.is(NodeKind.Binary) && item.children.end - item.children.begin == 2u32 {
+        let left_node = node(parsed, child(parsed, item, 0u32))
+        let right_node = node(parsed, child(parsed, item, 1u32))
+        if left_node.kind.is(NodeKind.Integer) && right_node.kind.is(NodeKind.Integer) {
+            let (lsuf, lv) = try integer(read bytes[left_node.span.begin as usize..left_node.span.end as usize], left_node.span)
+            let (rsuf, rv) = try integer(read bytes[right_node.span.begin as usize..right_node.span.end as usize], right_node.span)
+            if lsuf.is_none() && rsuf.is_none() && lv <= i32.MAX as u128 && rv <= i32.MAX as u128 {
+                let op_span = try operator_span(parsed, item)
+                let op = read bytes[op_span.begin as usize..op_span.end as usize]
+                let a = lv as i32
+                let b = rv as i32
+                let computed: i32? = if op == b"+" { a.checked_add(b) }
+                    else if op == b"-" { a.checked_sub(b) }
+                    else if op == b"*" { a.checked_mul(b) }
+                    else { none }
+                if op == b"+" || op == b"-" || op == b"*" {
+                    let present(val) = computed else {
+                        throw CheckError(CheckPhase.Type, item.span, "required integer constant overflows")
+                    }
+                    if val >= 0i32 { return val as usize }
+                }
+            }
+        }
+    }
     if item.kind.is(NodeKind.Name) {
         let spelling = try name(bytes, parsed, item)
         if module_index == context.owner.module_index && !context.type_arguments.is_empty() {

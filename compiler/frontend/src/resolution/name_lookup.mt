@@ -10,7 +10,7 @@ import super.super.{ AliasState, Body, CheckError, CheckPhase, Context, Declarat
     owned_product_value, primitive_scalar, source_file, unsupported };
 import super.super.declaration.declaration_syntax.enumeration;
 import super.super.generics.generic_bodies.dependent_product_parts;
-import super.intrinsics.intrinsic_root;
+import super.intrinsics.{ intrinsic_root, macro_reference_scope };
 import super.super.checking.places.field_value_base;
 import super.super.checking.store_support.generic_arg_find_identity;
 
@@ -164,6 +164,9 @@ internal fn function_target<region r>(read context: Context<region r>, scope: us
     }
     if let present(imported) = declarations.imports.get(spelling) {
         if let present(target) = imported.function {
+            if imported.function_origin == 4294967295u32 {
+                throw CheckError(CheckPhase.Name, span, "ambiguous import")
+            }
             if !imported.function_exported && !inside_module(context.sources, from, scope) {
                 throw CheckError(CheckPhase.Name, span, "import is private")
             }
@@ -190,6 +193,9 @@ internal fn constant_target<region r>(read context: Context<region r>, scope: us
         return present(*index)
     }
     if let present(imported) = declarations.imports.get(spelling), let present(index) = imported.constant {
+        if imported.constant_origin == 4294967295u32 {
+            throw CheckError(CheckPhase.Name, span, "ambiguous import")
+        }
         if !imported.constant_exported && !inside_module(context.sources, from, scope) {
             throw CheckError(CheckPhase.Name, span, "import is private")
         }
@@ -200,6 +206,20 @@ internal fn constant_target<region r>(read context: Context<region r>, scope: us
 
 internal fn visible_nominal<region r>(read context: Context<region r>, scope: usize,
     read spelling: List<u8>, span: Span): NominalType? throws CheckError {
+    if scope == context.owner.module_index,
+        let present(ref_scope) = macro_reference_scope(context.source, span.begin),
+        ref_scope != scope {
+        let ref_owner = read context.declarations[ref_scope]
+        if let present(declared) = ref_owner.type_names.get(spelling) {
+            return present(*declared)
+        }
+        if let present(binding) = ref_owner.imports.get(spelling), binding.nominal.is_present() {
+            if binding.nominal_origin == 4294967295u32 {
+                throw CheckError(CheckPhase.Name, span, "ambiguous import")
+            }
+            return binding.nominal
+        }
+    }
     let owner = read context.declarations[scope]
     let accessible = inside_module(context.sources, context.owner.module_index, scope)
     if let present(declared) = owner.type_names.get(spelling) {
@@ -208,6 +228,9 @@ internal fn visible_nominal<region r>(read context: Context<region r>, scope: us
         }
         present(*declared)
     } else if let present(binding) = owner.imports.get(spelling) {
+        if binding.nominal.is_present() && binding.nominal_origin == 4294967295u32 {
+            throw CheckError(CheckPhase.Name, span, "ambiguous import")
+        }
         if binding.nominal.is_present() && !accessible && !binding.nominal_exported {
             throw CheckError(CheckPhase.Name, span, "type import is private")
         }
@@ -217,9 +240,12 @@ internal fn visible_nominal<region r>(read context: Context<region r>, scope: us
 
 internal fn constructor_target<region r>(read context: Context<region r>, scope: usize,
     read spelling: List<u8>, span: Span): ProductId? throws CheckError {
-    let owner = read context.declarations[scope]
+    let effective_scope = if scope == context.owner.module_index,
+        let present(ref_scope) = macro_reference_scope(context.source, span.begin),
+        ref_scope != scope { ref_scope } else { scope }
+    let owner = read context.declarations[effective_scope]
     if scope == context.owner.module_index && spelling.as_slice() == b"Self",
-        let present(substitutions) = owner.member_substitutions.get(context.owner.index),
+        let present(substitutions) = context.declarations[scope].member_substitutions.get(context.owner.index),
         let present(found) = substitutions.get(spelling),
         let present(product) = context.types.store.product_of(DataType.Store(found.id())) {
         return present(product)

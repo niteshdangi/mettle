@@ -34,9 +34,16 @@ pub parent fn verify_product_fields(read program: Program): Unit throws InvalidI
                     throw InvalidIr(Violation.Product, root_item.span)
                 }
                 if root_item.regional_slice(program.types, index).is_none() && !root_item.regional_text(program.types, index) {
-                    if let present((_, access)) = program.types.product_place(root_item.fields[index]) {
+                    let rfield = root_item.fields[index]
+                    if let present((_, access)) = program.types.product_place(rfield) {
                         if let PointerAccess.Mut = access, root_item.copyable { throw InvalidIr(Violation.Ownership, root_item.span) }
-                    } else if let present(nested) = program.types.product_of(root_item.fields[index]) {
+                    } else if let present((_, access)) = program.types.scalar_place(rfield) {
+                        if let PointerAccess.Mut = access, root_item.copyable { throw InvalidIr(Violation.Ownership, root_item.span) }
+                    } else if program.types.pointer_of(rfield).is_present() || program.types.place_of(rfield).is_present() ||
+                        program.types.byte_slice_pointer_of(rfield).is_present() || program.types.optional_payload_of(rfield).is_present() ||
+                        program.types.erased_of(rfield).is_present() || program.types.region_product_of(rfield).is_present() ||
+                        program.types.mutable_bytes_of(rfield).is_present() {
+                    } else if let present(nested) = program.types.product_of(rfield) {
                         let present(inner) = nominal_product(program, nested) else {
                             throw InvalidIr(Violation.Product, root_item.span)
                         }
@@ -201,7 +208,8 @@ pub parent fn verify_value_storage(read program: Program, read layouts: List<Lis
     if let present((owner, slot)) = layout_node(program, value),
         let present(layout) = layouts[owner][slot], layout.address_only {
         if program.types.product_of(value).is_present() || program.types.enumeration_of(value).is_present() ||
-            program.types.region_product_of(value).is_present(), layout.plain_storage { return }
+            program.types.region_product_of(value).is_present() ||
+            program.types.optional_payload_of(value).is_present(), layout.plain_storage { return }
         throw InvalidIr(Violation.Product, span)
     }
 }
@@ -312,7 +320,7 @@ pub parent fn verify_layouts(read program: Program): List<List<LayoutFacts?>> th
                     if finish {
                         var result = ProductLayout.new()
                         var address_only = false
-                        var plain_storage = item.destructor.is_none()
+                        var plain_storage = true
                         for field in item.fields.as_slice() {
                             address_only = (try append_field_layout(program, layouts, mut result, field, item.span)) || address_only
                             if plain_storage {
@@ -388,6 +396,17 @@ pub parent fn verify_layouts(read program: Program): List<List<LayoutFacts?>> th
 // Arrays, and products or enumerations built only from scalars and such values, can live in SSA
 // values even when their layout is address-only.
 fn plain_field(read program: Program, read layouts: List<List<LayoutFacts?>>, field: DataType): bool {
+    if let present(payload) = program.types.optional_payload_of(field) {
+        return plain_field(program, layouts, program.types.copy_value_type(payload))
+    }
+    if let present(outcome) = program.types.outcome_of(field) {
+        let ok = program.types.effect_value_type(outcome.ok)
+        let err = program.types.effect_value_type(outcome.err)
+        let ok_plain = ok.scalar().is_present() || plain_field(program, layouts, ok)
+        let err_plain = err.scalar().is_present() || plain_field(program, layouts, err)
+        return ok_plain && err_plain
+    }
+    if field.scalar().is_present() { return true }
     if program.types.array_of(field).is_present() { return true }
     // Borrowed views and raw pointers are plain bits: copying them copies no owner.
     if program.types.text_backing_of(field).is_present() || program.types.tracked_slice_of(field).is_present() { return true }

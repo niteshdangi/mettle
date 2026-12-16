@@ -1627,9 +1627,27 @@ pub parent fn lower_transfer<region r>(mut builder: Builder<region r>, read pars
     let frame = builder.loops[index - 1usize]
     if item.kind.is(NodeKind.Break) {
         let value = try builder.pop_value(at)
-        if value.root.is_present() { throw LoweringError.Unsupported(at) }
-        builder.drop_roots(frame.first_root, at)
         let present(exit) = frame.exit else { throw LoweringError.Inconsistent(at) }
+        if value.root.is_present() {
+            let exit_root = builder.blocks[exit].result_root
+            if frame.value_exit, let present(owner) = exit_root, let present(dest_root) = owner.root {
+                let raw = try builder.take_value(value, at)
+                builder.blocks[builder.current].instructions.push(Instruction(Operation.InitOwned(dest_root, raw.slot), at))
+                builder.drop_roots(frame.first_root, at)
+                let edge = try builder.loop_edge(exit, frame, frame.pending, none, at)
+                builder.close(Terminator.Jump(take edge))
+                return
+            }
+            if !frame.value_exit {
+                builder.drop_value(value, at)
+                builder.drop_roots(frame.first_root, at)
+                let edge = try builder.loop_edge(exit, frame, frame.pending, none, at)
+                builder.close(Terminator.Jump(take edge))
+                return
+            }
+            throw LoweringError.Unsupported(at)
+        }
+        builder.drop_roots(frame.first_root, at)
         let edge = try builder.loop_edge(exit, frame, frame.pending,
             if frame.value_exit { present(value.slot) } else { none }, at)
         builder.close(Terminator.Jump(take edge))
@@ -1892,6 +1910,7 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
     let at = item.span
     var slice_elem: DataType? = none
     var list_elem: DataType? = none
+    var list_elem_mut = false
     var map_iter: (DataType, Value)? = none
     var text_iter = false
     var set_iter = false
@@ -2577,6 +2596,7 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
                 body_ty
             } else { mut_elem_dt }
             list_elem = present(elem_dt)
+            list_elem_mut = range.kind.is(NodeKind.Unary) && (try operator(source, range)) == b"mut"
             if let present(r) = base.root, owns_value(checked, builder.types, elem_dt) {
                 var in_local = false
                 for lb in builder.locals.as_slice() {
@@ -2969,9 +2989,21 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
             let ptr_val = builder.values[pending + 2usize]
             builder.emit_value(Operation.Ext(ExtOp.make(4u8, elem, ptr_val.slot, index.slot)), ptr_val.value_type, at)
             let elem_ptr = try builder.pop_value(at)
-            builder.emit_value(Operation.Ext(ExtOp.make(5u8, elem, elem_ptr.slot)), elem, at)
-            if owns_value(checked, builder.types, elem) { try builder.protect(elem, at) }
-            try builder.pop_value(at)
+            if list_elem_mut {
+                if let present(sc) = elem.scalar() {
+                    let sp = builder.types.place(Pointee.Scalar(sc), PointerAccess.Mut)
+                    builder.emit_value(Operation.Ext(ExtOp.make(3u8, sp, elem_ptr.slot)), sp, at)
+                    try builder.pop_value(at)
+                } else if let present(p) = builder.types.product_of(elem) {
+                    let pp = builder.types.place(Pointee.Product(p), PointerAccess.Mut)
+                    builder.emit_value(Operation.Ext(ExtOp.make(3u8, pp, elem_ptr.slot)), pp, at)
+                    try builder.pop_value(at)
+                } else { elem_ptr }
+            } else {
+                builder.emit_value(Operation.Ext(ExtOp.make(5u8, elem, elem_ptr.slot)), elem, at)
+                if owns_value(checked, builder.types, elem) { try builder.protect(elem, at) }
+                try builder.pop_value(at)
+            }
         } else { index }
         if expressions.local_is_addressed(slot) && value.root.is_none() && builder.types.stored_type(value.value_type).is_none() && builder.types.as_place(value.value_type).is_present() {
             try builder.address(value, at)

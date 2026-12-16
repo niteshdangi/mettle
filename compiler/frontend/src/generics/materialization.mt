@@ -13,8 +13,8 @@ import super.super.interface_solving.interface_conformance.register_generic_impl
 import super.super.types.type_resolution.{ TypeBindings, TypeWork, copy_payload_copyable_resolved, copy_payload_from_pointee, intern_tuple, resolve_concrete_type, store_type_copyable_resolved, tuple_component_to_type_id };
 import super.super.types.layouts.{ LayoutWork, finish_product_layouts, product_application_fields };
 import super.super.interface_solving.interfaces;
-import super.super.{ ActiveItem, BinaryProductDemand, CheckError, CheckPhase, Declarations, DefaultArguments, DefinitionWork, Enumeration, Function,
-    FunctionDeclaration, FunctionId, GenericArgument, InherentOwner, ModuleVisibility, NominalType, ProductApplications, ProductField, ProductHeader,
+import super.super.{ ActiveItem, BinaryProductDemand, CheckError, CheckPhase, ConstParameter, Declarations, DefaultArguments, DefinitionWork, Enumeration, Function,
+    FunctionDeclaration, FunctionHeader, FunctionId, GenericArgument, GenericBounds, GenericSignature, GenericType, InherentOwner, ModuleVisibility, NominalType, ProductApplications, ProductField, ProductHeader,
     ProductParameter, ProductState, SourceModule, ValueType, child, has_byte_tail, name, node, primitive_scalar, source_file,
     unsupported };
 import super.super.types.nominal_types.{ annotation_nominal, canonical_format_message, signature_type };
@@ -22,7 +22,7 @@ import super.super.types.type_registry.{ TypeRegistry, pointer_identity, registe
 import super.applications.{ binary_product_key, collect_application_roots, collect_implementation_roots, intern_enum_application,
     intern_product_application, ref_cell_header, resolve_application_fields,
     resolve_enum_application_variants };
-import super.super.declaration.declaration_syntax.{ constructor_header, parameter_annotation, parameter_default, signature_header, thin_pointer_access };
+import super.super.declaration.declaration_syntax.{ constructor_header, contains_generic_parameter, parameter_annotation, parameter_default, signature_header, thin_pointer_access };
 import super.super.declaration.declaration_signatures.register_product_destructor;
 import super.generic_bodies.generic_type_argument;
 import super.super.resolution.name_lookup.{ declared_module, implicit_module, imported_module, parent_scope };
@@ -417,6 +417,37 @@ fn find_generic_extension_member(read store: mettle_types.TypeStore, read source
                         let _ = substitutions.insert(template_params[i].name.as_slice().to_vec(), arg_val)
                     }
                 }
+                if want_impl {
+                    let contract = node(parsed, child(parsed, item, offset + 1u32))
+                    if contract.kind.is(NodeKind.TypeApply) {
+                        let c_args = node(parsed, child(parsed, contract, 1u32))
+                        if c_args.children.end - c_args.children.begin == 1u32,
+                            let success(rhs) = capture generic_type_argument(parsed, child(parsed, c_args, 0u32)),
+                            rhs.kind.is(NodeKind.TypeApply) {
+                            let rhs_head = node(parsed, child(parsed, rhs, 0u32))
+                            if rhs_head.kind.is(NodeKind.TypeName),
+                                let success(present(NominalType.Product(rhs_origin))) = capture annotation_nominal(sources, declarations,
+                                    module_mounts, libraries, owner, rhs_head),
+                                rhs_origin.is(app.origin) {
+                                let rhs_args = node(parsed, child(parsed, rhs, 1u32))
+                                var ri = 0usize
+                                for rpos in rhs_args.children.begin..rhs_args.children.end {
+                                    let rraw = node(parsed, parsed.children[rpos as usize])
+                                    if rraw.kind.is(NodeKind.TypeRegionArgument) { continue }
+                                    if ri < app.arguments.len(),
+                                        let success(rarg) = capture generic_type_argument(parsed, parsed.children[rpos as usize]),
+                                        rarg.kind.is(NodeKind.TypeName) && rarg.children.end - rarg.children.begin == 1u32,
+                                        let success(rsp) = take capture name(bytes, parsed, node(parsed, child(parsed, rarg, 0u32))),
+                                        !substitutions.contains_key(rsp) {
+                                        let rval = app.arguments[ri]
+                                        let _ = substitutions.insert(rsp.as_slice().to_vec(), rval)
+                                    }
+                                    ri += 1usize
+                                }
+                            }
+                        }
+                    }
+                }
                 for pos in members.children.begin..members.children.end {
                     let mid = parsed.children[pos as usize]
                     let mnode = node(parsed, mid)
@@ -462,9 +493,49 @@ fn find_generic_extension_member(read store: mettle_types.TypeStore, read source
     none
 }
 
+fn is_maybe_uninit_product(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read libraries: Map<List<u8>, usize>, product: ProductId): bool {
+    let present(app) = declarations[product.module_index].products[product.index].application.as_view() else { return false }
+    if app.arguments.is_empty() { return false }
+    let present(core_root) = libraries.get(b"core".to_vec()) else { return false }
+    let present(mem_mod) = declared_module(sources, *core_root, b"mem".to_vec()) else { return false }
+    app.origin.module_index == mem_mod.index &&
+        declarations[app.origin.module_index].products[app.origin.index].name.as_slice() == b"MaybeUninit"
+}
+
+fn push_aligned_header(mut decl: Declarations, take stored_header: FunctionHeader, def_id: usize?,
+    take locals: Map<List<u8>, usize>): usize {
+    let header_idx = decl.function_headers.len()
+    decl.function_headers.push(take stored_header)
+    decl.definition_ids.push(def_id)
+    if decl.parameters.len() == header_idx {
+        decl.parameters.push(take locals)
+    } else if header_idx < decl.parameters.len() {
+        let displaced = core.mem.replace(mut decl.parameters[header_idx], take locals)
+        let new_slot = decl.parameters.len()
+        decl.parameters.push(take displaced)
+        for oi in 0usize..decl.parameter_owners.len() {
+            if decl.parameter_owners[oi] == header_idx {
+                let relocated = new_slot
+                decl.parameter_owners[oi] = relocated
+            }
+        }
+    } else {
+        while decl.parameters.len() < header_idx {
+            decl.parameters.push(Map<List<u8>, usize>())
+        }
+        decl.parameters.push(take locals)
+    }
+    header_idx
+}
+
 internal fn has_generic_extension_member(read store: mettle_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
     product: ProductId, read member_name: List<u8>, is_constructor: bool): bool {
+    if !is_constructor && (member_name.as_slice() == b"uninit" || member_name.as_slice() == b"zeroed") &&
+        is_maybe_uninit_product(sources, declarations, libraries, product) {
+        return true
+    }
     find_generic_extension_member(store, sources, declarations, mounts, libraries, product, member_name, is_constructor, false).is_present()
 }
 
@@ -687,11 +758,16 @@ internal fn materialize_generic_apply_product(read sources: List<SourceModule>, 
             if let present(shape) = super.super.types.nominal_types.erased_view(declarations, parsed, scope, actual) {
                 registry.store.identity_erased(shape)
             } else { TypeIdentity.unknown() }
+        } else if actual.kind.is(NodeKind.TypeName) && actual.children.end - actual.children.begin == 1u32,
+            let success(aname) = take capture name(bytes, parsed, node(parsed, child(parsed, actual, 0u32))),
+            let present(found_id) = outer_env.get(aname) {
+            *found_id
         } else if actual.kind.is(NodeKind.TypeName),
             let present(NominalType.Text) = try annotation_nominal(sources, declarations, module_mounts, libraries, scope, actual) {
             registry.store.identity_text()
         } else if actual.kind.is(NodeKind.TypeName),
-            let present(found_id) = outer_env.get(try name(bytes, parsed, actual)) {
+            let success(aname) = take capture name(bytes, parsed, actual),
+            let present(found_id) = outer_env.get(aname) {
             *found_id
         } else {
             let resolved_pt = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
@@ -739,8 +815,18 @@ internal fn materialize_generic_apply_product(read sources: List<SourceModule>, 
     }
     if is_enum {
         let eo = enum_origin
-        let id = intern_enum_application(sources, declarations, libraries, mut registry, mut applications, eo.or_panic(), take args, span, 0usize)
+        let origin = eo.or_panic()
+        let id = intern_enum_application(sources, declarations, libraries, mut registry, mut applications, origin, take args, span, 0usize)
         try flush_new_applications(sources, mut declarations, mut layouts, mounts, libraries, mut registry, mut applications)
+        if let present(app) = declarations[id.module_index].enumerations[id.index].application.as_view() {
+            for i in 0usize..supplied_count {
+                if i < declarations[origin.module_index].enumerations[origin.index].parameters.len() && i < app.arguments.len(),
+                    let present(bounds) = declarations[origin.module_index].enumerations[origin.index].parameters[i].bound {
+                    try super.obligations.require_nominal_argument_bounds(registry.store, sources, declarations, mounts, libraries,
+                        origin.module_index, bounds, app.arguments[i], callee.span)
+                }
+            }
+        }
         let _ = declarations[scope].enum_applications.insert(callee.span.begin, id)
         return
     }
@@ -749,6 +835,15 @@ internal fn materialize_generic_apply_product(read sources: List<SourceModule>, 
     let id = intern_product_application(sources, declarations, libraries, mut registry, mut applications, origin, take args, span, 0usize)
     try flush_new_applications(sources, mut declarations, mut layouts, mounts, libraries, mut registry, mut applications)
     register_generic_implementations_for(registry.store, sources, mut declarations, layouts, mounts, libraries, id)
+    if let present(app) = declarations[id.module_index].products[id.index].application.as_view() {
+        for i in 0usize..supplied_count {
+            if i < declarations[origin.module_index].products[origin.index].parameters.len() && i < app.arguments.len(),
+                let present(bounds) = declarations[origin.module_index].products[origin.index].parameters[i].bound {
+                try super.obligations.require_nominal_argument_bounds(registry.store, sources, declarations, mounts, libraries,
+                    origin.module_index, bounds, app.arguments[i], callee.span)
+            }
+        }
+    }
     let _ = declarations[scope].product_applications.insert(callee.span.begin, id)
 }
 
@@ -937,6 +1032,10 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
         if let success(pointee) = capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
             mut applications, substitutions, TypeWork.Target(owner, ann, TypeBindings.Outer, 0usize, false)) {
             try flush_new_applications(sources, mut declarations, mut layouts, mounts, libraries, mut registry, mut applications)
+            if is_result && read access == b"", let Pointee.Product(rp) = pointee,
+                layouts[rp.module_index][rp.index].region_field.is_present() {
+                return registry.store.region_product(rp, SliceBacking.Parameter(0usize))
+            }
             let p_id = registry.store.identity_named(pointee)
             return try identity_to_data(mut registry.store, p_id, declarations, layouts, access, ann.span)
         }
@@ -1088,6 +1187,20 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
     read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry, mut applications: ProductApplications,
     mut pending: Deque<DefinitionWork>, product: ProductId, read member_name: List<u8>,
     is_constructor: bool, span: Span): Unit throws CheckError {
+    if !is_constructor && (member_name.as_slice() == b"uninit" || member_name.as_slice() == b"zeroed") &&
+        is_maybe_uninit_product(sources, declarations, libraries, product) {
+        let owner = product.module_index
+        let decl_node = declarations[owner].products[product.index].declaration
+        let sig = GenericSignature(false, false, List<List<u8>>(), List<List<u8>>(), List<GenericBounds>(),
+            Map<usize, ConstParameter>(), List<GenericType>(), List<bool>(),
+            GenericType.ReadRefCell(0usize, 0usize), none)
+        let synthetic = FunctionHeader(decl_node, decl_node, decl_node, List<NodeId>(), ModuleVisibility.Public,
+            InlineHint.Default, false, false, none, present(take sig), none, none, none, present(product), false, none)
+        let header_idx = push_aligned_header(mut declarations[owner], take synthetic, none, Map<List<u8>, usize>())
+        let _ = declarations[owner].inherent_methods.insert((0u8, product.index, member_name.as_slice().to_vec()),
+            FunctionDeclaration(owner, header_idx))
+        return
+    }
     let method_generic = decode_method_generic(mut registry.store, member_name.as_slice())
     let lookup_name = if let present(mg) = method_generic.as_view() { mg.0.as_slice().to_vec() }
         else { member_name.as_slice().to_vec() }
@@ -1155,6 +1268,163 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
         let (_, h, l) = try signature_header(mut registry.store, bytes, parsed, ActiveItem(member_id, attr_off, false),
             has_parent, present(InherentOwner.Product(product)))
         (take h, take l)
+    }
+    let is_single_unsized_lookup = if let present(sig) = header.generics.as_view() {
+        sig.names.len() == 1usize && sig.bounds[0usize].unsized
+    } else { false }
+    if !is_constructor && method_generic.is_none() && header.generics.is_present() && !is_single_unsized_lookup {
+        let header_idx = declarations[ext_owner].function_headers.len()
+        let fn_decl = FunctionDeclaration(ext_owner, header_idx)
+        let _ = declarations[product.module_index].inherent_methods.insert((0u8, product.index, member_name.as_slice().to_vec()), fn_decl)
+        var stored_header = take header
+        if ext_owner != product.module_index ||
+            extension.id.index != declarations[product.module_index].products[product.index].declaration.index {
+            stored_header.visibility = ModuleVisibility.Public
+        }
+        if stored_header.region_binder.is_none() {
+            let ext_node = node(parsed, extension.id)
+            for ci in ext_node.children.begin..ext_node.children.end {
+                let ch = node(parsed, parsed.children[ci as usize])
+                if !ch.kind.is(NodeKind.GenericParameters) { continue }
+                for gi in ch.children.begin..ch.children.end {
+                    let param = node(parsed, parsed.children[gi as usize])
+                    if param.operation.is_present() && param.children.end > param.children.begin {
+                        stored_header.region_binder = present(child(parsed, param, 0u32))
+                        break
+                    }
+                }
+                if stored_header.region_binder.is_present() { break }
+            }
+        }
+        let ext_mounts = read mounts[sources[ext_owner].package_index]
+        var resolved_obligations = List<super.super.GenericObligations>()
+        if let present(sig) = stored_header.generics.as_view() {
+            for p_idx in 0usize..sig.bounds.len() {
+                resolved_obligations.push(try super.obligations.resolve_generic_obligations(mut registry.store, sources, declarations,
+                    ext_mounts, libraries, ext_owner, sig.bounds, p_idx, sig.regions, sig.names))
+            }
+        }
+        if stored_header.generics.is_present() {
+            let gen_mut = stored_header.generics.as_mut().or_panic()
+            var pi = 0usize
+            for ob in take resolved_obligations {
+                gen_mut.bounds[pi].nominal = take ob
+                pi += 1usize
+            }
+        }
+        let (resolved_res, resolved_err, resolved_params) = {
+            var rparams = List<(usize, super.super.GenericType)>()
+            var rres: super.super.GenericType? = none
+            var rerr: super.super.GenericType? = none
+            if let present(sig) = stored_header.generics.as_view() {
+                let has_outer_subs = !substitutions.is_empty()
+                if let present(super.super.GenericType.DeferredResult(eid)) = sig.error {
+                    let ann = node(parsed, eid)
+                    let mentions_method = try contains_generic_parameter(bytes, parsed, ann, sig.names)
+                    rerr = if ann.kind.is(NodeKind.TypeApply),
+                        let success(prod_ty) = capture super.obligations.dependent_product_type(sources, declarations, mounts, libraries, ext_owner, sig, ann, true) {
+                        present(prod_ty)
+                    } else if has_outer_subs && !mentions_method,
+                        let success(dt) = capture resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry, mut applications, ext_owner, product, substitutions, ann, b"", true) {
+                        present(super.super.GenericType.Store(dt.id()))
+                    } else {
+                        match capture signature_type(registry.store, sources, declarations, layouts, ext_mounts, libraries, ext_owner, ann, true, true, false, true) {
+                            success(dt) if registry.store.product_of(dt).is_present() || registry.store.enumeration_of(dt).is_present() || dt.scalar().is_present() => present(super.super.GenericType.Store(dt.id())),
+                            _ => present(super.super.GenericType.Store(mettle_types.store.records.TypeId.unit()))
+                        }
+                    }
+                }
+                for pidx in 0usize..sig.parameters.len() {
+                    if let super.super.GenericType.DeferredParameter(pid, by_read) = sig.parameters[pidx] {
+                        let ann = node(parsed, pid)
+                        let mentions_method = try contains_generic_parameter(bytes, parsed, ann, sig.names)
+                        let rty = if ann.kind.is(NodeKind.TypeApply),
+                            let success(prod_ty) = capture super.obligations.dependent_product_type(sources, declarations, mounts, libraries, ext_owner, sig, ann, false) {
+                            prod_ty
+                        } else if has_outer_subs && !mentions_method,
+                            let success(dt) = (if by_read {
+                                capture resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry, mut applications, ext_owner, product, substitutions, ann, b"read", false)
+                            } else {
+                                capture resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry, mut applications, ext_owner, product, substitutions, ann, b"", false)
+                            }) {
+                            super.super.GenericType.Store(dt.id())
+                        } else {
+                            match capture signature_type(registry.store, sources, declarations, layouts, ext_mounts, libraries, ext_owner, ann, true, false, false, true) {
+                                success(dt) => {
+                                    if by_read, let present(p) = registry.store.product_of(dt) {
+                                        if has_byte_tail(registry.store, layouts[p.module_index][p.index]) { super.super.GenericType.Store(registry.store.read_byte_product(p).id()) }
+                                        else { super.super.GenericType.Store(registry.store.place(Pointee.Product(p), PointerAccess.Read).id()) }
+                                    } else if registry.store.product_of(dt).is_present() || registry.store.enumeration_of(dt).is_present() ||
+                                        registry.store.optional_payload_of(dt).is_present() || dt.scalar().is_present() ||
+                                        registry.store.byte_slice_pointer_of(dt).is_present() || registry.store.is_pointer(dt.id()) {
+                                        super.super.GenericType.Store(dt.id())
+                                    } else {
+                                        super.super.GenericType.Store(mettle_types.store.records.TypeId.unit())
+                                    }
+                                },
+                                failure(_) => super.super.GenericType.Store(mettle_types.store.records.TypeId.unit())
+                            }
+                        }
+                        rparams.push((pidx, rty))
+                    } else if let super.super.GenericType.DeferredMutParameter(pid) = sig.parameters[pidx] {
+                        let ann = node(parsed, pid)
+                        let mentions_method = try contains_generic_parameter(bytes, parsed, ann, sig.names)
+                        let rty = if ann.kind.is(NodeKind.TypeSlice) {
+                            super.super.GenericType.Store(registry.store.byte_slice_pointer(PointerAccess.Mut).id())
+                        } else if ann.kind.is(NodeKind.TypeApply),
+                            let success(dep) = capture super.obligations.dependent_product_type(sources, declarations, mounts, libraries, ext_owner, sig, ann, false),
+                            let present((orig, slot)) = super.generic_bodies.dependent_product_parts(dep),
+                            declarations[orig.module_index].products[orig.index].parameters.len() == 1usize {
+                            super.super.GenericType.MutDependentProduct(orig, slot)
+                        } else if has_outer_subs && !mentions_method,
+                            let success(dt) = capture resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry, mut applications, ext_owner, product, substitutions, ann, b"mut", false) {
+                            super.super.GenericType.Store(dt.id())
+                        } else {
+                            match capture signature_type(registry.store, sources, declarations, layouts, ext_mounts, libraries, ext_owner, ann, true, false, false, true) {
+                                success(dt) if registry.store.product_of(dt).is_present() => super.super.GenericType.Store(registry.store.place(Pointee.Product(registry.store.product_of(dt).or_panic()), PointerAccess.Mut).id()),
+                                success(dt) if dt.scalar().is_present() => super.super.GenericType.Store(registry.store.place(Pointee.Scalar(dt.scalar().or_panic()), PointerAccess.Mut).id()),
+                                success(dt) if registry.store.enumeration_of(dt).is_present() => super.super.GenericType.Store(dt.id()),
+                                _ => super.super.GenericType.Store(mettle_types.store.records.TypeId.unit())
+                            }
+                        }
+                        rparams.push((pidx, rty))
+                    }
+                }
+                if let super.super.GenericType.DeferredResult(rid) = sig.result {
+                    let ann = node(parsed, rid)
+                    let mentions_method = try contains_generic_parameter(bytes, parsed, ann, sig.names)
+                    rres = if ann.kind.is(NodeKind.TypeApply) {
+                        if let success(prod_ty) = capture super.obligations.dependent_product_type(sources, declarations, mounts, libraries, ext_owner, sig, ann, true) {
+                            present(prod_ty)
+                        } else if let success(enum_ty) = capture super.obligations.dependent_enum_type(sources, declarations, mounts, libraries, ext_owner, sig, ann) {
+                            present(enum_ty)
+                        } else if has_outer_subs && !mentions_method,
+                            let success(dt) = capture resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry, mut applications, ext_owner, product, substitutions, ann, b"", true) {
+                            present(super.super.GenericType.Store(dt.id()))
+                        } else { present(super.super.GenericType.Store(mettle_types.store.records.TypeId.unit())) }
+                    } else if has_outer_subs && !mentions_method,
+                        let success(dt) = capture resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry, mut applications, ext_owner, product, substitutions, ann, b"", true) {
+                        present(super.super.GenericType.Store(dt.id()))
+                    } else {
+                        match capture signature_type(registry.store, sources, declarations, layouts, ext_mounts, libraries, ext_owner, ann, true, true, false, true) {
+                            success(dt) if registry.store.product_of(dt).is_present() || registry.store.enumeration_of(dt).is_present() ||
+                                registry.store.optional_payload_of(dt).is_present() || dt.scalar().is_present() ||
+                                registry.store.byte_slice_pointer_of(dt).is_present() || registry.store.is_pointer(dt.id()) => present(super.super.GenericType.Store(dt.id())),
+                            _ => present(super.super.GenericType.Store(mettle_types.store.records.TypeId.unit()))
+                        }
+                    }
+                }
+            }
+            (rres, rerr, take rparams)
+        }
+        if stored_header.generics.is_present() {
+            let gen_mut = stored_header.generics.as_mut().or_panic()
+            for (pidx, rty) in resolved_params.as_slice() { gen_mut.parameters[pidx] = rty }
+            if let present(rres) = resolved_res { gen_mut.result = rres }
+            if let present(rerr) = resolved_err { gen_mut.error = present(rerr) }
+        }
+        let _ = push_aligned_header(mut declarations[ext_owner], take stored_header, none, take locals)
+        return
     }
     if let present(gen) = header.generics.as_view() {
         let fallback_key = if let present(k) = substitutions.get(b"K".to_vec()) { *k }
@@ -1262,7 +1532,6 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
     } else { none }
     let header_idx = declarations[ext_owner].function_headers.len()
     let fn_idx = declarations[ext_owner].functions.len()
-    let param_owner = declarations[ext_owner].parameters.len()
     let fn_decl = FunctionDeclaration(ext_owner, header_idx)
     if is_constructor {
         let product_index = product.index
@@ -1306,9 +1575,7 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
     }
     let defaults = if default_helpers.is_empty() { none }
         else { present(DefaultArguments(required + recv_offset, fn_idx + 1usize)) }
-    declarations[ext_owner].function_headers.push(take stored_header)
-    declarations[ext_owner].definition_ids.push(present(fn_idx))
-    declarations[ext_owner].parameters.push(take locals)
+    let param_owner = push_aligned_header(mut declarations[ext_owner], take stored_header, present(fn_idx), take locals)
     let first_param_owner = param_owner
     declarations[ext_owner].parameter_owners.push(first_param_owner)
     declarations[ext_owner].functions.push(Function(h_decl, h_body, res_ty, take params,
@@ -1390,7 +1657,7 @@ internal fn materialize_multi_generic(read sources: List<SourceModule>, mut decl
     let id = intern_product_application(sources, declarations, libraries, mut registry, mut applications, origin, take full, span, 0usize)
     try flush_new_applications(sources, mut declarations, mut layouts, mounts, libraries, mut registry, mut applications)
     register_generic_implementations_for(registry.store, sources, mut declarations, layouts, mounts, libraries, id)
-    let _ = declarations[scope].product_applications.insert(span.begin, id)
+    let _ = scope
 }
 
 internal fn materialize_unary_enum_default(read sources: List<SourceModule>, mut declarations: List<Declarations>,
@@ -1446,9 +1713,9 @@ internal fn materialize_multi_generic_enum(read sources: List<SourceModule>, mut
             full.push(id_copy)
         }
     }
-    let id = intern_enum_application(sources, declarations, libraries, mut registry, mut applications, origin, take full, span, 0usize)
+    let _ = intern_enum_application(sources, declarations, libraries, mut registry, mut applications, origin, take full, span, 0usize)
     try flush_new_applications(sources, mut declarations, mut layouts, mounts, libraries, mut registry, mut applications)
-    let _ = declarations[scope].enum_applications.insert(span.begin, id)
+    let _ = scope
 }
 
 internal fn materialize_tuple_expr(read sources: List<SourceModule>, mut declarations: List<Declarations>,

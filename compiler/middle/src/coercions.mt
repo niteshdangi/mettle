@@ -212,36 +212,43 @@ fn optional_to_byte_slice_pointer<region r>(mut builder: Builder<region r>, read
 
 // Whether `actual` coerces to a place `expected` over `pointee` with `access`.
 fn compatible_place_coercion(read types: mettle_types.TypeStore, pointee: Pointee, access: PointerAccess, actual: DataType): bool {
+    let read_expected = if let PointerAccess.Read = access { true } else { false }
     let pointer = types.pointer_of(actual)
     let place = types.place_of(actual)
     match pointee {
         Pointee.Product(ep) => {
-            if let present(pt) = pointer { return if let Pointee.Product(ap) = pt.pointee { ep.is(ap) } else { false } }
-            if let present(ap) = types.read_byte_product_of(actual) { return ep.is(ap) }
             if let present((ap, actual_access)) = types.product_place(actual) {
-                return ep.is(ap) && (if let PointerAccess.Mut = access { if let PointerAccess.Read = actual_access { true } else { false } } else { true })
+                let actual_read = if let PointerAccess.Read = actual_access { true } else { false }
+                return read_expected && !actual_read && ep.is(ap)
             }
-            if let PointerAccess.Read = access {
-                if let present(ap) = types.product_of(actual) { return ep.is(ap) }
-                if let present((ap, _)) = types.region_product_of(actual) { return ep.is(ap) }
+            if let present(pt) = pointer {
+                return if let Pointee.Product(ap) = pt.pointee {
+                    (read_expected || (if let PointerAccess.Mut = pt.access { true } else { false })) && ep.is(ap)
+                } else { false }
             }
+            if !read_expected { return false }
+            if let present(ap) = types.read_byte_product_of(actual) { return ep.is(ap) }
+            if let present(ap) = types.product_of(actual) { return ep.is(ap) }
+            if let present((ap, _)) = types.region_product_of(actual) { return ep.is(ap) }
             false
         },
         Pointee.Array(ea) => {
-            if let PointerAccess.Read = access { return false }
-            if let present((aa, actual_access)) = types.array_place(actual), let PointerAccess.Read = actual_access { return ea.is(aa) }
+            if !read_expected { return false }
+            if let present((aa, actual_access)) = types.array_place(actual), let PointerAccess.Mut = actual_access { return ea.is(aa) }
             false
         },
         Pointee.Scalar(es) => {
-            if let present(pt) = pointer { return pt.is_scalar_pointee(es) }
-            let present((as_, actual_access)) = types.scalar_place(actual) else { return false }
-            es.is(as_) && match access {
-                PointerAccess.Read => if let PointerAccess.Mut = actual_access { true } else { false },
-                PointerAccess.Mut => if let PointerAccess.Read = actual_access { true } else { false }
+            if let present((as_, actual_access)) = types.scalar_place(actual) {
+                let actual_read = if let PointerAccess.Read = actual_access { true } else { false }
+                return read_expected && !actual_read && es.is(as_)
             }
+            if let present(pt) = pointer {
+                return (read_expected || (if let PointerAccess.Mut = pt.access { true } else { false })) && pt.is_scalar_pointee(es)
+            }
+            false
         },
         Pointee.Enumeration(ee) => {
-            if let PointerAccess.Mut = access { return false }
+            if !read_expected { return false }
             if let present(pt) = pointer { return if let Pointee.Enumeration(ae) = pt.pointee { ee.is(ae) } else { false } }
             if place.is_present() { return false }
             if let present(ae) = types.enumeration_of(actual) { ee.is(ae) } else { false }
@@ -261,7 +268,8 @@ fn is_compatible_coercion(read types: mettle_types.TypeStore, expected: DataType
                 PointerAccess.Mut => if let PointerAccess.Mut = ap.access { true } else { false }
             }
             if !access_ok { return false }
-            if ep.pointee.identity_key() == ap.pointee.identity_key() { return true }
+            if ep.pointee.identity_key() == ap.pointee.identity_key() ||
+                types.pointee_value_type(ep.pointee).is(types.pointee_value_type(ap.pointee)) { return true }
             let raw_expected = match ep.pointee { Pointee.Scalar(Scalar.U8) | Pointee.Scalar(Scalar.Unit) => true, _ => false }
             let raw_actual = match ap.pointee { Pointee.Scalar(Scalar.U8) | Pointee.Scalar(Scalar.Unit) => true, _ => false }
             return raw_expected || raw_actual
@@ -272,7 +280,8 @@ fn is_compatible_coercion(read types: mettle_types.TypeStore, expected: DataType
                 PointerAccess.Mut => if let PointerAccess.Mut = access { true } else { false }
             }
             if !access_ok { return false }
-            if ep.pointee.identity_key() == pointee.identity_key() { return true }
+            if ep.pointee.identity_key() == pointee.identity_key() ||
+                types.pointee_value_type(ep.pointee).is(types.pointee_value_type(pointee)) { return true }
             let raw_expected = match ep.pointee { Pointee.Scalar(Scalar.U8) | Pointee.Scalar(Scalar.Unit) => true, _ => false }
             return raw_expected && match pointee {
                 Pointee.Product(_) | Pointee.Scalar(_) | Pointee.Array(_) => true,
@@ -280,7 +289,19 @@ fn is_compatible_coercion(read types: mettle_types.TypeStore, expected: DataType
                 _ => false
             }
         }
-        return types.optional_cell_of(actual).is_present()
+        if let present((cell_id, cell_access)) = types.optional_cell_of(actual) {
+            let access_ok = match ep.access {
+                PointerAccess.Read => true,
+                PointerAccess.Mut => if let PointerAccess.Mut = cell_access { true } else { false }
+            }
+            if !access_ok { return false }
+            return match ep.pointee {
+                Pointee.Product(id) => id.is(cell_id),
+                Pointee.Scalar(Scalar.U8) | Pointee.Scalar(Scalar.Unit) => true,
+                _ => false
+            }
+        }
+        return false
     }
     if let present((pointee, access)) = types.place_of(expected) {
         return compatible_place_coercion(types, pointee, access, actual)

@@ -655,6 +655,57 @@ fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body
     false
 }
 
+fn is_core_arch_path(read bytes: [u8], read parsed: Parsed, path: SyntaxNode): bool throws CheckError {
+    if !path.kind.is(NodeKind.Field) { return false }
+    let arch_node = node(parsed, child(parsed, path, 0u32))
+    if !arch_node.kind.is(NodeKind.Field) { return false }
+    let core_arch = node(parsed, child(parsed, arch_node, 0u32))
+    if !core_arch.kind.is(NodeKind.Field) { return false }
+    let root = node(parsed, child(parsed, core_arch, 0u32))
+    if !root.kind.is(NodeKind.Name) { return false }
+    (try name(bytes, parsed, root)).as_slice() == b"core" &&
+        (try name(bytes, parsed, node(parsed, child(parsed, core_arch, 1u32)))).as_slice() == b"arch"
+}
+
+fn check_arch_intrinsic<region r>(read context: Context<region r>, read body: Body,
+    path: SyntaxNode, scope: usize?): Unit throws CheckError {
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    if !(try is_core_arch_path(bytes, parsed, path)) { return }
+    let arch_node = node(parsed, child(parsed, path, 0u32))
+    let core_arch = node(parsed, child(parsed, arch_node, 0u32))
+    let root_name = try name(bytes, parsed, node(parsed, child(parsed, core_arch, 0u32)))
+    if !unshadowed_core(context, body, root_name, scope) || !context.libraries.contains_key(root_name) { return }
+    let arch = try name(bytes, parsed, node(parsed, child(parsed, arch_node, 1u32)))
+    let op = try name(bytes, parsed, node(parsed, child(parsed, path, 1u32)))
+    let arch_word = arch.as_slice()
+    let op_word = op.as_slice()
+    if arch_word == b"aarch64" {
+        if op_word == b"vdupq_n_s32" || op_word == b"vdupq_n_f32" || op_word == b"vdup_n_s32" ||
+            op_word == b"vdupq_n_s64" || op_word == b"vaddq_s32" || op_word == b"vaddq_f32" ||
+            op_word == b"vsubq_s32" || op_word == b"vmulq_s32" || op_word == b"vld1q_s32" ||
+            op_word == b"vst1q_s32" || op_word == b"vgetq_lane_s32" || op_word == b"vget_lane_s32" ||
+            op_word == b"vsetq_lane_s32" {
+            throw CheckError(CheckPhase.Feature, path.span, "architecture operation is unavailable on this target")
+        }
+        throw CheckError(CheckPhase.Feature, path.span, "unsupported architecture operation in the initial target inventory")
+    }
+    if arch_word == b"x86_64" {
+        if op_word == b"_mm_set1_ps" || op_word == b"_mm_set1_epi32" || op_word == b"_mm_set1_epi64x" ||
+            op_word == b"_mm_set_epi32" || op_word == b"_mm_add_ps" || op_word == b"_mm_add_epi32" ||
+            op_word == b"_mm_sub_ps" || op_word == b"_mm_sub_epi32" || op_word == b"_mm_mul_ps" ||
+            op_word == b"_mm_loadu_ps" || op_word == b"_mm_storeu_ps" || op_word == b"_mm_loadu_si128" ||
+            op_word == b"_mm_storeu_si128" || op_word == b"_mm_setzero_ps" || op_word == b"_mm_setzero_si128" ||
+            op_word == b"_mm_and_si128" || op_word == b"_mm_or_si128" || op_word == b"_mm_xor_si128" ||
+            op_word == b"_mm256_set1_ps" || op_word == b"_mm256_set1_epi32" || op_word == b"_mm256_add_ps" ||
+            op_word == b"_mm256_add_epi32" || op_word == b"_mm256_mul_ps" || op_word == b"_mm256_loadu_ps" ||
+            op_word == b"_mm256_storeu_ps" || op_word == b"_mm256_setzero_ps" || op_word == b"_mm256_setzero_si256" {
+            return
+        }
+        throw CheckError(CheckPhase.Feature, path.span, "unsupported architecture operation in the initial target inventory")
+    }
+}
+
 internal fn byte_pointer_intrinsic<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
     callee: SyntaxNode, path: SyntaxNode, arguments: SyntaxNode, reachable: bool,
     expected: ValueType? = none, byte_view: bool = false): bool throws CheckError {
@@ -666,6 +717,11 @@ internal fn byte_pointer_intrinsic<region r>(read context: Context<region r>, mu
     let trim = quoted as usize
     let spelling = read bytes[(member.begin as usize + trim)..(member.end as usize - trim)]
     if path.kind.is(NodeKind.Field) {
+        if try is_core_arch_path(bytes, parsed, path) {
+            let scope = macro_reference_scope(context.source, path.span.begin)
+            try check_arch_intrinsic(context, body, path, scope)
+            return false
+        }
         if spelling != b"from_ref" && spelling != b"from_mut" && spelling != b"replace" && spelling != b"transmute" &&
             spelling != b"without_provenance" && spelling != b"without_provenance_mut" && spelling != b"write" &&
             spelling != b"read" && spelling != b"read_volatile" && spelling != b"swap" && spelling != b"copy" &&
@@ -673,7 +729,8 @@ internal fn byte_pointer_intrinsic<region r>(read context: Context<region r>, mu
             spelling != b"forget" && spelling != b"drop" && spelling != b"from_raw_parts" &&
             spelling != b"from_raw_parts_mut" && spelling != b"assert_unchecked" &&
             spelling != b"unreachable_unchecked" && spelling != b"transmute_copy" &&
-            spelling != b"data" && spelling != b"fence" && spelling != b"new" { return false }
+            spelling != b"data" && spelling != b"fence" && spelling != b"new" &&
+            spelling != b"new_unchecked" { return false }
     } else if !callee.kind.is(NodeKind.Name) ||
         (spelling != b"min" && spelling != b"max" && spelling != b"slice_ptr" && spelling != b"slice_ptr_mut") {
         return false
@@ -708,11 +765,48 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
     }
     if callee.kind.is(NodeKind.Field) {
         let member_node = node(parsed, child(parsed, path, 1u32))
-        if (try name(bytes, parsed, member_node)).as_slice() == b"new" {
+        let member_name = try name(bytes, parsed, member_node)
+        let member_word = member_name.as_slice()
+        if member_word == b"new" || member_word == b"new_unchecked" {
+            let owner = node(parsed, child(parsed, path, 0u32))
+            var is_pin = false
+            if owner.kind.is(NodeKind.Field),
+                let present(root) = take try intrinsic_root(context, owner, b"Pin", b"pin"),
+                unshadowed_core(context, body, root, scope) {
+                is_pin = true
+            } else if let present(core_root) = context.libraries.get(b"core".to_vec()),
+                let present(pin_mod) = declared_module(context.sources, *core_root, b"pin".to_vec()),
+                let present(pin_sub) = declared_module(context.sources, pin_mod.index, b"Pin".to_vec()),
+                let success(owner_mod) = capture module_target(context, body, owner, path.span),
+                owner_mod == pin_sub.index {
+                is_pin = true
+            }
+            if is_pin {
+                if member_word == b"new_unchecked" {
+                    try require_call_safety(true, body.unsafe_context, path.span)
+                }
+                if arguments.children.end - arguments.children.begin != 1u32 {
+                    throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
+                }
+                let argument = child(parsed, arguments, 0u32)
+                if node(parsed, argument).kind.is(NodeKind.NamedArgument) {
+                    throw CheckError(CheckPhase.Type, node(parsed, argument).span, "intrinsic calls do not accept named arguments")
+                }
+                let value = try expression(context, mut body, argument, reachable, true, false, expected)
+                body.record(id, Fact(value, present(Binding.BlackBox(argument)), none))
+                return true
+            }
+        }
+        if member_word == b"new" {
             let owner = node(parsed, child(parsed, path, 0u32))
             if owner.kind.is(NodeKind.Field) {
                 let kind_word = try name(bytes, parsed, node(parsed, child(parsed, owner, 1u32)))
                 let kw = kind_word.as_slice()
+                if (kw == b"AtomicU128" || kw == b"AtomicI128") &&
+                    (try atomic_path(context, owner, kw)).is_present() {
+                    throw CheckError(CheckPhase.Feature, path.span,
+                        "atomic width is not provided as a target-supported lock-free alias")
+                }
                 let atomic_sc: Scalar? = if kw == b"AtomicBool" { present(Scalar.Bool) }
                     else if kw == b"AtomicU8" { present(Scalar.U8) }
                     else if kw == b"AtomicI8" { present(Scalar.I8) }

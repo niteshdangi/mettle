@@ -1,6 +1,6 @@
 // Lowers checked bodies to the borrow IR, following bootstrap/lowering. A body
 // using a construct not handled here is reported as a gap, never passed silently.
-import alloc.hash_map.Set
+import alloc.hash_map.{ Map, Set }
 import alloc.vec.List
 import alloc.string.String
 import mettle_foundation.Span
@@ -9,10 +9,10 @@ import mettle_frontend as frontend
 import mettle_ir.borrow_ir.{ BorrowBlock, BorrowExit, BorrowFunction, BorrowInstruction, BorrowLocal, BorrowOp,
     BorrowProgram, BorrowStatic, BorrowTerminator, BorrowValue, Destructor, Place, Projection, ValueAccess,
     WithinFlow, projected_type }
-import mettle_ir.borrow_views.{ static_view, only_static_views }
+import mettle_ir.borrow_views.{ static_view, only_static_views, view_paths }
 import mettle_syntax.{ NodeId, NodeKind, SyntaxNode }
-import mettle_types.{ DataType, ProductId }
-import mettle_types.store.records.{ AggregateKind, ParameterMode, TypeId }
+import mettle_types.{ DataType, ProductId, SliceBacking }
+import mettle_types.store.records.{ AggregateKind, ParameterMode, TypeField, TypeId }
 import super.{ child, value_type }
 
 pub copy type Unsupported { pub span: Span; pub code: u32 }
@@ -56,16 +56,75 @@ type Lowering {
 }
 
 // Outcomes are given their structural shape so their payloads can carry views.
-fn canonical(mut types: mettle_types.TypeStore, value: DataType): TypeId {
-    if let present(outcome) = types.outcome_of(value) {
+// Non-static region products are unwrapped to their declared product when all
+// fields are known and carry views so borrow tracking sees their fields and destructors.
+fn canonical_id(mut types: mettle_types.TypeStore, ty: TypeId): TypeId {
+    if ty.is_unknown() { return ty }
+    if let present((pid, backing)) = types.region_product_of(DataType.Store(ty)) {
+        let is_static = match backing { SliceBacking.Static => true, _ => false }
+        if !is_static, let present(prod_ty) = types.product_id_type(pid), types.is_product(prod_ty) {
+            let field_count = types.product(prod_ty).fields.len()
+            if field_count > 0usize {
+                var all_known = true
+                for i in 0usize..field_count {
+                    if types.product(prod_ty).fields[i].ty.is_unknown() {
+                        all_known = false
+                        break
+                    }
+                }
+                if all_known && types.contains_views(prod_ty, true) {
+                    return prod_ty
+                }
+            }
+        }
+        return ty
+    }
+    if let present(outcome) = types.outcome_of(DataType.Store(ty)) {
         var components = List<TypeId>()
-        let ok = type_id(types.effect_value_type(outcome.ok))
-        let err = type_id(types.effect_value_type(outcome.err))
+        let ok_dt = types.effect_value_type(outcome.ok)
+        let err_dt = types.effect_value_type(outcome.err)
+        let ok = canonical_id(mut types, type_id(ok_dt))
+        let err = canonical_id(mut types, type_id(err_dt))
         { let copied0 = ok; components.push(copied0) }
         { let copied0 = err; components.push(copied0) }
         return types.structural(AggregateKind.Outcome, take components)
     }
-    type_id(value)
+    if types.is_view(ty) {
+        let payload = types.view(ty).payload
+        let mapped = canonical_id(mut types, payload)
+        if mapped.index != payload.index {
+            return types.view_type(mapped, types.view(ty).mode, types.view(ty).lifetime)
+        }
+        return ty
+    }
+    if types.is_optional(ty) && types.is_product(ty) && types.product(ty).components.len() == 1usize {
+        let inner = types.product(ty).components[0usize]
+        let mapped = canonical_id(mut types, inner)
+        if mapped.index != inner.index {
+            var components = List<TypeId>()
+            { let copied0 = mapped; components.push(copied0) }
+            return types.structural(AggregateKind.Optional, take components)
+        }
+        return ty
+    }
+    if types.is_outcome(ty) && types.is_product(ty) && types.product(ty).components.len() == 2usize {
+        let c0 = types.product(ty).components[0usize]
+        let c1 = types.product(ty).components[1usize]
+        let ok = canonical_id(mut types, c0)
+        let err = canonical_id(mut types, c1)
+        if ok.index != c0.index || err.index != c1.index {
+            var components = List<TypeId>()
+            { let copied0 = ok; components.push(copied0) }
+            { let copied0 = err; components.push(copied0) }
+            return types.structural(AggregateKind.Outcome, take components)
+        }
+        return ty
+    }
+    ty
+}
+
+fn canonical(mut types: mettle_types.TypeStore, value: DataType): TypeId {
+    canonical_id(mut types, type_id(value))
 }
 
 fn type_id(value: DataType): TypeId {
@@ -109,10 +168,81 @@ fn declared_with(read source: SourceFile, declaration: SyntaxNode, read word: [u
     false
 }
 
+fn remap_cell_type(read cell_remap: Map<u32, TypeId>, mut types: mettle_types.TypeStore, ty: TypeId): TypeId {
+    if ty.is_unknown() || cell_remap.is_empty() { return ty }
+    if let present(mapped) = cell_remap.get(ty.index) { return *mapped }
+    if types.is_view(ty) {
+        let payload = types.view(ty).payload
+        let mapped = remap_cell_type(cell_remap, mut types, payload)
+        if mapped.index != payload.index {
+            return types.view_type(mapped, types.view(ty).mode, types.view(ty).lifetime)
+        }
+    }
+    if types.is_optional(ty) && types.is_product(ty) && types.product(ty).components.len() == 1usize {
+        let inner = types.product(ty).components[0usize]
+        let mapped = remap_cell_type(cell_remap, mut types, inner)
+        if mapped.index != inner.index {
+            var comps = List<TypeId>()
+            comps.push(mapped)
+            return types.structural(AggregateKind.Optional, take comps)
+        }
+    }
+    if types.is_product(ty) && (if let AggregateKind.Outcome = types.product(ty).kind { true } else { false }) &&
+        types.product(ty).components.len() == 2usize {
+        let ok = types.product(ty).components[0usize]
+        let err = types.product(ty).components[1usize]
+        let mapped_ok = remap_cell_type(cell_remap, mut types, ok)
+        let mapped_err = remap_cell_type(cell_remap, mut types, err)
+        if mapped_ok.index != ok.index || mapped_err.index != err.index {
+            var comps = List<TypeId>()
+            comps.push(mapped_ok)
+            comps.push(mapped_err)
+            return types.structural(AggregateKind.Outcome, take comps)
+        }
+    }
+    ty
+}
+
+fn unwrap_type_wrappers(read source: SourceFile, id: NodeId): SyntaxNode {
+    var current = node(source, id)
+    var steps = 0usize
+    while steps < 8usize && (current.kind.is(NodeKind.TypeGroup) || current.kind.is(NodeKind.TypeSources)) && arity(current) >= 1usize {
+        current = node(source, child(source.syntax, current, 0usize))
+        steps += 1usize
+    }
+    current
+}
+
+fn parameter_has_explicit_borrow_type(read source: SourceFile, parameter: SyntaxNode, name_index: usize): bool {
+    if name_index + 1usize >= arity(parameter) { return false }
+    unwrap_type_wrappers(source, child(source.syntax, parameter, name_index + 1usize)).kind.is(NodeKind.TypeBorrow)
+}
+
+fn optional_borrow_return_mode(read source: SourceFile, declaration: SyntaxNode): ParameterMode? {
+    var seen_params = false
+    for index in 0usize..arity(declaration) {
+        let part_id = child(source.syntax, declaration, index)
+        let part = node(source, part_id)
+        if part.kind.is(NodeKind.Parameters) { seen_params = true; continue }
+        if !seen_params { continue }
+        let unwrapped = unwrap_type_wrappers(source, part_id)
+        if unwrapped.kind.is(NodeKind.TypeOptional) && arity(unwrapped) >= 1usize {
+            let inner = unwrap_type_wrappers(source, child(source.syntax, unwrapped, 0usize))
+            if inner.kind.is(NodeKind.TypeBorrow) {
+                let op = operator_text(source, inner)
+                return present(if op.as_slice() == b"mut" { ParameterMode.Mut } else { ParameterMode.Read })
+            }
+        }
+    }
+    none
+}
+
 fn build_signature(read source: SourceFile, read signature: frontend.Function, read param_types: List<DataType>,
-    ret_type: DataType, err_type: DataType?, variadic: bool, mut types: mettle_types.TypeStore): Signature {
+    ret_type: DataType, err_type: DataType?, variadic: bool, read cell_remap: Map<u32, TypeId>,
+    mut types: mettle_types.TypeStore): Signature {
     var names = List<List<u8>>()
     var modes = List<ParameterMode>()
+    var explicit_borrow = List<bool>()
     let declaration = node(source, signature.declaration)
     for index in 0usize..arity(declaration) {
         let list = node(source, child(source.syntax, declaration, index))
@@ -127,30 +257,66 @@ fn build_signature(read source: SourceFile, read signature: frontend.Function, r
             names.push(text(source, name.span))
             let spelled = operator_text(source, parameter)
             modes.push(if spelled.as_slice() == b"read" { ParameterMode.Read } else if spelled.as_slice() == b"mut" { ParameterMode.Mut } else if spelled.as_slice() == b"take" { ParameterMode.Take } else { ParameterMode.Value })
+            explicit_borrow.push(parameter_has_explicit_borrow_type(source, parameter, first))
         }
     }
     var parameters = List<Parameter>()
     let receivers = if param_types.len() > names.len() { param_types.len() - names.len() } else { 0usize }
     for index in 0usize..param_types.len() {
-        var ty = type_id(param_types[index])
+        let canon_ty = canonical(mut types, param_types[index])
+        var ty = remap_cell_type(cell_remap, mut types, canon_ty)
         var name = b"self".to_vec()
         var mode = ParameterMode.Value
+        var has_explicit_borrow = false
         if index < receivers {
             // An implicit receiver is read unless declared otherwise; only a copy value is passed as is.
             mode = if declared_with(source, declaration, b"take") { ParameterMode.Take } else if declared_with(source, declaration, b"mut") { ParameterMode.Mut } else if types.is_view(ty) || fat_pair(types, ty) || !types.is_copy(ty) { ParameterMode.Read } else { ParameterMode.Value }
         } else if index - receivers < names.len() {
             name = names[index - receivers].as_slice().to_vec()
             mode = modes[index - receivers]
+            has_explicit_borrow = explicit_borrow[index - receivers]
+        }
+        // Undecorated non-copy parameter `x: T` is `read x: T`, whether the frontend
+        // lowered its type to `View(T, Read)` or left it as `T`.
+        var undecorated_non_copy = false
+        if !signature.is_c_import() && index >= receivers && !has_explicit_borrow &&
+            (if let ParameterMode.Value = mode { true } else { false }) {
+            if types.is_view(ty) && (if let ParameterMode.Read = types.view(ty).mode { true } else { false }) &&
+                !types.is_copy(types.view(ty).payload) {
+                mode = ParameterMode.Read
+                undecorated_non_copy = true
+            } else if !types.is_view(ty) && !types.is_erased(ty) &&
+                !types.erased_of(DataType.Store(ty)).is_present() &&
+                !fat_pair(types, ty) &&
+                !types.byte_slice_pointer_of(DataType.Store(ty)).is_present() &&
+                !types.is_copy(ty) {
+                mode = ParameterMode.Read
+                undecorated_non_copy = true
+            }
         }
         // A reference parameter's local holds the payload itself.
-        // An implicit receiver keeps its reference mode even when its type is spelled without a view.
-        if reference(mode) && types.is_view(ty) { ty = types.view(ty).payload } else if reference(mode) && index >= receivers { mode = ParameterMode.Value }
+        // A receiver (implicit or explicit `self`) or undecorated non-copy parameter keeps its
+        // reference mode even when its type is spelled without a view.
+        let explicit_receiver = index == 0usize && name.as_slice() == b"self".as_slice()
+        if reference(mode) && types.is_view(ty) { ty = types.view(ty).payload } else if reference(mode) && index >= receivers && !explicit_receiver && !undecorated_non_copy { mode = ParameterMode.Value }
         parameters.push(Parameter(take name, ty, mode))
     }
-    var result = canonical(types, ret_type)
+    let raw_result = canonical(mut types, ret_type)
+    var result = remap_cell_type(cell_remap, mut types, raw_result)
+    // Restore erased `(read/mut T from ...)?` optional-view return types specialized to `Optional<T>`.
+    if types.is_optional(result) && types.is_product(result) && types.product(result).components.len() == 1usize {
+        let inner = types.product(result).components[0usize]
+        if !types.is_view(inner) && !view_like(types, inner),
+            let present(rmode) = optional_borrow_return_mode(source, declaration) {
+            var comps = List<TypeId>()
+            comps.push(types.view_type(inner, rmode))
+            result = types.structural(AggregateKind.Optional, take comps)
+        }
+    }
     var error = TypeId.unknown()
     if let present(thrown) = err_type {
-        error = canonical(types, thrown)
+        let raw_error = canonical(mut types, thrown)
+        error = remap_cell_type(cell_remap, mut types, raw_error)
         var components = List<TypeId>()
         { let copied0 = result; components.push(copied0) }
         { let copied0 = error; components.push(copied0) }
@@ -160,14 +326,16 @@ fn build_signature(read source: SourceFile, read signature: frontend.Function, r
     Signature(take parameters, result, error, has_recv, variadic)
 }
 
-fn declared_signature(read source: SourceFile, read signature: frontend.Function, mut types: mettle_types.TypeStore): Signature {
+fn declared_signature(read source: SourceFile, read signature: frontend.Function, read cell_remap: Map<u32, TypeId>,
+    mut types: mettle_types.TypeStore): Signature {
     let variadic = if let present(sym) = signature.c_symbol.as_view() { sym.variadic } else { false }
-    build_signature(source, signature, signature.parameters, signature.result, signature.error, variadic, mut types)
+    build_signature(source, signature, signature.parameters, signature.result, signature.error, variadic, cell_remap, mut types)
 }
 
 fn async_poll_signature(read source: SourceFile, read signature: frontend.Function, read body_params: List<DataType>,
-    body_result: DataType, body_error: DataType?, mut types: mettle_types.TypeStore): Signature {
-    build_signature(source, signature, body_params, body_result, body_error, false, mut types)
+    body_result: DataType, body_error: DataType?, read cell_remap: Map<u32, TypeId>,
+    mut types: mettle_types.TypeStore): Signature {
+    build_signature(source, signature, body_params, body_result, body_error, false, cell_remap, mut types)
 }
 
 fn empty_function(read signature: Signature, read source: frontend.Function, span: Span): BorrowFunction {
@@ -214,7 +382,6 @@ fn declared_origins(read file: SourceFile, read source: frontend.Function): List
     let end = if source.body.index != source.declaration.index { node(file, source.body).span.begin } else { declaration.span.end }
     if end <= begin || end as usize > file.bytes.len() { return names }
     let spelled = read file.bytes.as_slice()[begin as usize..end as usize]
-    var words = List<List<u8>>()
     var at = 0usize
     while at < spelled.len() {
         let byte = spelled[at]
@@ -226,11 +393,35 @@ fn declared_origins(read file: SourceFile, read source: frontend.Function): List
             if !((next >= b'a' && next <= b'z') || (next >= b'A' && next <= b'Z') || next == b'_' || (next >= b'0' && next <= b'9')) { break }
             at += 1usize
         }
-        words.push(spelled[first..at].to_vec())
-    }
-    for index in 0usize..words.len() {
-        if words[index].as_slice() == b"from".as_slice() && index + 1usize < words.len() {
-            names.push(words[index + 1usize].as_slice().to_vec())
+        if spelled[first..at].to_vec().as_slice() != b"from".as_slice() { continue }
+        while at < spelled.len() && (spelled[at] == b' ' || spelled[at] == b'\t' || spelled[at] == b'\n' || spelled[at] == b'\r') { at += 1usize }
+        if at < spelled.len() && spelled[at] == b'(' {
+            at += 1usize
+            while at < spelled.len() && spelled[at] != b')' {
+                let c = spelled[at]
+                let id_ch = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'_' || (c >= b'0' && c <= b'9')
+                if !id_ch { at += 1usize; continue }
+                let id_start = at
+                while at < spelled.len() {
+                    let next = spelled[at]
+                    if !((next >= b'a' && next <= b'z') || (next >= b'A' && next <= b'Z') || next == b'_' || (next >= b'0' && next <= b'9')) { break }
+                    at += 1usize
+                }
+                names.push(spelled[id_start..at].to_vec())
+            }
+            if at < spelled.len() && spelled[at] == b')' { at += 1usize }
+        } else if at < spelled.len() {
+            let c = spelled[at]
+            let id_ch = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'_' || (c >= b'0' && c <= b'9')
+            if id_ch {
+                let id_start = at
+                while at < spelled.len() {
+                    let next = spelled[at]
+                    if !((next >= b'a' && next <= b'z') || (next >= b'A' && next <= b'Z') || next == b'_' || (next >= b'0' && next <= b'9')) { break }
+                    at += 1usize
+                }
+                names.push(spelled[id_start..at].to_vec())
+            }
         }
     }
     names
@@ -267,13 +458,8 @@ fn spells_region(read file: SourceFile, read source: frontend.Function): bool {
 
 // Which parameters a returned view may come from.
 fn result_sources(mut function: BorrowFunction, read file: SourceFile, read source: frontend.Function, read types: mettle_types.TypeStore): Unit {
-    // Results with no view in their type may still be one in representation (a nullable pointer for an
-    // optional view, `<read_bytes>` or `<text>` for a byte view), so every result gets its sources.
-    if let present(declared) = source.result_source {
-        function.result_sources.push(declared + 0usize)
-        return
-    }
-    // A result spelled `from self`, `from static` or `from <parameter>` names its sources.
+    // A result spelled `from self`, `from static`, `from <parameter>`, or `from (a, b)` names its sources.
+    // Check declared origins before `source.result_source`, which records only a single parameter.
     let origins = declared_origins(file, source)
     if !origins.is_empty() {
         var named = List<usize>()
@@ -294,6 +480,12 @@ fn result_sources(mut function: BorrowFunction, read file: SourceFile, read sour
             function.result_sources = take named
             return
         }
+    }
+    // Results with no view in their type may still be one in representation (a nullable pointer for an
+    // optional view, `<read_bytes>` or `<text>` for a byte view), so every result gets its sources.
+    if let present(declared) = source.result_source {
+        function.result_sources.push(declared + 0usize)
+        return
     }
     // With no declared source, a result that is not itself a view takes its regions from the views
     // carried inside a borrowed input (an iterator's `next` result), not from that input's own borrow.
@@ -317,7 +509,8 @@ fn result_sources(mut function: BorrowFunction, read file: SourceFile, read sour
     for index in 0usize..function.parameters {
         let ty = function.locals[index].ty
         if erased && !holds_payload(types, ty) { continue }
-        if reference(function.locals[index].mode) || types.is_view(ty) || types.contains_views(ty, true) {
+        if reference(function.locals[index].mode) || types.is_view(ty) || types.contains_views(ty, true) ||
+            native_view(types, ty) || fat_pair(types, ty) {
             function.result_sources.push(index + 0usize)
             if carried_only && reference(function.locals[index].mode) && types.contains_views(ty, true) {
                 function.result_contents.push(index + 0usize)
@@ -374,9 +567,17 @@ fn lowered_view(read types: mettle_types.TypeStore, ty: TypeId, depth: u32): boo
     lowered_view_in(types, ty, depth, mut seen)
 }
 
+fn native_view(read types: mettle_types.TypeStore, ty: TypeId): bool {
+    let dt = DataType.Store(ty)
+    types.text_backing_of(dt).is_present() || types.mutable_bytes_of(dt).is_present() ||
+        types.tracked_slice_of(dt).is_present() || types.region_product_of(dt).is_present() ||
+        types.exclusive_byte_descriptor_of(dt).is_present() || types.read_byte_product_of(dt).is_present() ||
+        types.byte_slice_pointer_of(dt).is_present() || types.erased_of(dt).is_present()
+}
+
 fn lowered_view_in(read types: mettle_types.TypeStore, ty: TypeId, depth: u32, mut seen: List<TypeId>): bool {
     if depth > 64u32 { return true }
-    if view_like(types, ty) { return true }
+    if view_like(types, ty) || native_view(types, ty) { return true }
     if !types.is_product(ty) { return false }
     if seen_type(mut seen, ty) { return false }
     let record = read types.product(ty)
@@ -538,6 +739,8 @@ type Context {
     erased: List<List<Signature>>
     // The static that stands for byte text literals, after the program's own statics.
     literal_static: usize
+    // Maps synthetic core.cell.{RefCell, Ref, RefMut} product TypeIds to structural AggregateKind types.
+    cell_remap: Map<u32, TypeId>
 }
 
 fn fact_type(mut types: mettle_types.TypeStore, read facts: BodyFacts, id: NodeId): TypeId? {
@@ -584,7 +787,9 @@ fn lower_place(mut state: Lowering, read source: SourceFile, read facts: BodyFac
         // Memory behind a raw pointer is unchecked, as in the seed: reading the pointer is the
         // only tracked use, and what it points at lives outside any local's storage.
         // A byte view's pointer form (`<read_bytes>`, `<raw_bytes>`) is the same raw pointer and length.
-        if let present(base) = state.place_type(types, place), (types.is_pointer(base) && !types.is_view(base)) || raw_byte_product(types, base) {
+        if let present(base) = state.place_type(types, place),
+            (types.is_pointer(base) && !types.is_view(base) && !types.byte_slice_pointer_of(DataType.Store(base)).is_present()) ||
+            raw_byte_product(types, base) {
             let _ = state.emit(BorrowOp.Load, base, ValueAccess.Owned, List<BorrowValue>(), present(take place), item.span)
             var pointee = if types.is_pointer(base) { types.pointer(base).payload } else { base }
             // A generic callee's `*mut T` leaves the pointee as its own parameter or Unit; the facts know it.
@@ -597,7 +802,13 @@ fn lower_place(mut state: Lowering, read source: SourceFile, read facts: BodyFac
                     pointee = types.pointer(found).payload
                 }
             }
-            return Place.of_local(state.unchecked_local(context.literal_static + 1usize, pointee, item.span))
+            // Dereferencing an unchecked raw pointer leaves the target unresolved so it neither
+            // aliases a shared static local nor falsely marks raw-pointer-backed returns as static.
+            let raw_ty = types.pointer_type(pointee, ParameterMode.Mut)
+            let slot = state.declare(b"<raw>".to_vec(), raw_ty, false, item.span)
+            var raw_place = Place.of_local(slot)
+            raw_place.project(Projection.dereference())
+            return raw_place
         }
         // A pattern binding of a view's referent already holds the value: `*found` names it as is.
         let derefs = if let present(base) = state.place_type(types, place) { types.is_view(base) || types.is_pointer(base) } else { true }
@@ -1134,10 +1345,13 @@ fn condition_chain(mut state: Lowering, read source: SourceFile, read facts: Bod
 
 fn matching(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, read context: Context, mut types: mettle_types.TypeStore, id: NodeId): BorrowValue throws Unsupported {
     let item = node(source, id)
-    let spelled = operator_text(source, item)
+    let subject_id = child(source.syntax, item, 0usize)
+    var spelled = operator_text(source, item)
+    if spelled.is_empty() && node(source, subject_id).kind.is(NodeKind.Unary) {
+        spelled = operator_text(source, node(source, subject_id))
+    }
     let mode = if spelled.as_slice() == b"take" { ParameterMode.Take } else if spelled.as_slice() == b"mut" { ParameterMode.Mut } else { ParameterMode.Read }
     let taking = if let ParameterMode.Take = mode { true } else { false }
-    let subject_id = child(source.syntax, item, 0usize)
     var subject = Place.of_local(0usize)
     // A match on an optional cell (`match unsafe { read *cell.get() }`) reads the cell's payload
     // through a view of the cell: `present(state)` binds that view, which borrows the cell itself.
@@ -1203,7 +1417,10 @@ fn matching(mut state: Lowering, read source: SourceFile, read facts: BodyFacts,
         state.close_scope(types, arm.span)
         while state.names.len() > visible { let _ = state.names.pop() }
         if state.live {
-            result = value.ty
+            if result.is_unknown() || types.contains_views(value.ty, true) || view_like(types, value.ty) ||
+                (!types.contains_views(result, true) && !view_like(types, result)) {
+                result = value.ty
+            }
             { let copied0 = value; values.push(copied0) }
             { let copied0 = state.current; blocks.push(copied0) }
             state.jump(done, arm.span)
@@ -1356,6 +1573,9 @@ fn iterate(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, 
         // view of the sequence's storage.
         var consumed: usize? = none
         var place = Place.of_local(0usize)
+        let exclusive_seq = (node(source, sequence_id).kind.is(NodeKind.Unary) &&
+            operator_text(source, node(source, sequence_id)).as_slice() == b"mut") ||
+            !facts.mutable_argument(sequence_id).is_none()
         if consuming_sequence(source, sequence_id) {
             let taken = try expression(mut state, source, facts, context, mut types, sequence_id)
             var taken_type = taken.ty
@@ -1365,7 +1585,9 @@ fn iterate(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, 
             consumed = present(slot)
             place = Place.of_local(slot)
         } else {
+            state.exclusive = exclusive_seq
             place = try lower_place(mut state, source, facts, context, mut types, borrowed_operand(source, sequence_id))
+            state.exclusive = false
         }
         let ty = try through_views(state, types, mut place, item.span)
         var element_type = element_of(types, ty)
@@ -1413,8 +1635,9 @@ fn iterate(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, 
             element = Place.of_local(slot)
             element.project(Projection.opaque(element_type))
         } else {
-            let view = types.view_type(ty, ParameterMode.Read)
-            let handle = state.emit(BorrowOp.ViewRead, view, ValueAccess.Owned, List<BorrowValue>(), present(place.duplicate()), item.span)
+            let view = types.view_type(ty, if exclusive_seq { ParameterMode.Mut } else { ParameterMode.Read })
+            let handle = state.emit(if exclusive_seq { BorrowOp.ViewMut } else { BorrowOp.ViewRead }, view,
+                ValueAccess.Owned, List<BorrowValue>(), present(place.duplicate()), item.span)
             let slot = state.declare(b"<sequence>".to_vec(), view, false, item.span)
             state.store(Place.of_local(slot), handle, item.span)
             held = present(slot)
@@ -1548,15 +1771,19 @@ fn builtin_call(mut state: Lowering, read source: SourceFile, read facts: BodyFa
     let item = node(source, id)
     let callee = node(source, callee_id)
     var viewed: Place? = none
+    var recv_ty = TypeId.unknown()
+    var member_name = List<u8>()
     var operands = List<BorrowValue>()
     if callee.kind.is(NodeKind.Field) && arity(callee) == 2usize {
+        member_name = text(source, node(source, child(source.syntax, callee, 1usize)).span)
         let base = child(source.syntax, callee, 0usize)
         // A qualified path such as `Type.function` has no receiver.
         if !qualified_path(state, source, base) {
             // An entry on the call itself says how an outer consumer uses this call's
             // result (a temporary receiver), not how this call takes its own receiver.
             let by_call = if let present(frontend.MutArgument.Temporary(_)) = facts.mutable_argument(id) { false } else { !facts.mutable_argument(id).is_none() }
-            let exclusive = by_call || !facts.mutable_argument(base).is_none()
+            let exclusive = by_call || !facts.mutable_argument(base).is_none() ||
+                member_name.as_slice() == b"split_at_mut" || member_name.as_slice() == b"as_mut"
             if exclusive && std.env.var_os(std.ffi.os_str_from_text("METTLE_LOWERING_NOTES")).is_present() {
                 std.io.eprint(f"mettle: note: exclusive receiver at {item.span.begin} (call {by_call})\n")
             }
@@ -1570,6 +1797,7 @@ fn builtin_call(mut state: Lowering, read source: SourceFile, read facts: BodyFa
                 place.project(Projection.dereference())
                 ty = types.view(ty).payload
             }
+            recv_ty = ty
             if !exclusive && !types.is_view(found) && fat_pair(types, ty) {
                 let value = state.emit(BorrowOp.Load, ty, ValueAccess.Read, List<BorrowValue>(), present(place.duplicate()), item.span)
                 { let copied0 = value; operands.push(copied0) }
@@ -1581,25 +1809,84 @@ fn builtin_call(mut state: Lowering, read source: SourceFile, read facts: BodyFa
             }
         }
     }
+    let is_mem_forget = viewed.is_none() && member_name.as_slice() == b"forget" && arguments.len() == 1usize
     for position in 0usize..arguments.len() {
         var given = arguments[position]
         let argument_node = node(source, given)
         if argument_node.kind.is(NodeKind.NamedArgument) && arity(argument_node) == 2usize {
             given = child(source.syntax, argument_node, 1usize)
         }
-        let value = try expression(mut state, source, facts, context, mut types, given)
-        { let copied0 = value; operands.push(copied0) }
+        if is_mem_forget {
+            let arg_place = try lower_place(mut state, source, facts, context, mut types, given)
+            let arg_ty = state.place_type(types, arg_place).or(TypeId.unknown())
+            let op = if !arg_ty.is_unknown() && !types.is_copy(arg_ty) { BorrowOp.Move } else { BorrowOp.Load }
+            let value = state.emit(op, arg_ty, ValueAccess.Owned, List<BorrowValue>(), present(take arg_place), node(source, given).span)
+            { let copied0 = value; operands.push(copied0) }
+        } else {
+            let value = try expression(mut state, source, facts, context, mut types, given)
+            { let copied0 = value; operands.push(copied0) }
+        }
     }
     var result = type_id(DataType.from_scalar(mettle_types.Scalar.Unit))
-    if let present(found) = fact_type(mut types, facts, id) { result = found }
+    if let present(found) = fact_type(mut types, facts, id) { result = remap_cell_type(context.cell_remap, mut types, found) }
+    if !recv_ty.is_unknown() && types.is_product(recv_ty) && !operands.is_empty() && arguments.is_empty() {
+        let rkind = types.product(recv_ty).kind
+        let is_ref_cell = if let AggregateKind.RefCell = rkind { true } else { false }
+        let is_ref_guard = if let AggregateKind.Ref = rkind { true } else if let AggregateKind.RefMut = rkind { true } else { false }
+        let m = member_name.as_slice()
+        if (is_ref_cell && (m == b"borrow" || m == b"borrow_mut" || m == b"try_borrow" || m == b"try_borrow_mut")) ||
+            (is_ref_guard && (m == b"get_ref" || m == b"get_mut")) {
+            var machine_name = b"cell.".to_vec()
+            for bi in 0usize..m.len() {
+                let ch = m[bi]
+                machine_name.push(ch)
+            }
+            var type_args = List<TypeId>()
+            type_args.push(recv_ty)
+            var cell_ops = List<BorrowValue>()
+            { let copied0 = operands[0usize]; cell_ops.push(copied0) }
+            let emitted = state.emit(BorrowOp.Machine, result, ValueAccess.Owned, take cell_ops, none, item.span)
+            if state.live {
+                let at = state.last()
+                state.function.blocks[state.current].instructions[at].text = take machine_name
+                state.function.blocks[state.current].instructions[at].type_arguments = take type_args
+            }
+            return emitted
+        }
+    }
     if let present(binding) = binding_of(facts, id), let Binding.ErasedCall(_, shape, slot) = binding, !viewed.is_none(),
         shape < context.erased.len(), slot < context.erased[shape].len(),
         context.erased[shape][slot].parameters.len() == arguments.len() {
         return dispatch_contract(mut state, types, context.erased[shape][slot], result, take operands, item.span)
     }
-    if types.is_view(result) || types.contains_views(result, true) {
+    if types.is_view(result) || types.contains_views(result, true) || !view_paths(result, types).is_empty() {
         if let present(place) = viewed {
-            let exclusive = if types.is_view(result) { if let ParameterMode.Mut = types.view(result).mode { true } else { false } } else { false }
+            if !types.is_view(result) && types.is_product(result) && !fat_pair(types, result) &&
+                types.product(result).variants.is_empty() && !types.product(result).fields.is_empty() &&
+                !operands.is_empty() {
+                var contract = placeholder(item.span)
+                contract.result = result
+                contract.parameters = 1usize
+                let self_mut = if let ValueAccess.Mut = operands[0usize].access { true } else { false }
+                let self_mode = if self_mut { ParameterMode.Mut } else { ParameterMode.Read }
+                contract.locals.push(BorrowLocal(b"self".to_vec(), operands[0usize].ty, self_mut, item.span, self_mode, 0usize, 0u32, false, 0usize))
+                contract.result_sources.push(0usize)
+                let target = state.closure_base + state.closures.len()
+                state.closures.push(take contract)
+                var call_ops = List<BorrowValue>()
+                { let copied0 = operands[0usize]; call_ops.push(copied0) }
+                let emitted = state.emit(BorrowOp.Call, result, ValueAccess.Owned, take call_ops, none, item.span)
+                if state.live {
+                    let at = state.last()
+                    state.function.blocks[state.current].instructions[at].callee = present(target + 0usize)
+                }
+                return emitted
+            }
+            let exclusive = if types.is_view(result) {
+                if let ParameterMode.Mut = types.view(result).mode { true } else { false }
+            } else {
+                member_name.as_slice() == b"as_mut"
+            }
             return state.emit(if exclusive { BorrowOp.ViewMut } else { BorrowOp.ViewRead }, result, ValueAccess.Owned,
                 List<BorrowValue>(), present(place.duplicate()), item.span)
         }
@@ -2178,16 +2465,33 @@ fn borrowed_operand(read source: SourceFile, start: NodeId): NodeId {
 fn argument(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, read context: Context,
     mut types: mettle_types.TypeStore, id: NodeId, expected: TypeId, mode: ParameterMode, reserved: bool): BorrowValue throws Unsupported {
     let span = node(source, id).span
-    // A call that returns a view in its lowered form (`<slice_u8>`, `<text>`) passes that view on as is:
-    // borrowing the temporary holding it would tie the callee's result to this frame.
-    if reference(mode) && node(source, id).kind.is(NodeKind.Call), let present(found) = fact_type(mut types, facts, id), fat_pair(types, found) {
-        return try expression(mut state, source, facts, context, mut types, id)
+    // A view in its lowered form (`<slice_u8>`, `<text>`, `ptr<read [u8]>`) passed by read
+    // (or returned from a call) passes that view on as is: borrowing the local/temporary
+    // holding it would tie the callee's result to this frame.
+    if reference(mode), let present(found) = fact_type(mut types, facts, id) {
+        let is_read = if let ParameterMode.Read = mode { true } else { false }
+        let is_byte_ptr = types.byte_slice_pointer_of(DataType.Store(found)).is_present()
+        if (fat_pair(types, found) && (is_read || node(source, id).kind.is(NodeKind.Call))) ||
+            (is_byte_ptr && (is_read || found.index != expected.index)) {
+            return try expression(mut state, source, facts, context, mut types, id)
+        }
     }
     if reference(mode) {
         state.exclusive = if let ParameterMode.Mut = mode { true } else { false }
         var place = try lower_place(mut state, source, facts, context, mut types, borrowed_operand(source, id))
         state.exclusive = false
         var present_type = state.place_type(types, place)
+        // A local holding a lowered read view (`<slice_u8>`, `<text>`, `ptr<read [u8]>`) whose
+        // expression fact was typed as a view still passes that view directly rather than
+        // borrowing the local slot holding it.
+        if let present(current) = present_type {
+            let is_read = if let ParameterMode.Read = mode { true } else { false }
+            let is_byte_ptr = types.byte_slice_pointer_of(DataType.Store(current)).is_present()
+            if (fat_pair(types, current) && is_read) ||
+                (is_byte_ptr && (is_read || current.index != expected.index)) {
+                return state.emit(BorrowOp.Load, current, ValueAccess.Owned, List<BorrowValue>(), present(take place), span)
+            }
+        }
         // Passing a reference through reborrows what it refers to.
         if let present(current) = present_type, current.index != expected.index, types.is_view(current) {
             place.project(Projection.dereference())
@@ -2314,7 +2618,10 @@ fn call(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, rea
             return try unwrap_or(mut state, source, facts, context, mut types, value, fallback, item.span)
         },
         Binding.OptionalCheck(operand, _) | Binding.OptionalClone(operand, _) | Binding.OutcomeCheck(operand, _) => {
-            let _ = try lower_place(mut state, source, facts, context, mut types, operand)
+            let place = try lower_place(mut state, source, facts, context, mut types, operand)
+            if let present(pty) = state.place_type(types, place) {
+                let _ = state.emit(BorrowOp.Load, pty, ValueAccess.Read, List<BorrowValue>(), present(take place), item.span)
+            }
             return try literal(mut state, facts, mut types, id, item.span)
         },
         _ => {}
@@ -2543,7 +2850,10 @@ fn branch(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, r
         fallback = try expression(mut state, source, facts, context, mut types, child(source.syntax, item, 2usize))
     }
     if state.live {
-        result = fallback.ty
+        if result.is_unknown() || types.contains_views(fallback.ty, true) || view_like(types, fallback.ty) ||
+            (!types.contains_views(result, true) && !view_like(types, result)) {
+            result = fallback.ty
+        }
         { let copied0 = fallback; values.push(copied0) }
         { let copied0 = state.current; blocks.push(copied0) }
         state.jump(done, item.span)
@@ -2617,13 +2927,15 @@ fn bind(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, rea
         kind.is(NodeKind.TypePinned) || kind.is(NodeKind.TypeGroup) || kind.is(NodeKind.TypeProjection) ||
         kind.is(NodeKind.TypeEffect))
     if uninitialized {
-        let present(ty) = fact_type(mut types, facts, pattern) else { throw Unsupported(item.span, 1974u32) }
+        let present(raw_ty) = fact_type(mut types, facts, pattern) else { throw Unsupported(item.span, 1974u32) }
+        let ty = remap_cell_type(context.cell_remap, mut types, raw_ty)
         let _ = state.declare(take name, ty, mutable_binding, item.span)
         return state.unit(types, item.span)
     }
     let value = try expression(mut state, source, facts, context, mut types, last)
     let fallback = value.ty
-    let ty = fact_type(mut types, facts, pattern).or(fallback)
+    let raw_ty = fact_type(mut types, facts, pattern).or(fallback)
+    let ty = remap_cell_type(context.cell_remap, mut types, raw_ty)
     let local_id = state.declare(take name, ty, mutable_binding, item.span)
     state.store(Place.of_local(local_id), value, item.span)
     state.unit(types, item.span)
@@ -2684,7 +2996,7 @@ fn unary(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, re
     let spelled = operator_text(source, item)
     if spelled.as_slice() == b"take" {
         let place = try lower_place(mut state, source, facts, context, mut types, operand)
-        return try load(mut state, facts, mut types, take place, id, true, item.span)
+        return try load(mut state, facts, mut types, take place, id, true, node(source, operand).span)
     }
     if spelled.as_slice() == b"*" {
         let place = try lower_place(mut state, source, facts, context, mut types, id)
@@ -2703,6 +3015,15 @@ fn unary(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, re
             place.project(Projection.dereference())
             let op = if is_mut { BorrowOp.ViewMut } else { BorrowOp.ViewRead }
             return state.emit(op, held, ValueAccess.Owned, List<BorrowValue>(), present(take place), item.span)
+        }
+        // `read x` on a local holding a lowered read view (`<text>`, `<read_bytes>`, `ptr<read [u8]>`,
+        // or an erased trait view) carries its existing loans directly rather than borrowing the local slot.
+        if !is_mut, let present(held) = state.place_type(types, place),
+            fat_pair(types, held) || types.byte_slice_pointer_of(DataType.Store(held)).is_present() ||
+            types.is_erased(held) || types.erased_of(DataType.Store(held)).is_present(),
+            !(place.fields.is_empty() && (place.root as usize) < state.function.parameters &&
+                reference(state.function.locals[place.root as usize].mode)) {
+            return state.emit(BorrowOp.Load, held, ValueAccess.Owned, List<BorrowValue>(), present(take place), item.span)
         }
         // An argument such as `mut state` may carry no fact of its own: use the place's type.
         var raw_ty = if let present(found) = fact_type(mut types, facts, id) { found }
@@ -2813,11 +3134,20 @@ fn dispatch(mut state: Lowering, read source: SourceFile, read facts: BodyFacts,
             return try load(mut state, facts, mut types, take place, id, false, item.span)
         },
         NodeKind.None | NodeKind.Present | NodeKind.Success | NodeKind.Failure => {
-            let present(ty) = fact_type(mut types, facts, id) else { throw Unsupported(item.span, 2153u32) }
+            let present(found_ty) = fact_type(mut types, facts, id) else { throw Unsupported(item.span, 2153u32) }
+            var ty = remap_cell_type(context.cell_remap, mut types, found_ty)
             var operands = List<BorrowValue>()
             if arity(item) == 1usize {
                 let value = try expression(mut state, source, facts, context, mut types, child(source.syntax, item, 0usize))
-                { let copied0 = value; operands.push(copied0) }
+                let vty = value.ty
+                if item.kind.is(NodeKind.Present) && types.is_optional(ty) && types.is_product(ty) &&
+                    types.product(ty).components.len() == 1usize && types.is_view(vty) &&
+                    !types.is_view(types.product(ty).components[0usize]) {
+                    var comps = List<TypeId>()
+                    comps.push(vty)
+                    ty = types.structural(AggregateKind.Optional, take comps)
+                }
+                operands.push(value)
             }
             let second = item.kind.is(NodeKind.Present) || item.kind.is(NodeKind.Failure)
             return construct_variant(mut state, ty, if second { 1usize } else { 0usize }, take operands, item.span)
@@ -2831,7 +3161,34 @@ fn dispatch(mut state: Lowering, read source: SourceFile, read facts: BodyFacts,
         NodeKind.Closure => {
             if let present(fact) = facts.expression(id), let present(Binding.ClosureConstruct(_)) = fact.binding {
                 let ty = fact_type(mut types, facts, id).or(TypeId.unknown())
-                return state.emit(BorrowOp.Construct, ty, ValueAccess.Owned, List<BorrowValue>(), none, item.span)
+                var operands = List<BorrowValue>()
+                if !ty.is_unknown() && types.is_product(ty) {
+                    let taking = declared_with(source, item, b"take")
+                    let fcount = types.product(ty).fields.len()
+                    for fi in 0usize..fcount {
+                        let fname = types.product(ty).fields[fi].name.as_slice().to_vec()
+                        let fty = types.product(ty).fields[fi].ty
+                        if let present(found_place) = state.lookup(fname) {
+                            var captured = found_place.duplicate()
+                            let cap_ty = state.place_type(types, captured).or(TypeId.unknown())
+                            let op = if types.is_view(fty) {
+                                if !cap_ty.is_unknown() && types.is_view(cap_ty) &&
+                                    types.view(cap_ty).payload.index == types.view(fty).payload.index {
+                                    if taking { BorrowOp.Move } else {
+                                        captured.project(Projection.dereference())
+                                        if let ParameterMode.Mut = types.view(fty).mode { BorrowOp.ViewMut } else { BorrowOp.ViewRead }
+                                    }
+                                } else if let ParameterMode.Mut = types.view(fty).mode { BorrowOp.ViewMut } else { BorrowOp.ViewRead }
+                            } else if taking || !types.is_copy(fty) { BorrowOp.Move } else { BorrowOp.Load }
+                            let val = state.emit(op, fty, ValueAccess.Owned, List<BorrowValue>(), present(take captured), item.span)
+                            operands.push(val)
+                        } else {
+                            let val = state.emit(BorrowOp.Constant, fty, ValueAccess.Owned, List<BorrowValue>(), none, item.span)
+                            operands.push(val)
+                        }
+                    }
+                }
+                return state.emit(BorrowOp.Construct, ty, ValueAccess.Owned, take operands, none, item.span)
             }
             return try closure(mut state, source, facts, context, mut types, id)
         },
@@ -3109,6 +3466,67 @@ fn lower_body(read source: SourceFile, read facts: BodyFacts, read context: Cont
     core.mem.replace(mut state.function, empty_function(context.signatures[index], signature, span))
 }
 
+pub fn enrich_async_coro_fields(read sources: List<SourceModule>, read checked: List<CheckedModule>,
+    mut types: mettle_types.TypeStore): List<(TypeId, List<TypeField>)> {
+    var saved = List<(TypeId, List<TypeField>)>()
+    var seen = Set<u32>()
+    let empty_remap = Map<u32, TypeId>()
+    for module_index in 0usize..checked.len() {
+        let facts = read checked[module_index]
+        let source = source_file(sources, module_index)
+        for function in 0usize..facts.functions.len() {
+            let present(kind) = facts.async_functions.get(function) else { continue }
+            let coro_id = match kind {
+                AsyncKind.Constructor(cid, _) => cid,
+                _ => { continue }
+            }
+            let coro_ty = type_id(types.product_data(coro_id))
+            if coro_ty.is_unknown() || !types.is_product(coro_ty) || seen.contains(coro_ty.index) { continue }
+            let _ = { let k = coro_ty.index; seen.insert(k) }
+            let declared = declared_signature(source, facts.functions[function], empty_remap, mut types)
+            var extra = List<TypeField>()
+            for p in 0usize..declared.parameters.len() {
+                let param = read declared.parameters[p]
+                let pty = param.ty
+                if reference(param.mode) {
+                    let vty = types.view_type(pty, param.mode)
+                    extra.push(TypeField(param.name.as_slice().to_vec(), vty))
+                } else if types.is_view(pty) || types.contains_views(pty, true) ||
+                    native_view(types, pty) || fat_pair(types, pty) {
+                    extra.push(TypeField(param.name.as_slice().to_vec(), pty))
+                }
+            }
+            if extra.is_empty() { continue }
+            var orig = List<TypeField>()
+            var combined = List<TypeField>()
+            let fcount = types.product(coro_ty).fields.len()
+            for fi in 0usize..fcount {
+                let fty = types.product(coro_ty).fields[fi].ty
+                orig.push(TypeField(types.product(coro_ty).fields[fi].name.as_slice().to_vec(), fty))
+                combined.push(TypeField(types.product(coro_ty).fields[fi].name.as_slice().to_vec(), fty))
+            }
+            for e in 0usize..extra.len() {
+                let ety = extra[e].ty
+                combined.push(TypeField(extra[e].name.as_slice().to_vec(), ety))
+            }
+            types.define_product(coro_ty, take combined)
+            let cty = coro_ty
+            saved.push((cty, take orig))
+        }
+    }
+    saved
+}
+
+pub fn restore_async_coro_fields(take saved: List<(TypeId, List<TypeField>)>, mut types: mettle_types.TypeStore): Unit {
+    var list = take saved
+    loop {
+        match take list.pop() {
+            present((cty, cfields)) => types.define_product(cty, take cfields),
+            none => { break }
+        }
+    }
+}
+
 // One borrow IR function per checked function, in module then function order.
 pub fn lower_borrow_program(read sources: List<SourceModule>, read checked: List<CheckedModule>,
     mut types: mettle_types.TypeStore, mut gaps: List<Span>): BorrowProgram {
@@ -3121,7 +3539,61 @@ pub fn lower_borrow_program_with_reused(read sources: List<SourceModule>, read c
     mut types: mettle_types.TypeStore, mut gaps: List<Span>, read reused_functions: Set<(usize, usize)>,
     mut out_offsets: List<usize>): BorrowProgram {
     let literal_static = if checked.is_empty() { 0usize } else { checked[0usize].statics.len() }
-    var context = Context(List<Signature>(), List<usize>(), List<List<Signature>>(), literal_static)
+    var cell_remap = Map<u32, TypeId>()
+    for m in 0usize..sources.len() {
+        if sources[m].parent.is_present() { continue }
+        let present(cell_link) = sources[m].modules.get(b"cell".to_vec()) else { continue }
+        let core_parsed = read source_file(sources, m).syntax
+        if m < checked.len() {
+            for p in 0usize..checked[m].products.len() {
+                let prod = read checked[m].products[p]
+                let decl_idx = prod.declaration.index as usize
+                if !prod.fields.is_empty() && prod.name.as_slice() == b"core.cell.RefCell" &&
+                    decl_idx < core_parsed.nodes.len() && core_parsed.nodes[decl_idx].kind.is(NodeKind.Module) {
+                    let prod_ty = type_id(types.product_data(ProductId(m, p)))
+                    if types.is_product(prod_ty) && !types.product(prod_ty).fields.is_empty() {
+                        let fcount = types.product(prod_ty).fields.len()
+                        let payload = types.product(prod_ty).fields[fcount - 1usize].ty
+                        var comps = List<TypeId>()
+                        comps.push(payload)
+                        let mapped = types.structural(AggregateKind.RefCell, take comps)
+                        let _ = cell_remap.insert(prod_ty.index, mapped)
+                    }
+                }
+            }
+        }
+        let cm = (*cell_link).index
+        if cm < sources.len() && cm < checked.len() {
+            let cell_parsed = read source_file(sources, cm).syntax
+            for p in 0usize..checked[cm].products.len() {
+                let prod = read checked[cm].products[p]
+                let name = prod.name.as_slice()
+                let decl_idx = prod.declaration.index as usize
+                if !prod.fields.is_empty() &&
+                    (name == b"RefCell" || name == b"RefMut" || name == b"Ref") &&
+                    decl_idx < cell_parsed.nodes.len() && cell_parsed.nodes[decl_idx].kind.is(NodeKind.Module) {
+                    let prod_ty = type_id(types.product_data(ProductId(cm, p)))
+                    if types.is_product(prod_ty) && !types.product(prod_ty).fields.is_empty() {
+                        let fcount = types.product(prod_ty).fields.len()
+                        let payload = types.product(prod_ty).fields[fcount - 1usize].ty
+                        var cell_comps = List<TypeId>()
+                        cell_comps.push(payload)
+                        let cell_ty = types.structural(AggregateKind.RefCell, take cell_comps)
+                        let mapped = if name == b"RefCell" {
+                            cell_ty
+                        } else {
+                            let auth = types.view_type(cell_ty, ParameterMode.Read)
+                            var guard_comps = List<TypeId>()
+                            guard_comps.push(auth)
+                            types.structural(if name == b"RefMut" { AggregateKind.RefMut } else { AggregateKind.Ref }, take guard_comps)
+                        }
+                        let _ = cell_remap.insert(prod_ty.index, mapped)
+                    }
+                }
+            }
+        }
+    }
+    var context = Context(List<Signature>(), List<usize>(), List<List<Signature>>(), literal_static, take cell_remap)
     if !checked.is_empty() {
         for shape in 0usize..checked[0usize].erased_shapes.len() {
             var methods = List<Signature>()
@@ -3129,7 +3601,7 @@ pub fn lower_borrow_program_with_reused(read sources: List<SourceModule>, read c
                 var parameters = List<Parameter>()
                 let count = checked[0usize].erased_shapes[shape].methods[slot].parameters.len()
                 for position in 0usize..count {
-                    var ty = type_id(checked[0usize].erased_shapes[shape].methods[slot].parameters[position])
+                    var ty = remap_cell_type(context.cell_remap, mut types, type_id(checked[0usize].erased_shapes[shape].methods[slot].parameters[position]))
                     var mode = ParameterMode.Value
                     if types.is_view(ty) {
                         mode = types.view(ty).mode
@@ -3137,7 +3609,8 @@ pub fn lower_borrow_program_with_reused(read sources: List<SourceModule>, read c
                     }
                     parameters.push(Parameter(List<u8>(), ty, mode))
                 }
-                let result = canonical(types, checked[0usize].erased_shapes[shape].methods[slot].result)
+                let raw_result = canonical(mut types, checked[0usize].erased_shapes[shape].methods[slot].result)
+                let result = remap_cell_type(context.cell_remap, mut types, raw_result)
                 methods.push(Signature(take parameters, result, TypeId.unknown(), false, false))
             }
             context.erased.push(take methods)
@@ -3148,18 +3621,28 @@ pub fn lower_borrow_program_with_reused(read sources: List<SourceModule>, read c
         for function in 0usize..checked[module_index].functions.len() {
             let signature = read checked[module_index].functions[function]
             let source = source_file(sources, module_index)
-            if let present(kind) = checked[module_index].async_functions.get(function) {
+            let sig = if let present(kind) = checked[module_index].async_functions.get(function) {
                 match kind {
-                    AsyncKind.Poll(_, _, body_error, body_params, body_result) => {
-                        context.signatures.push(async_poll_signature(source, signature, body_params, body_result, body_error, types))
-                    },
-                    _ => {
-                        context.signatures.push(declared_signature(source, signature, types))
-                    }
+                    AsyncKind.Poll(_, _, body_error, body_params, body_result) =>
+                        async_poll_signature(source, signature, body_params, body_result, body_error, context.cell_remap, mut types),
+                    _ =>
+                        declared_signature(source, signature, context.cell_remap, mut types)
                 }
             } else {
-                context.signatures.push(declared_signature(source, signature, types))
+                declared_signature(source, signature, context.cell_remap, mut types)
             }
+            context.signatures.push(take sig)
+        }
+    }
+    var destructors = List<Destructor>()
+    for module_index in 0usize..checked.len() {
+        for product in 0usize..checked[module_index].products.len() {
+            let present(found) = checked[module_index].products[product].destructor else { continue }
+            if found.module_index >= context.offsets.len() { continue }
+            let ty = type_id(types.product_data(ProductId(module_index, product)))
+            let dtor_index = context.offsets[found.module_index] + found.index
+            types.set_destructor(ty, dtor_index as i64)
+            destructors.push(Destructor(ty, dtor_index))
         }
     }
     var functions = List<BorrowFunction>()
@@ -3205,22 +3688,23 @@ pub fn lower_borrow_program_with_reused(read sources: List<SourceModule>, read c
                 present(body) => { functions.push(take body) },
                 none => {
                     var declared = empty_function(context.signatures[index], signature, span)
-                    result_sources(mut declared, source, signature, types)
+                    if is_async_ctor {
+                        for p in 0usize..declared.parameters {
+                            let ty = declared.locals[p].ty
+                            if reference(declared.locals[p].mode) || types.is_view(ty) || types.contains_views(ty, true) ||
+                                native_view(types, ty) || fat_pair(types, ty) {
+                                declared.result_sources.push(p + 0usize)
+                            }
+                        }
+                    } else {
+                        result_sources(mut declared, source, signature, types)
+                    }
                     functions.push(take declared)
                 }
             }
         }
     }
     drain(mut closures, mut functions)
-    var destructors = List<Destructor>()
-    for module_index in 0usize..checked.len() {
-        for product in 0usize..checked[module_index].products.len() {
-            let present(found) = checked[module_index].products[product].destructor else { continue }
-            if found.module_index >= context.offsets.len() { continue }
-            let ty = type_id(types.product_data(ProductId(module_index, product)))
-            destructors.push(Destructor(ty, context.offsets[found.module_index] + found.index))
-        }
-    }
     var borrow_statics = List<BorrowStatic>()
     if !checked.is_empty() {
         for (static_init, static_span) in checked[0usize].statics.as_slice() {

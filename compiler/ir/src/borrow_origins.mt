@@ -105,7 +105,17 @@ fn loan_is_mut(read state: State, id: usize): bool {
 }
 
 fn view_is_mut(read types: TypeStore, ty: TypeId): bool {
-    if let ParameterMode.Mut = types.view(ty).mode { true } else { false }
+    if types.is_view(ty) {
+        return if let ParameterMode.Mut = types.view(ty).mode { true } else { false }
+    }
+    let dt = mettle_types.DataType.Store(ty)
+    if types.mutable_bytes_of(dt).is_present() || types.exclusive_byte_descriptor_of(dt).is_present() {
+        return true
+    }
+    if let present(access) = types.byte_slice_pointer_of(dt) {
+        return if let mettle_types.PointerAccess.Mut = access { true } else { false }
+    }
+    false
 }
 
 fn is_kind(read types: TypeStore, ty: TypeId, kind: AggregateKind): bool {
@@ -309,7 +319,7 @@ fn view_backing(read function: BorrowFunction, read types: TypeStore, read place
         if projection.is_opaque() { return place.duplicate() }
         if projection.is_dereference() {
             if !types.is_view(ty) {
-                if owning_handle(ty, types) {
+                if owning_handle(ty, types) && !types.product(ty).generic_arguments.is_empty() {
                     ty = types.product(ty).generic_arguments[0usize]
                     kept = index + 1usize
                     continue
@@ -387,7 +397,7 @@ fn find_id(read keys: List<IdKey>, value: usize, read place: Place): usize? {
 // The callee's formal place inside a destructor, spelled from the dropped place.
 fn destructor_actual(read types: TypeStore, read place: Place, ty: TypeId, read formal: Place): Place {
     var skip = 0usize
-    let is_pinned = !types.product(ty).layout.pinned_fields.is_empty()
+    let is_pinned = types.is_product(ty) && !types.product(ty).layout.pinned_fields.is_empty()
     if is_pinned && formal.fields.len() >= 2usize && formal.fields[0usize].same(Projection.field(0u32)) &&
         formal.fields[1usize].is_dereference() { skip = 2usize } else if formal.fields.len() > 0usize && formal.fields[0usize].is_dereference() { skip = 1usize }
     var raw = place.duplicate()
@@ -404,7 +414,7 @@ fn drop_place(mut state: State, read function: BorrowFunction, read types: TypeS
     let self_value = if let present(slot) = function.constructor_self_slot {
         place.root == slot as i64 && place.fields.is_empty()
     } else { false }
-    if types.product(ty).has_destructor && !self_value, let present(callee) = destructor_of(program, ty) {
+    if types.is_product(ty) && types.product(ty).has_destructor && !self_value, let present(callee) = destructor_of(program, ty) {
         let _ = { let copied0 = callee; state.reads.insert(copied0) }
         let effects = read summaries[callee]
         for w in 0usize..effects.writes.items.len() {
@@ -507,7 +517,7 @@ fn transfer_load(mut state: State, read types: TypeStore, read instruction: Borr
     let _ = uses.join(loaded)
     if let BorrowOp.Move = instruction.op {
         for e in 0usize..entries.len() {
-            if types.is_view(entries[e].ty) && view_is_mut(types, entries[e].ty) {
+            if view_is_mut(types, entries[e].ty) {
                 let moved = value.get(entries[e].path)
                 let _ = state.points[block][at].moved_views.join(moved)
             }
@@ -615,7 +625,7 @@ fn transfer_exchange(mut state: State, read function: BorrowFunction, read types
     let name = instruction.text.as_slice()
     let direct = starts(instruction.text, b"mem.")
     let wrapper = instruction.type_arguments[0usize]
-    let kind = if direct { AggregateKind.Product } else { types.product(wrapper).kind }
+    let kind = if direct || !types.is_product(wrapper) { AggregateKind.Product } else { types.product(wrapper).kind }
     let guard = same_aggregate(kind, AggregateKind.Ref) || same_aggregate(kind, AggregateKind.RefMut)
     let referents = operand_targets(state, instruction.operands[0usize])
     let ids = read state.created[value_id(instruction.result)]
@@ -695,7 +705,7 @@ fn transfer_exchange(mut state: State, read function: BorrowFunction, read types
             if !direct { target.place.project(Projection.field(cell_payload_field(kind))) }
             add_target(mut payloads, target)
         }
-        let payload = if direct { wrapper } else { types.product(wrapper).components[0usize] }
+        let payload = if direct || !types.is_product(wrapper) || types.product(wrapper).components.is_empty() { wrapper } else { types.product(wrapper).components[0usize] }
         // Exchange snapshots the old sources before installing the new ones.
         value = read_value(mut state, types, payloads, payload)
         if name == b"cell.replace" || name == b"mem.replace" {
@@ -779,14 +789,28 @@ fn transfer_borrow(mut state: State, read types: TypeStore, read instruction: Bo
             add_target(mut state.points[block][at].targets, target)
         }
     }
-    let root = Path.root()
-    value.insert(root, id)
+    let is_view_op = match instruction.op { BorrowOp.ViewRead | BorrowOp.ViewMut => true, _ => false }
+    if is_view_op && !types.is_view(instruction.result.ty) {
+        let entries = view_paths(instruction.result.ty, types)
+        if entries.is_empty() {
+            let root = Path.root()
+            value.insert(root, id)
+        } else {
+            for e in 0usize..entries.len() {
+                value.insert(entries[e].path, id)
+            }
+        }
+    } else {
+        let root = Path.root()
+        value.insert(root, id)
+    }
     let _ = { let copied0 = id; state.points[block][at].defines.insert(copied0) }
 }
 
 // The field a variant constructor's operand lands in. A constructor whose type has no such
 // variant (its result type was not resolved to the enum) falls back to the operand position.
 fn variant_field(read types: TypeStore, ty: TypeId, number: i64, field: usize): u32 {
+    if !types.is_product(ty) { return field as u32 }
     let variants = read types.product(ty).variants
     if number >= 0i64 && (number as usize) < variants.len() && field < variants[number as usize].fields.len() {
         return variants[number as usize].fields[field]
@@ -797,14 +821,22 @@ fn variant_field(read types: TypeStore, ty: TypeId, number: i64, field: usize): 
 fn transfer_construct(read state: State, read types: TypeStore, read instruction: BorrowInstruction,
     mut value: ViewOrigins): Unit {
     let ty = instruction.result.ty
+    let niche_variant = (if let BorrowOp.VariantConstruct = instruction.op { true } else { false }) &&
+        !types.is_product(ty) && (types.is_pointer(ty) || types.is_view(ty))
     for field in 0usize..instruction.operands.len() {
         let source = value_of(state, instruction.operands[field])
         for e in 0usize..source.entries.len() {
+            if niche_variant {
+                let _ = value.add(source.entries[e].path, source.entries[e].sources)
+                continue
+            }
             let index = if let BorrowOp.VariantConstruct = instruction.op {
                 variant_field(types, ty, instruction.number, field)
-            } else if types.product(ty).layout.union_type { instruction.number as u32 } else { field as u32 }
+            } else if types.is_product(ty) && types.product(ty).layout.union_type { instruction.number as u32 } else { field as u32 }
             let repeated = if let BorrowOp.ArrayRepeat = instruction.op { true } else { false }
-            let step = if repeated || compact_array(types, ty) { Projection.opaque(types.product(ty).components[0usize]) } else { Projection.field(index) }
+            let step = if (repeated || compact_array(types, ty)) && types.is_product(ty) && !types.product(ty).components.is_empty() {
+                Projection.opaque(types.product(ty).components[0usize])
+            } else { Projection.field(index) }
             let projected = source.entries[e].path.under(step)
             let _ = value.add(projected, source.entries[e].sources)
         }
@@ -820,6 +852,7 @@ fn transfer_from_mut(mut state: State, read types: TypeStore, read instruction: 
     let old_targets = state.loans.items[id].targets.len()
     let old_parents = state.loans.items[id].parents.len()
     let _ = state.loans.items[id].parents.join(parents)
+    let element_ty = if types.is_view(instruction.result.ty) { types.view(instruction.result.ty).payload } else { instruction.result.ty }
     for p in 0usize..parents.len() {
         let parent = parents.items[p]
         let present(loan) = state.loans.find(parent) else { continue }
@@ -827,7 +860,7 @@ fn transfer_from_mut(mut state: State, read types: TypeStore, read instruction: 
         for r in 0usize..referents.len() {
             var target = referents[r].duplicate()
             let _ = { let copied0 = parent; target.authority.insert(copied0) }
-            target.place.project(Projection.opaque(types.view(instruction.result.ty).payload))
+            target.place.project(Projection.opaque(element_ty))
             add_target(mut state.loans.items[id].targets, target)
         }
     }
@@ -911,7 +944,7 @@ fn transfer_repack(mut state: State, read types: TypeStore, read instruction: Bo
 fn transfer_project(read state: State, read types: TypeStore, read instruction: BorrowInstruction,
     mut value: ViewOrigins): Unit {
     let name = instruction.text.as_slice()
-    let field = if let BorrowOp.Project = instruction.op { instruction.number as u32 } else if name == b"cell.into_inner" { cell_payload_field(types.product(instruction.operands[0usize].ty).kind) } else { 0u32 }
+    let field = if let BorrowOp.Project = instruction.op { instruction.number as u32 } else if name == b"cell.into_inner" && types.is_product(instruction.operands[0usize].ty) { cell_payload_field(types.product(instruction.operands[0usize].ty).kind) } else { 0u32 }
     let source = value_of(state, instruction.operands[0usize])
     let step = Projection.field(field)
     for e in 0usize..source.entries.len() {
@@ -1595,7 +1628,7 @@ fn transfer(mut state: State, read function: BorrowFunction, read types: TypeSto
     let taking = if let BorrowOp.ArrayTake = instruction.op { true } else { false }
     if taking || indexed {
         var elements = List<Target>()
-        let element = if taking { instruction.result.ty } else { types.view(instruction.result.ty).payload }
+        let element = if taking || !types.is_view(instruction.result.ty) { instruction.result.ty } else { types.view(instruction.result.ty).payload }
         for t in 0usize..targets.len() {
             var target = targets[t].duplicate()
             target.place.project(if indexed && instruction.number >= 0i64 {
@@ -1640,13 +1673,20 @@ fn transfer(mut state: State, read function: BorrowFunction, read types: TypeSto
             }
         },
         BorrowOp.Cast => {
+            let entries = view_paths(instruction.result.ty, types)
             for o in 0usize..instruction.operands.len() {
                 let source = value_of(state, instruction.operands[o])
                 let _ = value.join(source)
                 let carried = flat(state, instruction.operands[o])
                 if !carried.is_empty() {
-                    let root = Path.root()
-                    let _ = value.add(root, carried)
+                    if entries.is_empty() {
+                        let root = Path.root()
+                        let _ = value.add(root, carried)
+                    } else {
+                        for e in 0usize..entries.len() {
+                            let _ = value.add(entries[e].path, carried)
+                        }
+                    }
                 }
             }
         },
@@ -1694,9 +1734,11 @@ fn static_origins(mut state: State, read function: BorrowFunction, read types: T
         let _ = entry.add(destination, sources)
     }
     if let ConstantKind.Repeat = constant.kind {
-        var child = destination.duplicate()
-        child.fields.push(Projection.opaque(types.product(constant.ty).components[0usize]))
-        static_origins(mut state, function, types, constant.fields[0usize], child, mut entry)
+        if types.is_product(constant.ty) && !types.product(constant.ty).components.is_empty() && !constant.fields.is_empty() {
+            var child = destination.duplicate()
+            child.fields.push(Projection.opaque(types.product(constant.ty).components[0usize]))
+            static_origins(mut state, function, types, constant.fields[0usize], child, mut entry)
+        }
         return
     }
     if let ConstantKind.Aggregate = constant.kind {
@@ -1956,6 +1998,10 @@ fn join_inputs(mut state: State, read function: BorrowFunction, read types: Type
         let test = read instructions[instructions.len() - 1usize]
         let present(tested) = test.place.as_view() else { continue }
         let present(ty) = projected_type(types, function.locals[tested.root as usize].ty, tested.fields.as_slice()) else { continue }
+        if !types.is_product(ty) {
+            let _ = state.memory.join(outputs[prior])
+            continue
+        }
         var fields = Origins.empty()
         let taken = block == function.blocks[prior].exit.first
         for v in 0usize..types.product(ty).variants.len() {
@@ -2043,7 +2089,7 @@ fn absent_return(mut state: State, read function: BorrowFunction, read types: Ty
     let present(found) = definition else { return false }
     let instruction = read function.blocks[found.block].instructions[found.index]
     if let BorrowOp.VariantConstruct = instruction.op, !path.is_empty(), path.steps[0usize].is_field() {
-        if instruction.number < 0i64 || instruction.number as usize >= types.product(instruction.result.ty).variants.len() { return false }
+        if !types.is_product(instruction.result.ty) || instruction.number < 0i64 || instruction.number as usize >= types.product(instruction.result.ty).variants.len() { return false }
         let variant = read types.product(instruction.result.ty).variants[instruction.number as usize]
         for f in 0usize..variant.fields.len() {
             if variant.fields[f] == path.steps[0usize].index { return false }
@@ -2431,7 +2477,7 @@ fn declared_effects(mut state: State, read function: BorrowFunction, read types:
         if !transient && own && declared_signature &&
             p < types.callable(function.region_signature).parameter_regions.len() {
             let lifetime = types.callable(function.region_signature).parameter_regions[p]
-            transient = types.regions.get(lifetime).name.as_slice() == parameter.name.as_slice()
+            transient = types.regions.contains(lifetime) && types.regions.get(lifetime).name.as_slice() == parameter.name.as_slice()
         }
         // Through a call-local view the erased value's own payload is as
         // transient as the view.

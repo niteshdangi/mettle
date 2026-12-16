@@ -78,7 +78,7 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                 }
                 if sp == b"take", parsed.nodes[inner.index as usize].kind.is(NodeKind.Field),
                     let present(ff) = expressions.expression(inner),
-                    let present(Binding.ProjectPlace(_, member) | Binding.Project(_, member)) = ff.binding {
+                    let present(Binding.ProjectPlace(owner, member) | Binding.Project(owner, member) | Binding.LoadField(owner, member)) = ff.binding {
                     var base_id = child(parsed, parsed.nodes[inner.index as usize], 0usize)
                     while parsed.nodes[base_id.index as usize].kind.is(NodeKind.Group) {
                         base_id = child(parsed, parsed.nodes[base_id.index as usize], 0usize)
@@ -97,6 +97,18 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                             builder.values.push(value)
                             if owner.root.is_present() { try builder.protect(ty, span) }
                             return
+                        }
+                        if let present(Binding.Local(s)) = bf.binding {
+                            let fbase = if let present(info) = builder.field_tracks.get(s) {
+                                (*info).0
+                            } else {
+                                let count = checked[owner.module_index].products[owner.index].fields.len()
+                                if count > 0usize { builder.register_field_tracks(s, count) } else { 0usize }
+                            }
+                            if let present(info) = builder.field_tracks.get(s), member < (*info).1 {
+                                builder.work.push(Work.MoveLocal(fbase + member))
+                                builder.has_field_events = true
+                            }
                         }
                     }
                 }
@@ -197,7 +209,10 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
             builder.values.push(owner)
             return
         }
-        let consumed = try builder.consume_local(slot_id, span)
+        let consume_span = if explicit_take && item.children.end > item.children.begin {
+            parsed.nodes[child(parsed, item, 0usize).index as usize].span
+        } else { span }
+        let consumed = try builder.consume_local(slot_id, consume_span)
         let value = try builder.take_value(consumed, span)
         let ty = value.value_type
         builder.values.push(value)
@@ -727,8 +742,9 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
             let conditional = item.kind.is(NodeKind.While)
             let header = builder.continuation(none, span)
             let result = value_type(mut builder.types, fact)
-            let exit = if result.is_present() {
-                present(builder.continuation(if conditional { none } else { result }, span))
+            let exit = if let present(res) = result {
+                let owned_exit = !conditional && owns_value(checked, builder.types, res)
+                present(builder.continuation(if conditional { none } else { present(res) }, span, owned_exit))
             } else { none }
             builder.loops.push(LoopFrame(id.index, header, exit, builder.locals.len(), builder.values.len(), !conditional, 0usize, none,
                 builder.owned.len()))
@@ -1029,6 +1045,17 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                 return
             }
             if let present(Binding.Abort) = fact.binding {
+                let callee_node = parsed.nodes[child(parsed, item, 0usize).index as usize]
+                let is_panic_msg = if callee_node.kind.is(NodeKind.Field) && callee_node.children.end - callee_node.children.begin == 2u32 {
+                    let m_span = parsed.nodes[child(parsed, callee_node, 1usize).index as usize].span
+                    read source.bytes.as_slice()[m_span.begin as usize..m_span.end as usize] == b"panic_message"
+                } else { false }
+                if is_panic_msg && signature.parameters.len() == 1usize && builder.types.is_text_data(signature.parameters[0usize]) {
+                    builder.emit_value(Operation.Parameter(0usize), signature.parameters[0usize], span)
+                    let msg = try builder.pop_value(span)
+                    builder.close(Terminator.Panic(msg.slot))
+                    return
+                }
                 builder.close(Terminator.Abort)
                 return
             }
@@ -1322,6 +1349,27 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                         return
                     }
                 }
+                else if spelling == b"take", parsed.nodes[inner.index as usize].kind.is(NodeKind.Field),
+                    let present(ff) = expressions.expression(inner),
+                    let present(Binding.ProjectPlace(owner, member) | Binding.Project(owner, member) | Binding.LoadField(owner, member)) = ff.binding {
+                    var base_id = child(parsed, parsed.nodes[inner.index as usize], 0usize)
+                    while parsed.nodes[base_id.index as usize].kind.is(NodeKind.Group) {
+                        base_id = child(parsed, parsed.nodes[base_id.index as usize], 0usize)
+                    }
+                    if let present(bf) = expressions.expression(base_id), let present(Binding.Local(s)) = bf.binding,
+                        builder.split_local(s).is_none() {
+                        let fbase = if let present(info) = builder.field_tracks.get(s) {
+                            (*info).0
+                        } else {
+                            let count = checked[owner.module_index].products[owner.index].fields.len()
+                            if count > 0usize { builder.register_field_tracks(s, count) } else { 0usize }
+                        }
+                        if let present(info) = builder.field_tracks.get(s), member < (*info).1 {
+                            builder.work.push(Work.MoveLocal(fbase + member))
+                            builder.has_field_events = true
+                        }
+                    }
+                }
                 else if spelling != b"take" && spelling != b"read" && spelling != b"mut" && spelling != b"*" { throw LoweringError.Inconsistent(span) }
                 if spelling == b"*" { builder.work.push(Work.LoadView(span)) }
                 builder.work.push(Work.Evaluate(inner))
@@ -1421,9 +1469,37 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                     let present(pat_fact) = expressions.expression(pat_id) else { throw LoweringError.Inconsistent(span) }
                     let present(raw_decl_ty) = value_type(mut builder.types, pat_fact) else { throw LoweringError.Inconsistent(span) }
                     let decl_ty = builder.types.stored_type(raw_decl_ty).or(raw_decl_ty)
-                    if builder.types.product_of(decl_ty).is_none(), let present(Binding.Local(slot)) = fact.binding, let present(op) = item.operation {
+                    if let present(Binding.Local(slot)) = fact.binding, let present(op) = item.operation {
                         let keyword = parsed.tokens[op as usize].span
                         let immutable = read source.bytes.as_slice()[keyword.begin as usize..keyword.end as usize] == b"let"
+                        if let present(product) = builder.types.product_of(decl_ty) {
+                            let zero = try emit_zero_value(mut builder, checked, decl_ty, span)
+                            if owns_value(checked, builder.types, decl_ty) {
+                                let root = builder.new_root(decl_ty)
+                                let present(root_id) = root.root else { throw LoweringError.Inconsistent(span) }
+                                builder.emit_value(Operation.InitOwned(root_id, zero.slot), DataType.from_scalar(Scalar.Unit), span)
+                                let _ = try builder.pop_value(span)
+                                try builder.bind_raw(slot, root, span, false)
+                            } else {
+                                try builder.address(zero, span)
+                                let storage = try builder.pop_value(span)
+                                try builder.bind_raw(slot, storage, span, false)
+                            }
+                            let count = checked[product.module_index].products[product.index].fields.len()
+                            if count > 0usize {
+                                let base = builder.register_field_tracks(slot, count)
+                                for m in 0usize..count {
+                                    builder.blocks[builder.current].locals.push(LocalEvent.Declare(base + m, immutable))
+                                }
+                            } else {
+                                let slot_key = slot
+                                let _ = builder.declared_locals.insert(slot_key)
+                                builder.has_field_events = true
+                                builder.blocks[builder.current].locals.push(LocalEvent.Declare(slot, immutable))
+                            }
+                            builder.emit(Operation.Unit, Scalar.Unit, span)
+                            return
+                        }
                         if owns_value(checked, builder.types, decl_ty) {
                             let root = builder.new_root(decl_ty)
                             try builder.bind_raw(slot, root, span, false)
@@ -1433,6 +1509,9 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                             let storage = try builder.pop_value(span)
                             try builder.bind_raw(slot, storage, span, false)
                         }
+                        let slot_key2 = slot
+                        let _ = builder.declared_locals.insert(slot_key2)
+                        builder.has_field_events = true
                         builder.blocks[builder.current].locals.push(LocalEvent.Declare(slot, immutable))
                         builder.emit(Operation.Unit, Scalar.Unit, span)
                         return
@@ -1502,7 +1581,10 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                     builder.values.push(loaded)
                 },
                 present(Binding.Local(id)) => {
-                    if expressions.local_is_taken(id) { builder.blocks[builder.current].locals.push(LocalEvent.Read(id, span)) }
+                    if expressions.local_is_taken(id) || builder.declared_locals.contains(id) {
+                        builder.blocks[builder.current].locals.push(LocalEvent.Read(id, span))
+                    }
+                    builder.emit_whole_read(id, span)
                     let position = try builder.local_position(id, span)
                     let value = builder.locals[position].value
                     let loaded = if fact.pointer.is_present() { value }
@@ -1558,6 +1640,24 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                     if value.root.is_none() && builder.types.stored_type(value.value_type).is_none() {
                         builder.values.push(value)
                         return
+                    }
+                }
+                if let present(Binding.Local(slot)) = base_fact.binding, builder.field_tracks.get(slot).is_present() {
+                    builder.emit_field_event_read(slot, member, span)
+                    if let present(Binding.Project(product, member)) = fact.binding,
+                        let present(res_ty) = value_type(mut builder.types, fact) {
+                        let position = try builder.local_position(slot, span)
+                        let value = builder.locals[position].value
+                        let proj_ty = builder.types.stored_type(res_ty).or(res_ty)
+                        if value.root.is_none() && builder.types.stored_type(value.value_type).is_none() &&
+                            value.value_type.is(builder.types.product_data(product)) {
+                            builder.emit_value(Operation.Project(product, member, value.slot), proj_ty, span)
+                            return
+                        }
+                        if builder.types.place_of(value.value_type).is_present() {
+                            builder.emit_value(Operation.LoadField(product, member, value.slot), proj_ty, span)
+                            return
+                        }
                     }
                 }
             }
