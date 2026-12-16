@@ -9,7 +9,7 @@ import mettle_types.TypeStore
 import super.super.{ CheckError, CheckPhase, Declarations, MacroId, ModuleVisibility, SourceFile, SourceModule, child, declared_module, implicit_module, imported_module, module_step, name, node, parent_scope, source_file, unsupported, inside_module, visible_at }
 import super.derives.{ append_derives, append_member_extension }
 import super.imports.{ collect_scopes, macro_binding, parent_macro_access }
-import super.super.declaration.source_items.{ cfg_attribute, module_declarations }
+import super.super.declaration.source_items.{ baseline_target_feature, cfg_attribute, module_declarations, recognized_target_feature }
 import super.super.assembly
 
 copy type LocalMacro {
@@ -280,6 +280,72 @@ fn empty_macro_edit(span: Span, mut detail: String): Edit throws CheckError {
         success(edit) => take edit,
         failure(error) => { throw macro_error(error) }
     }
+}
+
+fn bool_macro_edit(span: Span, value: bool, mut detail: String): Edit throws CheckError {
+    let decl_bytes: read [u8] = if value { b"macro _m { () => { true } }" } else { b"macro _m { () => { false } }" }
+    let decl_parsed = mettle_syntax.parse(decl_bytes, span.source)
+    let decl_root = decl_parsed.root
+    let decl = node(decl_parsed, child(decl_parsed, node(decl_parsed, decl_root.or_panic()), 0u32))
+    var inv_bytes = with_capacity<u8>(span.end as usize)
+    for _ in 0usize..(span.end as usize) { inv_bytes.push(b' ') }
+    inv_bytes[span.begin as usize] = b'_'
+    inv_bytes[span.begin as usize + 1usize] = b'm'
+    inv_bytes[span.begin as usize + 2usize] = b'!'
+    inv_bytes[span.begin as usize + 3usize] = b'('
+    inv_bytes[span.end as usize - 1usize] = b')'
+    let inv_parsed = mettle_syntax.parse(inv_bytes.as_slice(), span.source)
+    let inv_root = inv_parsed.root
+    let inv = node(inv_parsed, child(inv_parsed, node(inv_parsed, inv_root.or_panic()), 0u32))
+    match take capture mettle_syntax.macros.expand_invocation(decl_bytes, decl_parsed, decl, inv_bytes.as_slice(), inv_parsed, inv, mut detail) {
+        success(edit) => take edit,
+        failure(error) => { throw macro_error(error) }
+    }
+}
+
+fn feature_detector_edit(read bytes: [u8], read parsed: Parsed, invocation: SyntaxNode, mut detail: String): Edit? throws CheckError {
+    let count = invocation.children.end - invocation.children.begin
+    if count == 0u32 { return none }
+    var head = node(parsed, child(parsed, invocation, 0u32))
+    var idx = 0u32
+    while head.kind.is(NodeKind.Attribute) {
+        idx += 1u32
+        if idx >= count { return none }
+        head = node(parsed, child(parsed, invocation, idx))
+    }
+    if !head.kind.is(NodeKind.Name) { return none }
+    let callee = read bytes[head.span.begin as usize..head.span.end as usize]
+    let is_x86 = callee == b"is_x86_feature_detected"
+    let is_aarch64 = callee == b"is_aarch64_feature_detected"
+    if !is_x86 && !is_aarch64 { return none }
+    var arg_tokens = List<u32>()
+    var inside = false
+    for tok_idx in invocation.tokens.begin..invocation.tokens.end {
+        let tok = parsed.tokens[tok_idx as usize]
+        if tok.kind.is(Kind.Space) || tok.kind.is(Kind.Comment) || tok.kind.is(Kind.Newline) { continue }
+        let spelling = read bytes[tok.span.begin as usize..tok.span.end as usize]
+        if !inside {
+            if spelling == b"(" || spelling == b"[" || spelling == b"{" { inside = true }
+            continue
+        }
+        if spelling == b")" || spelling == b"]" || spelling == b"}" { break }
+        arg_tokens.push(tok_idx)
+    }
+    if arg_tokens.len() != 1usize {
+        throw CheckError(CheckPhase.Feature, invocation.span, "target feature detector requires a string literal feature name")
+    }
+    let tok = parsed.tokens[arg_tokens[0usize] as usize]
+    if !tok.kind.is(Kind.Text) || tok.span.end - tok.span.begin < 2u32 {
+        throw CheckError(CheckPhase.Feature, tok.span, "unknown target feature")
+    }
+    let feature = read bytes[tok.span.begin as usize + 1usize..tok.span.end as usize - 1usize]
+    if !recognized_target_feature(feature) {
+        throw CheckError(CheckPhase.Feature, tok.span, "unknown target feature")
+    }
+    if is_aarch64 && !baseline_target_feature(feature) {
+        throw CheckError(CheckPhase.Feature, invocation.span, "unsupported core feature detection: optional Darwin ARM64 features require a hosted detector")
+    }
+    present(try bool_macro_edit(invocation.span, baseline_target_feature(feature), mut detail))
 }
 
 fn resolve_local_macro(read source: SourceFile, read local_macros: Map<List<u8>, List<LocalMacro>>,
@@ -581,6 +647,16 @@ pub fn expand_modules(read sources: List<SourceModule>, read mounts: List<Map<Li
                 }
                 file_edits[sources[index].file].push(take edit)
                 continue
+            }
+            if builtin.is_none() {
+                let feat_opt = try feature_detector_edit(source.bytes.as_slice(), source.syntax, invocation, mut detail)
+                match take feat_opt {
+                    present(edit) => {
+                        file_edits[sources[index].file].push(take edit)
+                        continue
+                    },
+                    none => {}
+                }
             }
             let present(target) = try invocation_target(sources, scopes, mounts[sources[index].package_index], libraries, index,
                 invocation, builtin.is_present(), mut detail) else {

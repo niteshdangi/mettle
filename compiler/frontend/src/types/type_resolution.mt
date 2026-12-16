@@ -1157,11 +1157,14 @@ internal fn collect_erased_types(read sources: List<SourceModule>, mut declarati
         let source = source_file(sources, owner)
         let package_index = sources[owner].package_index
         for item in source.syntax.nodes.as_slice() {
-            if !item.kind.is(NodeKind.TypeErased) || item.children.end - item.children.begin != 1u32 { continue }
+            if !item.kind.is(NodeKind.TypeErased) || item.children.begin >= item.children.end { continue }
             let bound = node(source.syntax, child(source.syntax, item, 0u32))
-            if !bound.kind.is(NodeKind.TypeName) { continue }
+            let head = if bound.kind.is(NodeKind.TypeApply) && bound.children.begin < bound.children.end {
+                node(source.syntax, child(source.syntax, bound, 0u32))
+            } else { bound }
+            if !head.kind.is(NodeKind.TypeName) { continue }
             let success(present(NominalType.Interface(contract))) = capture annotation_nominal(sources, declarations,
-                mounts[package_index], libraries, owner, bound) else { continue }
+                mounts[package_index], libraries, owner, head) else { continue }
             let key = (contract.module_index, contract.index)
             let id = if let present(id) = interned.get(key) { *id } else {
                 let copied0 = key; let _ = interned.insert(copied0, contracts.len())

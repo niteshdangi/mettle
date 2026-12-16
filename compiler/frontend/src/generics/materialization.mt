@@ -72,6 +72,22 @@ fn data_type_is_copy_env(read store: mettle_types.TypeStore, read declarations: 
     store_type_copyable_resolved(declarations, store, dt.id())
 }
 
+fn append_decimal(mut buf: List<u8>, value: usize) {
+    if value == 0usize { buf.push(48u8); return }
+    var digits = List<u8>()
+    var n = value
+    while n > 0usize {
+        digits.push((48usize + (n % 10usize)) as u8)
+        n = n / 10usize
+    }
+    var i = digits.len()
+    while i > 0usize {
+        i -= 1usize
+        let digit = digits[i]
+        buf.push(digit)
+    }
+}
+
 internal fn materialize_closure_env(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
     read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry,
@@ -84,8 +100,14 @@ internal fn materialize_closure_env(read sources: List<SourceModule>, mut declar
         fields.push(ProductField(List<u8>(), FieldType.Store(dt.id()), 0u64, false, expr_node))
     }
     let id = ProductId(owner, declarations[owner].products.len())
-    register_tuple_product(sources, declarations, libraries, mut registry, id, fields.as_slice())
-    let header = ProductHeader(expr_node, b"__closure_env".to_vec(), node(parsed, expr_node),
+    var env_name = b"__closure_env_".to_vec()
+    append_decimal(mut env_name, owner)
+    env_name.push(95u8)
+    append_decimal(mut env_name, id.index)
+    let ty = registry.store.declare_product(env_name.as_slice().to_vec(), copyable)
+    registry.store.register_native_product(id, { let copied0 = ty; copied0 }, false)
+    let _ = registry.products.insert((id.module_index, id.index), ty)
+    let header = ProductHeader(expr_node, take env_name, node(parsed, expr_node),
         Map<List<u8>, usize>(), List<ProductParameter>(), none, none, copyable, false,
         ModuleVisibility.Private, none, none, 0u8)
     declarations[owner].products.push(take header)
@@ -704,6 +726,16 @@ internal fn materialize_generic_apply_product(read sources: List<SourceModule>, 
         let p = po.or_panic()
         declarations[p.module_index].products[p.index].parameters.len()
     }
+    if param_count == 0usize {
+        if is_enum {
+            let eo = enum_origin
+            let _ = declarations[scope].enum_applications.insert(callee.span.begin, eo.or_panic())
+        } else {
+            let po = prod_origin
+            let _ = declarations[scope].product_applications.insert(callee.span.begin, po.or_panic())
+        }
+        return
+    }
     let mode = if outer_env.is_empty() { TypeBindings.Empty } else { TypeBindings.Outer }
     var args = with_capacity<TypeIdentity>(param_count)
     var supplied_count = 0usize
@@ -754,6 +786,12 @@ internal fn materialize_generic_apply_product(read sources: List<SourceModule>, 
                     mut applications, outer_env, TypeWork.Target(scope, actual, mode, 0usize, false))
                 registry.store.identity_named(resolved)
             }
+        } else if actual.kind.is(NodeKind.TypeApply) && declarations[scope].product_applications.contains_key(actual.span.begin) {
+            let pid = *declarations[scope].product_applications.get(actual.span.begin).or_panic()
+            registry.store.identity_named(Pointee.Product(pid))
+        } else if actual.kind.is(NodeKind.TypeApply) && declarations[scope].enum_applications.contains_key(actual.span.begin) {
+            let eid = *declarations[scope].enum_applications.get(actual.span.begin).or_panic()
+            registry.store.identity_named(Pointee.Enumeration(eid))
         } else if actual.kind.is(NodeKind.TypeErased) {
             if let present(shape) = super.super.types.nominal_types.erased_view(declarations, parsed, scope, actual) {
                 registry.store.identity_erased(shape)
@@ -1270,7 +1308,8 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
         (take h, take l)
     }
     let is_single_unsized_lookup = if let present(sig) = header.generics.as_view() {
-        sig.names.len() == 1usize && sig.bounds[0usize].unsized
+        sig.names.len() == 1usize && sig.bounds[0usize].unsized &&
+            (substitutions.contains_key(b"K".to_vec()) || substitutions.contains_key(b"T".to_vec()))
     } else { false }
     if !is_constructor && method_generic.is_none() && header.generics.is_present() && !is_single_unsized_lookup {
         let header_idx = declarations[ext_owner].function_headers.len()
@@ -1590,6 +1629,132 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
         declarations[ext_owner].functions.push(take helper)
         pending.push_back(DefinitionWork(FunctionId(ext_owner, helper_index), List<GenericArgument>()))
     }
+}
+
+fn copy_member_sub_key(read subs: Map<List<u8>, TypeIdentity>, mut out: Map<List<u8>, TypeIdentity>, read key: [u8]) {
+    if !out.contains_key(key.to_vec()) {
+        if let present(found) = subs.get(key.to_vec()) {
+            let v = *found
+            let _ = out.insert(key.to_vec(), v)
+        }
+    }
+}
+
+internal fn prematerialize_specialized_body_types(read sources: List<SourceModule>, mut declarations: List<Declarations>,
+    mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
+    read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry, mut applications: ProductApplications,
+    id: FunctionId, read type_arguments: [GenericArgument]): bool {
+    let owner = id.module_index
+    let body_id = declarations[owner].functions[id.index].body
+    let origin = declarations[owner].parameter_owners[id.index]
+    var outer_env = Map<List<u8>, TypeIdentity>()
+    if origin < declarations[owner].function_headers.len() {
+        if let present(mr) = declarations[owner].function_headers[origin].method_receiver {
+            if let InherentOwner.Product(prod) = mr.owner {
+                if let present(app) = declarations[prod.module_index].products[prod.index].application.as_view() {
+                    let template = read declarations[app.origin.module_index].products[app.origin.index]
+                    for pi in 0usize..template.parameters.len() {
+                        if pi < app.arguments.len() {
+                            let v = app.arguments[pi]
+                            let _ = outer_env.insert(template.parameters[pi].name.as_slice().to_vec(), v)
+                        }
+                    }
+                }
+            }
+        }
+        if let present(sig) = declarations[owner].function_headers[origin].generics.as_view() {
+            for pi in 0usize..sig.names.len() {
+                if pi < type_arguments.len() {
+                    if let present(ti) = type_arguments[pi].find_identity(registry.store) {
+                        let _ = outer_env.insert(sig.names[pi].as_slice().to_vec(), ti)
+                    }
+                }
+            }
+        }
+    }
+    if let present(subs) = declarations[owner].member_substitutions.get(id.index) {
+        if origin < declarations[owner].function_headers.len() {
+            if let present(sig) = declarations[owner].function_headers[origin].generics.as_view() {
+                for pi in 0usize..sig.names.len() {
+                    copy_member_sub_key(subs, mut outer_env, sig.names[pi].as_slice())
+                }
+            }
+        }
+        copy_member_sub_key(subs, mut outer_env, b"Self")
+        copy_member_sub_key(subs, mut outer_env, b"T")
+        copy_member_sub_key(subs, mut outer_env, b"U")
+        copy_member_sub_key(subs, mut outer_env, b"K")
+        copy_member_sub_key(subs, mut outer_env, b"V")
+        copy_member_sub_key(subs, mut outer_env, b"A")
+        copy_member_sub_key(subs, mut outer_env, b"B")
+        copy_member_sub_key(subs, mut outer_env, b"F")
+        copy_member_sub_key(subs, mut outer_env, b"I")
+        copy_member_sub_key(subs, mut outer_env, b"E")
+        copy_member_sub_key(subs, mut outer_env, b"R")
+        copy_member_sub_key(subs, mut outer_env, b"Q")
+        copy_member_sub_key(subs, mut outer_env, b"H")
+        copy_member_sub_key(subs, mut outer_env, b"P")
+        copy_member_sub_key(subs, mut outer_env, b"S")
+    }
+    let source = source_file(sources, owner)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    var stack = List<(NodeId, bool)>()
+    stack.push((body_id, false))
+    var changed = false
+    while !stack.is_empty() {
+        let (nid, visited) = stack.pop().or_panic()
+        let n = node(parsed, nid)
+        if !visited {
+            stack.push((nid, true))
+            var ci = n.children.end
+            while ci > n.children.begin {
+                ci -= 1u32
+                stack.push((parsed.children[ci as usize], false))
+            }
+            continue
+        }
+        if n.kind.is(NodeKind.TypeApply) || n.kind.is(NodeKind.GenericApply) {
+            if let success(_) = capture materialize_generic_apply_product(sources, mut declarations, mut layouts, mounts,
+                libraries, mut registry, mut applications, owner, nid, n.span, outer_env) {
+                changed = true
+            }
+        } else if n.kind.is(NodeKind.TypePointer) && n.children.end > n.children.begin {
+            if let success(acc) = capture thin_pointer_access(bytes, parsed, n) {
+                let inner = node(parsed, child(parsed, n, 0u32))
+                var inner_pt: Pointee? = none
+                if inner.kind.is(NodeKind.TypeApply) {
+                    if let present(pid) = declarations[owner].product_applications.get(inner.span.begin) {
+                        inner_pt = present(Pointee.Product(*pid))
+                    } else if let present(eid) = declarations[owner].enum_applications.get(inner.span.begin) {
+                        inner_pt = present(Pointee.Enumeration(*eid))
+                    }
+                } else if inner.kind.is(NodeKind.TypeName) && inner.children.end - inner.children.begin == 1u32 {
+                    if let success(nm) = take capture name(bytes, parsed, node(parsed, child(parsed, inner, 0u32))) {
+                        if let present(ti) = outer_env.get(nm) {
+                            if !ti.is_unknown() {
+                                if let present(pt) = registry.store.identity_pointee(*ti) { inner_pt = present(pt) }
+                                else { inner_pt = present(Pointee.Store(ti.id())) }
+                            }
+                        }
+                    }
+                }
+                if inner_pt.is_none() {
+                    let mode = if outer_env.is_empty() { TypeBindings.Empty } else { TypeBindings.Outer }
+                    if let success(pt) = capture resolve_concrete_type(sources, mut declarations, mounts, libraries,
+                        mut registry, mut applications, outer_env, TypeWork.Target(owner, inner, mode, 0usize, false)) {
+                        inner_pt = present(pt)
+                    }
+                }
+                if let present(pt) = inner_pt {
+                    let ptr_tid = pointer_identity(sources, declarations, libraries, mut registry, acc, pt)
+                    let _ = pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Mut, Pointee.Store(ptr_tid))
+                    let _ = pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Read, Pointee.Store(ptr_tid))
+                }
+            }
+        }
+    }
+    changed
 }
 
 internal fn materialize_unary_default(read sources: List<SourceModule>, mut declarations: List<Declarations>,

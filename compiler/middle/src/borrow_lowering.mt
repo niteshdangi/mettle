@@ -519,6 +519,192 @@ fn result_sources(mut function: BorrowFunction, read file: SourceFile, read sour
     }
 }
 
+fn is_ident_byte(byte: u8): bool {
+    (byte >= b'a' && byte <= b'z') || (byte >= b'A' && byte <= b'Z') || (byte >= b'0' && byte <= b'9') || byte == b'_'
+}
+
+fn is_space_byte(byte: u8): bool {
+    byte == b' ' || byte == b'\t' || byte == b'\n' || byte == b'\r'
+}
+
+fn trimmed_bytes(read bytes: [u8]): List<u8> {
+    var start = 0usize
+    var stop = bytes.len()
+    while start < stop && is_space_byte(bytes[start]) { start += 1usize }
+    while stop > start && is_space_byte(bytes[stop - 1usize]) { stop -= 1usize }
+    bytes[start..stop].to_vec()
+}
+
+fn extract_within_regions(read bytes: [u8]): List<List<u8>> {
+    var regions = List<List<u8>>()
+    var at = 0usize
+    while at < bytes.len() {
+        if !is_ident_byte(bytes[at]) { at += 1usize; continue }
+        let first = at
+        while at < bytes.len() && is_ident_byte(bytes[at]) { at += 1usize }
+        if (read bytes[first..at]) != b"Within" { continue }
+        var pos = at
+        while pos < bytes.len() && is_space_byte(bytes[pos]) { pos += 1usize }
+        if pos >= bytes.len() || bytes[pos] != b'<' { continue }
+        pos += 1usize
+        while pos < bytes.len() && is_space_byte(bytes[pos]) { pos += 1usize }
+        let kw_start = pos
+        while pos < bytes.len() && is_ident_byte(bytes[pos]) { pos += 1usize }
+        if (read bytes[kw_start..pos]) != b"region" { continue }
+        while pos < bytes.len() && is_space_byte(bytes[pos]) { pos += 1usize }
+        let reg_start = pos
+        while pos < bytes.len() && is_ident_byte(bytes[pos]) { pos += 1usize }
+        if pos == reg_start || (read bytes[reg_start..pos]) == b"static" { continue }
+        var close = pos
+        while close < bytes.len() && is_space_byte(bytes[close]) { close += 1usize }
+        if close < bytes.len() && bytes[close] == b'>' {
+            regions.push(bytes[reg_start..pos].to_vec())
+        }
+    }
+    regions
+}
+
+fn slice_mentions_region(read bytes: [u8], read reg: [u8]): bool {
+    var at = 0usize
+    while at < bytes.len() {
+        if !is_ident_byte(bytes[at]) { at += 1usize; continue }
+        let first = at
+        while at < bytes.len() && is_ident_byte(bytes[at]) { at += 1usize }
+        let word = read bytes[first..at]
+        if word != b"region" && word != b"from" { continue }
+        var pos = at
+        while pos < bytes.len() && is_space_byte(bytes[pos]) { pos += 1usize }
+        if pos < bytes.len() && bytes[pos] == b'(' {
+            pos += 1usize
+            while pos < bytes.len() && bytes[pos] != b')' {
+                if !is_ident_byte(bytes[pos]) { pos += 1usize; continue }
+                let id_start = pos
+                while pos < bytes.len() && is_ident_byte(bytes[pos]) { pos += 1usize }
+                if (read bytes[id_start..pos]) == reg { return true }
+            }
+        } else {
+            let id_start = pos
+            while pos < bytes.len() && is_ident_byte(bytes[pos]) { pos += 1usize }
+            if pos > id_start && (read bytes[id_start..pos]) == reg { return true }
+        }
+    }
+    false
+}
+
+// Records `(source, target)` parameter pairs permitted by `Within<region r>` bounds.
+fn compute_within_flows(mut function: BorrowFunction, read file: SourceFile, read source: frontend.Function): Unit {
+    if function.parameters < 2usize { return }
+    let declaration = node(file, source.declaration)
+    var subjects = List<List<u8>>()
+    var regions = List<List<u8>>()
+    var params_node: NodeId? = none
+    for index in 0usize..arity(declaration) {
+        let cid = child(file.syntax, declaration, index)
+        let part = node(file, cid)
+        if part.kind.is(NodeKind.Parameters) { params_node = present(cid) }
+        else if part.kind.is(NodeKind.GenericParameters) {
+            for g in 0usize..arity(part) {
+                let gp = node(file, child(file.syntax, part, g))
+                if arity(gp) < 2usize { continue }
+                let subj = text(file, node(file, child(file.syntax, gp, 0usize)).span)
+                for b in 1usize..arity(gp) {
+                    let bnode = node(file, child(file.syntax, gp, b))
+                    if !bnode.kind.is(NodeKind.Bounds) { continue }
+                    let found = extract_within_regions(read file.bytes.as_slice()[bnode.span.begin as usize..bnode.span.end as usize])
+                    for ri in 0usize..found.len() {
+                        subjects.push(subj.as_slice().to_vec())
+                        regions.push(found[ri].as_slice().to_vec())
+                    }
+                }
+            }
+        } else if part.kind.is(NodeKind.Constraints) {
+            for c in 0usize..arity(part) {
+                let cn = node(file, child(file.syntax, part, c))
+                if arity(cn) < 2usize { continue }
+                let snode = node(file, child(file.syntax, cn, 0usize))
+                let subj = trimmed_bytes(read file.bytes.as_slice()[snode.span.begin as usize..snode.span.end as usize])
+                let bnode = node(file, child(file.syntax, cn, 1usize))
+                if !bnode.kind.is(NodeKind.Bounds) { continue }
+                let found = extract_within_regions(read file.bytes.as_slice()[bnode.span.begin as usize..bnode.span.end as usize])
+                for ri in 0usize..found.len() {
+                    subjects.push(subj.as_slice().to_vec())
+                    regions.push(found[ri].as_slice().to_vec())
+                }
+            }
+        }
+    }
+    if subjects.is_empty() { return }
+    var param_spans = List<(usize, usize)?>()
+    for _ in 0usize..function.parameters { var empty: (usize, usize)? = none; param_spans.push(empty) }
+    if let present(pid) = params_node {
+        let plist = node(file, pid)
+        for pi in 0usize..arity(plist) {
+            let pnode = node(file, child(file.syntax, plist, pi))
+            var pname_id: NodeId? = none
+            var ptype_id: NodeId? = none
+            for ci in 0usize..arity(pnode) {
+                let ch = child(file.syntax, pnode, ci)
+                let ck = node(file, ch).kind
+                if ck.is(NodeKind.Modifier) || ck.is(NodeKind.DefaultValue) { continue }
+                if pname_id.is_none() { pname_id = present(ch) }
+                else if ptype_id.is_none() { ptype_id = present(ch) }
+            }
+            if let present(nid) = pname_id {
+                if let present(tid) = ptype_id {
+                    let pname = text(file, node(file, nid).span)
+                    let tspan = node(file, tid).span
+                    for slot in 0usize..function.parameters {
+                        if function.locals[slot].name.as_slice() == pname.as_slice() {
+                            param_spans[slot] = present((tspan.begin as usize, tspan.end as usize))
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    var owner_header: (usize, usize)? = none
+    if function.locals[0usize].name.as_slice() == b"self".as_slice() && param_spans[0usize].is_none() {
+        var best_begin = 0u32
+        var found_owner = false
+        for ni in 0usize..file.syntax.nodes.len() {
+            let n = file.syntax.nodes[ni]
+            if (n.kind.is(NodeKind.Extension) || n.kind.is(NodeKind.Product)) &&
+                n.span.begin <= declaration.span.begin && declaration.span.end <= n.span.end {
+                if !found_owner || n.span.begin >= best_begin {
+                    best_begin = n.span.begin
+                    found_owner = true
+                }
+            }
+        }
+        if found_owner && best_begin < declaration.span.begin {
+            owner_header = present((best_begin as usize, declaration.span.begin as usize))
+        }
+    }
+    for pair in 0usize..subjects.len() {
+        let subj = read subjects[pair]
+        let reg = read regions[pair]
+        for src in 0usize..function.parameters {
+            let present((sb, se)) = param_spans[src] else { continue }
+            let stype = trimmed_bytes(read file.bytes.as_slice()[sb..se])
+            if stype.as_slice() != subj.as_slice() { continue }
+            for dst in 0usize..function.parameters {
+                if dst == src { continue }
+                let target_span = if let present(sp) = param_spans[dst] { present(sp) }
+                    else if dst == 0usize { owner_header } else { none }
+                let present((tb, te)) = target_span else { continue }
+                if !slice_mentions_region(read file.bytes.as_slice()[tb..te], reg.as_slice()) { continue }
+                var exists = false
+                for existing in 0usize..function.within_flows.len() {
+                    let f = function.within_flows[existing]
+                    if f.source == src && f.target == dst { exists = true; break }
+                }
+                if !exists { function.within_flows.push(WithinFlow(src + 0usize, dst + 0usize)) }
+            }
+        }
+    }
+}
+
 // A result that holds no view, only erased payloads (an `Error` with a `Heap<any CoreError>`), can carry
 // nothing borrowed from an input but the erased payloads that input holds, as in the seed's region pass.
 fn erased_only(read types: mettle_types.TypeStore, ty: TypeId): bool {
@@ -972,7 +1158,11 @@ fn index_place(mut state: Lowering, read source: SourceFile, read facts: BodyFac
             { let copied0 = value; operands.push(copied0) }
         }
         let present(found) = fact_type(mut types, facts, id) else { throw Unsupported(item.span, 472u32) }
-        view = if types.is_view(found) { found } else { types.view_type(found, mode) }
+        view = if types.is_view(found) {
+            if exclusive && (if let ParameterMode.Mut = types.view(found).mode { false } else { true }) {
+                types.view_type(types.view(found).payload, ParameterMode.Mut, types.view(found).lifetime)
+            } else { found }
+        } else { types.view_type(found, mode) }
         op = if exclusive { BorrowOp.SliceBorrowMut } else { BorrowOp.SliceBorrowRead }
     } else {
         let value = try expression(mut state, source, facts, context, mut types, index_id)
@@ -1782,8 +1972,28 @@ fn builtin_call(mut state: Lowering, read source: SourceFile, read facts: BodyFa
             // An entry on the call itself says how an outer consumer uses this call's
             // result (a temporary receiver), not how this call takes its own receiver.
             let by_call = if let present(frontend.MutArgument.Temporary(_)) = facts.mutable_argument(id) { false } else { !facts.mutable_argument(id).is_none() }
-            let exclusive = by_call || !facts.mutable_argument(base).is_none() ||
+            let mut_arg = by_call || !facts.mutable_argument(base).is_none() ||
                 member_name.as_slice() == b"split_at_mut" || member_name.as_slice() == b"as_mut"
+            var is_shared_cell_op = false
+            let mname = member_name.as_slice()
+            if mname == b"borrow" || mname == b"borrow_mut" || mname == b"try_borrow" ||
+                mname == b"try_borrow_mut" || mname == b"get_ref" {
+                if let present(raw_base) = fact_type(mut types, facts, base) {
+                    var bty = remap_cell_type(context.cell_remap, mut types, raw_base)
+                    if types.is_view(bty) { bty = types.view(bty).payload }
+                    if types.is_product(bty) {
+                        let bkind = types.product(bty).kind
+                        if (if let AggregateKind.RefCell = bkind { true } else { false }) &&
+                            (mname == b"borrow" || mname == b"borrow_mut" || mname == b"try_borrow" || mname == b"try_borrow_mut") {
+                            is_shared_cell_op = true
+                        } else if ((if let AggregateKind.Ref = bkind { true } else { false }) ||
+                            (if let AggregateKind.RefMut = bkind { true } else { false })) && mname == b"get_ref" {
+                            is_shared_cell_op = true
+                        }
+                    }
+                }
+            }
+            var exclusive = if is_shared_cell_op { false } else { mut_arg }
             if exclusive && std.env.var_os(std.ffi.os_str_from_text("METTLE_LOWERING_NOTES")).is_present() {
                 std.io.eprint(f"mettle: note: exclusive receiver at {item.span.begin} (call {by_call})\n")
             }
@@ -1797,8 +2007,18 @@ fn builtin_call(mut state: Lowering, read source: SourceFile, read facts: BodyFa
                 place.project(Projection.dereference())
                 ty = types.view(ty).payload
             }
+            if exclusive && types.is_product(ty) {
+                let rkind = types.product(ty).kind
+                if ((if let AggregateKind.RefCell = rkind { true } else { false }) &&
+                    (mname == b"borrow" || mname == b"borrow_mut" || mname == b"try_borrow" || mname == b"try_borrow_mut")) ||
+                    (((if let AggregateKind.Ref = rkind { true } else { false }) ||
+                        (if let AggregateKind.RefMut = rkind { true } else { false })) && mname == b"get_ref") {
+                    exclusive = false
+                }
+            }
             recv_ty = ty
-            if !exclusive && !types.is_view(found) && fat_pair(types, ty) {
+            if !exclusive && !types.is_view(found) &&
+                (fat_pair(types, ty) || types.byte_slice_pointer_of(DataType.Store(ty)).is_present()) {
                 let value = state.emit(BorrowOp.Load, ty, ValueAccess.Read, List<BorrowValue>(), present(place.duplicate()), item.span)
                 { let copied0 = value; operands.push(copied0) }
             } else {
@@ -2626,8 +2846,12 @@ fn call(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, rea
         },
         _ => {}
     }
-    if let Binding.Construct(_) = binding {
-        let present(ty) = fact_type(mut types, facts, id) else { throw Unsupported(item.span, 1698u32) }
+    if let Binding.Construct(prod) = binding {
+        let present(raw_ty) = fact_type(mut types, facts, id) else { throw Unsupported(item.span, 1698u32) }
+        let ty = if types.is_view(raw_ty) {
+            let pd = types.product_data(prod)
+            canonical(mut types, pd)
+        } else { raw_ty }
         var has_named = false
         for index in 0usize..arguments.len() {
             if node(source, arguments[index]).kind.is(NodeKind.NamedArgument) { has_named = true; break }
@@ -2836,7 +3060,17 @@ fn branch(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, r
     var result = TypeId.unknown()
     state.enter(yes)
     let taken = try expression(mut state, source, facts, context, mut types, child(source.syntax, item, 1usize))
-    state.close_scope(types, item.span)
+    let branch_scope = state.scope()
+    var branch_exit_span = item.span
+    var loc_idx = state.function.locals.len()
+    while loc_idx > 0usize {
+        loc_idx -= 1usize
+        if state.function.locals[loc_idx].scope == branch_scope {
+            branch_exit_span = state.function.locals[loc_idx].span
+            break
+        }
+    }
+    state.close_scope(types, branch_exit_span)
     while state.names.len() > visible { let _ = state.names.pop() }
     if state.live {
         result = taken.ty
@@ -2935,7 +3169,13 @@ fn bind(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, rea
     let value = try expression(mut state, source, facts, context, mut types, last)
     let fallback = value.ty
     let raw_ty = fact_type(mut types, facts, pattern).or(fallback)
-    let ty = remap_cell_type(context.cell_remap, mut types, raw_ty)
+    var ty = remap_cell_type(context.cell_remap, mut types, raw_ty)
+    if count == 2usize && types.is_view(ty) && types.is_view(value.ty) &&
+        (if let ParameterMode.Mut = types.view(ty).mode { false } else { true }) &&
+        (if let ParameterMode.Mut = types.view(value.ty).mode { true } else { false }) &&
+        types.view(ty).payload.index == types.view(value.ty).payload.index {
+        ty = types.view_type(types.view(ty).payload, ParameterMode.Mut, types.view(ty).lifetime)
+    }
     let local_id = state.declare(take name, ty, mutable_binding, item.span)
     state.store(Place.of_local(local_id), value, item.span)
     state.unit(types, item.span)
@@ -3034,7 +3274,11 @@ fn unary(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, re
         let spelled_payload = if types.is_view(raw_ty) { types.view(raw_ty).payload } else { raw_ty }
         if spelled_payload.index == unit_index, let present(found) = state.place_type(types, place),
             !found.is_unknown(), found.index != unit_index { raw_ty = found }
-        let ty = if types.is_view(raw_ty) { raw_ty } else { types.view_type(raw_ty, if is_mut { ParameterMode.Mut } else { ParameterMode.Read }) }
+        let ty = if types.is_view(raw_ty) {
+            if is_mut && (if let ParameterMode.Mut = types.view(raw_ty).mode { false } else { true }) {
+                types.view_type(types.view(raw_ty).payload, ParameterMode.Mut, types.view(raw_ty).lifetime)
+            } else { raw_ty }
+        } else { types.view_type(raw_ty, if is_mut { ParameterMode.Mut } else { ParameterMode.Read }) }
         let op = if is_mut { BorrowOp.ViewMut } else { BorrowOp.ViewRead }
         return state.emit(op, ty, ValueAccess.Owned, List<BorrowValue>(), present(take place), item.span)
     }
@@ -3266,7 +3510,21 @@ fn dispatch(mut state: Lowering, read source: SourceFile, read facts: BodyFacts,
         },
         NodeKind.Owner => {
             if arity(item) >= 1usize {
-                return try expression(mut state, source, facts, context, mut types, child(source.syntax, item, arity(item) - 1usize))
+                var target = child(source.syntax, item, arity(item) - 1usize)
+                let target_node = node(source, target)
+                if target_node.kind.is(NodeKind.Arguments) && arity(target_node) >= 1usize {
+                    target = child(source.syntax, target_node, 0usize)
+                }
+                let inner = try expression(mut state, source, facts, context, mut types, target)
+                if let present(raw_ty) = fact_type(mut types, facts, id) {
+                    let ty = remap_cell_type(context.cell_remap, mut types, raw_ty)
+                    if ty.index != inner.ty.index {
+                        var operands = List<BorrowValue>()
+                        { let copied0 = inner; operands.push(copied0) }
+                        return state.emit(BorrowOp.Construct, ty, ValueAccess.Owned, take operands, none, item.span)
+                    }
+                }
+                return inner
             }
             return state.unit(types, item.span)
         },
@@ -3427,6 +3685,7 @@ fn lower_body(read source: SourceFile, read facts: BodyFacts, read context: Cont
         function.locals[p].ty = canonical(mut types, DataType.Store(function.locals[p].ty))
     }
     result_sources(mut function, source, signature, types)
+    compute_within_flows(mut function, source, signature)
     var scopes = List<usize>()
     scopes.push(0usize)
     var names = List<Named>()
@@ -3573,9 +3832,15 @@ pub fn lower_borrow_program_with_reused(read sources: List<SourceModule>, read c
                     (name == b"RefCell" || name == b"RefMut" || name == b"Ref") &&
                     decl_idx < cell_parsed.nodes.len() && cell_parsed.nodes[decl_idx].kind.is(NodeKind.Module) {
                     let prod_ty = type_id(types.product_data(ProductId(cm, p)))
-                    if types.is_product(prod_ty) && !types.product(prod_ty).fields.is_empty() {
-                        let fcount = types.product(prod_ty).fields.len()
-                        let payload = types.product(prod_ty).fields[fcount - 1usize].ty
+                    if types.is_product(prod_ty) {
+                        let payload = if !types.product(prod_ty).fields.is_empty() {
+                            let fcount = types.product(prod_ty).fields.len()
+                            types.product(prod_ty).fields[fcount - 1usize].ty
+                        } else if !types.product(prod_ty).generic_arguments.is_empty() {
+                            types.product(prod_ty).generic_arguments[0usize]
+                        } else {
+                            prod.fields[prod.fields.len() - 1usize].field_type.id()
+                        }
                         var cell_comps = List<TypeId>()
                         cell_comps.push(payload)
                         let cell_ty = types.structural(AggregateKind.RefCell, take cell_comps)
@@ -3699,6 +3964,7 @@ pub fn lower_borrow_program_with_reused(read sources: List<SourceModule>, read c
                     } else {
                         result_sources(mut declared, source, signature, types)
                     }
+                    compute_within_flows(mut declared, source, signature)
                     functions.push(take declared)
                 }
             }

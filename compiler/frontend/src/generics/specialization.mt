@@ -22,8 +22,9 @@ import super.super.declaration.declaration_syntax.{ contains_generic_parameter, 
 import super.generic_bodies.{ dependent_product_parts, generic_type_argument, require_call_safety };
 import super.super.resolution.name_lookup.{ function_target, module_target, same_type_identity, static_method_path };
 import super.super.resolution.intrinsics.macro_reference_scope;
+import super.applications.binary_product_key;
 import super.obligations.{ dependent_copy_product, dependent_enum_instance, dependent_product_instance, dependent_product2_instance,
-    generic_obligations, has_resolved_obligations, require_all_concrete_bounds, require_concrete_bounds, typed_bound_method };
+    generic_obligations, has_resolved_obligations, nominal_bound, require_all_concrete_bounds, require_concrete_bounds, typed_bound_method };
 import super.super.checking.places.{ checked_place, ungroup };
 import super.super.checking.body_checking.expression;
 import super.super.checking.arguments.{ call_argument, call_argument_value, format_argument, optional_cell_argument, place_argument };
@@ -1082,88 +1083,86 @@ internal fn generic_call_argument<region r>(read context: Context<region r>, ann
     }
     if annotation.kind.is(NodeKind.TypeApply),
         context.declarations[owner].product_applications.get(annotation.span.begin).is_none() {
-        let has_subs = context.declarations[owner].member_substitutions.contains_key(context.owner.index)
-        let has_targs = !context.type_arguments.is_empty()
-        if has_subs || has_targs {
-            let head = node(parsed, child(parsed, annotation, 0u32))
-            if let success(present(nom)) = capture annotation_nominal(context.sources, context.declarations,
-                context.mounts, context.libraries, owner, head) {
-                let args_node = node(parsed, child(parsed, annotation, 1u32))
-                var wanted = List<TypeIdentity>()
-                var all_ok = true
-                for ai in args_node.children.begin..args_node.children.end {
-                    let targ = node(parsed, parsed.children[ai as usize])
-                    if targ.kind.is(NodeKind.TypeRegionArgument) { continue }
-                    let inner = if targ.kind.is(NodeKind.TypeArgument) && targ.children.end - targ.children.begin == 1u32 {
-                        node(parsed, child(parsed, targ, 0u32))
-                    } else { targ }
-                    var resolved_ti: TypeIdentity? = none
-                    if let success(arg) = capture generic_call_argument(context, inner) {
-                        resolved_ti = arg.find_identity(context.types.store)
-                    }
-                    if let present(ti) = resolved_ti { wanted.push(ti) }
-                    else { all_ok = false; break }
+        let head = node(parsed, child(parsed, annotation, 0u32))
+        if let success(present(nom)) = capture annotation_nominal(context.sources, context.declarations,
+            context.mounts, context.libraries, owner, head) {
+            let args_node = node(parsed, child(parsed, annotation, 1u32))
+            var wanted = List<TypeIdentity>()
+            var all_ok = true
+            for ai in args_node.children.begin..args_node.children.end {
+                let targ = node(parsed, parsed.children[ai as usize])
+                if targ.kind.is(NodeKind.TypeRegionArgument) { continue }
+                let inner = if targ.kind.is(NodeKind.TypeArgument) && targ.children.end - targ.children.begin == 1u32 {
+                    node(parsed, child(parsed, targ, 0u32))
+                } else { targ }
+                var resolved_ti: TypeIdentity? = none
+                if let success(arg) = capture generic_call_argument(context, inner) {
+                    resolved_ti = arg.find_identity(context.types.store)
                 }
-                if all_ok {
-                    match nom {
-                        NominalType.Product(target) => {
-                            let origin_params = read context.declarations[target.module_index].products[target.index].parameters
-                            let orig_mounts = read context.package_mounts[context.sources[target.module_index].package_index]
-                            if wanted.len() < origin_params.len() {
-                                for pi in wanted.len()..origin_params.len() {
-                                    let present(def_node) = origin_params[pi].default_type else { all_ok = false; break }
-                                    if let success(pt) = capture product_pointee(context.sources, context.declarations, orig_mounts,
-                                        context.libraries, target.module_index, none, def_node),
-                                        let present(dti) = context.types.store.find_identity_named(pt) {
-                                        wanted.push(dti)
-                                    } else { all_ok = false; break }
-                                }
+                if let present(ti) = resolved_ti { wanted.push(ti) }
+                else { all_ok = false; break }
+            }
+            if all_ok {
+                match nom {
+                    NominalType.Product(target) => {
+                        let origin_params = read context.declarations[target.module_index].products[target.index].parameters
+                        let orig_mounts = read context.package_mounts[context.sources[target.module_index].package_index]
+                        if wanted.len() < origin_params.len() {
+                            for pi in wanted.len()..origin_params.len() {
+                                let present(def_node) = origin_params[pi].default_type else { all_ok = false; break }
+                                if let success(pt) = capture product_pointee(context.sources, context.declarations, orig_mounts,
+                                    context.libraries, target.module_index, none, def_node),
+                                    let present(dti) = context.types.store.find_identity_named(pt) {
+                                    wanted.push(dti)
+                                } else { all_ok = false; break }
                             }
-                            if all_ok && wanted.len() == origin_params.len() {
-                                let candidates = read context.declarations[target.module_index].products
-                                for ci in 0usize..candidates.len() {
-                                    if let present(app) = candidates[ci].application.as_view(),
-                                        app.origin.is(target) && app.arguments.len() == wanted.len() {
-                                        var eq = true
-                                        for pi in 0usize..wanted.len() {
-                                            if !same_type_identity(app.arguments[pi], wanted[pi]) { eq = false; break }
-                                        }
-                                        if eq { return GenericArgument.Store(context.types.store.product_data(ProductId(target.module_index, ci)).id()) }
+                        }
+                        if all_ok && wanted.len() == origin_params.len() {
+                            let candidates = read context.declarations[target.module_index].products
+                            for ci in 0usize..candidates.len() {
+                                if let present(app) = candidates[ci].application.as_view(),
+                                    app.origin.is(target) && app.arguments.len() == wanted.len() {
+                                    var eq = true
+                                    for pi in 0usize..wanted.len() {
+                                        if !same_type_identity(app.arguments[pi], wanted[pi]) { eq = false; break }
                                     }
+                                    if eq { return GenericArgument.Store(context.types.store.product_data(ProductId(target.module_index, ci)).id()) }
                                 }
                             }
-                        },
-                        NominalType.Enumeration(target) => {
-                            let origin_params = read context.declarations[target.module_index].enumerations[target.index].parameters
-                            let orig_mounts = read context.package_mounts[context.sources[target.module_index].package_index]
-                            if wanted.len() < origin_params.len() {
-                                for pi in wanted.len()..origin_params.len() {
-                                    let present(def_node) = origin_params[pi].default_type else { all_ok = false; break }
-                                    if let success(pt) = capture product_pointee(context.sources, context.declarations, orig_mounts,
-                                        context.libraries, target.module_index, none, def_node),
-                                        let present(dti) = context.types.store.find_identity_named(pt) {
-                                        wanted.push(dti)
-                                    } else { all_ok = false; break }
-                                }
+                        }
+                    },
+                    NominalType.Enumeration(target) => {
+                        let origin_params = read context.declarations[target.module_index].enumerations[target.index].parameters
+                        let orig_mounts = read context.package_mounts[context.sources[target.module_index].package_index]
+                        if wanted.len() < origin_params.len() {
+                            for pi in wanted.len()..origin_params.len() {
+                                let present(def_node) = origin_params[pi].default_type else { all_ok = false; break }
+                                if let success(pt) = capture product_pointee(context.sources, context.declarations, orig_mounts,
+                                    context.libraries, target.module_index, none, def_node),
+                                    let present(dti) = context.types.store.find_identity_named(pt) {
+                                    wanted.push(dti)
+                                } else { all_ok = false; break }
                             }
-                            if all_ok && wanted.len() == origin_params.len() {
-                                let candidates = read context.declarations[target.module_index].enumerations
-                                for ci in 0usize..candidates.len() {
-                                    if let present(app) = candidates[ci].application.as_view(),
-                                        app.origin.is(target) && app.arguments.len() == wanted.len() {
-                                        var eq = true
-                                        for pi in 0usize..wanted.len() {
-                                            if !same_type_identity(app.arguments[pi], wanted[pi]) { eq = false; break }
-                                        }
-                                        if eq { return GenericArgument.Store(context.types.store.enumeration_data(EnumId(target.module_index, ci)).id()) }
+                        }
+                        if all_ok && wanted.len() == origin_params.len() {
+                            let candidates = read context.declarations[target.module_index].enumerations
+                            for ci in 0usize..candidates.len() {
+                                if let present(app) = candidates[ci].application.as_view(),
+                                    app.origin.is(target) && app.arguments.len() == wanted.len() {
+                                    var eq = true
+                                    for pi in 0usize..wanted.len() {
+                                        if !same_type_identity(app.arguments[pi], wanted[pi]) { eq = false; break }
                                     }
+                                    if eq { return GenericArgument.Store(context.types.store.enumeration_data(EnumId(target.module_index, ci)).id()) }
                                 }
                             }
-                        },
-                        _ => {}
-                    }
+                        }
+                    },
+                    _ => {}
                 }
             }
+        }
+        if context.declarations[owner].member_substitutions.contains_key(context.owner.index) || !context.type_arguments.is_empty() {
             throw unsupported(annotation.span)
         }
     }
@@ -1479,8 +1478,38 @@ fn closure_env_from_value<region r>(read context: Context<region r>, value: Valu
     present((env_id, *invoke_fn))
 }
 
+fn resolve_deferred_callback_output<region r>(read context: Context<region r>, declaration: FunctionDeclaration,
+    out_id: NodeId): DataType throws CheckError {
+    let decl_module = declaration.module_index
+    let decl_src = source_file(context.sources, decl_module)
+    let decl_parsed = read decl_src.syntax
+    let decl_bytes = decl_src.bytes.as_slice()
+    let decl_mounts = read context.package_mounts[context.sources[decl_module].package_index]
+    let out_node = node(decl_parsed, out_id)
+    if out_node.kind.is(NodeKind.TypeName) && out_node.children.end - out_node.children.begin == 1u32,
+        let success(out_name) = capture name(decl_bytes, decl_parsed, node(decl_parsed, child(decl_parsed, out_node, 0u32))) {
+        let header = read context.declarations[decl_module].function_headers[declaration.index]
+        if let present(mr) = header.method_receiver {
+            if let InherentOwner.Product(recv_prod) = mr.owner {
+                if let present(app) = context.declarations[recv_prod.module_index].products[recv_prod.index].application.as_view() {
+                    let origin_params = read context.declarations[app.origin.module_index].products[app.origin.index].parameters
+                    let limit = if origin_params.len() < app.arguments.len() { origin_params.len() } else { app.arguments.len() }
+                    for pi in 0usize..limit {
+                        if origin_params[pi].name == out_name {
+                            return DataType.Store(app.arguments[pi].id())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    try signature_type(context.types.store, context.sources, context.declarations, context.layouts, decl_mounts,
+        context.libraries, decl_module, out_node, true, true, false, true)
+}
+
 fn direct_callback_argument<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
-    decl_module: usize, bound: CallbackBound, read inferred: List<GenericArgument?>): DirectCallbackTarget throws CheckError {
+    declaration: FunctionDeclaration, bound: CallbackBound, read inferred: List<GenericArgument?>): DirectCallbackTarget throws CheckError {
+    let decl_module = declaration.module_index
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
     let operand = ungroup(parsed, id)
@@ -1698,8 +1727,7 @@ fn direct_callback_argument<region r>(read context: Context<region r>, mut body:
                     else { DataType.from_scalar(Scalar.Unit) }
                 },
                 CallbackOutput.Deferred(out_id) => {
-                    try signature_type(context.types.store, context.sources, context.declarations, context.layouts, decl_mounts,
-                        context.libraries, decl_module, node(decl_src.syntax, out_id), true, true, false, true)
+                    try resolve_deferred_callback_output(context, declaration, out_id)
                 }
             }
         }
@@ -1916,7 +1944,7 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
             continue
         }
         if let GenericType.DirectCallback(slot, bound) = parameter {
-            let cb_target = try direct_callback_argument(context, mut body, argument, declaration.module_index, bound, inferred)
+            let cb_target = try direct_callback_argument(context, mut body, argument, declaration, bound, inferred)
             let target = match cb_target {
                 DirectCallbackTarget.Direct(t) => t,
                 DirectCallbackTarget.ClosureEnv(_, t, _) => t
@@ -1950,10 +1978,7 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
             } else if let CallbackOutput.Scalar(scalar) = bound.output, !result.is_scalar(scalar) {
                 throw CheckError(CheckPhase.Type, span, "callback result does not match the callable bound")
             } else if let CallbackOutput.Deferred(output_id) = bound.output {
-                let decl_src = source_file(context.sources, declaration.module_index)
-                let decl_mounts = read context.package_mounts[context.sources[declaration.module_index].package_index]
-                let expected_cb = try signature_type(context.types.store, context.sources, context.declarations, context.layouts,
-                    decl_mounts, context.libraries, declaration.module_index, node(decl_src.syntax, output_id), true, true, false, true)
+                let expected_cb = try resolve_deferred_callback_output(context, declaration, output_id)
                 if !result.is(expected_cb) {
                     throw CheckError(CheckPhase.Type, span, "callback result does not match the callable bound")
                 }
@@ -2415,6 +2440,21 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
             } else { none }
             let present(target) = target_opt else { continue }
             for obligation in generic_obligations(generic.bounds[slot]) {
+                if !obligation.positional.is_empty() {
+                    if let interfaces.Target.Product(target_prod) = target {
+                        if let present(app) = context.declarations[target_prod.module_index].products[target_prod.index].application.as_view() {
+                            for pi in 0usize..obligation.positional.len() {
+                                let target_slot = obligation.positional[pi]
+                                if target_slot < inferred.len() && inferred[target_slot].is_none() && pi < app.arguments.len() {
+                                    if let present(ga) = identity_to_generic_arg(context, app.arguments[pi]) {
+                                        inferred[target_slot] = present(ga)
+                                        assoc_progress = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if obligation.param_equalities.is_empty() { continue }
                 let table = read context.declarations[obligation.contract.module_index].interfaces
                 let success(instance) = capture table.erasure_instance(obligation.contract.index, target, arguments.span) else { continue }
@@ -2441,6 +2481,17 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
             }
         }
     }
+    if let present(expected) = expected_value {
+        if let GenericType.Store(rtid) = generic.result {
+            if let present(rslot) = context.types.store.generic_param_slot(rtid) {
+                if rslot < inferred.len() && inferred[rslot].is_none() {
+                    if let present(stid) = value_type_to_store_id(context.types.store, body.integers, expected) {
+                        inferred[rslot] = present(GenericArgument.Store(stid))
+                    }
+                }
+            }
+        }
+    }
     for i in 0usize..inferred.len() {
         let argument = inferred[i]
         if let present(actual) = argument {
@@ -2458,6 +2509,7 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
         }
     }
     try super.obligations.check_thread_bounds(context, generic, actual_types, node(parsed, id).span)
+    try super.obligations.check_composite_where_obligations(context, mut body, declaration, generic, actual_types, node(parsed, id).span)
     try require_all_concrete_bounds(context, generic, actual_types, arguments.span)
     var result_source: usize? = none
     let (result_data, result_value): (DataType?, ValueType) = if let GenericType.ReadRefCell(slot, source) = generic.result {
@@ -2939,6 +2991,17 @@ internal fn intern_specialization(mut store: mettle_types.TypeStore, take reques
                 take parameters, false, 0usize, InlineHint.Default, false, false, none, none, none, none, List<usize>()))
             let default_index = index
             let _ = declarations[owner].interface_defaults.insert(take default_index, (definition, instance))
+            var cons_subs = Map<List<u8>, TypeIdentity>()
+            let _ = cons_subs.insert(b"Self".to_vec(), TypeIdentity.Store(store.product_data(self_type).id()))
+            if let present(app) = declarations[result.module_index].products[result.index].application.as_view() {
+                let origin_params = read declarations[app.origin.module_index].products[app.origin.index].parameters
+                let limit = if origin_params.len() < app.arguments.len() { origin_params.len() } else { app.arguments.len() }
+                for si in 0usize..limit {
+                    let arg_ti = app.arguments[si]
+                    let _ = cons_subs.insert(origin_params[si].name.as_slice().to_vec(), arg_ti)
+                }
+            }
+            let _ = declarations[owner].member_substitutions.insert(index + 0usize, take cons_subs)
             if record_queries {
                 let stable_ok = store.is_declared_product(self_type) && store.is_declared_product(other_type)
                 let is_reusable = stable_ok && reusable_instances.contains(key)
@@ -3244,4 +3307,475 @@ internal fn intern_specialization(mut store: mettle_types.TypeStore, take reques
         }
     }
     FunctionId(owner, index)
+}
+
+fn consuming_type_params(read bytes: [u8], read parsed: Parsed, binder_id: NodeId): List<(List<u8>, SyntaxNode?)> throws CheckError {
+    var result = List<(List<u8>, SyntaxNode?)>()
+    let binder = node(parsed, binder_id)
+    if binder.kind.is(NodeKind.GenericParameters) {
+        for pos in binder.children.begin..binder.children.end {
+            let param = node(parsed, parsed.children[pos as usize])
+            if param.kind.is(NodeKind.GenericParameter) && param.children.end > param.children.begin {
+                let pname = try name(bytes, parsed, node(parsed, child(parsed, param, 0u32)))
+                let bnd = if param.children.end - param.children.begin >= 2u32 {
+                    let second = node(parsed, child(parsed, param, 1u32))
+                    if second.kind.is(NodeKind.Bounds) { present(second) } else { none }
+                } else { none }
+                result.push((take pname, bnd))
+            }
+        }
+    } else if binder.kind.is(NodeKind.GenericParameter) && binder.children.end > binder.children.begin {
+        let pname = try name(bytes, parsed, node(parsed, child(parsed, binder, 0u32)))
+        let bnd = if binder.children.end - binder.children.begin >= 2u32 {
+            let second = node(parsed, child(parsed, binder, 1u32))
+            if second.kind.is(NodeKind.Bounds) { present(second) } else { none }
+        } else { none }
+        result.push((take pname, bnd))
+    }
+    result
+}
+
+fn consuming_find_callable_bound(read parsed: Parsed, bounds_opt: SyntaxNode?): SyntaxNode? {
+    let present(bounds) = bounds_opt else { return none }
+    for pos in bounds.children.begin..bounds.children.end {
+        let item = node(parsed, parsed.children[pos as usize])
+        if item.kind.is(NodeKind.TypeCallable) { return present(item) }
+    }
+    none
+}
+
+fn consuming_item_data_type<region r>(read context: Context<region r>, definition: interfaces.InterfaceId,
+    instance_index: usize): DataType? {
+    let table = read context.declarations[definition.module_index].interfaces
+    let assoc_count = table.associated_count(definition.index)
+    for ai in 0usize..assoc_count {
+        if table.associated_name(definition.index, ai).as_slice() == b"Item" {
+            if table.deferred_associated_type(instance_index, ai).is_none() &&
+                table.deferred_associated_default(instance_index, ai).is_none() {
+                let pt = table.associated_type(instance_index, ai)
+                return match pt {
+                    Pointee.Scalar(sc) => present(DataType.from_scalar(sc)),
+                    Pointee.Product(p) => present(context.types.store.product_data(p)),
+                    Pointee.Enumeration(e) => present(context.types.store.enumeration_data(e)),
+                    Pointee.Store(tid) => present(DataType.Store(tid)),
+                    _ => if let present(ti) = context.types.store.find_identity_named(pt) { present(DataType.Store(ti.id())) } else { none }
+                }
+            }
+        }
+    }
+    none
+}
+
+fn consuming_scan_captures(read bytes: [u8], read parsed: Parsed, root: NodeId,
+    mut closure_locals: Set<List<u8>>): (List<(List<u8>, NodeId)>, Set<List<u8>>) {
+    var seen_captures = Set<List<u8>>()
+    var written_captures = Set<List<u8>>()
+    var capture_nodes = List<(List<u8>, NodeId)>()
+    var pending = List<NodeId>()
+    pending.push(root)
+    while let present(current) = pending.pop() {
+        let part = node(parsed, current)
+        if part.kind.is(NodeKind.Binding) && part.children.end - part.children.begin >= 2u32 {
+            let pat = node(parsed, child(parsed, part, 0u32))
+            if pat.kind.is(NodeKind.Name) {
+                match take capture name(bytes, parsed, pat) {
+                    success(lname) => { let _ = closure_locals.insert(take lname) },
+                    failure(_) => {}
+                }
+            }
+            pending.push(child(parsed, part, 1u32))
+            continue
+        }
+        if part.kind.is(NodeKind.For) && part.children.end - part.children.begin >= 3u32 {
+            let pat = node(parsed, child(parsed, part, 0u32))
+            if pat.kind.is(NodeKind.Name) {
+                match take capture name(bytes, parsed, pat) {
+                    success(lname) => { let _ = closure_locals.insert(take lname) },
+                    failure(_) => {}
+                }
+            }
+            pending.push(child(parsed, part, 2u32))
+            pending.push(child(parsed, part, 1u32))
+            continue
+        }
+        if part.kind.is(NodeKind.Assign) && part.children.end - part.children.begin >= 2u32 {
+            var lhs = child(parsed, part, 0u32)
+            while (node(parsed, lhs).kind.is(NodeKind.Field) || node(parsed, lhs).kind.is(NodeKind.Index)) &&
+                node(parsed, lhs).children.end > node(parsed, lhs).children.begin {
+                lhs = child(parsed, node(parsed, lhs), 0u32)
+            }
+            if node(parsed, lhs).kind.is(NodeKind.Name),
+                let success(wname) = take capture name(bytes, parsed, node(parsed, lhs)) {
+                let _ = written_captures.insert(wname.as_slice().to_vec())
+            }
+        }
+        if part.kind.is(NodeKind.Field) && part.children.end > part.children.begin {
+            pending.push(child(parsed, part, 0u32))
+            continue
+        }
+        if part.kind.is(NodeKind.Name), let success(cname) = take capture name(bytes, parsed, part) {
+            if !closure_locals.contains(cname) && !seen_captures.contains(cname) {
+                let _ = seen_captures.insert(cname.as_slice().to_vec())
+                capture_nodes.push((cname.as_slice().to_vec(), current))
+            }
+            continue
+        }
+        var cpos = part.children.end
+        while cpos > part.children.begin {
+            cpos -= 1u32
+            let child_node = parsed.children[cpos as usize]
+            pending.push(child_node)
+        }
+    }
+    (take capture_nodes, take written_captures)
+}
+
+internal fn specialize_consuming_method<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
+    declaration: NodeId, definition: interfaces.InterfaceId, instance_index: usize,
+    self_type: ProductId, base: NodeId, temporary: bool, arguments: SyntaxNode,
+    reachable: bool): ValueType? throws CheckError {
+    match capture super.super.interface_solving.interface_defaults.specialize_consuming_method(context, mut body, id,
+        declaration, definition, instance_index, self_type, base, temporary, arguments, reachable) {
+        success(res) => { return res },
+        failure(err) => {
+            let is_feature = if let CheckPhase.Feature = err.phase { true } else { false }
+            if !is_feature || body.product_demand.is_present() || body.closure_demand.is_present() {
+                throw err
+            }
+        }
+    }
+    let source = context.source
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    let owner = context.owner.module_index
+    let def_source = source_file(context.sources, definition.module_index)
+    let def_parsed = read def_source.syntax
+    let def_bytes = def_source.bytes.as_slice()
+    let member = node(def_parsed, declaration)
+    let shape = try interfaces.method_shape(def_bytes, def_parsed, member)
+    let present(binder_id) = shape.type_binder else { throw unsupported(arguments.span) }
+    let present(method_body) = shape.body else { throw unsupported(arguments.span) }
+    if shape.parameters.len() != 1usize { throw unsupported(arguments.span) }
+    if arguments.children.end - arguments.children.begin != 1u32 {
+        throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
+    }
+    let result_node = node(def_parsed, shape.result)
+    if !result_node.kind.is(NodeKind.TypeApply) || result_node.children.end - result_node.children.begin != 2u32 {
+        throw unsupported(result_node.span)
+    }
+    let def_mounts = read context.package_mounts[context.sources[definition.module_index].package_index]
+    let present(NominalType.Product(origin)) = try annotation_nominal(context.sources, context.declarations,
+        def_mounts, context.libraries, definition.module_index, node(def_parsed, child(def_parsed, result_node, 0u32))) else {
+        throw unsupported(result_node.span)
+    }
+    let receiver_span = node(parsed, base).span
+    if !owned_product_value(context.types.store, context.declarations, context.layouts, self_type) {
+        throw unsupported(receiver_span)
+    }
+    let tparams = try consuming_type_params(def_bytes, def_parsed, binder_id)
+    if tparams.is_empty() || tparams.len() > 2usize { throw unsupported(arguments.span) }
+    let argument = child(parsed, arguments, 0u32)
+    let span = node(parsed, argument).span
+    let last_idx = tparams.len() - 1usize
+    let callable_bound = consuming_find_callable_bound(def_parsed, tparams[last_idx].1)
+
+    if callable_bound.is_none() {
+        // Non-callable generic consuming method (e.g., chain<U: Iterator>(take other: U): Chained<Self, U>)
+        if tparams.len() != 1usize { throw unsupported(span) }
+        let present(bounds) = tparams[0usize].1 else { throw unsupported(span) }
+        if bounds.children.end - bounds.children.begin != 1u32 { throw unsupported(span) }
+        let contract = try nominal_bound(context.sources, context.declarations, def_mounts, context.libraries,
+            definition.module_index, node(def_parsed, child(def_parsed, bounds, 0u32)))
+        if !temporary && (try take_owned_place(context, mut body, base, base, reachable, true)).is_none() {
+            throw CheckError(CheckPhase.Ownership, receiver_span, "cannot move out of a viewed place")
+        }
+        let actual = try expression(context, mut body, argument, reachable)
+        if actual.is_none() { return none }
+        let present(ValueType.Product(other_type)) = actual else { throw unsupported(span) }
+        if !owned_product_value(context.types.store, context.declarations, context.layouts, other_type) { throw unsupported(span) }
+        let _ = try context.declarations[contract.module_index].interfaces.read_instance(contract.index, other_type, span)
+        let key = binary_product_key(origin, Pointee.Product(self_type), Pointee.Product(other_type))
+        let present(product) = context.declarations[origin.module_index].binary_product_instances.get(key) else {
+            body.product_demand = present(ProductDemand.Binary(BinaryProductDemand(origin, self_type, other_type, span)))
+            throw unsupported(span)
+        }
+        if !owned_product_value(context.types.store, context.declarations, context.layouts, *product) { throw unsupported(span) }
+        body.specializations.push(Specialization(id, FunctionDeclaration(definition.module_index, declaration.index as usize),
+            SpecializationArguments.ConsumingMethod(method_body, self_type, other_type, *product, definition, instance_index,
+                take shape.locals), if temporary { SpecializedEffect.ConsumingReceiver } else { SpecializedEffect.Plain }))
+        return present(ValueType.Product(*product))
+    }
+
+    // Callable generic consuming method (e.g., map<B, F>, filter<F>, take_while<F>, skip_while<F>, inspect<F>, filter_map<B, F>, map_while<B, F>)
+    if !temporary && (try take_owned_place(context, mut body, base, base, reachable, true)).is_none() {
+        throw CheckError(CheckPhase.Ownership, receiver_span, "cannot move out of a viewed place")
+    }
+    let operand = ungroup(parsed, argument)
+    let item = node(parsed, operand)
+    let present(cb_node) = callable_bound else { throw unsupported(span) }
+    var other_type_opt: ProductId? = none
+    var cb_result_dt_opt: DataType? = none
+
+    if item.kind.is(NodeKind.Closure) {
+        let arity = item.children.end - item.children.begin
+        if arity < 2u32 || arity > 5u32 { throw unsupported(item.span) }
+        let has_mode = node(parsed, child(parsed, item, 0u32)).kind.is(NodeKind.Modifier)
+        let offset = has_mode as u32
+        var mode_taking = false
+        if has_mode {
+            let mode = node(parsed, child(parsed, item, 0u32)).span
+            if read bytes[mode.begin as usize..mode.end as usize] == b"take" { mode_taking = true }
+        }
+        let parameters = node(parsed, child(parsed, item, offset))
+        if !parameters.kind.is(NodeKind.Parameters) { throw unsupported(item.span) }
+        let root_pos = arity - 1u32
+        let root = child(parsed, item, root_pos)
+        if !node(parsed, root).kind.is(NodeKind.Block) { throw unsupported(item.span) }
+        let pcount = (parameters.children.end - parameters.children.begin) as usize
+        var closure_locals = Set<List<u8>>()
+        var param_names = List<List<u8>>()
+        var param_types = List<DataType>()
+        let item_dt_opt = consuming_item_data_type(context, definition, instance_index)
+        for pos in 0usize..pcount {
+            let pnode = node(parsed, child(parsed, parameters, pos as u32))
+            let pname = if pnode.children.end > pnode.children.begin {
+                match take capture name(bytes, parsed, node(parsed, child(parsed, pnode, 0u32))) {
+                    success(pn) => {
+                        let _ = closure_locals.insert(pn.as_slice().to_vec())
+                        pn
+                    },
+                    failure(_) => List<u8>()
+                }
+            } else { List<u8>() }
+            param_names.push(take pname)
+            let pty = if pnode.children.end - pnode.children.begin == 2u32 {
+                let p_ann = node(parsed, child(parsed, pnode, 1u32))
+                let base_data = try signature_type(context.types.store, context.sources, context.declarations,
+                    context.layouts, context.mounts, context.libraries, owner, p_ann, true, false, false, true)
+                if let present(op) = pnode.operation {
+                    let osp = parsed.tokens[op as usize].span
+                    let mode_b = read bytes[osp.begin as usize..osp.end as usize]
+                    let acc_opt: PointerAccess? = if mode_b == b"mut" { present(PointerAccess.Mut) }
+                        else if mode_b == b"read" { present(PointerAccess.Read) } else { none }
+                    if let present(acc) = acc_opt {
+                        if let present(sc) = base_data.scalar() { context.types.store.place(Pointee.Scalar(sc), acc) }
+                        else if let present(p) = context.types.store.product_of(base_data) { context.types.store.place(Pointee.Product(p), acc) }
+                        else if let present(e) = context.types.store.enumeration_of(base_data) { context.types.store.place(Pointee.Enumeration(e), acc) }
+                        else if let present(a) = context.types.store.array_of(base_data) { context.types.store.place(Pointee.Array(a), acc) }
+                        else { base_data }
+                    } else { base_data }
+                } else { base_data }
+            } else if let present(idt) = item_dt_opt {
+                if let present(op) = pnode.operation {
+                    let osp = parsed.tokens[op as usize].span
+                    let mode_b = read bytes[osp.begin as usize..osp.end as usize]
+                    let acc_opt: PointerAccess? = if mode_b == b"mut" { present(PointerAccess.Mut) }
+                        else if mode_b == b"read" { present(PointerAccess.Read) } else { none }
+                    if let present(acc) = acc_opt {
+                        if let present(sc) = idt.scalar() { context.types.store.place(Pointee.Scalar(sc), acc) }
+                        else if let present(p) = context.types.store.product_of(idt) { context.types.store.place(Pointee.Product(p), acc) }
+                        else if let present(e) = context.types.store.enumeration_of(idt) { context.types.store.place(Pointee.Enumeration(e), acc) }
+                        else if let present(a) = context.types.store.array_of(idt) { context.types.store.place(Pointee.Array(a), acc) }
+                        else { idt }
+                    } else { idt }
+                } else { idt }
+            } else { throw unsupported(pnode.span) }
+            param_types.push(pty)
+        }
+        let (capture_nodes, written_captures) = consuming_scan_captures(bytes, parsed, root, take closure_locals)
+        if let present(env_entry) = context.declarations[owner].closure_envs.get((context.owner.index, operand.index)) {
+            let env_id = env_entry.0
+            let invoke_fn = env_entry.1
+            for ci in 0usize..capture_nodes.len() {
+                let cap_name = read capture_nodes[ci].0
+                let cap_node = capture_nodes[ci].1
+                let present(captured) = context.resolve(body, cap_name) else { continue }
+                let (is_param, src_slot) = match captured.binding {
+                    Binding.Local(idx) => (false, idx),
+                    Binding.Parameter(idx) => (true, idx),
+                    _ => { continue }
+                }
+                let is_owned = context.owns_value(captured.scalar)
+                let moved = mode_taking && is_owned
+                if moved {
+                    let _ = try take_owned_place(context, mut body, cap_node, cap_node, true, true)
+                } else if !mode_taking && (is_owned || written_captures.contains(cap_name)) {
+                    if is_param { let _ = body.addressed_parameters.insert(src_slot + 0usize) }
+                    else { let _ = body.addressed_locals.insert(src_slot + 0usize) }
+                }
+                body.captures.push(ClosureCapture(operand, is_param, src_slot, ci, moved))
+            }
+            body.record(operand, Fact(present(ValueType.Product(env_id)), present(Binding.ClosureConstruct(env_id)), none))
+            if argument.index != operand.index {
+                body.record(argument, Fact(present(ValueType.Product(env_id)), present(Binding.ClosureConstruct(env_id)), none))
+            }
+            other_type_opt = present(env_id)
+            cb_result_dt_opt = present(context.declarations[invoke_fn.module_index].functions[invoke_fn.index].result)
+        } else {
+            var capture_specs = List<ClosureCaptureSpec>()
+            for ci in 0usize..capture_nodes.len() {
+                let cap_name = read capture_nodes[ci].0
+                let cap_node = capture_nodes[ci].1
+                let present(captured) = context.resolve(body, cap_name) else { continue }
+                let present(val) = captured.scalar else { throw unsupported(node(parsed, cap_node).span) }
+                let present(base_dt) = capture_data_type(context, mut body, val) else { throw unsupported(node(parsed, cap_node).span) }
+                let is_owned = context.owns_value(captured.scalar)
+                let is_written = written_captures.contains(cap_name)
+                let cap_dt = if !mode_taking && (is_owned || is_written) && context.types.store.as_place(base_dt).is_none() {
+                    let acc = if is_written { PointerAccess.Mut } else { PointerAccess.Read }
+                    if let present(sc) = base_dt.scalar() { context.types.store.place(Pointee.Scalar(sc), acc) }
+                    else if let present(p) = context.types.store.product_of(base_dt) { context.types.store.place(Pointee.Product(p), acc) }
+                    else if let present(e) = context.types.store.enumeration_of(base_dt) { context.types.store.place(Pointee.Enumeration(e), acc) }
+                    else if let present(a) = context.types.store.array_of(base_dt) { context.types.store.place(Pointee.Array(a), acc) }
+                    else { base_dt }
+                } else { base_dt }
+                let cap_writable = captured.writable || mode_taking
+                capture_specs.push(ClosureCaptureSpec(cap_name.as_slice().to_vec(), cap_dt, cap_writable))
+            }
+            let res_dt = if root_pos >= offset + 2u32 {
+                let ann_id = child(parsed, item, offset + 1u32)
+                let ann = node(parsed, ann_id)
+                if ann.kind.is(NodeKind.TypeApply) &&
+                    context.declarations[owner].product_applications.get(ann.span.begin).is_none() {
+                    body.product_demand = present(ProductDemand.GenericApplyProduct(owner, ann_id, ann.span))
+                    throw unsupported(ann.span)
+                }
+                try signature_type(context.types.store, context.sources, context.declarations, context.layouts, context.mounts,
+                    context.libraries, owner, ann, true, true, false, true)
+            } else if cb_node.children.end - cb_node.children.begin >= 2u32 {
+                let cb_ret = node(def_parsed, child(def_parsed, cb_node, 1u32))
+                if cb_ret.kind.is(NodeKind.TypeName),
+                    let present(sc) = primitive_scalar(read def_bytes[cb_ret.span.begin as usize..cb_ret.span.end as usize]) {
+                    DataType.from_scalar(sc)
+                } else { DataType.from_scalar(Scalar.Unit) }
+            } else { DataType.from_scalar(Scalar.Unit) }
+            body.closure_demand = present(ClosureDemand(operand, root, res_dt, none, take capture_specs,
+                take param_names, take param_types, true, mode_taking))
+            throw unsupported(item.span)
+        }
+    } else if item.kind.is(NodeKind.Name),
+        let success(spelling) = capture name(bytes, parsed, item),
+        context.resolve(body, spelling).is_none() {
+        if let present(env_entry) = context.declarations[owner].closure_envs.get((context.owner.index, operand.index)) {
+            let env_id = env_entry.0
+            let invoke_fn = env_entry.1
+            body.record(operand, Fact(present(ValueType.Product(env_id)), present(Binding.ClosureConstruct(env_id)), none))
+            if argument.index != operand.index {
+                body.record(argument, Fact(present(ValueType.Product(env_id)), present(Binding.ClosureConstruct(env_id)), none))
+            }
+            other_type_opt = present(env_id)
+            cb_result_dt_opt = present(context.declarations[invoke_fn.module_index].functions[invoke_fn.index].result)
+        } else {
+            let scope = if let present(ms) = macro_reference_scope(context.source, item.span.begin) { ms } else { owner }
+            let fn_decl = try function_target(context, scope, spelling, item.span)
+            if fn_decl.module_index != owner { throw unsupported(item.span) }
+            let target_hdr = read context.declarations[owner].function_headers[fn_decl.index]
+            var param_names = List<List<u8>>()
+            var param_types = List<DataType>()
+            let res_dt = if let present(fn_idx) = context.declarations[owner].definition_ids[fn_decl.index] {
+                let target_fn = read context.declarations[owner].functions[fn_idx]
+                for pi in 0usize..target_hdr.parameters.len() {
+                    let pnode = node(parsed, target_hdr.parameters[pi])
+                    let pname = try name(bytes, parsed, node(parsed, child(parsed, pnode, 0u32)))
+                    param_names.push(take pname)
+                }
+                for pty in target_fn.parameters.as_slice() { param_types.push(pty) }
+                target_fn.result
+            } else {
+                for pi in 0usize..target_hdr.parameters.len() {
+                    let pnode = node(parsed, target_hdr.parameters[pi])
+                    let pname = try name(bytes, parsed, node(parsed, child(parsed, pnode, 0u32)))
+                    param_names.push(take pname)
+                    let p_ann = node(parsed, child(parsed, pnode, parameter_annotation(parsed, pnode)))
+                    let base_data = try signature_type(context.types.store, context.sources, context.declarations,
+                        context.layouts, context.mounts, context.libraries, owner, p_ann, true, false, false, true)
+                    let pty = if let present(op) = pnode.operation {
+                        let osp = parsed.tokens[op as usize].span
+                        let mode_b = read bytes[osp.begin as usize..osp.end as usize]
+                        let acc_opt: PointerAccess? = if mode_b == b"mut" { present(PointerAccess.Mut) }
+                            else if mode_b == b"read" { present(PointerAccess.Read) } else { none }
+                        if let present(acc) = acc_opt {
+                            if let present(sc) = base_data.scalar() { context.types.store.place(Pointee.Scalar(sc), acc) }
+                            else if let present(p) = context.types.store.product_of(base_data) { context.types.store.place(Pointee.Product(p), acc) }
+                            else if let present(e) = context.types.store.enumeration_of(base_data) { context.types.store.place(Pointee.Enumeration(e), acc) }
+                            else if let present(a) = context.types.store.array_of(base_data) { context.types.store.place(Pointee.Array(a), acc) }
+                            else { base_data }
+                        } else { base_data }
+                    } else { base_data }
+                    param_types.push(pty)
+                }
+                let res_node = node(parsed, target_hdr.result)
+                if !res_node.kind.is(NodeKind.Block) {
+                    try signature_type(context.types.store, context.sources, context.declarations, context.layouts,
+                        context.mounts, context.libraries, owner, res_node, true, true, false, true)
+                } else { DataType.from_scalar(Scalar.Unit) }
+            }
+            body.closure_demand = present(ClosureDemand(operand, target_hdr.body, res_dt, none,
+                List<ClosureCaptureSpec>(), take param_names, take param_types, true, false))
+            throw unsupported(item.span)
+        }
+    } else {
+        let actual = try expression(context, mut body, argument, reachable)
+        if actual.is_none() { return none }
+        let present((env_id, invoke_fn)) = closure_env_from_value(context, actual) else { throw unsupported(span) }
+        other_type_opt = present(env_id)
+        cb_result_dt_opt = present(context.declarations[invoke_fn.module_index].functions[invoke_fn.index].result)
+    }
+
+    let present(other_type) = other_type_opt else { throw unsupported(span) }
+    let present(cb_result_dt) = cb_result_dt_opt else { throw unsupported(span) }
+    let self_ti = TypeIdentity.Store(context.types.store.product_data(self_type).id())
+    let other_ti = TypeIdentity.Store(context.types.store.product_data(other_type).id())
+    let b_ti_opt: TypeIdentity? = if tparams.len() == 2usize {
+        let unwrap_opt = if cb_node.children.end - cb_node.children.begin >= 2u32 {
+            node(def_parsed, child(def_parsed, cb_node, 1u32)).kind.is(NodeKind.TypeOptional)
+        } else { false }
+        if unwrap_opt, let present(cp) = context.types.store.optional_payload_of(cb_result_dt) {
+            if let present(cp_tid) = copy_payload_to_store_id(context.types.store, cp) {
+                present(TypeIdentity.Store(cp_tid))
+            } else { none }
+        } else {
+            present(TypeIdentity.Store(cb_result_dt.id()))
+        }
+    } else { none }
+
+    let res_args = node(def_parsed, child(def_parsed, result_node, 1u32))
+    var wanted = List<TypeIdentity>()
+    for ai in res_args.children.begin..res_args.children.end {
+        let targ = node(def_parsed, def_parsed.children[ai as usize])
+        if targ.kind.is(NodeKind.TypeRegionArgument) { continue }
+        let inner = if targ.kind.is(NodeKind.TypeArgument) && targ.children.end - targ.children.begin == 1u32 {
+            node(def_parsed, child(def_parsed, targ, 0u32))
+        } else { targ }
+        let sp = read def_bytes[inner.span.begin as usize..inner.span.end as usize]
+        if sp == b"Self" { wanted.push(TypeIdentity.Store(context.types.store.product_data(self_type).id())) }
+        else if sp == tparams[last_idx].0.as_slice() { wanted.push(TypeIdentity.Store(context.types.store.product_data(other_type).id())) }
+        else if tparams.len() == 2usize && sp == tparams[0usize].0.as_slice(), let present(bti) = b_ti_opt {
+            wanted.push(TypeIdentity.Store(bti.id()))
+        } else { throw unsupported(inner.span) }
+    }
+
+    var found_prod: ProductId? = none
+    let candidates = read context.declarations[origin.module_index].products
+    for ci in 0usize..candidates.len() {
+        if let present(app) = candidates[ci].application.as_view(),
+            app.origin.is(origin) && app.arguments.len() == wanted.len() {
+            var eq = true
+            for pi in 0usize..wanted.len() {
+                if !same_type_identity(app.arguments[pi], wanted[pi]) { eq = false; break }
+            }
+            if eq { found_prod = present(ProductId(origin.module_index, ci)); break }
+        }
+    }
+    let present(result_prod) = found_prod else {
+        body.product_demand = present(ProductDemand.MultiGeneric(owner, origin, take wanted, span))
+        throw unsupported(span)
+    }
+    if !owned_product_value(context.types.store, context.declarations, context.layouts, result_prod) {
+        throw unsupported(span)
+    }
+    body.specializations.push(Specialization(id, FunctionDeclaration(definition.module_index, declaration.index as usize),
+        SpecializationArguments.ConsumingMethod(method_body, self_type, other_type, result_prod, definition, instance_index,
+            take shape.locals), if temporary { SpecializedEffect.ConsumingReceiver } else { SpecializedEffect.Plain }))
+    present(ValueType.Product(result_prod))
 }

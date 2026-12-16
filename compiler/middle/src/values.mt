@@ -2369,7 +2369,7 @@ pub parent fn lower_call<region r>(mut builder: Builder<region r>, read sources:
             }
         },
         present(Binding.Function(target) | Binding.ValueReceiverCall(target) | Binding.ClosureEnvCall(target)) => {
-            let id = FunctionId(target.module_index, target.index)
+            let fn_id = FunctionId(target.module_index, target.index)
             let callee_res = checked[target.module_index].functions[target.index].result
             let fact_res = value_type(mut builder.types, fact)
             let sret_value = if let present(pid) = builder.types.mut_product_place(callee_res),
@@ -2383,15 +2383,34 @@ pub parent fn lower_call<region r>(mut builder: Builder<region r>, read sources:
                 else if let present((_, _)) = builder.types.scalar_place(callee_res) { present(callee_res) }
                 else { fact_res }
             if let present(result) = call_res {
-                let operation = if variadic.is_empty() { Operation.Call(id, take arguments) }
-                    else { Operation.CallVariadic(id, take arguments, take variadic) }
+                let operation = if variadic.is_empty() { Operation.Call(fn_id, take arguments) }
+                    else { Operation.CallVariadic(fn_id, take arguments, take variadic) }
                 builder.emit_value(take operation, result, item.span)
-                // A scalar view result read as a value is loaded at the call.
+                // A scalar view result read as a value is loaded at the call, unless
+                // an enclosing atomic intrinsic consumes the scalar place directly.
                 if let present((viewed, _)) = builder.types.scalar_place(result),
                     let present(res_dt) = fact_res, let present(wanted) = res_dt.scalar(), wanted.is(viewed) {
-                    let place = try builder.pop_value(item.span)
-                    let loaded = try builder.load(place, item.span)
-                    builder.values.push(loaded)
+                    var atomic_receiver = false
+                    var wi = builder.work.len()
+                    while wi > 0usize {
+                        wi -= 1usize
+                        if let Work.PtrIntrinsic(pid) = builder.work[wi] {
+                            if let present(pf) = expressions.expression(pid) {
+                                if let present(Binding.Ext(55u8, _, a_id, _, _)) = pf.binding {
+                                    var target_a = a_id
+                                    while parsed.nodes[target_a.index as usize].kind.is(NodeKind.Group) {
+                                        target_a = child(parsed, parsed.nodes[target_a.index as usize], 0usize)
+                                    }
+                                    if target_a.index == id.index { atomic_receiver = true; break }
+                                }
+                            }
+                        }
+                    }
+                    if !atomic_receiver {
+                        let place = try builder.pop_value(item.span)
+                        let loaded = try builder.load(place, item.span)
+                        builder.values.push(loaded)
+                    }
                 }
                 if let present(prod_ty) = sret_value {
                     if owns_value(checked, builder.types, prod_ty) {
@@ -2417,7 +2436,7 @@ pub parent fn lower_call<region r>(mut builder: Builder<region r>, read sources:
                     builder.emit(Operation.Ext(ExtOp.make(24u8, DataType.from_scalar(Scalar.Unit), mv.slot)), Scalar.Unit, item.span)
                     let _ = try builder.pop_value(item.span)
                 }
-            } else { builder.close(Terminator.CallNever(id, take arguments, take variadic, item.span)) }
+            } else { builder.close(Terminator.CallNever(fn_id, take arguments, take variadic, item.span)) }
         },
         present(Binding.ThrowingCall(target, error, _)) => {
             let callee_res = checked[target.module_index].functions[target.index].result
@@ -2461,7 +2480,8 @@ pub parent fn lower_call<region r>(mut builder: Builder<region r>, read sources:
             }
         },
         present(Binding.Construct(product)) => {
-            let present(result) = value_type(mut builder.types, fact) else { throw LoweringError.Inconsistent(item.span) }
+            let present(raw_result) = value_type(mut builder.types, fact) else { throw LoweringError.Inconsistent(item.span) }
+            let result = if builder.types.region_product_of(raw_result).is_present() { raw_result } else { builder.types.product_data(product) }
             builder.emit_value(Operation.Construct(product, take arguments), result, item.span)
             if owns_value(checked, builder.types, result) { try builder.protect(result, item.span) }
             for tr in temp_borrowed_roots.as_slice() {

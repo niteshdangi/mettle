@@ -265,11 +265,19 @@ internal fn pointer_method<region r>(read context: Context<region r>, read body:
     let span = node(parsed, child(parsed, path, 1u32)).span
     let spelling = read context.source.bytes.as_slice()[span.begin as usize..span.end as usize]
     let generic = callee.kind.is(NodeKind.GenericApply)
+    let base_id = child(parsed, path, 0u32)
     let method = if generic && spelling == b"cast" { Binding.PointerCast }
+        else if !generic && (spelling == b"cast_mut" || spelling == b"cast_const") {
+            if let present(fact) = checked_fact(body, ungroup(parsed, base_id)) {
+                if let present(ValueType.RawBytePointer(_, _)) = fact.scalar {
+                    Binding.PointerCast
+                } else { return none }
+            } else { return none }
+        }
         else if !generic && spelling == b"add" { Binding.PointerAdd }
         else if !generic && spelling == b"read_unaligned" { Binding.PointerReadUnaligned }
         else { return none }
-    if try field_value_base(context, body, node(parsed, child(parsed, path, 0u32))) { present(method) }
+    if try field_value_base(context, body, node(parsed, base_id)) { present(method) }
     else { none }
 }
 
@@ -323,6 +331,13 @@ internal fn check_pointer_method<region r>(read context: Context<region r>, mut 
         let offset = try expression(context, mut body, index, reachable && base.is_present())
         try require_type(context.types.store, mut body, offset, ValueType.Concrete(Scalar.Usize), node(parsed, index).span)
         if offset.is_none() { return none }
+    }
+    if casts && !callee.kind.is(NodeKind.GenericApply) {
+        let present(pointer) = pointer else { return none }
+        let mspan = node(parsed, child(parsed, path, 1u32)).span
+        let mspell = read context.source.bytes.as_slice()[mspan.begin as usize..mspan.end as usize]
+        let new_access = if mspell == b"cast_mut" { PointerAccess.Mut } else { PointerAccess.Read }
+        return present(ValueType.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(new_access, pointer.pointee))))
     }
     let target = if casts {
         let types = node(parsed, child(parsed, callee, 1u32))
@@ -392,7 +407,11 @@ internal fn check_pointer_method<region r>(read context: Context<region r>, mut 
         }
         present(ValueType.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(pointer.access, resolved_pt))))
     }
-    else if adds { base }
+    else if adds {
+        if let present(ValueType.RawBytePointer(_, _)) = base {
+            present(ValueType.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(PointerAccess.Read, Pointee.Scalar(Scalar.U8)))))
+        } else { base }
+    }
     else { present(ValueType.Concrete(pointer.scalar().or_panic())) }
 }
 
@@ -420,6 +439,12 @@ internal fn pointer_pointee(read store: mettle_types.TypeStore, value: ValueType
         },
         ValueType.ByteSlicePointer(acc) => {
             if require_mut, let PointerAccess.Read = acc {
+                throw CheckError(CheckPhase.Type, span, "invalid primitive operation or operand types")
+            }
+            ValueType.Concrete(Scalar.U8)
+        },
+        ValueType.RawBytePointer(_, _) => {
+            if require_mut {
                 throw CheckError(CheckPhase.Type, span, "invalid primitive operation or operand types")
             }
             ValueType.Concrete(Scalar.U8)
@@ -667,15 +692,64 @@ fn is_core_arch_path(read bytes: [u8], read parsed: Parsed, path: SyntaxNode): b
         (try name(bytes, parsed, node(parsed, child(parsed, core_arch, 1u32)))).as_slice() == b"arch"
 }
 
-fn check_arch_intrinsic<region r>(read context: Context<region r>, read body: Body,
-    path: SyntaxNode, scope: usize?): Unit throws CheckError {
+fn arch_vector_kind(ty: ValueType): u8 {
+    if let ValueType.Array(arr) = ty {
+        if arr.element.is(Scalar.F32) && arr.count == 4usize { return 1u8 }
+        if arr.element.is(Scalar.I32) && arr.count == 4usize { return 2u8 }
+        if arr.element.is(Scalar.F64) && arr.count == 2usize { return 3u8 }
+        if arr.element.is(Scalar.F32) && arr.count == 8usize { return 4u8 }
+        if arr.element.is(Scalar.I32) && arr.count == 8usize { return 5u8 }
+        if arr.element.is(Scalar.F64) && arr.count == 4usize { return 6u8 }
+    }
+    0u8
+}
+
+fn arch_vector_mismatch(exp: u8, act: u8): read Text from static {
+    match (exp, act) {
+        (1u8, 2u8) => "expected __m128, found __m128i",
+        (1u8, 3u8) => "expected __m128, found __m128d",
+        (1u8, 4u8) => "expected __m128, found __m256",
+        (1u8, 5u8) => "expected __m128, found __m256i",
+        (1u8, 6u8) => "expected __m128, found __m256d",
+        (2u8, 1u8) => "expected __m128i, found __m128",
+        (2u8, 3u8) => "expected __m128i, found __m128d",
+        (2u8, 4u8) => "expected __m128i, found __m256",
+        (2u8, 5u8) => "expected __m128i, found __m256i",
+        (2u8, 6u8) => "expected __m128i, found __m256d",
+        (3u8, 1u8) => "expected __m128d, found __m128",
+        (3u8, 2u8) => "expected __m128d, found __m128i",
+        (4u8, 5u8) => "expected __m256, found __m256i",
+        (4u8, 1u8) => "expected __m256, found __m128",
+        (5u8, 4u8) => "expected __m256i, found __m256",
+        (5u8, 2u8) => "expected __m256i, found __m128i",
+        _ => "vector operand type does not match target operation"
+    }
+}
+
+fn require_arch_arg<region r>(read context: Context<region r>, mut body: Body, arg_id: NodeId,
+    expected_ty: ValueType, reachable: bool): bool throws CheckError {
+    let parsed = read context.source.syntax
+    let arg_span = node(parsed, arg_id).span
+    let actual = try expression(context, mut body, arg_id, reachable, false, false, present(expected_ty))
+    let present(act_ty) = actual else { return false }
+    let exp_kind = arch_vector_kind(expected_ty)
+    let act_kind = arch_vector_kind(act_ty)
+    if exp_kind != 0u8 && act_kind != 0u8 && exp_kind != act_kind {
+        throw CheckError(CheckPhase.Type, arg_span, arch_vector_mismatch(exp_kind, act_kind))
+    }
+    try require_type(context.types.store, mut body, actual, expected_ty, arg_span)
+    true
+}
+
+fn check_arch_intrinsic<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
+    path: SyntaxNode, arguments: SyntaxNode, reachable: bool, scope: usize?): bool throws CheckError {
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
-    if !(try is_core_arch_path(bytes, parsed, path)) { return }
+    if !(try is_core_arch_path(bytes, parsed, path)) { return false }
     let arch_node = node(parsed, child(parsed, path, 0u32))
     let core_arch = node(parsed, child(parsed, arch_node, 0u32))
     let root_name = try name(bytes, parsed, node(parsed, child(parsed, core_arch, 0u32)))
-    if !unshadowed_core(context, body, root_name, scope) || !context.libraries.contains_key(root_name) { return }
+    if !unshadowed_core(context, body, root_name, scope) || !context.libraries.contains_key(root_name) { return false }
     let arch = try name(bytes, parsed, node(parsed, child(parsed, arch_node, 1u32)))
     let op = try name(bytes, parsed, node(parsed, child(parsed, path, 1u32)))
     let arch_word = arch.as_slice()
@@ -691,19 +765,73 @@ fn check_arch_intrinsic<region r>(read context: Context<region r>, read body: Bo
         throw CheckError(CheckPhase.Feature, path.span, "unsupported architecture operation in the initial target inventory")
     }
     if arch_word == b"x86_64" {
+        let m128 = ValueType.Array(mettle_types.ScalarArray(Scalar.F32, 4usize))
+        let m128i = ValueType.Array(mettle_types.ScalarArray(Scalar.I32, 4usize))
+        let m256 = ValueType.Array(mettle_types.ScalarArray(Scalar.F32, 8usize))
+        let m256i = ValueType.Array(mettle_types.ScalarArray(Scalar.I32, 8usize))
+        let arg_count = arguments.children.end - arguments.children.begin
+        var handled = true
+        var result_ty: ValueType = ValueType.Concrete(Scalar.Unit)
         if op_word == b"_mm_set1_ps" || op_word == b"_mm_set1_epi32" || op_word == b"_mm_set1_epi64x" ||
-            op_word == b"_mm_set_epi32" || op_word == b"_mm_add_ps" || op_word == b"_mm_add_epi32" ||
-            op_word == b"_mm_sub_ps" || op_word == b"_mm_sub_epi32" || op_word == b"_mm_mul_ps" ||
-            op_word == b"_mm_loadu_ps" || op_word == b"_mm_storeu_ps" || op_word == b"_mm_loadu_si128" ||
-            op_word == b"_mm_storeu_si128" || op_word == b"_mm_setzero_ps" || op_word == b"_mm_setzero_si128" ||
+            op_word == b"_mm256_set1_ps" || op_word == b"_mm256_set1_epi32" {
+            if !body.unsafe_context { throw CheckError(CheckPhase.Unsafe, path.span, "operation requires an unsafe block or unsafe function") }
+            if arg_count != 1u32 { throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters") }
+            let elem_sc = if op_word == b"_mm_set1_ps" || op_word == b"_mm256_set1_ps" { Scalar.F32 }
+                else if op_word == b"_mm_set1_epi64x" { Scalar.I64 } else { Scalar.I32 }
+            let _ = try require_arch_arg(context, mut body, child(parsed, arguments, 0u32), ValueType.Concrete(elem_sc), reachable)
+            result_ty = if op_word == b"_mm_set1_ps" { m128 }
+                else if op_word == b"_mm256_set1_ps" { m256 }
+                else if op_word == b"_mm256_set1_epi32" { m256i } else { m128i }
+        } else if op_word == b"_mm_set_epi32" {
+            if !body.unsafe_context { throw CheckError(CheckPhase.Unsafe, path.span, "operation requires an unsafe block or unsafe function") }
+            if arg_count != 4u32 { throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters") }
+            for idx in 0u32..4u32 {
+                let _ = try require_arch_arg(context, mut body, child(parsed, arguments, idx), ValueType.Concrete(Scalar.I32), reachable)
+            }
+            result_ty = m128i
+        } else if op_word == b"_mm_setzero_ps" || op_word == b"_mm_setzero_si128" ||
+            op_word == b"_mm256_setzero_ps" || op_word == b"_mm256_setzero_si256" {
+            if !body.unsafe_context { throw CheckError(CheckPhase.Unsafe, path.span, "operation requires an unsafe block or unsafe function") }
+            if arg_count != 0u32 { throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters") }
+            result_ty = if op_word == b"_mm_setzero_ps" { m128 }
+                else if op_word == b"_mm256_setzero_ps" { m256 }
+                else if op_word == b"_mm256_setzero_si256" { m256i } else { m128i }
+        } else if op_word == b"_mm_add_ps" || op_word == b"_mm_sub_ps" || op_word == b"_mm_mul_ps" ||
+            op_word == b"_mm_add_epi32" || op_word == b"_mm_sub_epi32" ||
             op_word == b"_mm_and_si128" || op_word == b"_mm_or_si128" || op_word == b"_mm_xor_si128" ||
-            op_word == b"_mm256_set1_ps" || op_word == b"_mm256_set1_epi32" || op_word == b"_mm256_add_ps" ||
-            op_word == b"_mm256_add_epi32" || op_word == b"_mm256_mul_ps" || op_word == b"_mm256_loadu_ps" ||
-            op_word == b"_mm256_storeu_ps" || op_word == b"_mm256_setzero_ps" || op_word == b"_mm256_setzero_si256" {
-            return
+            op_word == b"_mm256_add_ps" || op_word == b"_mm256_mul_ps" || op_word == b"_mm256_add_epi32" {
+            if !body.unsafe_context { throw CheckError(CheckPhase.Unsafe, path.span, "operation requires an unsafe block or unsafe function") }
+            if arg_count != 2u32 { throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters") }
+            let vec_ty = if op_word == b"_mm_add_ps" || op_word == b"_mm_sub_ps" || op_word == b"_mm_mul_ps" { m128 }
+                else if op_word == b"_mm256_add_ps" || op_word == b"_mm256_mul_ps" { m256 }
+                else if op_word == b"_mm256_add_epi32" { m256i } else { m128i }
+            let _ = try require_arch_arg(context, mut body, child(parsed, arguments, 0u32), vec_ty, reachable)
+            let _ = try require_arch_arg(context, mut body, child(parsed, arguments, 1u32), vec_ty, reachable)
+            result_ty = vec_ty
+        } else if op_word == b"_mm_loadu_ps" || op_word == b"_mm_loadu_si128" || op_word == b"_mm256_loadu_ps" {
+            if !body.unsafe_context { throw CheckError(CheckPhase.Unsafe, path.span, "operation requires an unsafe block or unsafe function") }
+            if arg_count != 1u32 { throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters") }
+            let _ = try expression(context, mut body, child(parsed, arguments, 0u32), reachable)
+            result_ty = if op_word == b"_mm_loadu_ps" { m128 }
+                else if op_word == b"_mm256_loadu_ps" { m256 } else { m128i }
+        } else if op_word == b"_mm_storeu_ps" || op_word == b"_mm_storeu_si128" || op_word == b"_mm256_storeu_ps" {
+            if !body.unsafe_context { throw CheckError(CheckPhase.Unsafe, path.span, "operation requires an unsafe block or unsafe function") }
+            if arg_count != 2u32 { throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters") }
+            let _ = try expression(context, mut body, child(parsed, arguments, 0u32), reachable)
+            let vec_ty = if op_word == b"_mm_storeu_ps" { m128 }
+                else if op_word == b"_mm256_storeu_ps" { m256 } else { m128i }
+            let _ = try require_arch_arg(context, mut body, child(parsed, arguments, 1u32), vec_ty, reachable)
+            result_ty = ValueType.Concrete(Scalar.Unit)
+        } else {
+            handled = false
+        }
+        if handled {
+            body.record(id, Fact(present(result_ty), none, none))
+            return true
         }
         throw CheckError(CheckPhase.Feature, path.span, "unsupported architecture operation in the initial target inventory")
     }
+    false
 }
 
 internal fn byte_pointer_intrinsic<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
@@ -719,8 +847,7 @@ internal fn byte_pointer_intrinsic<region r>(read context: Context<region r>, mu
     if path.kind.is(NodeKind.Field) {
         if try is_core_arch_path(bytes, parsed, path) {
             let scope = macro_reference_scope(context.source, path.span.begin)
-            try check_arch_intrinsic(context, body, path, scope)
-            return false
+            return try check_arch_intrinsic(context, mut body, id, path, arguments, reachable, scope)
         }
         if spelling != b"from_ref" && spelling != b"from_mut" && spelling != b"replace" && spelling != b"transmute" &&
             spelling != b"without_provenance" && spelling != b"without_provenance_mut" && spelling != b"write" &&
@@ -799,6 +926,19 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
         }
         if member_word == b"new" {
             let owner = node(parsed, child(parsed, path, 0u32))
+            if owner.kind.is(NodeKind.GenericApply) {
+                let inner_owner = node(parsed, child(parsed, owner, 0u32))
+                if (try atomic_path(context, inner_owner, b"AtomicPtr")).is_present() {
+                    if arguments.children.end - arguments.children.begin != 1u32 {
+                        throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
+                    }
+                    let val_id = child(parsed, arguments, 0u32)
+                    let val = try expression(context, mut body, val_id, reachable)
+                    let res = if val.is_present() { present(ValueType.AtomicPlace(Scalar.Usize)) } else { none }
+                    body.record(id, Fact(res, present(Binding.Ext(54u8, 1u8, val_id, NodeId(0u32), NodeId(0u32))), none))
+                    return true
+                }
+            }
             if owner.kind.is(NodeKind.Field) {
                 let kind_word = try name(bytes, parsed, node(parsed, child(parsed, owner, 1u32)))
                 let kw = kind_word.as_slice()

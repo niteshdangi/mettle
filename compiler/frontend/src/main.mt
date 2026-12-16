@@ -24,7 +24,7 @@ import declaration.constants;
 import declaration.declaration_signatures.resolve_signatures;
 import interface_solving.interfaces;
 import interface_solving.interface_conformance.materialize_regional_witness;
-import interface_solving.interface_defaults.specialize_consuming_method;
+import generics.specialization.specialize_consuming_method;
 import types.type_resolution.{ collect_callable_types, collect_erased_types, copy_payload_from_pointee, fill_erased_shapes, tuple_key, tuple_key_from_values };
 import types.layouts.layout_products;
 import resolution.imports.collect_scopes;
@@ -43,7 +43,7 @@ import types.nominal_types.{ annotation_nominal, atomic_annotation, atomic_scala
 pub import types.nominal_types.receiver_borrow_payload;
 import generics.applications.{ all_default_parameters, binary_product_key, collect_product_applications, intern_enum_application,
     intern_product_application, intern_ref_cell };
-import generics.generic_bodies.{ check_generic_body, generic_type_argument, require_call_safety };
+import generics.generic_bodies.{ check_generic_body, check_generic_product_and_extension_methods, generic_type_argument, require_call_safety };
 import resolution.name_lookup.{ constant_target, constructor_target, declared_module, function_target, generated_constructor, implicit_module,
     imported_module, inherent_instance_target, inherent_method_declaration, inside_module, module_path_target, module_step,
     module_target, mounted_module, parent_scope, ref_cell_new_root, static_method_path, visible_at, visible_inherent_method,
@@ -51,7 +51,7 @@ import resolution.name_lookup.{ constant_target, constructor_target, declared_mo
 pub import resolution.name_lookup.shadows_library;
 import resolution.intrinsics.{ atomic_null_initializer, atomic_path, byte_pointer_intrinsic, caller_location, check_pointer_method,
     empty_cell_initializer, intrinsic_path, macro_reference_scope, operator_span, pointer_method, type_query, unshadowed_core };
-import generics.obligations.{ dependent_enum_instance, dependent_enum_type, dependent_product_instance, dependent_product_type,
+import generics.obligations.{ check_generic_extension_region_constraints, dependent_enum_instance, dependent_enum_type, dependent_product_instance, dependent_product_type,
     nominal_bound, require_nominal_argument_bounds,
     resolve_generic_obligations };
 import types.layout_queries.{ field_layout, object_layout };
@@ -69,7 +69,8 @@ pub import checking.body_checking.{ literal_condition, loop_label };
 import declaration.declarations.{ check_foreign_symbols, collect, resolve_defaults };
 import generics.materialization.{ append_usize_decimal, encode_hash_type, has_generic_extension_member, materialize_binary_product,
     materialize_generic_apply_product, materialize_generic_member, materialize_ref_cell, materialize_tuple, materialize_tuple_expr,
-    materialize_multi_generic, materialize_multi_generic_enum, materialize_unary_default, materialize_unary_enum_default };
+    materialize_multi_generic, materialize_multi_generic_enum, materialize_unary_default, materialize_unary_enum_default,
+    prematerialize_specialized_body_types };
 
 pub copy enum CheckPhase { CapturedFormat, Feature, Lex, Name, Type, Signature, Attribute, Macro, Constant, Parse, Limit, Unsafe, Ownership, Effects, Region, Assembly, Alignment }
 
@@ -2733,6 +2734,8 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
             }
         }
     }
+    try check_generic_extension_region_constraints(sources, declarations, mounts, libraries, library_packages)
+    try check_generic_product_and_extension_methods(sources, declarations, mounts, libraries)
     if executable, let present(main) = declarations[0].names.get(b"main".to_vec()),
         let present(index) = declarations[0].definition_ids[*main],
         uninferred.contains((0usize, index)) {
@@ -2750,7 +2753,7 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
             let owner = constant.module_index
             let annotation = node(source_file(sources, owner).syntax, ann_id)
             let sig_res = capture signature_type(registry.store, sources, declarations, product_states,
-                mounts[sources[owner].package_index], libraries, owner, annotation, true, true)
+                mounts[sources[owner].package_index], libraries, owner, annotation, true, true, false, true)
             let dt_opt: DataType? = match sig_res {
                 success(dt) => present(dt),
                 failure(err) => {
@@ -3156,6 +3159,17 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
         let is_decl_only_fn = declarations[owner].functions[id.index].is_c_import() || (if let present(kind) = declarations[owner].async_functions.get(id.index) {
             match kind { AsyncKind.Constructor(_, _) => true, _ => false }
         } else { false })
+        if !is_decl_only_fn {
+            let origin_hdr = declarations[owner].parameter_owners[id.index]
+            let has_region_binder = origin_hdr < declarations[owner].function_headers.len() &&
+                declarations[owner].function_headers[origin_hdr].region_binder.is_present()
+            if !arguments.is_empty() || declarations[owner].member_substitutions.contains_key(id.index) || has_region_binder {
+                if prematerialize_specialized_body_types(sources, mut declarations, mut product_states, mounts, libraries,
+                    mut registry, mut applications, id, arguments.as_slice()) {
+                    link_all(sources, declarations, libraries, mut registry)
+                }
+            }
+        }
         let checked = {
             let function = read declarations[owner].functions[id.index]
             if is_decl_only_fn {

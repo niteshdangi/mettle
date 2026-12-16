@@ -8,7 +8,7 @@ import mettle_types.{ CopyPayload, DataType, EnumId, Pointee, PointerAccess, Pro
 import super.{ Builder, LocalValue, LoweringError, Value, Work, child, owns_value, value_type }
 import super.places.storage_place
 import super.patterns.{ collect_pattern_bindings, dispatch_pattern, field_data_type, lower_nested_pattern,
-    lower_tuple_pattern, pattern_alternative, pattern_count }
+    lower_tuple_pattern, nested_miss_edge, pattern_alternative, pattern_count }
 
 fn is_nested_subpattern(read parsed: Parsed, read expressions: BodyFacts, id: NodeId): bool {
     let pnode = parsed.nodes[id.index as usize]
@@ -219,26 +219,74 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
                     let present(Binding.Local(slot)) = inf.binding {
                     try builder.bind(expressions, slot, Value(pos_val.slot, pos_val.value_type, pos_val.root), arm.span)
                 } else {
-                    var mismatch = next_try
-                    if let present(root) = pos_val.root, builder.types.optional_payload_of(pos_val.value_type).is_present(),
-                        let present(next) = next_try,
-                        inner_node.kind.is(NodeKind.PatternVariant) || inner_node.kind.is(NodeKind.None) {
-                        let active = inner_node.kind.is(NodeKind.PatternVariant) &&
-                            inner_node.children.end - inner_node.children.begin == 2u32
-                        if active {
-                            let payload = parsed.nodes[child(parsed, inner_node, 1usize).index as usize]
-                            if !payload.kind.is(NodeKind.Name) && !payload.kind.is(NodeKind.PatternWildcard) {
-                                throw LoweringError.Unsupported(payload.span)
+                    var handled_outcome = false
+                    if let present(root) = pos_val.root {
+                        if let present(outcome) = builder.types.outcome_of(pos_val.value_type) {
+                            if let present(next) = next_try {
+                                if inner_node.kind.is(NodeKind.PatternVariant) &&
+                                    inner_node.children.end - inner_node.children.begin >= 2u32 {
+                                    let tag = parsed.nodes[child(parsed, inner_node, 0usize).index as usize].span
+                                    let is_err = read source.bytes.as_slice()[tag.begin as usize..tag.end as usize] == b"failure"
+                                    let ok_ty = builder.types.effect_value_type(outcome.ok)
+                                    let err_ty = builder.types.effect_value_type(outcome.err)
+                                    let want_ty = if is_err { err_ty } else { ok_ty }
+                                    let drop_ty = if is_err { ok_ty } else { err_ty }
+                                    let ok_root = if owns_value(checked, builder.types, ok_ty) { builder.new_root(ok_ty).root } else { none }
+                                    let err_root = if owns_value(checked, builder.types, err_ty) { builder.new_root(err_ty).root } else { none }
+                                    let want_root = if is_err { err_root } else { ok_root }
+                                    let drop_root = if is_err { ok_root } else { err_root }
+                                    let yes_blk = builder.continuation(if want_root.is_present() { none } else { present(want_ty) }, inner_node.span)
+                                    let no_blk = builder.continuation(if drop_root.is_present() { none } else { present(drop_ty) }, inner_node.span)
+                                    let yes_e = builder.edge(yes_blk)
+                                    let no_e = builder.edge(no_blk)
+                                    if is_err {
+                                        builder.close(Terminator.SwitchOwnedOutcome(outcome, root, ok_root, err_root, take no_e, take yes_e))
+                                    } else {
+                                        builder.close(Terminator.SwitchOwnedOutcome(outcome, root, ok_root, err_root, take yes_e, take no_e))
+                                    }
+                                    builder.enter(no_blk)
+                                    let other_v = if let present(dr) = drop_root {
+                                        builder.emit_value(Operation.MoveOwned(dr), drop_ty, inner_node.span)
+                                        try builder.pop_value(inner_node.span)
+                                    } else {
+                                        try builder.pop_value(inner_node.span)
+                                    }
+                                    builder.emit_value(Operation.ConstructOutcome(outcome, !is_err, other_v.slot), pos_val.value_type, inner_node.span)
+                                    let rebuilt = try builder.pop_value(inner_node.span)
+                                    builder.blocks[builder.current].instructions.push(Instruction(Operation.InitOwned(root, rebuilt.slot), inner_node.span))
+                                    let miss_e = nested_miss_edge(mut builder, present(next), mark, inner_node.span)
+                                    builder.close(Terminator.Jump(take miss_e))
+                                    builder.enter(yes_blk)
+                                    let inner_val = if let present(wr) = want_root { Value(0usize, want_ty, present(wr)) } else { try builder.pop_value(inner_node.span) }
+                                    let sub_id = child(parsed, inner_node, 1usize)
+                                    try lower_nested_pattern(mut builder, source, parsed, expressions, checked, sub_id, inner_val, none, mark, present(arm_id))
+                                    handled_outcome = true
+                                }
                             }
                         }
-                        builder.emit(Operation.OwnedOptionalPresent(root), Scalar.Bool, inner_node.span)
-                        let present_tag = try builder.pop_value(inner_node.span)
-                        let matching = builder.continuation(none, inner_node.span)
-                        builder.branch(present_tag.slot, if active { matching } else { next }, if active { next } else { matching })
-                        builder.enter(matching)
-                        mismatch = none
                     }
-                    try lower_nested_pattern(mut builder, source, parsed, expressions, checked, inner_id, Value(pos_val.slot, pos_val.value_type, pos_val.root), mismatch, mark, present(arm_id))
+                    if !handled_outcome {
+                        var mismatch = next_try
+                        if let present(root) = pos_val.root, builder.types.optional_payload_of(pos_val.value_type).is_present(),
+                            let present(next) = next_try,
+                            inner_node.kind.is(NodeKind.PatternVariant) || inner_node.kind.is(NodeKind.None) {
+                            let active = inner_node.kind.is(NodeKind.PatternVariant) &&
+                                inner_node.children.end - inner_node.children.begin == 2u32
+                            if active {
+                                let payload = parsed.nodes[child(parsed, inner_node, 1usize).index as usize]
+                                if !payload.kind.is(NodeKind.Name) && !payload.kind.is(NodeKind.PatternWildcard) {
+                                    throw LoweringError.Unsupported(payload.span)
+                                }
+                            }
+                            builder.emit(Operation.OwnedOptionalPresent(root), Scalar.Bool, inner_node.span)
+                            let present_tag = try builder.pop_value(inner_node.span)
+                            let matching = builder.continuation(none, inner_node.span)
+                            builder.branch(present_tag.slot, if active { matching } else { next }, if active { next } else { matching })
+                            builder.enter(matching)
+                            mismatch = none
+                        }
+                        try lower_nested_pattern(mut builder, source, parsed, expressions, checked, inner_id, Value(pos_val.slot, pos_val.value_type, pos_val.root), mismatch, mark, present(arm_id))
+                    }
                 }
                 if push_pos { let _ = builder.values.pop() }
                 if let present(join_or) = pos_or_blk {
@@ -372,7 +420,55 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
                             let present(Binding.Local(slot)) = inf.binding {
                             try builder.bind(expressions, slot, nv, arm.span)
                         } else {
-                            try lower_nested_pattern(mut builder, source, parsed, expressions, checked, inner_id, nv, next_try, mark, present(arm_id))
+                            var handled_outcome = false
+                            if let present(root) = nv.root {
+                                if let present(outcome) = builder.types.outcome_of(nv.value_type) {
+                                    if let present(next) = next_try {
+                                        if inner_node.kind.is(NodeKind.PatternVariant) &&
+                                            inner_node.children.end - inner_node.children.begin >= 2u32 {
+                                            let tag = parsed.nodes[child(parsed, inner_node, 0usize).index as usize].span
+                                            let is_err = read source.bytes.as_slice()[tag.begin as usize..tag.end as usize] == b"failure"
+                                            let ok_ty = builder.types.effect_value_type(outcome.ok)
+                                            let err_ty = builder.types.effect_value_type(outcome.err)
+                                            let want_ty = if is_err { err_ty } else { ok_ty }
+                                            let drop_ty = if is_err { ok_ty } else { err_ty }
+                                            let ok_root = if owns_value(checked, builder.types, ok_ty) { builder.new_root(ok_ty).root } else { none }
+                                            let err_root = if owns_value(checked, builder.types, err_ty) { builder.new_root(err_ty).root } else { none }
+                                            let want_root = if is_err { err_root } else { ok_root }
+                                            let drop_root = if is_err { ok_root } else { err_root }
+                                            let yes_blk = builder.continuation(if want_root.is_present() { none } else { present(want_ty) }, inner_node.span)
+                                            let no_blk = builder.continuation(if drop_root.is_present() { none } else { present(drop_ty) }, inner_node.span)
+                                            let yes_e = builder.edge(yes_blk)
+                                            let no_e = builder.edge(no_blk)
+                                            if is_err {
+                                                builder.close(Terminator.SwitchOwnedOutcome(outcome, root, ok_root, err_root, take no_e, take yes_e))
+                                            } else {
+                                                builder.close(Terminator.SwitchOwnedOutcome(outcome, root, ok_root, err_root, take yes_e, take no_e))
+                                            }
+                                            builder.enter(no_blk)
+                                            let other_v = if let present(dr) = drop_root {
+                                                builder.emit_value(Operation.MoveOwned(dr), drop_ty, inner_node.span)
+                                                try builder.pop_value(inner_node.span)
+                                            } else {
+                                                try builder.pop_value(inner_node.span)
+                                            }
+                                            builder.emit_value(Operation.ConstructOutcome(outcome, !is_err, other_v.slot), nv.value_type, inner_node.span)
+                                            let rebuilt = try builder.pop_value(inner_node.span)
+                                            builder.blocks[builder.current].instructions.push(Instruction(Operation.InitOwned(root, rebuilt.slot), inner_node.span))
+                                            let miss_e = nested_miss_edge(mut builder, present(next), mark, inner_node.span)
+                                            builder.close(Terminator.Jump(take miss_e))
+                                            builder.enter(yes_blk)
+                                            let inner_val = if let present(wr) = want_root { Value(0usize, want_ty, present(wr)) } else { try builder.pop_value(inner_node.span) }
+                                            let sub_id = child(parsed, inner_node, 1usize)
+                                            try lower_nested_pattern(mut builder, source, parsed, expressions, checked, sub_id, inner_val, none, mark, present(arm_id))
+                                            handled_outcome = true
+                                        }
+                                    }
+                                }
+                            }
+                            if !handled_outcome {
+                                try lower_nested_pattern(mut builder, source, parsed, expressions, checked, inner_id, nv, next_try, mark, present(arm_id))
+                            }
                         }
                         if push_neg { let _ = builder.values.pop() }
                         var neg_slots = List<usize>()

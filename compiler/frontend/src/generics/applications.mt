@@ -3,7 +3,7 @@ import alloc.vec.{ List, with_capacity };
 import core.iter.Iterator;
 import mettle_foundation.Span;
 import mettle_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode };
-import mettle_types.{ DataType, EnumId, FieldType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking };
+import mettle_types.{ CopyPayload, DataType, EnumId, FieldType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, TypeStore };
 import mettle_types.TypeIdentity;
 import super.super.types.type_registry.{ TypeRegistry, pointer_identity, register_application_enum, register_application_product, register_tuple_product };
 import super.super.interface_solving.interface_signatures.consuming_result_origin;
@@ -12,14 +12,229 @@ import super.super.declaration.constants;
 import super.super.interface_solving.interfaces;
 import super.super.{ AliasId, AliasState, CheckError, Constant, ConstantType, Declarations, EnumApplication, EnumVariant, Enumeration,
     GenericType, ModuleVisibility, NominalType, ProductApplication, ProductApplications, ProductField, ProductHeader, ProductParameter,
-    SourceModule, child, name, node, source_file, unsupported };
+    SourceModule, child, name, node, primitive_scalar, source_file, unsupported };
 import super.super.types.nominal_types.{ annotation_nominal, atomic_name, atomic_scalar_field, optional_cell_annotation, product_member,
     product_pointee, ref_cell_application, sourced_borrow };
 import super.super.declaration.declaration_syntax.{ contains_generic_parameter, enumeration, parameter_annotation, scalar_array_annotation, thin_pointer_access };
 import super.generic_bodies.generic_type_argument;
-import super.super.resolution.name_lookup.imported_module;
+import super.super.resolution.name_lookup.{ declared_module, imported_module };
 import super.super.resolution.intrinsics.operator_span;
 import super.super.BinaryProductKey;
+
+fn is_application_projection(read bytes: [u8], read parsed: Parsed, read substitutions: Map<List<u8>, TypeIdentity>,
+    ann: SyntaxNode): bool {
+    if ann.kind.is(NodeKind.TypeProjection) { return true }
+    if ann.kind.is(NodeKind.TypeName) && ann.children.end - ann.children.begin == 2u32 {
+        if let success(sp) = take capture name(bytes, parsed, node(parsed, child(parsed, ann, 0u32))) {
+            return substitutions.get(sp).is_present()
+        }
+    }
+    false
+}
+
+fn pointee_to_projection_data(mut store: TypeStore, pt: Pointee): DataType? {
+    match pt {
+        Pointee.Scalar(Scalar.Never) => none,
+        Pointee.Scalar(sc) => present(DataType.from_scalar(sc)),
+        Pointee.Product(p) => present(store.product_data(p)),
+        Pointee.Enumeration(e) => present(store.enumeration_data(e)),
+        Pointee.Array(a) => present(store.array_data(a)),
+        Pointee.Optional(cp) => present(store.optional_data(cp)),
+        Pointee.Store(tid) => present(DataType.Store(tid))
+    }
+}
+
+fn resolve_application_projection(read sources: List<SourceModule>, mut declarations: List<Declarations>,
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry,
+    mut applications: ProductApplications, owner: usize, read substitutions: Map<List<u8>, TypeIdentity>,
+    proj: SyntaxNode, depth: usize): DataType? {
+    let definition = source_file(sources, owner)
+    let parsed = read definition.syntax
+    let bytes = definition.bytes.as_slice()
+    var arg_opt: TypeIdentity? = none
+    var assoc_name = List<u8>()
+    var contract_opt: interfaces.InterfaceId? = none
+    if proj.kind.is(NodeKind.TypeProjection) && proj.children.end - proj.children.begin == 3u32 {
+        let base = node(parsed, child(parsed, proj, 0u32))
+        let iface_node = node(parsed, child(parsed, proj, 1u32))
+        let assoc_node = node(parsed, child(parsed, proj, 2u32))
+        let success(parsed_assoc) = take capture name(bytes, parsed, assoc_node) else { return none }
+        assoc_name = parsed_assoc.as_slice().to_vec()
+        let module_mounts = read mounts[sources[owner].package_index]
+        let iface_head = if iface_node.kind.is(NodeKind.TypeApply) { node(parsed, child(parsed, iface_node, 0u32)) } else { iface_node }
+        let success(present(NominalType.Interface(contract))) = capture annotation_nominal(sources, declarations,
+            module_mounts, libraries, owner, iface_head) else { return none }
+        contract_opt = present(contract)
+        if base.kind.is(NodeKind.TypeName) && base.children.end - base.children.begin == 1u32 {
+            if let success(sp) = take capture name(bytes, parsed, node(parsed, child(parsed, base, 0u32))) {
+                if let present(found) = substitutions.get(sp) {
+                    arg_opt = present(*found)
+                }
+            }
+        }
+    } else if proj.kind.is(NodeKind.TypeName) && proj.children.end - proj.children.begin == 2u32 {
+        let base_ident = node(parsed, child(parsed, proj, 0u32))
+        let assoc_node = node(parsed, child(parsed, proj, 1u32))
+        let success(parsed_assoc) = take capture name(bytes, parsed, assoc_node) else { return none }
+        assoc_name = parsed_assoc.as_slice().to_vec()
+        if let success(sp) = take capture name(bytes, parsed, base_ident) {
+            if let present(found) = substitutions.get(sp) {
+                arg_opt = present(*found)
+            }
+        }
+    } else {
+        return none
+    }
+    let present(arg) = arg_opt else { return none }
+    if registry.store.identity_is_text(arg) && assoc_name.as_slice() == b"Owned" {
+        if let present(alloc_root) = libraries.get(b"alloc".to_vec()) {
+            if let present(str_mod) = declared_module(sources, *alloc_root, b"string".to_vec()) {
+                if let present(str_nom) = declarations[str_mod.index].type_names.get(b"String".to_vec()) {
+                    if let NominalType.Product(str_prod) = *str_nom {
+                        return present(registry.store.product_data(str_prod))
+                    }
+                }
+            }
+        }
+        return none
+    }
+    if let present(elem_id) = registry.store.identity_slice_element(arg) {
+        if assoc_name.as_slice() == b"Owned" {
+            if let present(alloc_root) = libraries.get(b"alloc".to_vec()) {
+                if let present(vec_mod) = declared_module(sources, *alloc_root, b"vec".to_vec()) {
+                    if let present(list_nom) = declarations[vec_mod.index].type_names.get(b"List".to_vec()) {
+                        if let NominalType.Product(list_origin) = *list_nom {
+                            var list_args = List<TypeIdentity>()
+                            list_args.push(registry.store.identity_named(elem_id))
+                            if declarations[list_origin.module_index].products[list_origin.index].parameters.len() > 1usize {
+                                if let present(alloc_mod) = declared_module(sources, *alloc_root, b"alloc".to_vec()) {
+                                    if let present(glob_nom) = declarations[alloc_mod.index].type_names.get(b"Global".to_vec()) {
+                                        if let NominalType.Product(glob_prod) = *glob_nom {
+                                            list_args.push(registry.store.identity_named(Pointee.Product(glob_prod)))
+                                        }
+                                    }
+                                }
+                            }
+                            if list_args.len() == declarations[list_origin.module_index].products[list_origin.index].parameters.len() {
+                                let app_id = intern_product_application(sources, declarations, libraries, mut registry,
+                                    mut applications, list_origin, take list_args, proj.span, depth + 1usize)
+                                return present(registry.store.product_data(app_id))
+                            }
+                        }
+                    }
+                }
+            }
+            return none
+        }
+    }
+    let target_opt: interfaces.Target? = if let present(pt) = registry.store.identity_pointee(arg) {
+        match pt {
+            Pointee.Product(p) => present(interfaces.Target.Product(p)),
+            Pointee.Enumeration(e) => present(interfaces.Target.Enumeration(e)),
+            Pointee.Scalar(s) => present(interfaces.Target.Scalar(s)),
+            _ => none
+        }
+    } else { none }
+    if let present(target) = target_opt {
+        if let present(contract) = contract_opt {
+            let table = read declarations[contract.module_index].interfaces
+            if let success(assoc_slot) = capture table.associated_index(contract.index, assoc_name, proj.span),
+                let success(instance) = capture table.erasure_instance(contract.index, target, proj.span) {
+                if !table.deferred_associated_type(instance, assoc_slot).is_present() &&
+                    !table.deferred_associated_default(instance, assoc_slot).is_present() {
+                    let pt = table.associated_type(instance, assoc_slot)
+                    if let present(dt) = pointee_to_projection_data(mut registry.store, pt) {
+                        return present(dt)
+                    }
+                }
+            }
+        }
+        // Fallback AST lookup for nominal_implementations (needed before register_nominal_implementations runs).
+        for mod_idx in 0usize..sources.len() {
+            let ext_count = declarations[mod_idx].nominal_implementations.len()
+            if ext_count == 0usize { continue }
+            let ext_src = source_file(sources, mod_idx)
+            let ext_parsed = read ext_src.syntax
+            let ext_bytes = ext_src.bytes.as_slice()
+            let ext_mounts = read mounts[sources[mod_idx].package_index]
+            for ext_idx in 0usize..ext_count {
+                let extension = declarations[mod_idx].nominal_implementations[ext_idx]
+                let item = node(ext_parsed, extension.id)
+                if item.kind.is(NodeKind.NegativeExtension) { continue }
+                let offset = extension.offset + (interfaces.unsafe_extension(ext_bytes, ext_parsed, extension) as u32)
+                if item.children.end - item.children.begin < offset + 3u32 { continue }
+                let target_node = node(ext_parsed, child(ext_parsed, item, offset))
+                let matched_target = match target {
+                    interfaces.Target.Product(p) => {
+                        if let success(present(NominalType.Product(tp))) = capture annotation_nominal(sources, declarations,
+                            ext_mounts, libraries, mod_idx, target_node) {
+                            tp.module_index == p.module_index && tp.index == p.index
+                        } else { false }
+                    },
+                    interfaces.Target.Enumeration(e) => {
+                        if let success(present(NominalType.Enumeration(te))) = capture annotation_nominal(sources, declarations,
+                            ext_mounts, libraries, mod_idx, target_node) {
+                            te.module_index == e.module_index && te.index == e.index
+                        } else { false }
+                    },
+                    interfaces.Target.Scalar(s) => {
+                        if target_node.kind.is(NodeKind.TypeName) && target_node.children.end - target_node.children.begin == 1u32 {
+                            if let present(sc) = primitive_scalar(read ext_bytes[target_node.span.begin as usize..target_node.span.end as usize]) {
+                                sc.is(s)
+                            } else { false }
+                        } else { false }
+                    }
+                }
+                if !matched_target { continue }
+                if let present(contract) = contract_opt {
+                    let iface_ann = node(ext_parsed, child(ext_parsed, item, offset + 1u32))
+                    let iface_head = if iface_ann.kind.is(NodeKind.TypeApply) { node(ext_parsed, child(ext_parsed, iface_ann, 0u32)) } else { iface_ann }
+                    let matched_iface = if let success(present(NominalType.Interface(ic))) = capture annotation_nominal(sources, declarations,
+                        ext_mounts, libraries, mod_idx, iface_head) {
+                        ic.module_index == contract.module_index && ic.index == contract.index
+                    } else { false }
+                    if !matched_iface { continue }
+                }
+                let members = node(ext_parsed, child(ext_parsed, item, offset + 2u32))
+                if !members.kind.is(NodeKind.Members) { continue }
+                for mpos in members.children.begin..members.children.end {
+                    let member = node(ext_parsed, ext_parsed.children[mpos as usize])
+                    if !member.kind.is(NodeKind.AssociatedType) { continue }
+                    let mcount = member.children.end - member.children.begin
+                    if mcount < 2u32 { continue }
+                    if let success(aname) = take capture name(ext_bytes, ext_parsed, node(ext_parsed, child(ext_parsed, member, 0u32))),
+                        aname.as_slice() == assoc_name.as_slice() {
+                        let rhs = node(ext_parsed, child(ext_parsed, member, mcount - 1u32))
+                        let empty = Map<List<u8>, TypeIdentity>()
+                        if let success(rhs_pt) = capture resolve_concrete_type(sources, mut declarations, mounts, libraries,
+                            mut registry, mut applications, empty, TypeWork.Target(mod_idx, rhs, TypeBindings.Empty, depth + 1usize, false)) {
+                            if let present(dt) = pointee_to_projection_data(mut registry.store, rhs_pt) {
+                                return present(dt)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if assoc_name.as_slice() == b"Owned" {
+        if let present(pt) = registry.store.identity_pointee(arg) {
+            return pointee_to_projection_data(mut registry.store, pt)
+        }
+        if !arg.is_unknown() && !registry.store.identity_is_text(arg) &&
+            registry.store.identity_slice_element(arg).is_none() && !registry.store.identity_is_erased(arg) {
+            return present(DataType.Store(arg.id()))
+        }
+    }
+    none
+}
+
+fn data_type_to_copy_payload(read store: TypeStore, dt: DataType): CopyPayload {
+    if let present(sc) = dt.scalar() { return CopyPayload.Scalar(sc) }
+    if let present(p) = store.product_of(dt) { return CopyPayload.Product(p) }
+    if let present(e) = store.enumeration_of(dt) { return CopyPayload.Enumeration(e) }
+    CopyPayload.Store(dt.id())
+}
 
 internal fn intern_enum_application(read sources: List<SourceModule>, read declarations: List<Declarations>,
     read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry, mut applications: ProductApplications,
@@ -95,6 +310,58 @@ internal fn resolve_enum_application_variants(read sources: List<SourceModule>, 
                 let pointee = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
                     mut applications, substitutions, TypeWork.Target(owner, inner, TypeBindings.Outer, depth + 1usize, false))
                 registry.store.optional_data(try copy_payload_from_pointee(pointee, inner.span))
+            } else if let present((pointee, _)) = try sourced_borrow(definition.bytes.as_slice(), parsed, annotation, b"read") {
+                if pointee.kind.is(NodeKind.TypeSlice) {
+                    registry.store.byte_slice_pointer(PointerAccess.Read)
+                } else if pointee.kind.is(NodeKind.TypeName) && pointee.children.end - pointee.children.begin == 1u32,
+                    let present(argument) = substitutions.get((try name(definition.bytes.as_slice(), parsed, node(parsed, child(parsed, pointee, 0u32))))) {
+                    let arg = *argument
+                    if registry.store.identity_is_text(arg) {
+                        registry.store.text_data(SliceBacking.Anonymous)
+                    } else if arg.is_unknown() || registry.store.identity_slice_element(arg).is_present() {
+                        registry.store.byte_slice_pointer(PointerAccess.Read)
+                    } else if let present(pt) = registry.store.identity_pointee(arg) {
+                        if let Pointee.Product(prod) = pt,
+                            declarations[prod.module_index].products[prod.index].name.as_slice() == b"CStr" ||
+                            declarations[prod.module_index].products[prod.index].name.as_slice() == b"OsStr" ||
+                            declarations[prod.module_index].products[prod.index].name.as_slice() == b"Path" {
+                            registry.store.byte_slice_pointer(PointerAccess.Read)
+                        } else {
+                            DataType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Read, pt))
+                        }
+                    } else {
+                        DataType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Read, Pointee.Store(arg.id())))
+                    }
+                } else if let success(pt) = capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
+                    mut applications, substitutions, TypeWork.Target(owner, pointee, TypeBindings.Outer, depth + 1usize, false)) {
+                    DataType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Read, pt))
+                } else {
+                    registry.store.byte_slice_pointer(PointerAccess.Read)
+                }
+            } else if let present((pointee, _)) = try sourced_borrow(definition.bytes.as_slice(), parsed, annotation, b"mut") {
+                if pointee.kind.is(NodeKind.TypeSlice) {
+                    registry.store.byte_slice_pointer(PointerAccess.Mut)
+                } else if let success(pt) = capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
+                    mut applications, substitutions, TypeWork.Target(owner, pointee, TypeBindings.Outer, depth + 1usize, false)) {
+                    DataType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Mut, pt))
+                } else {
+                    registry.store.byte_slice_pointer(PointerAccess.Mut)
+                }
+            } else if is_application_projection(definition.bytes.as_slice(), parsed, substitutions, annotation) {
+                let present(proj_dt) = resolve_application_projection(sources, mut declarations, mounts, libraries, mut registry,
+                    mut applications, owner, substitutions, annotation, depth) else { throw unsupported(annotation.span) }
+                if let present(product) = registry.store.product_of(proj_dt) {
+                    let base = declarations[product.module_index].products.len()
+                    let p_copy = if product.index < base { declarations[product.module_index].products[product.index].copyable }
+                        else { applications.pending[product.module_index][product.index - base].copyable }
+                    copyable = copyable && p_copy
+                } else if let present(enumeration) = registry.store.enumeration_of(proj_dt) {
+                    let base = declarations[enumeration.module_index].enumerations.len()
+                    let e_copy = if enumeration.index < base { declarations[enumeration.module_index].enumerations[enumeration.index].copyable }
+                        else { applications.enum_pending[enumeration.module_index][enumeration.index - base].copyable }
+                    copyable = copyable && e_copy
+                }
+                proj_dt
             } else if annotation.kind.is(NodeKind.TypeName) && annotation.children.end - annotation.children.begin == 1u32,
                 let present(argument) = substitutions.get((try name(definition.bytes.as_slice(), parsed, node(parsed, child(parsed, annotation, 0u32))))) {
                 let ident = *argument
@@ -386,6 +653,30 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                         _ => { throw unsupported(inner.span) }
                     }
                 }
+            } else if inner.kind.is(NodeKind.TypeOptional) {
+                var inner2 = node(definition.syntax, child(definition.syntax, inner, 0u32))
+                while inner2.kind.is(NodeKind.TypeGroup) { inner2 = node(definition.syntax, child(definition.syntax, inner2, 0u32)) }
+                let inner_dt: DataType = if is_application_projection(definition.bytes.as_slice(), definition.syntax, substitutions, inner2) {
+                    let present(pdt) = resolve_application_projection(sources, mut declarations, mounts, libraries, mut registry,
+                        mut applications, owner, substitutions, inner2, depth) else { throw unsupported(inner2.span) }
+                    registry.store.optional_data(data_type_to_copy_payload(registry.store, pdt))
+                } else if inner2.kind.is(NodeKind.TypeName) && inner2.children.end - inner2.children.begin == 1u32,
+                    let present(argument) = substitutions.get((try name(definition.bytes.as_slice(), definition.syntax, node(definition.syntax, child(definition.syntax, inner2, 0u32))))) {
+                    let arg = *argument
+                    if let present(cp) = registry.store.identity_optional_payload(arg) { registry.store.optional_data(cp) }
+                    else if let present(pt) = registry.store.identity_pointee(arg) {
+                        registry.store.optional_data(try copy_payload_from_pointee(pt, inner2.span))
+                    } else { throw unsupported(inner2.span) }
+                } else {
+                    let pt = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
+                        mut applications, substitutions, TypeWork.Target(owner, inner2, TypeBindings.Outer, depth + 1usize, false))
+                    registry.store.optional_data(try copy_payload_from_pointee(pt, inner2.span))
+                }
+                FieldType.Store(registry.store.optional_data(CopyPayload.Store(inner_dt.id())).id())
+            } else if is_application_projection(definition.bytes.as_slice(), definition.syntax, substitutions, inner) {
+                let present(pdt) = resolve_application_projection(sources, mut declarations, mounts, libraries, mut registry,
+                    mut applications, owner, substitutions, inner, depth) else { throw unsupported(inner.span) }
+                FieldType.Store(registry.store.optional_data(data_type_to_copy_payload(registry.store, pdt)).id())
             } else if inner.kind.is(NodeKind.TypeName) && inner.children.end - inner.children.begin == 1u32,
                 let present(argument) = substitutions.get((try name(definition.bytes.as_slice(), definition.syntax, node(definition.syntax, child(definition.syntax, inner, 0u32))))) {
                 let arg = *argument
@@ -493,6 +784,10 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
             FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Read, Pointee.Scalar(Scalar.U8)))
         } else if let present(scalar) = try atomic_scalar_field(sources, declarations, mounts[sources[owner].package_index], libraries, owner, annotation) {
             FieldType.Store(DataType.from_scalar(scalar).id())
+        } else if is_application_projection(definition.bytes.as_slice(), definition.syntax, substitutions, annotation) {
+            let present(pdt) = resolve_application_projection(sources, mut declarations, mounts, libraries, mut registry,
+                mut applications, owner, substitutions, annotation, depth) else { throw unsupported(annotation.span) }
+            FieldType.Store(pdt.id())
         } else if annotation.kind.is(NodeKind.TypeName) && annotation.children.end - annotation.children.begin == 1u32,
             let present(argument) = substitutions.get((try name(definition.bytes.as_slice(), definition.syntax, node(definition.syntax, child(definition.syntax, annotation, 0u32))))) {
             let arg = *argument
@@ -636,8 +931,7 @@ internal fn collect_application_roots(read sources: List<SourceModule>, mut decl
                     continue
                 }
                 if let NominalType.Enumeration(origin) = target,
-                    !declarations[origin.module_index].enumerations[origin.index].parameters.is_empty(),
-                    declarations[origin.module_index].enumerations[origin.index].regions.is_empty() {
+                    !declarations[origin.module_index].enumerations[origin.index].parameters.is_empty() {
                     let Pointee.Enumeration(id) = try resolve_concrete_type(sources, mut declarations, mounts, libraries,
                         mut registry, mut applications, empty, TypeWork.Target(owner, annotation, TypeBindings.Empty, 0usize, false)) else {
                         panic("enum application must resolve to an enumeration")

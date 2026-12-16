@@ -465,6 +465,61 @@ internal fn call_expression<region r>(read context: Context<region r>, mut body:
             return result
         }
     }
+    if !body.required_constant && callee.kind.is(NodeKind.GenericApply) &&
+        (try intrinsic_path(context, body, path, b"transmute", intrinsic_scope, b"mem")) {
+        let types = node(parsed, child(parsed, callee, 1u32))
+        if types.children.end - types.children.begin == 1u32 {
+            let annotation = try generic_type_argument(parsed, child(parsed, types, 0u32))
+            if annotation.kind.is(NodeKind.TypeCallable) {
+                if !body.unsafe_context {
+                    throw CheckError(CheckPhase.Unsafe, path.span, "operation requires an unsafe block or unsafe function")
+                }
+                if arguments.children.end - arguments.children.begin != 1u32 {
+                    throw CheckError(CheckPhase.Type, arguments.span, "primitive operation requires exactly one operand")
+                }
+                let operand = child(parsed, arguments, 0u32)
+                let target_dt = try signature_type(context.types.store, context.sources, context.declarations, context.layouts,
+                    context.mounts, context.libraries, context.owner.module_index, annotation, true, true, false, true)
+                let value = try expression(context, mut body, operand, reachable)
+                if let present(src_vt) = value {
+                    let src_size: u64 = match src_vt {
+                        ValueType.Concrete(sc) => sc.hosted_layout().size,
+                        ValueType.Integer(_) => {
+                            let sc = body.integers.known(src_vt).or(Scalar.I32)
+                            try require_type(context.types.store, mut body, value, ValueType.Concrete(sc), node(parsed, operand).span)
+                            sc.hosted_layout().size
+                        },
+                        ValueType.RawBytePointer(_, _) | ValueType.DoublePointer(_, _) | ValueType.Callable(_) => 8u64,
+                        ValueType.Product(p) | ValueType.ReadProduct(p) => {
+                            let present(lay) = context.layouts[p.module_index][p.index].layout else {
+                                throw unsupported(node(parsed, operand).span)
+                            }
+                            lay.size
+                        },
+                        ValueType.Enumeration(e) => {
+                            let en = read context.declarations[e.module_index].enumerations[e.index]
+                            if !en.has_payloads { en.representation.hosted_layout().size }
+                            else if let present(lay) = en.payload_layout { lay.size }
+                            else { throw unsupported(node(parsed, operand).span) }
+                        },
+                        ValueType.Store(tid) => {
+                            let present(sl) = mettle_types.store.layout.object_layout(context.types.store, tid) else {
+                                throw unsupported(node(parsed, operand).span)
+                            }
+                            sl.size
+                        },
+                        _ => { throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types") }
+                    }
+                    if src_size != 8u64 {
+                        throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types")
+                    }
+                }
+                let result = if value.is_present() { present(ValueType.from_data(context.types.store, target_dt)) } else { none }
+                body.record(id, Fact(result, present(Binding.Ext(3u8, 0u8, operand, NodeId(0u32), NodeId(0u32))), none))
+                return result
+            }
+        }
+    }
     if try byte_pointer_intrinsic(context, mut body, id, callee, path, arguments, reachable, expected_value, byte_view) {
         return checked_fact(body, id).or_panic().scalar
     }
@@ -533,11 +588,11 @@ internal fn call_expression<region r>(read context: Context<region r>, mut body:
     var value_receiver = false
     if callee.kind.is(NodeKind.Field) ||
         (callee.kind.is(NodeKind.GenericApply) && path.kind.is(NodeKind.Field) &&
-         {
+         ({
              let mname = node(parsed, child(parsed, path, 1u32)).span
              let msp = read bytes[mname.begin as usize..mname.end as usize]
              msp == b"arg" || msp == b"next_arg" || msp == b"to_int_unchecked"
-         }) {
+         } || (try field_value_base(context, body, node(parsed, child(parsed, path, 0u32)))))) {
         match try check_receiver_call(context, mut body, item, id, callee, path, arguments, reachable,
             capturing, byte_view, expected_value) {
             ReceiverCall.Checked(result) => { return result },
@@ -2430,10 +2485,16 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
         }
         if capturing {
             let ok = if let present(dt) = result_data, let present(p) = context.types.store.effect_payload(dt) { p }
+                else if let present(dt) = result_data, let present((rp, _)) = context.types.store.region_product_of(dt) {
+                    EffectPayload.Value(mettle_types.CopyPayload.Product(rp))
+                }
                 else if let ValueType.Optional(cp) = result_value { EffectPayload.Optional(cp) }
                 else if result_never { EffectPayload.Value(mettle_types.CopyPayload.Scalar(Scalar.Never)) }
                 else { throw unsupported(span) }
             let err = if let present(p) = context.types.store.effect_payload(resolved) { p }
+                else if let present((ep, _)) = context.types.store.region_product_of(resolved) {
+                    EffectPayload.Value(mettle_types.CopyPayload.Product(ep))
+                }
                 else { throw unsupported(span) }
             let outcome = OutcomeType(ok, err)
             (present(resolved), SpecializedEffect.Capture(outcome), ValueType.Outcome(outcome))
@@ -2636,6 +2697,26 @@ fn generic_application_call<region r>(read context: Context<region r>, mut body:
     let bytes = context.source.bytes.as_slice()
     let parsed = read context.source.syntax
     let definition_scope = macro_reference_scope(context.source, path.span.begin)
+    let va_scope = if let present(d) = definition_scope { d } else { context.owner.module_index }
+    let va_target_opt: ProductId? = if path.kind.is(NodeKind.Name),
+        let success(sp) = take capture name(bytes, parsed, path),
+        let success(present(NominalType.Product(t))) = capture visible_nominal(context, va_scope, sp, path.span) {
+        present(t)
+    } else if path.kind.is(NodeKind.Field),
+        let success(m_idx) = capture module_target(context, body, node(parsed, child(parsed, path, 0u32)), path.span),
+        let success(sp) = take capture name(bytes, parsed, node(parsed, child(parsed, path, 1u32))),
+        let success(present(NominalType.Product(t))) = capture visible_nominal(context, m_idx, sp, path.span) {
+        present(t)
+    } else { none }
+    if let present(va_target) = va_target_opt {
+        let va_prod = read context.declarations[va_target.module_index].products[va_target.index]
+        if va_prod.name.as_slice() == b"VaList",
+            let present(core_idx) = context.libraries.get(b"core".to_vec()),
+            let present(ffi_link) = declared_module(context.sources, *core_idx, b"ffi".to_vec()),
+            va_target.module_index == ffi_link.index {
+            throw CheckError(CheckPhase.Type, item.span, "VaList construction requires a compiler-owned variadic frame")
+        }
+    }
     if !body.required_constant && try intrinsic_path(context, body, path, b"caller_location", definition_scope) {
         if body.default_argument { throw unsupported(callee.span) }
         let scope = if let present(definition) = definition_scope { definition } else { context.owner.module_index }
@@ -3434,9 +3515,15 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
     let binding = if let present(error) = signature.error {
         if capturing {
             let ok = if let present(p) = context.types.store.effect_payload(signature.result) { p }
+                else if let present((rp, _)) = context.types.store.region_product_of(signature.result) {
+                    EffectPayload.Value(mettle_types.CopyPayload.Product(rp))
+                }
                 else if signature.result.is_scalar(Scalar.Never) { EffectPayload.Value(mettle_types.CopyPayload.Scalar(Scalar.Never)) }
                 else { throw unsupported(span) }
             let err = if let present(p) = context.types.store.effect_payload(error) { p }
+                else if let present((ep, _)) = context.types.store.region_product_of(error) {
+                    EffectPayload.Value(mettle_types.CopyPayload.Product(ep))
+                }
                 else { throw unsupported(span) }
             if let EffectPayload.BorrowedBytes = ok {
                 let diagnostic = CheckError(CheckPhase.Region, span, "capture of a borrowed receiver slice requires an immediate match")
@@ -3712,6 +3799,46 @@ fn peek_static_arg_value<region r>(read context: Context<region r>, mut body: Bo
     if item.kind.is(NodeKind.Call) {
         let sub_callee = node(parsed, child(parsed, item, 0u32))
         let sub_args = node(parsed, child(parsed, item, 1u32))
+        if sub_callee.kind.is(NodeKind.GenericApply) {
+            let sub_base = node(parsed, child(parsed, sub_callee, 0u32))
+            let sub_targs = node(parsed, child(parsed, sub_callee, 1u32))
+            let (gmod_i, gid_node) = if sub_base.kind.is(NodeKind.Field),
+                let success(mi) = capture module_target(context, body, node(parsed, child(parsed, sub_base, 0u32)), sub_base.span) {
+                (mi, node(parsed, child(parsed, sub_base, 1u32)))
+            } else if sub_base.kind.is(NodeKind.Name) {
+                (context.owner.module_index, sub_base)
+            } else { return none }
+            if let success(sp) = capture name(bytes, parsed, gid_node) {
+                if let success(decl) = capture function_target(context, gmod_i, sp.as_slice().to_vec(), gid_node.span) {
+                    if let present(sig) = context.declarations[decl.module_index].function_headers[decl.index].generics.as_view() {
+                        if let GenericType.DependentProduct(origin, slot) = sig.result {
+                            if (slot as u32) < sub_targs.children.end - sub_targs.children.begin {
+                                let targ_node = try generic_type_argument(parsed, child(parsed, sub_targs, slot as u32))
+                                let identity = try super.super.generics.specialization.generic_call_argument(context, targ_node)
+                                if let present(prod) = dependent_product_instance(context.declarations, origin, identity) {
+                                    return present(ValueType.Product(prod))
+                                }
+                                body.product_demand = present(ProductDemand.UnaryDefault(origin, identity, item.span))
+                                throw unsupported(item.span)
+                            }
+                        }
+                    }
+                }
+                if let success(present(origin)) = capture constructor_target(context, gmod_i, sp.as_slice().to_vec(), gid_node.span) {
+                    if sub_targs.children.end - sub_targs.children.begin == 1u32 &&
+                        !context.declarations[origin.module_index].products[origin.index].parameters.is_empty() {
+                        let targ_node = try generic_type_argument(parsed, child(parsed, sub_targs, 0u32))
+                        let identity = try super.super.generics.specialization.generic_call_argument(context, targ_node)
+                        if let present(prod) = dependent_product_instance(context.declarations, origin, identity) {
+                            return present(ValueType.Product(prod))
+                        }
+                        body.product_demand = present(ProductDemand.UnaryDefault(origin, identity, item.span))
+                        throw unsupported(item.span)
+                    }
+                }
+            }
+            return none
+        }
         if sub_callee.kind.is(NodeKind.Field) {
             if let success(present(decl)) = capture static_method_or_infer(context, mut body, sub_callee, sub_args, none),
                 let present(idx) = context.declarations[decl.module_index].definition_ids[decl.index] {

@@ -270,6 +270,16 @@ internal fn same_type_identity(a: TypeIdentity, b: TypeIdentity): bool {
 internal fn generated_constructor<region r>(read context: Context<region r>, nominal: ProductId?, span: Span,
     expected_value: ValueType? = none): ProductId? throws CheckError {
     if let present(target) = nominal {
+        let target_prod = read context.declarations[target.module_index].products[target.index]
+        if target_prod.name.as_slice() == b"VaList" {
+            if let present(core_idx) = context.libraries.get(b"core".to_vec()) {
+                if let present(ffi_link) = declared_module(context.sources, *core_idx, b"ffi".to_vec()) {
+                    if target.module_index == ffi_link.index {
+                        throw CheckError(CheckPhase.Type, span, "VaList construction requires a compiler-owned variadic frame")
+                    }
+                }
+            }
+        }
         if context.declarations[target.module_index].constructors.contains_key(target.index) { throw unsupported(span) }
         var id = target
         if !context.declarations[target.module_index].products[target.index].parameters.is_empty(),

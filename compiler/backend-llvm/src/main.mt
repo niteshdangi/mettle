@@ -125,6 +125,10 @@ pub fn caller_spans(read verified: VerifiedProgram): List<Span> {
                     Terminator.CallNever(target, _, _, span) | Terminator.Invoke(mettle_ir.InvokeTarget.Direct(target) | mettle_ir.InvokeTarget.DirectOwned(target, _, _), _, _, _, span) => {
                         if let present(callee) = lookup_function(program, target), callee.track_caller { spans.push(span) }
                     },
+                    Terminator.Panic(_) => {
+                        let panic_span = if !block.instructions.is_empty() { block.instructions[block.instructions.len() - 1usize].span } else { block.span }
+                        spans.push(panic_span)
+                    },
                     _ => {}
                 }
             }

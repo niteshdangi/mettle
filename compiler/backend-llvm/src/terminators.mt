@@ -93,11 +93,18 @@ pub parent fn append_terminator<region r>(mut out: String, mut allocas: String, 
         Terminator.Abort => out.push_str("  call void @llvm.trap()\n  unreachable\n"),
         Terminator.Panic(message) => {
             let view = value_at(program, block, block_id, base, message)
+            let panic_span = if !block.instructions.is_empty() { block.instructions[block.instructions.len() - 1usize].span } else { block.span }
             append_format(mut out, f"  %panic.message.{block_id} = extractvalue {{ ptr, i64 }} ")
             append_value(mut out, view)
             append_format(mut out, f", 0\n  %panic.length.{block_id} = extractvalue {{ ptr, i64 }} ")
             append_value(mut out, view)
-            append_format(mut out, f", 1\n  call void @mettle_rt_panic_message(ptr %panic.message.{block_id}, i64 %panic.length.{block_id}, ptr null, i64 0, i64 0, i64 0)\n  unreachable\n")
+            append_format(mut out, f", 1\n  %panic.loc.{block_id} = load %mettle.caller.location, ptr ")
+            try callers.append(mut out, panic_span, tracking)
+            append_format(mut out, f"\n  %panic.file.{block_id} = extractvalue %mettle.caller.location %panic.loc.{block_id}, 0\n")
+            append_format(mut out, f"  %panic.file_len.{block_id} = extractvalue %mettle.caller.location %panic.loc.{block_id}, 1\n")
+            append_format(mut out, f"  %panic.line.{block_id} = extractvalue %mettle.caller.location %panic.loc.{block_id}, 2\n")
+            append_format(mut out, f"  %panic.col.{block_id} = extractvalue %mettle.caller.location %panic.loc.{block_id}, 3\n")
+            append_format(mut out, f"  call void @mettle_rt_panic_message(ptr %panic.message.{block_id}, i64 %panic.length.{block_id}, ptr %panic.file.{block_id}, i64 %panic.file_len.{block_id}, i64 %panic.line.{block_id}, i64 %panic.col.{block_id})\n  unreachable\n")
         },
         Terminator.CallNever(target, arguments, variadic, span) => {
             try append_call(mut out, mut allocas, program, signature, block, block_id, base, target, arguments, none, span, tracking, mut callers, variadic: variadic)

@@ -826,6 +826,12 @@ pub parent fn callee_param_names(read sources: List<SourceModule>, read checked:
     names
 }
 
+fn store_slice_element(read types: mettle_types.TypeStore, id: TypeId): TypeId? {
+    if let present(eid) = types.slice_element(id) { return present(eid) }
+    if let present((inner, _)) = types.pointee_of(id) { return types.slice_element(inner) }
+    none
+}
+
 fn store_matches_data_type(read checked: List<CheckedModule>, read types: mettle_types.TypeStore, id: TypeId, other: DataType): bool {
     if checked.is_empty() || !types.contains(id) { return false }
     let dt = DataType.Store(id)
@@ -836,7 +842,14 @@ fn store_matches_data_type(read checked: List<CheckedModule>, read types: mettle
         types.tracked_slice_of(dt).is_present() || types.region_product_of(dt).is_present() ||
         types.exclusive_byte_descriptor_of(dt).is_present() { return false }
     if types.pointer_of(other).is_present() { return types.is_pointer(id) }
-    if let DataType.Store(oid) = other, id.same(oid) { return true }
+    if let DataType.Store(oid) = other {
+        if id.same(oid) { return true }
+        if let present(eid) = store_slice_element(types, id) {
+            if let present(oeid) = store_slice_element(types, oid), eid.same(oeid) {
+                return true
+            }
+        }
+    }
     if let present(cp) = types.optional_payload_of(other) {
         if let present(pid) = types.optional_payload(id) {
             return match cp {
@@ -848,7 +861,7 @@ fn store_matches_data_type(read checked: List<CheckedModule>, read types: mettle
         return false
     }
     if let present((el, _)) = types.tracked_slice_of(other) {
-        if let present(eid) = types.slice_element(id) {
+        if let present(eid) = store_slice_element(types, id) {
             return match el {
                 SliceElement.Store(sel) => eid.same(sel),
                 SliceElement.Scalar(sc) => if let present(bsc) = store_builtin_scalar(eid) { bsc.is(sc) } else { false },
@@ -857,6 +870,9 @@ fn store_matches_data_type(read checked: List<CheckedModule>, read types: mettle
             }
         }
         return false
+    }
+    if types.byte_slice_pointer_of(other).is_present() || types.mutable_bytes_of(other).is_present() {
+        return store_slice_element(types, id).is_present()
     }
     false
 }
@@ -1048,13 +1064,19 @@ pub parent fn coerce_value_to<region r>(mut builder: Builder<region r>, read che
         builder.emit_value(Operation.Ext(ExtOp.make(3u8, expected, value.slot)), expected, span)
         return try builder.pop_value(span)
     }
-    if builder.types.byte_slice_pointer_of(value.value_type).is_present(), builder.types.is_byte_view_data(expected) {
-        let anon_bytes = builder.types.tracked_slice(SliceElement.Byte, SliceBacking.Anonymous)
-        builder.emit_value(Operation.RawToByteSlice(value.slot), anon_bytes, span)
-        let bv = try builder.pop_value(span)
-        if expected.is(anon_bytes) { return bv }
-        builder.emit_value(Operation.Ext(ExtOp.make(3u8, expected, bv.slot)), expected, span)
-        return try builder.pop_value(span)
+    if builder.types.byte_slice_pointer_of(value.value_type).is_present() {
+        if builder.types.is_byte_view_data(expected) {
+            let anon_bytes = builder.types.tracked_slice(SliceElement.Byte, SliceBacking.Anonymous)
+            builder.emit_value(Operation.RawToByteSlice(value.slot), anon_bytes, span)
+            let bv = try builder.pop_value(span)
+            if expected.is(anon_bytes) { return bv }
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, expected, bv.slot)), expected, span)
+            return try builder.pop_value(span)
+        }
+        if builder.types.mutable_bytes_of(expected).is_present() || builder.types.tracked_slice_of(expected).is_present() {
+            builder.emit_value(Operation.Ext(ExtOp.make(3u8, expected, value.slot)), expected, span)
+            return try builder.pop_value(span)
+        }
     }
     if is_compatible_coercion(builder.types, expected, value.value_type) { return value }
     throw LoweringError.Inconsistent(span)

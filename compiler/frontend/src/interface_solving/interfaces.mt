@@ -530,10 +530,12 @@ extend Table {
                     if part.kind.is(NodeKind.Bounds) {
                         for bound_index in part.children.begin..part.children.end {
                             let bound = node(parsed, parsed.children[bound_index as usize])
-                            if read bytes[bound.span.begin as usize..bound.span.end as usize] != b"unsized" {
+                            let word = read bytes[bound.span.begin as usize..bound.span.end as usize]
+                            if word == b"unsized" {
+                                unsized_allowed = true
+                            } else if !bound.kind.is(NodeKind.TypeName) && !bound.kind.is(NodeKind.TypeApply) {
                                 throw unsupported(bound.span)
                             }
-                            unsized_allowed = true
                         }
                     } else if part.kind.is(NodeKind.DefaultType) {
                         let annotation = node(parsed, child(parsed, part, 0u32))
@@ -767,7 +769,7 @@ extend Table {
                     let method = id
                     if shape.type_binder.is_present() {
                         let _ = generic_methods.insert(shape.name.as_slice().to_vec(), take method)
-                    } else {
+                    } else if shape.constraints.is_present() && node(parsed, shape.result).kind.is(NodeKind.TypeApply) {
                         let _ = consuming_methods.insert(shape.name.as_slice().to_vec(), take method)
                     }
                 }

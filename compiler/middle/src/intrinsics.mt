@@ -216,7 +216,15 @@ pub parent fn schedule_ptr_intrinsic<region r>(mut builder: Builder<region r>, r
         return true
     }
     if k == 31u8 {
+        var base_a = a
+        while parsed.nodes[base_a.index as usize].kind.is(NodeKind.Group) {
+            base_a = child(parsed, parsed.nodes[base_a.index as usize], 0usize)
+        }
+        let an = parsed.nodes[base_a.index as usize]
         builder.work.push(Work.Evaluate(b))
+        if !(an.kind.is(NodeKind.Name) || an.kind.is(NodeKind.Field) || an.kind.is(NodeKind.Index)) {
+            builder.work.push(Work.Evaluate(a))
+        }
         return true
     }
     if k == 35u8 {
@@ -5415,7 +5423,21 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
             builder.emit(Operation.Cast(sc, Scalar.Usize, idx_val.slot), Scalar.Usize, span)
             idx_val = try builder.pop_value(span)
         }
-        var iter_place = try storage_place(mut builder, source, parsed, checked, expressions, signature, a)
+        var base_a = a
+        while parsed.nodes[base_a.index as usize].kind.is(NodeKind.Group) {
+            base_a = child(parsed, parsed.nodes[base_a.index as usize], 0usize)
+        }
+        let an = parsed.nodes[base_a.index as usize]
+        var iter_place = if an.kind.is(NodeKind.Name) || an.kind.is(NodeKind.Field) || an.kind.is(NodeKind.Index) {
+            try storage_place(mut builder, source, parsed, checked, expressions, signature, a)
+        } else {
+            let bv = try builder.pop_value(span)
+            if bv.root.is_present() { try builder.read_value(bv, span, false) }
+            else if builder.types.stored_type(bv.value_type).is_none() && builder.types.as_place(bv.value_type).is_present() {
+                try builder.address(bv, span)
+                try builder.pop_value(span)
+            } else { bv }
+        }
         let present(st_iter) = builder.types.stored_type(iter_place.value_type) else { throw LoweringError.Inconsistent(span) }
         let present(first_prod) = builder.types.product_of(st_iter) else { throw LoweringError.Inconsistent(span) }
         var iter_prod = first_prod

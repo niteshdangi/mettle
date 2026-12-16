@@ -1873,10 +1873,15 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                         if let CheckPhase.Limit = error.phase {
                             throw CheckError(CheckPhase.Limit, parameter.span, error.message)
                         }
+                        if foreign, let CheckPhase.Feature = error.phase {
+                            throw CheckError(CheckPhase.Feature, parameter.span, "foreign parameter has no specified C-compatible representation")
+                        }
                         throw error
                     }
                 }
-                if foreign && !store.is_c_value(resolved) { throw unsupported(annotation.span) }
+                if foreign && !store.is_c_value(resolved) {
+                    throw CheckError(CheckPhase.Feature, parameter.span, "foreign parameter has no specified C-compatible representation")
+                }
                 if access == b"take", let present(product) = store.product_of(resolved),
                     !layouts[product.module_index][product.index].value_eligible &&
                     !owned_product_value(store, declarations, layouts, product) {
@@ -2125,11 +2130,16 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                         annotation, !foreign, true, false, !foreign) {
                         success(ty) => ty,
                         failure(error) => {
+                            if foreign, let CheckPhase.Feature = error.phase {
+                                throw CheckError(CheckPhase.Feature, annotation.span, "foreign result has no specified C-compatible representation")
+                            }
                             throw error
                         }
                     }
                 }
-            if foreign && !store.is_c_value(result) { throw unsupported(annotation.span) }
+            if foreign && !store.is_c_value(result) {
+                throw CheckError(CheckPhase.Feature, annotation.span, "foreign result has no specified C-compatible representation")
+            }
             let error = if let present(id) = header.error {
                 let effect = node(parsed, id)
                 let resolved = try signature_type(store, sources, declarations, layouts, module_mounts, libraries, module_index,

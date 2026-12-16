@@ -454,6 +454,31 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
             record_read_wrappers(mut body, parsed, base, receiver_id, input)
             value_receiver = true
             instance = present(target)
+        } else if !body.required_constant && spelling == b"cmp" && arguments.children.end - arguments.children.begin == 1u32,
+            let present(enumeration) = enum_input,
+            !context.declarations[enumeration.module_index].enumerations[enumeration.index].has_payloads {
+            if let present(place) = placed.as_view() {
+                try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Shared, false)
+            }
+            let raw_arg0 = child(parsed, arguments, 0u32)
+            let arg0_inner = ungroup(parsed, raw_arg0)
+            let arg0_node = node(parsed, arg0_inner)
+            let arg0 = if arg0_node.kind.is(NodeKind.Unary) {
+                let op_span = try operator_span(parsed, arg0_node)
+                if read bytes[op_span.begin as usize..op_span.end as usize] == b"read" {
+                    child(parsed, arg0_node, 0u32)
+                } else { raw_arg0 }
+            } else { raw_arg0 }
+            let av = try expression(context, mut body, arg0, reachable, false, false, present(ValueType.Enumeration(enumeration)))
+            try require_value_type(context, mut body, av, ValueType.Enumeration(enumeration), node(parsed, arg0).span)
+            if let present(core_root) = context.libraries.get(b"core".to_vec()),
+                let present(cmp_mod) = declared_module(context.sources, *core_root, b"cmp".to_vec()),
+                let present(found) = context.declarations[cmp_mod.index].type_names.get(b"Ordering".to_vec()),
+                let NominalType.Enumeration(ord_id) = *found {
+                let res = if av.is_present() { present(ValueType.Enumeration(ord_id)) } else { none }
+                body.record(id, Fact(res, present(Binding.Ext(37u8, 2u8, receiver_id, arg0, NodeId(0u32))), none))
+                return ReceiverCall.Checked(res)
+            }
         } else if !body.required_constant && !view_measure && !integer_bytes && integer_method.is_none(),
             let present(value) = input, let present(scalar) = value_scalar(context, mut body, value),
             let present(target) = try scalar_witness_method(context, scalar, placed, member) {
@@ -1729,7 +1754,9 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                 if !place.target.writable && !place.path.root.parameter {
                     throw CheckError(CheckPhase.Ownership, receiver_node.span, "mut view requires a mutable place")
                 }
-                try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Exclusive, false)
+                if place.target.writable {
+                    try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Exclusive, false)
+                }
             }
             let res = present(ValueType.Product(product))
             body.record(id, Fact(res, present(Binding.Ext(15u8, 4u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))

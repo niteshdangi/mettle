@@ -1,14 +1,17 @@
 import alloc.hash_map.Set
+import alloc.vec.List
 import mettle_foundation.Span
 import mettle_syntax.{ NodeId, NodeKind, SyntaxNode }
 import mettle_types.{ DataType, EffectPayload, OutcomeType, Pointee, PointerAccess, Scalar, SliceBacking, SliceElement }
-import super.super.{ Binding, Body, CheckError, CheckPhase, ConstantType, Context, Fact, FunctionId, GenericArgument, IndirectEffect, Local, SourceFile, SpecializedEffect, ValueType, annotation_nominal, cell_result_match, checked_fact, checked_place, child, constant_target, constructor_field, consuming_operand, expression, finish_expression, function_target, module_target, name, node, operator_span, optional_cell_deref, place_key, receiver_loan_initializer, require_cell_result_source, require_type, scalar_array_annotation, signature_type, source_file, tagged_expression, ungroup, unsupported }
+import super.super.{ Binding, Body, CheckError, CheckPhase, ConstantType, Context, Fact, FunctionId, GenericArgument, IndirectEffect, Local, NominalType, ProductDemand, SourceFile, SpecializedEffect, ValueType, annotation_nominal, cell_result_match, checked_fact, checked_place, child, constant_target, constructor_field, consuming_operand, declared_module, expression, finish_expression, function_target, has_generic_extension_member, module_target, name, node, operator_span, optional_cell_deref, place_key, receiver_loan_initializer, require_cell_result_source, require_type, scalar_array_annotation, signature_type, source_file, tagged_expression, ungroup, unsupported }
+import super.super.interface_solving.interfaces
 import super.patterns.{ bind_copy_tuple_pattern, bind_variant_payload, coerce_placeholder_value, is_mut_borrow_expr, optional_pattern, pattern_variant }
 import super.loans.{ LoanMode, PlacePath, PlaceRoot }
 import super.places.{ loan_place, safe_view_operand }
+import super.value_checks.is_immutable_static_decl
 import super.super.assembly
 import super.erasure.{ erased_argument, store_erased_shape }
-import super.store_support.{ is_mutable_slice_value, require_value_type, store_deref_info, store_enum_id, store_index_info, store_is_bytes, store_product_id, store_scalar, store_to_data_type, store_tuple_components, store_unify, store_value_type, value_is_non_scalar, value_is_owned, value_scalar }
+import super.store_support.{ is_mutable_slice_value, require_value_type, store_deref_info, store_enum_id, store_index_info, store_is_bytes, store_product_id, store_scalar, store_to_data_type, store_tuple_components, store_unify, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar }
 
 fn assembly_accepts_value<region r>(read context: Context<region r>, mut body: Body, class: assembly.RegisterClass, value: ValueType, span: Span): Unit throws CheckError {
     match value {
@@ -217,15 +220,25 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
             while node(parsed, operand).kind.is(NodeKind.Group) {
                 operand = child(parsed, node(parsed, operand), 0u32)
             }
-            if node(parsed, operand).kind.is(NodeKind.Block) {
+            if node(parsed, operand).kind.is(NodeKind.Block) || node(parsed, operand).kind.is(NodeKind.Unsafe) {
                 let outer = body.propagating
                 let previous = body.effect
+                let outer_unsafe = body.unsafe_context
                 body.propagating = true
                 body.effect = none
-                let result = try expression(context, mut body, operand, reachable)
+                let result = if node(parsed, operand).kind.is(NodeKind.Unsafe) {
+                    body.unsafe_context = true
+                    let inner = child(parsed, node(parsed, operand), 0u32)
+                    let inner_res = try expression(context, mut body, inner, reachable)
+                    body.record(operand, Fact(inner_res, none, none))
+                    inner_res
+                } else {
+                    try expression(context, mut body, operand, reachable)
+                }
                 let captured_err = body.effect
                 body.propagating = outer
                 body.effect = previous
+                body.unsafe_context = outer_unsafe
                 let ok_p = match result {
                     present(ValueType.Concrete(s)) => EffectPayload.Value(mettle_types.CopyPayload.Scalar(s)),
                     present(ValueType.Product(p)) => EffectPayload.Value(mettle_types.CopyPayload.Product(p)),
@@ -329,22 +342,58 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
             let present(fut_id) = fut_opt else {
                 throw CheckError(CheckPhase.Type, node(parsed, operand).span, "await requires a Future value")
             }
-            let target = if let present(info) = context.declarations[fut_id.module_index].coroutines.get(fut_id.index) {
-                present(*info)
+            let target: (FunctionId, DataType)? = if let present(info) = context.declarations[fut_id.module_index].coroutines.get(fut_id.index) {
+                present((info.0, info.2))
             } else if let present(method) = context.declarations[fut_id.module_index].inherent_methods.get((0u8, fut_id.index, b"poll".to_vec())),
                 let present(fn_idx) = context.declarations[method.module_index].definition_ids[method.index] {
                 let poll_fn = FunctionId(method.module_index, fn_idx)
                 let sig = read context.declarations[method.module_index].functions[fn_idx]
-                if sig.parameters.len() == 1usize, sig.parameters[0usize].is(context.types.store.place(Pointee.Product(fut_id), PointerAccess.Mut)),
-                    let present(poll_enum) = context.types.store.enumeration_of(sig.result) {
-                    let enum_def = read context.declarations[poll_enum.module_index].enumerations[poll_enum.index]
-                    if enum_def.variants.len() == 2usize && enum_def.variants[0usize].types.len() == 1usize &&
-                        enum_def.variants[1usize].types.is_empty() {
-                        present((poll_fn, poll_enum, enum_def.variants[0usize].types[0usize]))
+                if (sig.parameters.len() == 1usize || sig.parameters.len() == 2usize) &&
+                    sig.parameters[0usize].is(context.types.store.place(Pointee.Product(fut_id), PointerAccess.Mut)) {
+                    if let present(poll_enum) = context.types.store.enumeration_of(sig.result) {
+                        let enum_def = read context.declarations[poll_enum.module_index].enumerations[poll_enum.index]
+                        if enum_def.variants.len() == 2usize && enum_def.variants[0usize].types.len() == 1usize &&
+                            enum_def.variants[1usize].types.is_empty() {
+                            present((poll_fn, enum_def.variants[0usize].types[0usize]))
+                        } else { none }
+                    } else if context.types.store.is_sum(sig.result.id()) {
+                        let sum = read context.types.store.product(sig.result.id())
+                        if sum.variants.len() == 2usize && sum.variants[0usize].fields.len() == 1usize &&
+                            sum.variants[1usize].fields.is_empty() {
+                            present((poll_fn, DataType.Store(sum.fields[sum.variants[0usize].fields[0usize] as usize].ty)))
+                        } else { none }
                     } else { none }
                 } else { none }
-            } else { none }
-            let present((poll_fn, _, output_ty)) = target else { throw unsupported(item.span) }
+            } else if let present(core_root) = context.libraries.get(b"core".to_vec()),
+                let present(fut_mod) = declared_module(context.sources, *core_root, b"future".to_vec()),
+                let present(nominal) = context.declarations[fut_mod.index].type_names.get(b"Future".to_vec()),
+                let NominalType.Interface(contract) = *nominal,
+                let success(poll_fn) = capture context.declarations[contract.module_index].interfaces.select(
+                    contract.index, interfaces.Target.Product(fut_id), List<Pointee>(), b"poll".to_vec(), item.span) {
+                let sig = read context.declarations[poll_fn.module_index].functions[poll_fn.index]
+                if sig.parameters.len() == 1usize || sig.parameters.len() == 2usize {
+                    if let present(poll_enum) = context.types.store.enumeration_of(sig.result) {
+                        let enum_def = read context.declarations[poll_enum.module_index].enumerations[poll_enum.index]
+                        if enum_def.variants.len() == 2usize && enum_def.variants[0usize].types.len() == 1usize &&
+                            enum_def.variants[1usize].types.is_empty() {
+                            present((poll_fn, enum_def.variants[0usize].types[0usize]))
+                        } else { none }
+                    } else if context.types.store.is_sum(sig.result.id()) {
+                        let sum = read context.types.store.product(sig.result.id())
+                        if sum.variants.len() == 2usize && sum.variants[0usize].fields.len() == 1usize &&
+                            sum.variants[1usize].fields.is_empty() {
+                            present((poll_fn, DataType.Store(sum.fields[sum.variants[0usize].fields[0usize] as usize].ty)))
+                        } else { none }
+                    } else { none }
+                } else { none }
+            } else {
+                if has_generic_extension_member(context.types.store, context.sources, context.declarations,
+                    context.package_mounts, context.libraries, fut_id, b"poll".to_vec(), false) {
+                    body.product_demand = present(ProductDemand.GenericMethod(fut_id, b"poll".to_vec(), item.span))
+                }
+                none
+            }
+            let present((poll_fn, output_ty)) = target else { throw unsupported(item.span) }
             if let present(akind) = context.declarations[context.owner.module_index].async_functions.get(context.owner.index),
                 let super.super.AsyncKind.Poll(self_coro, _, _, _, _) = *akind,
                 self_coro.is(fut_id) {
@@ -873,7 +922,24 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                     }
                 }
             }
-            try expression(context, mut body, initializer, reachable, view, false, annotation)
+            let init_unwrapped = node(parsed, ungroup(parsed, initializer))
+            let unborrowed_range_index = !has_else && annotation.is_none() &&
+                init_unwrapped.kind.is(NodeKind.Index) &&
+                node(parsed, child(parsed, init_unwrapped, 1u32)).kind.is(NodeKind.Range)
+            if unborrowed_range_index {
+                match capture expression(context, mut body, initializer, reachable, view, false, annotation) {
+                    success(v) => v,
+                    failure(err) => {
+                        if let CheckPhase.Type = err.phase,
+                            err.message == "unsized value requires a view or a metadata-supporting owner" {
+                            throw CheckError(CheckPhase.Type, item.span, err.message)
+                        }
+                        throw err
+                    }
+                }
+            } else {
+                try expression(context, mut body, initializer, reachable, view, false, annotation)
+            }
         }
         if let present(ValueType.Closure(closure)) = actual {
             if let present(ValueType.Callable(_)) = annotation {
@@ -987,6 +1053,11 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                 ic.kind.is(NodeKind.Unary) && ic.span.end - ic.span.begin >= 3u32 &&
                     read bytes[ic.span.begin as usize..ic.span.begin as usize + 3usize] == b"mut"
             }
+            let is_read_ref = {
+                let ic = node(parsed, init_cursor)
+                ic.kind.is(NodeKind.Unary) && ic.span.end - ic.span.begin >= 4u32 &&
+                    read bytes[ic.span.begin as usize..ic.span.begin as usize + 4usize] == b"read"
+            }
             let is_mut_borrow = is_mut_borrow_expr(bytes, parsed, init_cursor)
             var local_binding = Binding.Local(index)
             if is_mut_ref, let present(ValueType.Integer(_) | ValueType.Concrete(_)) = local_type,
@@ -1005,7 +1076,7 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                 }
                 ann.kind.is(NodeKind.TypeBorrow)
             } else { false }
-            if declared_safe_view || (try safe_view_operand(context, body, init_cursor)) {
+            if declared_safe_view || is_mut_ref || is_read_ref || (try safe_view_operand(context, body, init_cursor)) {
                 let _ = body.safe_view_locals.insert(index + 0usize)
             }
             body.bind_local(take identifier, Local(local_type, local_binding, writable || is_mut_deref || is_mut_ref || is_mut_borrow))
@@ -1243,7 +1314,7 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                     try name(bytes, parsed, target), target.span) {
                     let constant = context.constants[index]
                     if let ConstantType.StaticScalar(scalar, slot) = constant.ty {
-                        if !constant.mutable {
+                        if !constant.mutable || is_immutable_static_decl(context, constant) {
                             throw CheckError(CheckPhase.Ownership, target.span, "cannot write to immutable static storage")
                         }
                         if !body.unsafe_context {
@@ -1300,17 +1371,78 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
             throw CheckError(CheckPhase.Ownership, target.span, "cannot write through a read parameter")
         }
         if let present(expected) = found.scalar {
-            let check_expected = if let ValueType.Text(SliceBacking.Static) = expected, !place.path.fields.is_empty(),
-                let present(av) = actual, av.is_text() {
-                ValueType.Text(SliceBacking.Anonymous)
-            } else { expected }
-            if !coerce_placeholder_value(context, mut body, rhs, actual, check_expected) {
-                try require_value_type(context, mut body, actual, check_expected, item.span)
+            var handled_nominal_assign = false
+            if !simple && value_is_non_scalar(context, expected) {
+                let lhs_prod = match expected {
+                    ValueType.Product(p) => present(p),
+                    ValueType.Store(tid) => store_product_id(context, store_unwrap_view(context, tid).0),
+                    _ => none
+                }
+                if let present(prod) = lhs_prod,
+                    let present(core_root) = context.libraries.get(b"core".to_vec()),
+                    let present(ops_mod) = declared_module(context.sources, *core_root, b"ops".to_vec()) {
+                    let (iface_name, method_name) = if spelling == b"+=" { (b"AddAssign".to_vec(), b"add_assign".to_vec()) }
+                        else if spelling == b"-=" { (b"SubAssign".to_vec(), b"sub_assign".to_vec()) }
+                        else if spelling == b"*=" { (b"MulAssign".to_vec(), b"mul_assign".to_vec()) }
+                        else if spelling == b"/=" { (b"DivAssign".to_vec(), b"div_assign".to_vec()) }
+                        else if spelling == b"%=" { (b"RemAssign".to_vec(), b"rem_assign".to_vec()) }
+                        else if spelling == b"&=" { (b"BitAndAssign".to_vec(), b"bitand_assign".to_vec()) }
+                        else if spelling == b"|=" { (b"BitOrAssign".to_vec(), b"bitor_assign".to_vec()) }
+                        else if spelling == b"^=" { (b"BitXorAssign".to_vec(), b"bitxor_assign".to_vec()) }
+                        else if spelling == b"<<=" { (b"ShlAssign".to_vec(), b"shl_assign".to_vec()) }
+                        else { (b"ShrAssign".to_vec(), b"shr_assign".to_vec()) }
+                    if let present(nominal) = context.declarations[ops_mod.index].type_names.get(iface_name),
+                        let NominalType.Interface(contract) = *nominal {
+                        var rhs_args = List<Pointee>()
+                        if let present(av) = actual {
+                            if let present(sc) = value_scalar(context, mut body, av) {
+                                rhs_args.push(Pointee.Scalar(sc))
+                            } else if let ValueType.Product(rp) | ValueType.ReadProduct(rp) = av {
+                                rhs_args.push(Pointee.Product(rp))
+                            } else if let ValueType.Store(rtid) = av {
+                                let (rinner, _, _) = store_unwrap_view(context, rtid)
+                                if let present(rp) = store_product_id(context, rinner) {
+                                    rhs_args.push(Pointee.Product(rp))
+                                } else if let present(sc) = store_scalar(rinner) {
+                                    rhs_args.push(Pointee.Scalar(sc))
+                                } else {
+                                    rhs_args.push(Pointee.Store(rinner))
+                                }
+                            }
+                        }
+                        let selected = match capture context.declarations[contract.module_index].interfaces.select(
+                            contract.index, interfaces.Target.Product(prod), take rhs_args, method_name, operator) {
+                            success(fn_id) => present(fn_id),
+                            failure(_) => match capture context.declarations[contract.module_index].interfaces.select(
+                                contract.index, interfaces.Target.Product(prod), List<Pointee>(), method_name, operator) {
+                                success(fn_id) => present(fn_id),
+                                failure(_) => none
+                            }
+                        }
+                        if let present(fn_id) = selected {
+                            let sig = read context.declarations[fn_id.module_index].functions[fn_id.index]
+                            if sig.parameters.len() == 2usize {
+                                let rhs_expected = ValueType.from_data(context.types.store, sig.parameters[1usize])
+                                try require_value_type(context, mut body, actual, rhs_expected, item.span)
+                                handled_nominal_assign = true
+                            }
+                        }
+                    }
+                }
             }
-            if !simple {
-                if value_is_non_scalar(context, expected) { throw unsupported(operator) }
-                if let present(scalar) = value_scalar(context, mut body, expected), scalar.integer_width() == 0u32 {
-                    throw CheckError(CheckPhase.Type, item.span, "operator is not available for this scalar type")
+            if !handled_nominal_assign {
+                let check_expected = if let ValueType.Text(SliceBacking.Static) = expected, !place.path.fields.is_empty(),
+                    let present(av) = actual, av.is_text() {
+                    ValueType.Text(SliceBacking.Anonymous)
+                } else { expected }
+                if !coerce_placeholder_value(context, mut body, rhs, actual, check_expected) {
+                    try require_value_type(context, mut body, actual, check_expected, item.span)
+                }
+                if !simple {
+                    if value_is_non_scalar(context, expected) { throw unsupported(operator) }
+                    if let present(scalar) = value_scalar(context, mut body, expected), scalar.integer_width() == 0u32 {
+                        throw CheckError(CheckPhase.Type, item.span, "operator is not available for this scalar type")
+                    }
                 }
             }
         } else if actual.is_present() {

@@ -6,6 +6,7 @@ import mettle_types.{ DataType, EffectPayload, EnumId, FieldType, Pointee, Point
 import super.super.{ Binding, Body, CellSource, CheckError, CheckPhase, Context, Fact, Local, ModuleVisibility, NominalType, ProductDemand, ValueType, checked_fact, checked_place, child, enumeration, expression, integer, macro_reference_scope, module_path_target, module_target, name, node, operator_span, optional_cell_match, owned_product_value, require_cell_result_source, require_type, source_file, take_owned_place, ungroup, unsupported, visible_at }
 import super.super.types.type_resolution.tuple_key_from_values
 import super.loans.LoanMode
+import super.places.loan_place
 import super.store_support.{ require_value_type, store_enum_id, store_enum_variant, store_index_info, store_product_id, store_scalar, store_to_data_type, store_tuple_components, store_types_compatible, store_unify, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar }
 
 // The binding in a match arm's pattern spelled like this name, if any.
@@ -138,7 +139,8 @@ internal fn pattern_enum_in_context<region r>(read context: Context<region r>, v
 }
 
 internal fn check_store_sum_pattern<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
-    sum_tid: TypeId, bind_payload: bool = true, read_payload: bool = false, register_bindings: bool = true): usize? throws CheckError {
+    sum_tid: TypeId, bind_payload: bool = true, read_payload: bool = false, register_bindings: bool = true,
+    writable: bool = false): usize? throws CheckError {
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
     let item = node(parsed, id)
@@ -155,7 +157,7 @@ internal fn check_store_sum_pattern<region r>(read context: Context<region r>, m
         let slot = if register_bindings {
             let b = Binding.Local(body.local_count)
             body.local_count += 1usize
-            body.bind_local(take sp, Local(present(vt), b, false))
+            body.bind_local(take sp, Local(present(vt), b, writable))
             b
         } else {
             let present(existing) = context.resolve(body, sp) else {
@@ -164,7 +166,7 @@ internal fn check_store_sum_pattern<region r>(read context: Context<region r>, m
             existing.binding
         }
         body.record(name_id, Fact(present(vt), present(slot), none))
-        return try check_store_sum_pattern(context, mut body, sub_id, sum_tid, bind_payload, read_payload, register_bindings)
+        return try check_store_sum_pattern(context, mut body, sub_id, sum_tid, bind_payload, read_payload, register_bindings, writable)
     }
     if item.kind.is(NodeKind.Name) {
         if register_bindings {
@@ -172,7 +174,7 @@ internal fn check_store_sum_pattern<region r>(read context: Context<region r>, m
             let vt = store_value_type(context, sum_tid)
             let slot = Binding.Local(body.local_count)
             body.local_count += 1usize
-            body.bind_local(take sp, Local(present(vt), slot, false))
+            body.bind_local(take sp, Local(present(vt), slot, writable))
             body.record(id, Fact(present(vt), present(slot), none))
         }
         return none
@@ -207,7 +209,7 @@ internal fn check_store_sum_pattern<region r>(read context: Context<region r>, m
     for i in 0usize..payload_tids.len() {
         let child_id = parsed.children[position as usize + i]
         let elem_vt = store_value_type(context, payload_tids[i])
-        let _ = try check_subpattern(context, mut body, child_id, elem_vt, bind_payload && !read_payload, register_bindings)
+        let _ = try check_subpattern(context, mut body, child_id, elem_vt, bind_payload && !read_payload, register_bindings, writable)
     }
     let binding = if payload_tids.is_empty() && !read_payload && context.types.store.is_copy(sum_tid) {
         Binding.PatternVariant(ordinal as u128)
@@ -235,7 +237,8 @@ internal fn bind_store_tuple_pattern<region r>(read context: Context<region r>, 
 }
 
 internal fn pattern_variant<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
-    owner: EnumId, bind_payload: bool = false, read_payload: bool = false, register_bindings: bool = true): usize? throws CheckError {
+    owner: EnumId, bind_payload: bool = false, read_payload: bool = false, register_bindings: bool = true,
+    writable: bool = false): usize? throws CheckError {
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
     let item = node(parsed, id)
@@ -252,7 +255,7 @@ internal fn pattern_variant<region r>(read context: Context<region r>, mut body:
         let slot = if register_bindings {
             let b = Binding.Local(body.local_count)
             body.local_count += 1usize
-            body.bind_local(take sp, Local(present(vt), b, false))
+            body.bind_local(take sp, Local(present(vt), b, writable))
             if read_payload && value_is_owned(context, present(vt)) {
                 let _ = body.read_enum_bindings.insert(body.local_count - 1usize)
             }
@@ -264,14 +267,14 @@ internal fn pattern_variant<region r>(read context: Context<region r>, mut body:
             existing.binding
         }
         body.record(name_id, Fact(present(vt), present(slot), none))
-        return try pattern_variant(context, mut body, sub_id, owner, bind_payload, read_payload, register_bindings)
+        return try pattern_variant(context, mut body, sub_id, owner, bind_payload, read_payload, register_bindings, writable)
     }
     if item.kind.is(NodeKind.Name) {
         if register_bindings {
             let sp = try name(bytes, parsed, item)
             let slot = Binding.Local(body.local_count)
             body.local_count += 1usize
-            body.bind_local(take sp, Local(present(ValueType.Enumeration(owner)), slot, false))
+            body.bind_local(take sp, Local(present(ValueType.Enumeration(owner)), slot, writable))
             if read_payload && !context.declarations[owner.module_index].enumerations[owner.index].copyable {
                 let _ = body.read_enum_bindings.insert(body.local_count - 1usize)
             }
@@ -481,7 +484,7 @@ internal fn pattern_variant<region r>(read context: Context<region r>, mut body:
                 if register_bindings {
                     let binding = Binding.Local(body.local_count)
                     body.local_count += 1usize
-                    body.bind_local(take spelling, Local(value, binding, false))
+                    body.bind_local(take spelling, Local(value, binding, writable))
                     if read_payload, let present(ValueType.Enumeration(nested)) = value,
                         !context.declarations[nested.module_index].enumerations[nested.index].copyable {
                         let _ = body.read_enum_bindings.insert(body.local_count - 1usize)
@@ -864,7 +867,7 @@ fn match_branch<region r>(read context: Context<region r>, mut body: Body, branc
 fn check_tagged_match<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode,
     positive: DataType, negative: DataType?, reachable: bool, byte_view: bool, expected: ValueType?,
     source: usize? = none, returning: bool = false, scrutinee: ValueType? = none,
-    read_payload: bool = false): ValueType? throws CheckError {
+    read_payload: bool = false, writable: bool = false): ValueType? throws CheckError {
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
     let (has_source, source_index) = match source {
@@ -907,7 +910,7 @@ fn check_tagged_match<region r>(read context: Context<region r>, mut body: Body,
             let sp = try name(bytes, parsed, pattern)
             let slot = Binding.Local(body.local_count)
             body.local_count += 1usize
-            body.bind_local(take sp, Local(scrutinee, slot, false))
+            body.bind_local(take sp, Local(scrutinee, slot, writable))
             body.record(id, Fact(scrutinee, present(slot), none))
             let branch = child(parsed, arm, arm_count - 1u32)
             let arm_expected = if expected.is_present() { expected }
@@ -928,7 +931,7 @@ fn check_tagged_match<region r>(read context: Context<region r>, mut body: Body,
             let sp = try name(bytes, parsed, node(parsed, name_id))
             let slot = Binding.Local(body.local_count)
             body.local_count += 1usize
-            body.bind_local(take sp, Local(scrutinee, slot, false))
+            body.bind_local(take sp, Local(scrutinee, slot, writable))
             body.record(name_id, Fact(scrutinee, present(slot), none))
             let sub_pat = node(parsed, sub_id)
             if sub_pat.kind.is(NodeKind.PatternWildcard) {
@@ -946,7 +949,7 @@ fn check_tagged_match<region r>(read context: Context<region r>, mut body: Body,
                 if alternate { nested_err += 1usize } else { nested_ok += 1usize }
                 let payload = if alternate { negative } else { present(positive) }
                 let index = if let present(ty) = payload {
-                    try bind_variant_payload(context, mut body, sub_pat, ty, true, false, true, read_payload)
+                    try bind_variant_payload(context, mut body, sub_pat, ty, true, writable, true, read_payload)
                 } else { none }
                 body.record(sub_id, Fact(none, present(Binding.TaggedPattern(alternate, index)), none))
             }
@@ -984,7 +987,7 @@ fn check_tagged_match<region r>(read context: Context<region r>, mut body: Body,
                 if sub_alt { nested_err += 1usize } else { nested_ok += 1usize }
                 let payload = if sub_alt { negative } else { present(positive) }
                 if sub_arity > 1u32, let present(ty) = payload {
-                    let _ = try bind_variant_payload(context, mut body, sub, ty, true, false, ai == 0u32, read_payload)
+                    let _ = try bind_variant_payload(context, mut body, sub, ty, true, writable, ai == 0u32, read_payload)
                 }
             }
             let branch = child(parsed, arm, arm_count - 1u32)
@@ -1021,7 +1024,7 @@ fn check_tagged_match<region r>(read context: Context<region r>, mut body: Body,
         let mark = body.shadows.len()
         let payload = if alternate { negative } else { present(positive) }
         let index = if let present(ty) = payload {
-            try bind_variant_payload(context, mut body, pattern, ty, true, false, true, read_payload)
+            try bind_variant_payload(context, mut body, pattern, ty, true, writable, true, read_payload)
         } else { none }
         if alternate && arm_count == 2u32, let present(owner) = owned_error, nested_sub {
             let sub = child(parsed, pattern, 1u32)
@@ -1847,7 +1850,8 @@ internal fn is_store_array_or_slice<region r>(read context: Context<region r>, t
 }
 
 internal fn check_array_pattern<region r>(read context: Context<region r>, mut body: Body,
-    id: NodeId, scrutinee: ValueType, taking: bool, register_bindings: bool = true): bool throws CheckError {
+    id: NodeId, scrutinee: ValueType, taking: bool, register_bindings: bool = true,
+    writable: bool = false): bool throws CheckError {
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
     let pattern = node(parsed, id)
@@ -1913,9 +1917,13 @@ internal fn check_array_pattern<region r>(read context: Context<region r>, mut b
                 } else { slice_rest_ty }
                 let sp = try name(bytes, parsed, node(parsed, name_id))
                 let slot = if register_bindings {
-                    let b = Binding.Local(body.local_count)
+                    let idx = body.local_count
+                    let b = Binding.Local(idx)
                     body.local_count += 1usize
-                    body.bind_local(take sp, Local(present(bound_rest_ty), b, false))
+                    if writable {
+                        let _ = body.mut_slice_locals.insert(idx + 0usize)
+                    }
+                    body.bind_local(take sp, Local(present(bound_rest_ty), b, writable))
                     b
                 } else {
                     let present(existing) = context.resolve(body, sp) else {
@@ -1928,7 +1936,7 @@ internal fn check_array_pattern<region r>(read context: Context<region r>, mut b
             }
             continue
         }
-        let child_irref = try check_subpattern(context, mut body, cid, elem_ty, taking, register_bindings)
+        let child_irref = try check_subpattern(context, mut body, cid, elem_ty, taking, register_bindings, writable)
         if !child_irref { irrefutable = false }
     }
     body.record(id, Fact(present(scrutinee), none, none))
@@ -1936,7 +1944,8 @@ internal fn check_array_pattern<region r>(read context: Context<region r>, mut b
 }
 
 internal fn check_subpattern<region r>(read context: Context<region r>, mut body: Body,
-    id: NodeId, ty: ValueType, taking: bool, register_bindings: bool = true): bool throws CheckError {
+    id: NodeId, ty: ValueType, taking: bool, register_bindings: bool = true,
+    writable: bool = false): bool throws CheckError {
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
     let pattern = node(parsed, id)
@@ -1956,7 +1965,7 @@ internal fn check_subpattern<region r>(read context: Context<region r>, mut body
         let slot = if register_bindings {
             let b = Binding.Local(body.local_count)
             body.local_count += 1usize
-            body.bind_local(take sp, Local(present(ty), b, false))
+            body.bind_local(take sp, Local(present(ty), b, writable))
             b
         } else {
             let present(existing) = context.resolve(body, sp) else {
@@ -1977,7 +1986,7 @@ internal fn check_subpattern<region r>(read context: Context<region r>, mut body
         let slot = if register_bindings {
             let b = Binding.Local(body.local_count)
             body.local_count += 1usize
-            body.bind_local(take sp, Local(present(ty), b, false))
+            body.bind_local(take sp, Local(present(ty), b, writable))
             b
         } else {
             let present(existing) = context.resolve(body, sp) else {
@@ -1986,19 +1995,19 @@ internal fn check_subpattern<region r>(read context: Context<region r>, mut body
             existing.binding
         }
         body.record(name_id, Fact(present(ty), present(slot), none))
-        return try check_subpattern(context, mut body, sub_id, ty, taking, register_bindings)
+        return try check_subpattern(context, mut body, sub_id, ty, taking, register_bindings, writable)
     }
     if pattern.kind.is(NodeKind.PatternOr) {
         var any_irref = false
         for position in pattern.children.begin..pattern.children.end {
             let child_irref = try check_subpattern(context, mut body, parsed.children[position as usize], ty,
-                taking, register_bindings && position == pattern.children.begin)
+                taking, register_bindings && position == pattern.children.begin, writable)
             if child_irref { any_irref = true }
         }
         return any_irref
     }
     if pattern.kind.is(NodeKind.PatternArray) {
-        return try check_array_pattern(context, mut body, id, ty, taking, register_bindings)
+        return try check_array_pattern(context, mut body, id, ty, taking, register_bindings, writable)
     }
     if pattern.kind.is(NodeKind.PatternTuple) {
         if let ValueType.Product(prod) = ty {
@@ -2133,12 +2142,16 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
     let scrutinee = child(parsed, item, 0u32)
     let source = node(parsed, scrutinee)
     let bytes = context.source.bytes.as_slice()
-    let taking = if let present(token) = item.operation {
+    var taking = false
+    var mutating = false
+    if let present(token) = item.operation {
         let access = parsed.tokens[token as usize].span
-        if read bytes[access.begin as usize..access.end as usize] != b"take" { throw unsupported(access) }
-        true
-    } else { false }
-    if !taking, let present((storage, payload)) = try optional_cell_match(context, body, scrutinee) {
+        let op_sp = read bytes[access.begin as usize..access.end as usize]
+        if op_sp == b"take" { taking = true }
+        else if op_sp == b"mut" { mutating = true }
+        else { throw unsupported(access) }
+    }
+    if !taking && !mutating, let present((storage, payload)) = try optional_cell_match(context, body, scrutinee) {
         let source = if let CellSource.Parameter(index) = storage { present(index) } else { none }
         let returning = if let present(tail) = body.cell_return_match { tail.index == id.index } else { false }
         if returning && !body.required_constant &&
@@ -2290,6 +2303,11 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
     let input = if taking {
         let value = try take_owned_place(context, mut body, scrutinee, scrutinee, reachable, true)
         if value.is_present() { value } else { try expression(context, mut body, scrutinee, reachable) }
+    } else if mutating {
+        if let present(place) = try checked_place(context, mut body, scrutinee) {
+            try loan_place(mut body, place, id, scrutinee, source.span, reachable, LoanMode.Exclusive)
+        }
+        try expression(context, mut body, scrutinee, reachable, false, false, none, false, false, true)
     } else if explicit_read {
         let operand = child(parsed, source, 0u32)
         if let present(place) = try checked_place(context, mut body, operand, true) {
@@ -2341,9 +2359,9 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
             op.end - op.begin >= 4u32 && read bytes[op.begin as usize..(op.begin as usize + 4usize)] == b"read"
         }
         let owned = value_is_owned(context, input) && !as_view_call && !is_read_unary
-        let read_payload = !taking && owned
+        let read_payload = !taking && !mutating && owned
         let res = try check_tagged_match(context, mut body, item, context.types.store.copy_value_type(payload), none, reachable, byte_view, expected,
-            none, false, input, read_payload)
+            none, false, input, read_payload, mutating)
         return res
     }
     if let present(ValueType.Store(tid)) = input {
@@ -2362,9 +2380,9 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
                 op.end - op.begin >= 4u32 && read bytes[op.begin as usize..(op.begin as usize + 4usize)] == b"read"
             }
             let owned = value_is_owned(context, input) && !as_view_call && !is_read_unary
-            let read_payload = !taking && owned
+            let read_payload = !taking && !mutating && owned
             let res = try check_tagged_match(context, mut body, item, store_to_data_type(context, payload_tid), none,
-                reachable, byte_view, expected, none, false, input, read_payload)
+                reachable, byte_view, expected, none, false, input, read_payload, mutating)
             return res
         }
         if let present((ok_tid, err_tid)) = context.types.store.outcome_parts(inner_tid) {
@@ -2374,7 +2392,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
             }
             let owned = value_is_owned(context, input) && !source.kind.is(NodeKind.Capture) && !is_read_unary
             let res = try check_tagged_match(context, mut body, item, store_to_data_type(context, ok_tid),
-                present(store_to_data_type(context, err_tid)), reachable, byte_view, expected, none, false, input, !taking && owned)
+                present(store_to_data_type(context, err_tid)), reachable, byte_view, expected, none, false, input, !taking && !mutating && owned, mutating)
             return res
         }
         if let present(elems) = store_tuple_components(context, inner_tid) {
@@ -2433,7 +2451,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
         }
         let owned = value_is_owned(context, input) && !source.kind.is(NodeKind.Capture) && !is_read_unary
         let res = try check_tagged_match(context, mut body, item, context.types.store.effect_value_type(outcome.ok), present(context.types.store.effect_value_type(outcome.err)),
-            reachable, byte_view, expected, none, false, input, !taking && owned)
+            reachable, byte_view, expected, none, false, input, !taking && !mutating && owned, mutating)
         if let EffectPayload.BorrowedBytes = outcome.ok, let present(value) = res, value.slice().is_present() {
             throw CheckError(CheckPhase.Region, item.span, "captured receiver slice cannot escape its match")
         }
@@ -2520,7 +2538,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
             if arm_count != 2u32 && arm_count != 3u32 { throw unsupported(arm.span) }
             let scope = body.shadows.len()
             let pat_id = child(parsed, arm, 0u32)
-            let irref = try check_subpattern(context, mut body, pat_id, arr_ty, taking, true)
+            let irref = try check_subpattern(context, mut body, pat_id, arr_ty, taking, true, mutating)
             if irref && arm_count == 2u32 { exhaustive = true }
             if arm_count == 3u32 {
                 let raw_guard = child(parsed, arm, 1u32)
@@ -2558,7 +2576,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
     if let present(ValueType.Store(tid)) = input, store_enum_id(context, tid).is_none() {
         let (inner_tid, _, _) = store_unwrap_view(context, tid)
         if context.types.store.is_sum(inner_tid) {
-            let read_payload = explicit_read || (!taking && value_is_owned(context, input))
+            let read_payload = explicit_read || (!taking && !mutating && value_is_owned(context, input))
             var remaining = context.types.store.product(inner_tid).variants.len()
             var cover = Set<usize>()
             var result: ValueType? = none
@@ -2573,7 +2591,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
                 let count = if is_or { pat.children.end - pat.children.begin } else { 1u32 }
                 for idx in 0u32..count {
                     let sub_id = if is_or { child(parsed, pat, idx) } else { pat_id }
-                    let variant = try check_store_sum_pattern(context, mut body, sub_id, inner_tid, true, read_payload, idx == 0u32)
+                    let variant = try check_store_sum_pattern(context, mut body, sub_id, inner_tid, true, read_payload, idx == 0u32, mutating)
                     if arm_count == 2u32 {
                         if let present(ordinal) = variant {
                             if cover.insert(ordinal) && remaining > 0usize { remaining -= 1usize }
@@ -2617,7 +2635,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
         }
     }
     let owner = try pattern_enum_in_context(context, input, node(parsed, scrutinee).span)
-    let read_payload = explicit_read || (!taking && value_is_owned(context, input))
+    let read_payload = explicit_read || (!taking && !mutating && value_is_owned(context, input))
     var remaining = context.declarations[owner.module_index].enumerations[owner.index].variants.len()
     var cover = Set<usize>()
     var nested_counts = Map<usize, usize>()
@@ -2662,7 +2680,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
             }
             if alt_nested { any_nested = true }
             let id_span = node(parsed, id).span
-            let variant = try pattern_variant(context, mut body, id, owner, true, read_payload, index == 0u32)
+            let variant = try pattern_variant(context, mut body, id, owner, true, read_payload, index == 0u32, mutating)
             if is_or {
                 if index == 0u32 {
                     first_local_end = body.local_count

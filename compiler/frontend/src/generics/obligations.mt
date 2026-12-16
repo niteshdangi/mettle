@@ -8,9 +8,10 @@ import mettle_types.TypeIdentity;
 import super.super.interface_solving.interface_conformance.{ require_interface_proof, require_text_interface_proof };
 import super.super.interface_solving.interface_signatures.typed_interface_signature;
 import super.super.interface_solving.interfaces;
-import super.super.{ Body, CheckError, CheckPhase, Context, Declarations, GenericArgument, GenericBounds, GenericMoves, GenericObligations,
+import super.super.{ ActiveItem, Body, CheckError, CheckPhase, Context, Declarations, FunctionDeclaration, GenericArgument, GenericBounds, GenericMoves, GenericObligations,
     GenericPayload, GenericSignature, GenericType, InterfaceRequirement, LayoutValue, NominalType, ProductDemand, ProductState, RegionalEquality, SourceModule, primitive_scalar,
     child, has_byte_tail, merge_generic_slots, name, node, scalar_type, source_file, unsupported };
+import super.super.resolution.name_lookup.same_type_identity;
 import super.super.types.nominal_types.{ annotation_nominal, product_pointee, sourced_borrow };
 import super.super.declaration.declaration_syntax.{ generic_parameter, parameter_annotation };
 import super.super.checking.places.ungroup;
@@ -19,7 +20,7 @@ import super.generic_bodies.{ check_generic_value, generic_payload, generic_regi
     require_generic_type };
 import super.specialization.{ require_generic_bounds, static_argument };
 import super.super.checking.body_checking.expression;
-import super.super.checking.store_support.{ generic_arg_erased, generic_arg_is_slice, generic_arg_is_text, generic_arg_optional_payload, generic_arg_pointee, generic_arg_product, generic_arg_slice_element, store_enum_id, store_product_id, store_scalar };
+import super.super.checking.store_support.{ generic_arg_erased, generic_arg_is_slice, generic_arg_is_text, generic_arg_optional_payload, generic_arg_pointee, generic_arg_product, generic_arg_slice_element, scalar_to_store, store_enum_id, store_product_id, store_scalar };
 
 internal fn require_product_argument_bounds<region r>(read context: Context<region r>, scope: usize,
     bounds: SyntaxNode, argument: LayoutValue, span: Span): Unit throws CheckError {
@@ -558,6 +559,31 @@ internal fn check_generic_mut_method<region r>(read context: Context<region r>, 
         _ => { throw unsupported(method.span) }
     }
     try require_call_safety(shape.unsafe_call, moved.unsafe_context, method.span)
+    let decl_node = node(source.syntax, declaration)
+    var method_has_generics = false
+    for ci in decl_node.children.begin..decl_node.children.end {
+        if node(source.syntax, source.syntax.children[ci as usize]).kind.is(NodeKind.GenericParameters) {
+            method_has_generics = true
+            break
+        }
+    }
+    if method_has_generics {
+        if arguments.children.end - arguments.children.begin != shape.parameters.len() as u32 {
+            throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
+        }
+        if shape.error.is_none(), let present(span) = capturing {
+            throw CheckError(CheckPhase.Effects, span, "try/capture requires a typed throwing expression")
+        }
+        for ai in 0u32..(arguments.children.end - arguments.children.begin) {
+            let arg_id = child(parsed, arguments, ai)
+            let _ = try check_generic_value(context, signature, parameters, mut moved, arg_id, false, false)
+        }
+        let res_node = node(source.syntax, shape.result)
+        let res_word = read source.bytes[res_node.span.begin as usize..res_node.span.end as usize]
+        if res_word == b"Unit" { return GenericType.Store(mettle_types.store.records.TypeId.unit()) }
+        if let present(sc) = primitive_scalar(res_word) { return GenericType.Store(scalar_to_store(sc)) }
+        return GenericType.DeferredResult(shape.result)
+    }
     let resolved_sig = capture typed_interface_signature(context.types.store, context.sources, context.declarations,
         context.layouts, context.package_mounts, context.libraries, contract.module_index, none, shape)
     let (inputs, output, error, result_source) = match take resolved_sig {
@@ -850,6 +876,60 @@ internal fn require_concrete_bounds<region r>(read context: Context<region r>, r
         }
         return
     }
+    if let present(cp) = generic_arg_optional_payload(store, actual) {
+        let inner_target: interfaces.Target? = match cp {
+            mettle_types.CopyPayload.Scalar(sc) => present(interfaces.Target.Scalar(sc)),
+            mettle_types.CopyPayload.Product(p) | mettle_types.CopyPayload.ReadProduct(p) => present(interfaces.Target.Product(p)),
+            mettle_types.CopyPayload.Enumeration(e) => present(interfaces.Target.Enumeration(e)),
+            _ => none
+        }
+        if let present(inner) = inner_target {
+            var all_structural = true
+            for obligation in obligations {
+                let cname = context.declarations[obligation.contract.module_index].interfaces.declaration_name(obligation.contract.index)
+                let structural = cname.as_slice() == b"Debug" || cname.as_slice() == b"Clone" ||
+                    cname.as_slice() == b"PartialEq" || cname.as_slice() == b"Eq" ||
+                    cname.as_slice() == b"PartialOrd" || cname.as_slice() == b"Ord" ||
+                    cname.as_slice() == b"Hash" || cname.as_slice() == b"Default"
+                if !structural || !obligation.read_equalities.is_empty() || !obligation.positional.is_empty() || !obligation.equalities.is_empty() {
+                    all_structural = false
+                    break
+                }
+            }
+            if all_structural {
+                for obligation in obligations {
+                    let cname = context.declarations[obligation.contract.module_index].interfaces.declaration_name(obligation.contract.index)
+                    if cname.as_slice() == b"Default" { continue }
+                    try require_interface_proof(context.types.store, context.sources, context.declarations, context.layouts, context.libraries,
+                        obligation.contract, inner, Map<usize, Pointee>(), span)
+                }
+                return
+            }
+        }
+    }
+    if let GenericArgument.Store(id) = actual {
+        if let present(arr) = store.array_of(DataType.Store(id)) {
+            var all_structural = true
+            for obligation in obligations {
+                let cname = context.declarations[obligation.contract.module_index].interfaces.declaration_name(obligation.contract.index)
+                let structural = cname.as_slice() == b"Debug" || cname.as_slice() == b"Clone" ||
+                    cname.as_slice() == b"PartialEq" || cname.as_slice() == b"Eq" ||
+                    cname.as_slice() == b"PartialOrd" || cname.as_slice() == b"Ord" ||
+                    cname.as_slice() == b"Hash"
+                if !structural || !obligation.read_equalities.is_empty() || !obligation.positional.is_empty() || !obligation.equalities.is_empty() {
+                    all_structural = false
+                    break
+                }
+            }
+            if all_structural {
+                for obligation in obligations {
+                    try require_interface_proof(context.types.store, context.sources, context.declarations, context.layouts, context.libraries,
+                        obligation.contract, interfaces.Target.Scalar(arr.element), Map<usize, Pointee>(), span)
+                }
+                return
+            }
+        }
+    }
     let target = if let present(Pointee.Scalar(Scalar.U8)) = generic_arg_slice_element(store, actual) {
         if bounds.unsized { return }
         throw unsupported(span)
@@ -996,6 +1076,9 @@ fn thread_denied_product<region r>(read context: Context<region r>, product: Pro
         if let present(allowed) = thread_declaration(context, id, origin, is_shared) {
             if !allowed { return true }
             continue
+        }
+        if header.name.as_slice() == b"core.cell.RefCell" {
+            if is_shared { return true }
         }
         if let present(core_root) = context.libraries.get(b"core".to_vec()),
             let present(cell) = super.super.declared_module(context.sources, *core_root, b"cell".to_vec()),
@@ -1162,6 +1245,7 @@ internal fn freeze_denied_product_raw(read store: mettle_types.TypeStore, read s
             if !allowed { return true }
             continue
         }
+        if header.name.as_slice() == b"core.cell.RefCell" { return true }
         if let present(core_root) = libraries.get(b"core".to_vec()),
             let present(cell) = super.super.declared_module(sources, *core_root, b"cell".to_vec()),
             origin.module_index == cell.index {
@@ -1235,3 +1319,452 @@ internal fn require_all_concrete_bounds<region r>(read context: Context<region r
         }
     }
 }
+
+fn resolve_where_type_apply<region r>(read context: Context<region r>, decl_owner: usize,
+    read generic: GenericSignature, read actual_types: List<GenericArgument>,
+    subject: SyntaxNode): (ProductId?, ProductId?, EnumId?, EnumId?, List<TypeIdentity>) {
+    let decl_src = source_file(context.sources, decl_owner)
+    let decl_parsed = read decl_src.syntax
+    let decl_bytes = decl_src.bytes.as_slice()
+    if !subject.kind.is(NodeKind.TypeApply) { return (none, none, none, none, List<TypeIdentity>()) }
+    let head = node(decl_parsed, child(decl_parsed, subject, 0u32))
+    let decl_mounts = read context.package_mounts[context.sources[decl_owner].package_index]
+    let success(present(nom)) = capture annotation_nominal(context.sources, context.declarations,
+        decl_mounts, context.libraries, decl_owner, head) else {
+        return (none, none, none, none, List<TypeIdentity>())
+    }
+    let args_node = node(decl_parsed, child(decl_parsed, subject, 1u32))
+    var wanted = List<TypeIdentity>()
+    for pos in args_node.children.begin..args_node.children.end {
+        let raw = node(decl_parsed, decl_parsed.children[pos as usize])
+        if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
+        let success(arg_ann) = capture generic_type_argument(decl_parsed, decl_parsed.children[pos as usize]) else {
+            return (none, none, none, none, List<TypeIdentity>())
+        }
+        var resolved_ti: TypeIdentity? = none
+        if arg_ann.kind.is(NodeKind.TypeName) {
+            if arg_ann.children.end - arg_ann.children.begin == 1u32,
+                let success(sp) = take capture name(decl_bytes, decl_parsed, node(decl_parsed, child(decl_parsed, arg_ann, 0u32))) {
+                for ni in 0usize..generic.names.len() {
+                    if generic.names[ni].as_slice() == sp.as_slice() && ni < actual_types.len() {
+                        resolved_ti = actual_types[ni].find_identity(context.types.store)
+                        break
+                    }
+                }
+                if resolved_ti.is_none(), let present(sc) = primitive_scalar(sp.as_slice()) {
+                    resolved_ti = present(TypeIdentity.Store(scalar_to_store(sc)))
+                }
+            }
+            if resolved_ti.is_none(), let success(present(anom)) = capture annotation_nominal(context.sources, context.declarations,
+                decl_mounts, context.libraries, decl_owner, arg_ann) {
+                resolved_ti = match anom {
+                    NominalType.Product(dp) => present(TypeIdentity.Store(context.types.store.product_data(dp).id())),
+                    NominalType.Enumeration(de) => present(TypeIdentity.Store(context.types.store.enumeration_data(de).id())),
+                    _ => none
+                }
+            }
+        } else if arg_ann.kind.is(NodeKind.TypeApply) {
+            let (ip, _, ie, _, _) = resolve_where_type_apply(context, decl_owner, generic, actual_types, arg_ann)
+            if let present(p) = ip { resolved_ti = present(TypeIdentity.Store(context.types.store.product_data(p).id())) }
+            else if let present(e) = ie { resolved_ti = present(TypeIdentity.Store(context.types.store.enumeration_data(e).id())) }
+        }
+        if let present(ti) = resolved_ti { wanted.push(ti) } else { return (none, none, none, none, List<TypeIdentity>()) }
+    }
+    if wanted.is_empty() { return (none, none, none, none, List<TypeIdentity>()) }
+    match nom {
+        NominalType.Product(origin) => {
+            let origin_params = read context.declarations[origin.module_index].products[origin.index].parameters
+            let orig_mounts = read context.package_mounts[context.sources[origin.module_index].package_index]
+            if wanted.len() < origin_params.len() {
+                for pi in wanted.len()..origin_params.len() {
+                    let present(def_node) = origin_params[pi].default_type else { return (none, none, none, none, List<TypeIdentity>()) }
+                    if let success(pt) = capture product_pointee(context.sources, context.declarations, orig_mounts,
+                        context.libraries, origin.module_index, none, def_node) {
+                        if let present(dti) = context.types.store.find_identity_named(pt) {
+                            wanted.push(dti)
+                        } else { return (none, none, none, none, List<TypeIdentity>()) }
+                    } else { return (none, none, none, none, List<TypeIdentity>()) }
+                }
+            }
+            let candidates = read context.declarations[origin.module_index].products
+            for ci in 0usize..candidates.len() {
+                if let present(app) = candidates[ci].application.as_view(),
+                    app.origin.is(origin) && app.arguments.len() == wanted.len() {
+                    var eq = true
+                    for wi in 0usize..wanted.len() {
+                        if !same_type_identity(app.arguments[wi], wanted[wi]) { eq = false; break }
+                    }
+                    if eq { return (present(ProductId(origin.module_index, ci)), none, none, none, List<TypeIdentity>()) }
+                }
+            }
+            (none, present(origin), none, none, take wanted)
+        },
+        NominalType.Enumeration(origin) => {
+            let candidates = read context.declarations[origin.module_index].enumerations
+            for ci in 0usize..candidates.len() {
+                if let present(app) = candidates[ci].application.as_view(),
+                    app.origin.is(origin) && app.arguments.len() == wanted.len() {
+                    var eq = true
+                    for wi in 0usize..wanted.len() {
+                        if !same_type_identity(app.arguments[wi], wanted[wi]) { eq = false; break }
+                    }
+                    if eq { return (none, none, present(EnumId(origin.module_index, ci)), none, List<TypeIdentity>()) }
+                }
+            }
+            (none, none, none, present(origin), take wanted)
+        },
+        _ => (none, none, none, none, List<TypeIdentity>())
+    }
+}
+
+internal fn check_composite_where_obligations<region r>(read context: Context<region r>, mut body: Body,
+    declaration: FunctionDeclaration, read generic: GenericSignature,
+    read actual_types: List<GenericArgument>, span: Span): Unit throws CheckError {
+    let decl_owner = declaration.module_index
+    let decl_src = source_file(context.sources, decl_owner)
+    let decl_parsed = read decl_src.syntax
+    let decl_bytes = decl_src.bytes.as_slice()
+    let decl_mounts = read context.package_mounts[context.sources[decl_owner].package_index]
+    let header = read context.declarations[decl_owner].function_headers[declaration.index]
+    let decl_node = node(decl_parsed, header.declaration)
+    for ci in decl_node.children.begin..decl_node.children.end {
+        let ch = node(decl_parsed, decl_parsed.children[ci as usize])
+        if !ch.kind.is(NodeKind.Constraints) { continue }
+        for qi in ch.children.begin..ch.children.end {
+            let constraint = node(decl_parsed, decl_parsed.children[qi as usize])
+            if !constraint.kind.is(NodeKind.Constraint) || constraint.children.end - constraint.children.begin < 2u32 { continue }
+            let subject = node(decl_parsed, child(decl_parsed, constraint, 0u32))
+            if !subject.kind.is(NodeKind.TypeApply) { continue }
+            let bounds_node = node(decl_parsed, child(decl_parsed, constraint, 1u32))
+            if !bounds_node.kind.is(NodeKind.Bounds) { continue }
+            let (prod_opt, prod_origin, enum_opt, enum_origin, wanted) =
+                resolve_where_type_apply(context, decl_owner, generic, actual_types, subject)
+            if prod_opt.is_none() && enum_opt.is_none() {
+                if let present(orig) = prod_origin {
+                    body.product_demand = present(ProductDemand.MultiGeneric(decl_owner, orig, take wanted, subject.span))
+                    throw unsupported(span)
+                }
+                if let present(orig) = enum_origin {
+                    body.product_demand = present(ProductDemand.MultiGenericEnum(decl_owner, orig, take wanted, subject.span))
+                    throw unsupported(span)
+                }
+                continue
+            }
+            let target = if let present(p) = prod_opt { interfaces.Target.Product(p) }
+                else { interfaces.Target.Enumeration(enum_opt.or_panic()) }
+            for bi in bounds_node.children.begin..bounds_node.children.end {
+                let bnode = node(decl_parsed, decl_parsed.children[bi as usize])
+                let head = if bnode.kind.is(NodeKind.TypeApply) { node(decl_parsed, child(decl_parsed, bnode, 0u32)) } else { bnode }
+                let bword = read decl_bytes[head.span.begin as usize..head.span.end as usize]
+                if bword == b"Copy" {
+                    let is_copy = match target {
+                        interfaces.Target.Product(p) => context.declarations[p.module_index].products[p.index].copyable,
+                        interfaces.Target.Enumeration(e) => context.declarations[e.module_index].enumerations[e.index].copyable,
+                        interfaces.Target.Scalar(_) => true
+                    }
+                    if !is_copy {
+                        throw CheckError(CheckPhase.Type, span, "unsatisfied interface bound 'Copy'")
+                    }
+                    continue
+                }
+                if bword == b"Transferable" {
+                    if let interfaces.Target.Product(p) = target, thread_denied_product(context, p, false) {
+                        throw CheckError(CheckPhase.Type, span, "unsatisfied interface bound 'Transferable'")
+                    }
+                    continue
+                }
+                if bword == b"Shareable" {
+                    if let interfaces.Target.Product(p) = target, thread_denied_product(context, p, true) {
+                        throw CheckError(CheckPhase.Type, span, "unsatisfied interface bound 'Shareable'")
+                    }
+                    continue
+                }
+                if bword == b"Unpin" {
+                    if let interfaces.Target.Product(p) = target, unpin_denied_product(context, p) {
+                        throw CheckError(CheckPhase.Type, span, "generic argument does not satisfy Unpin")
+                    }
+                    continue
+                }
+                if bword == b"Freeze" {
+                    if let interfaces.Target.Product(p) = target, freeze_denied_product(context, p) {
+                        throw CheckError(CheckPhase.Type, span, "generic argument does not satisfy Freeze")
+                    }
+                    continue
+                }
+                if bword == b"Sized" || bword == b"unsized" || bword == b"Static" || bword == b"Thin" { continue }
+                if let success(present(NominalType.Interface(contract))) = capture annotation_nominal(context.sources,
+                    context.declarations, decl_mounts, context.libraries, decl_owner, head) {
+                    try require_interface_proof(context.types.store, context.sources, context.declarations, context.layouts,
+                        context.libraries, contract, target, Map<usize, Pointee>(), span)
+                }
+            }
+        }
+    }
+}
+
+// Extracts `(inner_text, region_name)` from a `read T from r` / `mut T from r` annotation.
+fn borrow_region_parts(read bytes: [u8], read parsed: mettle_syntax.Parsed, ann: SyntaxNode): (List<u8>, List<u8>)? {
+    if let success(present((inner, reg))) = capture sourced_borrow(bytes, parsed, ann, b"read") {
+        let itext = bytes[inner.span.begin as usize..inner.span.end as usize].to_vec()
+        let rtext = bytes[reg.span.begin as usize..reg.span.end as usize].to_vec()
+        return present((take itext, take rtext))
+    }
+    if let success(present((inner, reg))) = capture sourced_borrow(bytes, parsed, ann, b"mut") {
+        let itext = bytes[inner.span.begin as usize..inner.span.end as usize].to_vec()
+        let rtext = bytes[reg.span.begin as usize..reg.span.end as usize].to_vec()
+        return present((take itext, take rtext))
+    }
+    none
+}
+
+fn extension_header_parts(read bytes: [u8], read parsed: mettle_syntax.Parsed, ext: ActiveItem): (SyntaxNode?, SyntaxNode?, SyntaxNode?, SyntaxNode?, SyntaxNode?) {
+    let item = node(parsed, ext.id)
+    if !item.kind.is(NodeKind.Extension) { return (none, none, none, none, none) }
+    var pos = ext.offset
+    let total = item.children.end - item.children.begin
+    if pos < total && node(parsed, child(parsed, item, pos)).kind.is(NodeKind.Modifier) { pos += 1u32 }
+    var binder: SyntaxNode? = none
+    if pos < total && node(parsed, child(parsed, item, pos)).kind.is(NodeKind.GenericParameters) {
+        binder = present(node(parsed, child(parsed, item, pos)))
+        pos += 1u32
+    }
+    if pos >= total { return (binder, none, none, none, none) }
+    let target = present(node(parsed, child(parsed, item, pos)))
+    pos += 1u32
+    var iface: SyntaxNode? = none
+    var constraints: SyntaxNode? = none
+    var members: SyntaxNode? = none
+    while pos < total {
+        let ch = node(parsed, child(parsed, item, pos))
+        if ch.kind.is(NodeKind.Members) { members = present(ch) }
+        else if ch.kind.is(NodeKind.Constraints) { constraints = present(ch) }
+        else if iface.is_none() && (ch.kind.is(NodeKind.TypeName) || ch.kind.is(NodeKind.TypeApply)) { iface = present(ch) }
+        pos += 1u32
+    }
+    (binder, target, iface, constraints, members)
+}
+
+fn find_member_assoc_rhs(read bytes: [u8], read parsed: mettle_syntax.Parsed, members: SyntaxNode, read assoc_name: [u8]): SyntaxNode? {
+    for mi in members.children.begin..members.children.end {
+        let m = node(parsed, parsed.children[mi as usize])
+        if !m.kind.is(NodeKind.AssociatedType) { continue }
+        let mc = m.children.end - m.children.begin
+        if mc < 2u32 { continue }
+        let nnode = node(parsed, child(parsed, m, 0u32))
+        if read bytes[nnode.span.begin as usize..nnode.span.end as usize] != assoc_name { continue }
+        let last = node(parsed, child(parsed, m, mc - 1u32))
+        if last.kind.is(NodeKind.DefaultType) && last.children.end > last.children.begin {
+            return present(node(parsed, child(parsed, last, 0u32)))
+        }
+    }
+    none
+}
+
+fn collect_param_assoc_borrow_bounds(read bytes: [u8], read parsed: mettle_syntax.Parsed,
+    binder: SyntaxNode?, constraints: SyntaxNode?, read iface_name: [u8]): List<(List<u8>, List<u8>, List<u8>, List<u8>)> {
+    var out = List<(List<u8>, List<u8>, List<u8>, List<u8>)>()
+    var bound_nodes = List<(List<u8>, SyntaxNode)>()
+    if let present(b) = binder {
+        for pi in b.children.begin..b.children.end {
+            let p = node(parsed, parsed.children[pi as usize])
+            if p.operation.is_present() { continue }
+            let pc = p.children.end - p.children.begin
+            if pc < 2u32 { continue }
+            let pname = node(parsed, child(parsed, p, 0u32))
+            let sp = bytes[pname.span.begin as usize..pname.span.end as usize].to_vec()
+            for bi in 1u32..pc {
+                let bn = node(parsed, child(parsed, p, bi))
+                if bn.kind.is(NodeKind.Bounds) {
+                    for ki in bn.children.begin..bn.children.end {
+                        bound_nodes.push((sp.as_slice().to_vec(), node(parsed, parsed.children[ki as usize])))
+                    }
+                } else {
+                    bound_nodes.push((sp.as_slice().to_vec(), bn))
+                }
+            }
+        }
+    }
+    if let present(c) = constraints {
+        for qi in c.children.begin..c.children.end {
+            let q = node(parsed, parsed.children[qi as usize])
+            if !q.kind.is(NodeKind.Constraint) || q.children.end - q.children.begin < 2u32 { continue }
+            let subj = node(parsed, child(parsed, q, 0u32))
+            let sp = bytes[subj.span.begin as usize..subj.span.end as usize].to_vec()
+            let bn = node(parsed, child(parsed, q, 1u32))
+            if bn.kind.is(NodeKind.Bounds) {
+                for ki in bn.children.begin..bn.children.end {
+                    bound_nodes.push((sp.as_slice().to_vec(), node(parsed, parsed.children[ki as usize])))
+                }
+            }
+        }
+    }
+    for bi in 0usize..bound_nodes.len() {
+        let param_sp = read bound_nodes[bi].0
+        let bn = bound_nodes[bi].1
+        if !bn.kind.is(NodeKind.TypeApply) || bn.children.end - bn.children.begin < 2u32 { continue }
+        let head = node(parsed, child(parsed, bn, 0u32))
+        if read bytes[head.span.begin as usize..head.span.end as usize] != iface_name { continue }
+        let args = node(parsed, child(parsed, bn, 1u32))
+        for ai in args.children.begin..args.children.end {
+            let arg = node(parsed, parsed.children[ai as usize])
+            if !arg.kind.is(NodeKind.TypeArgument) || arg.children.end - arg.children.begin != 2u32 { continue }
+            let lhs = node(parsed, child(parsed, arg, 0u32))
+            let rhs = node(parsed, child(parsed, arg, 1u32))
+            if let present((inner_t, reg_name)) = borrow_region_parts(bytes, parsed, rhs) {
+                let assoc_sp = bytes[lhs.span.begin as usize..lhs.span.end as usize].to_vec()
+                out.push((param_sp.as_slice().to_vec(), take assoc_sp, inner_t.as_slice().to_vec(), reg_name.as_slice().to_vec()))
+            }
+        }
+    }
+    out
+}
+
+fn target_apply_region_and_type_args(read bytes: [u8], read parsed: mettle_syntax.Parsed, target: SyntaxNode): (List<u8>, List<List<u8>>, List<List<u8>>) {
+    if !target.kind.is(NodeKind.TypeApply) || target.children.end - target.children.begin < 2u32 {
+        return (bytes[target.span.begin as usize..target.span.end as usize].to_vec(), List<List<u8>>(), List<List<u8>>())
+    }
+    let head = node(parsed, child(parsed, target, 0u32))
+    let args = node(parsed, child(parsed, target, 1u32))
+    var regs = List<List<u8>>()
+    var tys = List<List<u8>>()
+    for ai in args.children.begin..args.children.end {
+        let ch = node(parsed, parsed.children[ai as usize])
+        if ch.kind.is(NodeKind.TypeRegionArgument) {
+            if ch.children.end > ch.children.begin {
+                let rn = node(parsed, child(parsed, ch, 0u32))
+                regs.push(bytes[rn.span.begin as usize..rn.span.end as usize].to_vec())
+            }
+        } else {
+            let tn = if ch.kind.is(NodeKind.TypeArgument) && ch.children.end > ch.children.begin {
+                node(parsed, child(parsed, ch, 0u32))
+            } else { ch }
+            tys.push(bytes[tn.span.begin as usize..tn.span.end as usize].to_vec())
+        }
+    }
+    (bytes[head.span.begin as usize..head.span.end as usize].to_vec(), take regs, take tys)
+}
+
+internal fn check_generic_extension_region_constraints(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
+    read library_packages: Set<usize>): Unit throws CheckError {
+    for owner in 0usize..sources.len() {
+        if library_packages.contains(sources[owner].package_index) { continue }
+        let src = source_file(sources, owner)
+        let parsed = read src.syntax
+        let bytes = src.bytes.as_slice()
+        let module_mounts = read mounts[sources[owner].package_index]
+        let scope = read declarations[owner]
+        for ei in 0usize..scope.generic_extensions.len() {
+            let ext = scope.generic_extensions[ei]
+            let item = node(parsed, ext.id)
+            let (binder, target_opt, iface_opt, constraints, members_opt) = extension_header_parts(bytes, parsed, ext)
+            let present(target_node) = target_opt else { continue }
+            let present(iface_node) = iface_opt else { continue }
+            let iface_head = if iface_node.kind.is(NodeKind.TypeApply) { node(parsed, child(parsed, iface_node, 0u32)) } else { iface_node }
+            let success(present(NominalType.Interface(contract))) = capture annotation_nominal(sources, declarations,
+                module_mounts, libraries, owner, iface_head) else { continue }
+            let iface_table = read declarations[contract.module_index].interfaces
+            let iface_src = source_file(sources, contract.module_index)
+            let iface_parsed = read iface_src.syntax
+            let iface_bytes = iface_src.bytes.as_slice()
+            // 1. Check associated type bounds with regional equalities (e.g. `type Iter: Iterator<Item = Self.Item>`).
+            if let present(members) = members_opt {
+                for (assoc_slot, bound_id) in iface_table.associated_bounds(contract.index) {
+                    let assoc_name = iface_table.associated_name(contract.index, assoc_slot)
+                    let present(rhs_node) = find_member_assoc_rhs(bytes, parsed, members, assoc_name.as_slice()) else { continue }
+                    let bnode = node(iface_parsed, bound_id)
+                    if !bnode.kind.is(NodeKind.TypeApply) || bnode.children.end - bnode.children.begin < 2u32 { continue }
+                    let bhead = node(iface_parsed, child(iface_parsed, bnode, 0u32))
+                    let bhead_name = read iface_bytes[bhead.span.begin as usize..bhead.span.end as usize]
+                    let bargs = node(iface_parsed, child(iface_parsed, bnode, 1u32))
+                    for bi in bargs.children.begin..bargs.children.end {
+                        let barg = node(iface_parsed, iface_parsed.children[bi as usize])
+                        if !barg.kind.is(NodeKind.TypeArgument) || barg.children.end - barg.children.begin != 2u32 { continue }
+                        let lhs = node(iface_parsed, child(iface_parsed, barg, 0u32))
+                        let rhs = node(iface_parsed, child(iface_parsed, barg, 1u32))
+                        let lhs_name = read iface_bytes[lhs.span.begin as usize..lhs.span.end as usize]
+                        let rhs_text = read iface_bytes[rhs.span.begin as usize..rhs.span.end as usize]
+                        if rhs_text.len() <= 5usize || read rhs_text[0usize..5usize] != b"Self." { continue }
+                        let self_assoc_name = read rhs_text[5usize..rhs_text.len()]
+                        let present(self_assoc_rhs) = find_member_assoc_rhs(bytes, parsed, members, self_assoc_name) else { continue }
+                        let present((exp_inner, exp_reg)) = borrow_region_parts(bytes, parsed, self_assoc_rhs) else { continue }
+                        let (rhs_head_name, rhs_regs, _) = target_apply_region_and_type_args(bytes, parsed, rhs_node)
+                        for oei in 0usize..scope.generic_extensions.len() {
+                            let other_ext = scope.generic_extensions[oei]
+                            let (_, ot_opt, oi_opt, _, om_opt) = extension_header_parts(bytes, parsed, other_ext)
+                            let present(ot) = ot_opt else { continue }
+                            let present(oi) = oi_opt else { continue }
+                            let present(om) = om_opt else { continue }
+                            let oi_head = if oi.kind.is(NodeKind.TypeApply) { node(parsed, child(parsed, oi, 0u32)) } else { oi }
+                            if read bytes[oi_head.span.begin as usize..oi_head.span.end as usize] != bhead_name { continue }
+                            let (ot_head, ot_regs, _) = target_apply_region_and_type_args(bytes, parsed, ot)
+                            if ot_head.as_slice() != rhs_head_name.as_slice() { continue }
+                            let present(actual_assoc_rhs) = find_member_assoc_rhs(bytes, parsed, om, lhs_name) else { continue }
+                            let present((act_inner, act_reg)) = borrow_region_parts(bytes, parsed, actual_assoc_rhs) else { continue }
+                            var mapped_reg = act_reg.as_slice().to_vec()
+                            for ri in 0usize..ot_regs.len() {
+                                if ot_regs[ri].as_slice() == act_reg.as_slice() && ri < rhs_regs.len() {
+                                    mapped_reg = rhs_regs[ri].as_slice().to_vec()
+                                    break
+                                }
+                            }
+                            if act_inner.as_slice() == exp_inner.as_slice() && mapped_reg.as_slice() != exp_reg.as_slice() {
+                                throw CheckError(CheckPhase.Type, item.span, "associated item does not satisfy its interface bounds")
+                            }
+                        }
+                    }
+                }
+            }
+            // 2. Check super-interface regional associated-type constraints on generic impls.
+            let parents = iface_table.parents(contract.index)
+            if parents.is_empty() { continue }
+            let (tgt_head, tgt_regs, tgt_tys) = target_apply_region_and_type_args(bytes, parsed, target_node)
+            for pi in 0usize..parents.len() {
+                let parent = read parents[pi]
+                let super_name = declarations[parent.contract.module_index].interfaces.declaration_name(parent.contract.index)
+                let sub_bounds = collect_param_assoc_borrow_bounds(bytes, parsed, binder, constraints, super_name.as_slice())
+                if sub_bounds.is_empty() { continue }
+                for oei in 0usize..scope.generic_extensions.len() {
+                    let other_ext = scope.generic_extensions[oei]
+                    let (obinder, ot_opt, oi_opt, ocons, _) = extension_header_parts(bytes, parsed, other_ext)
+                    let present(ot) = ot_opt else { continue }
+                    let present(oi) = oi_opt else { continue }
+                    let oi_head = if oi.kind.is(NodeKind.TypeApply) { node(parsed, child(parsed, oi, 0u32)) } else { oi }
+                    if read bytes[oi_head.span.begin as usize..oi_head.span.end as usize] != super_name.as_slice() { continue }
+                    let (ot_head, ot_regs, ot_tys) = target_apply_region_and_type_args(bytes, parsed, ot)
+                    if ot_head.as_slice() != tgt_head.as_slice() || ot_regs.len() != tgt_regs.len() || ot_tys.len() != tgt_tys.len() { continue }
+                    let super_bounds = collect_param_assoc_borrow_bounds(bytes, parsed, obinder, ocons, super_name.as_slice())
+                    for sup_i in 0usize..super_bounds.len() {
+                        let sup_param = read super_bounds[sup_i].0
+                        let sup_assoc = read super_bounds[sup_i].1
+                        let sup_inner = read super_bounds[sup_i].2
+                        let sup_reg = read super_bounds[sup_i].3
+                        var mapped_param = sup_param.as_slice().to_vec()
+                        var mapped_inner = sup_inner.as_slice().to_vec()
+                        for ti in 0usize..ot_tys.len() {
+                            if ot_tys[ti].as_slice() == sup_param.as_slice() { mapped_param = tgt_tys[ti].as_slice().to_vec() }
+                            if ot_tys[ti].as_slice() == sup_inner.as_slice() { mapped_inner = tgt_tys[ti].as_slice().to_vec() }
+                        }
+                        var mapped_reg = sup_reg.as_slice().to_vec()
+                        for ri in 0usize..ot_regs.len() {
+                            if ot_regs[ri].as_slice() == sup_reg.as_slice() { mapped_reg = tgt_regs[ri].as_slice().to_vec() }
+                        }
+                        for sub_i in 0usize..sub_bounds.len() {
+                            let sub_param = read sub_bounds[sub_i].0
+                            let sub_assoc = read sub_bounds[sub_i].1
+                            let sub_inner = read sub_bounds[sub_i].2
+                            let sub_reg = read sub_bounds[sub_i].3
+                            if sub_param.as_slice() == mapped_param.as_slice() &&
+                                sub_assoc.as_slice() == sup_assoc.as_slice() &&
+                                sub_inner.as_slice() == mapped_inner.as_slice() &&
+                                sub_reg.as_slice() != mapped_reg.as_slice() {
+                                throw CheckError(CheckPhase.Type, item.span, "interface arguments do not satisfy their declared constraints")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+

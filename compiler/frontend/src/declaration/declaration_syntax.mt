@@ -660,13 +660,13 @@ internal fn bare_signature(read store: mettle_types.TypeStore, read sources: Lis
     for index in 0usize..header.parameters.len() {
         let parameter = node(parsed, header.parameters[index])
         try require_literal_default(bytes, parsed, parameter)
+        let mode = if let present(op) = parameter.operation {
+            let sp = parsed.tokens[op as usize].span
+            read bytes[sp.begin as usize..sp.end as usize]
+        } else { b"" }
         if let GenericType.ReadInterface(_) = parameters[index] {} else {
             let offset = parameter_annotation(parsed, parameter)
             let ann = node(parsed, child(parsed, parameter, offset))
-            let mode = if let present(op) = parameter.operation {
-                let sp = parsed.tokens[op as usize].span
-                read bytes[sp.begin as usize..sp.end as usize]
-            } else { b"" }
             if mode.is_empty(), let success(sc) = capture scalar_type(bytes, ann) {
                 parameters[index] = GenericType.Store(DataType.from_scalar(sc).id())
             } else if mode == b"read" && byte_slice_annotation(bytes, parsed, ann) {
@@ -724,7 +724,7 @@ internal fn bare_signature(read store: mettle_types.TypeStore, read sources: Lis
                 }
             }
         }
-        takes.push(false)
+        takes.push(read mode == b"take")
     }
     let result_node = node(parsed, header.result)
     let result = if result_node.kind.is(NodeKind.Block) { GenericType.Store(mettle_types.store.records.TypeId.unit()) }

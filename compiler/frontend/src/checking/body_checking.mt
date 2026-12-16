@@ -722,7 +722,25 @@ fn control_expression<region r>(read context: Context<region r>, mut body: Body,
                 }
                 return present(ValueType.Concrete(Scalar.Bool))
             }
-            let cond_projecting = expr_node.kind.is(NodeKind.Field)
+            let viewed_name = expr_node.kind.is(NodeKind.Name) && {
+                if let success(sp) = capture name(bytes, parsed, expr_node),
+                    let present(loc) = context.resolve(body, sp) {
+                    let non_take = match loc.binding {
+                        Binding.Parameter(slot) =>
+                            context.owner.index >= context.declarations[context.owner.module_index].functions.len() ||
+                            super.calls.declared_mode(context, context.owner, slot, b"take") != present(true),
+                        Binding.Local(slot) => body.read_enum_bindings.contains(slot),
+                        _ => false
+                    }
+                    let is_view = match loc.scalar {
+                        present(ValueType.ReadProduct(_)) => true,
+                        present(ValueType.Store(tid)) => context.types.store.is_view(tid),
+                        _ => false
+                    }
+                    non_take || is_view
+                } else { false }
+            }
+            let cond_projecting = expr_node.kind.is(NodeKind.Field) || viewed_name
             let input = try expression(context, mut body, expr_id, reachable, false, false, none, false, false, cond_projecting)
             if alternatives.kind.is(NodeKind.PatternWildcard) {
                 return if input.is_present() { present(ValueType.Concrete(Scalar.Bool)) } else { none }
@@ -766,11 +784,17 @@ fn control_expression<region r>(read context: Context<region r>, mut body: Body,
                             } else { context.types.store.copy_value_type(payload) },
                         present(ValueType.ByteSlicePointer(_)) => context.types.store.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous).or_panic(),
                         present(ValueType.Store(tid)) => {
-                            let (inner_tid, _, _) = store_unwrap_view(context, tid)
+                            let (inner_tid, was_view, _) = store_unwrap_view(context, tid)
                             let present(pay_tid) = context.types.store.optional_payload(inner_tid) else {
                                 throw CheckError(CheckPhase.Type, alternatives.span, "present pattern requires an optional value")
                             }
-                            store_to_data_type(context, pay_tid)
+                            if (cond_projecting || was_view), !context.types.store.is_view(pay_tid),
+                                let present(p) = store_product_id(context, pay_tid),
+                                !context.declarations[p.module_index].products[p.index].copyable {
+                                context.types.store.place(Pointee.Product(p), PointerAccess.Read)
+                            } else {
+                                store_to_data_type(context, pay_tid)
+                            }
                         },
                         _ => {
                             throw CheckError(CheckPhase.Type, alternatives.span, "present pattern requires an optional value")
@@ -1220,6 +1244,83 @@ fn binary_rhs<region r>(read context: Context<region r>, mut body: Body, id: Nod
                 }
             }
             return present(ValueType.Concrete(Scalar.Bool))
+        }
+    }
+    if (spelling == b"+" || spelling == b"-" || spelling == b"*" || spelling == b"/" ||
+        spelling == b"%" || spelling == b"&" || spelling == b"|" || spelling == b"^" ||
+        spelling == b"<<" || spelling == b">>") {
+        if let present(left) = lhs {
+            if let present(right) = rhs {
+                if value_is_non_scalar(context, left) || value_is_non_scalar(context, right) {
+                    if let present(core_root) = context.libraries.get(b"core".to_vec()) {
+                        if let present(ops_mod) = declared_module(context.sources, *core_root, b"ops".to_vec()) {
+                            let (iface_name, method_name) = if spelling == b"+" { (b"Add".to_vec(), b"add".to_vec()) }
+                                else if spelling == b"-" { (b"Sub".to_vec(), b"sub".to_vec()) }
+                                else if spelling == b"*" { (b"Mul".to_vec(), b"mul".to_vec()) }
+                                else if spelling == b"/" { (b"Div".to_vec(), b"div".to_vec()) }
+                                else if spelling == b"%" { (b"Rem".to_vec(), b"rem".to_vec()) }
+                                else if spelling == b"&" { (b"BitAnd".to_vec(), b"bitand".to_vec()) }
+                                else if spelling == b"|" { (b"BitOr".to_vec(), b"bitor".to_vec()) }
+                                else if spelling == b"^" { (b"BitXor".to_vec(), b"bitxor".to_vec()) }
+                                else if spelling == b"<<" { (b"Shl".to_vec(), b"shl".to_vec()) }
+                                else { (b"Shr".to_vec(), b"shr".to_vec()) }
+                            if let present(nominal) = context.declarations[ops_mod.index].type_names.get(iface_name) {
+                                if let NominalType.Interface(contract) = *nominal {
+                                    let target_opt: interfaces.Target? = match left {
+                                        ValueType.Product(p) | ValueType.ReadProduct(p) => present(interfaces.Target.Product(p)),
+                                        ValueType.Store(tid) => {
+                                            let (inner, _, _) = store_unwrap_view(context, tid)
+                                            if let present(p) = store_product_id(context, inner) { present(interfaces.Target.Product(p)) }
+                                            else if let present(sc) = store_scalar(inner) { present(interfaces.Target.Scalar(sc)) }
+                                            else { none }
+                                        },
+                                        _ => {
+                                            if let present(sc) = value_scalar(context, mut body, left) { present(interfaces.Target.Scalar(sc)) }
+                                            else { none }
+                                        }
+                                    }
+                                    if let present(target) = target_opt {
+                                        var rhs_args = List<Pointee>()
+                                        if let present(sc) = value_scalar(context, mut body, right) {
+                                            rhs_args.push(Pointee.Scalar(sc))
+                                        } else if let ValueType.Product(rp) | ValueType.ReadProduct(rp) = right {
+                                            rhs_args.push(Pointee.Product(rp))
+                                        } else if let ValueType.Store(rtid) = right {
+                                            let (rinner, _, _) = store_unwrap_view(context, rtid)
+                                            if let present(rp) = store_product_id(context, rinner) {
+                                                rhs_args.push(Pointee.Product(rp))
+                                            } else if let present(sc) = store_scalar(rinner) {
+                                                rhs_args.push(Pointee.Scalar(sc))
+                                            } else {
+                                                rhs_args.push(Pointee.Store(rinner))
+                                            }
+                                        }
+                                        let selected = match capture context.declarations[contract.module_index].interfaces.select(
+                                            contract.index, target, take rhs_args, method_name, operator) {
+                                            success(fn_id) => present(fn_id),
+                                            failure(_) => match capture context.declarations[contract.module_index].interfaces.select(
+                                                contract.index, target, List<Pointee>(), method_name, operator) {
+                                                success(fn_id) => present(fn_id),
+                                                failure(_) => none
+                                            }
+                                        }
+                                        if let present(fn_id) = selected {
+                                            let sig = read context.declarations[fn_id.module_index].functions[fn_id.index]
+                                            if sig.parameters.len() == 2usize {
+                                                let rhs_expected = ValueType.from_data(context.types.store, sig.parameters[1usize])
+                                                try require_value_type(context, mut body, present(right), rhs_expected, operator)
+                                                let res = present(ValueType.from_data(context.types.store, sig.result))
+                                                body.record(id, Fact(res, present(Binding.EnumComparison(fn_id)), none))
+                                                return res
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     if let present(actual) = lhs, value_is_non_scalar(context, actual) { throw unsupported(operator) }

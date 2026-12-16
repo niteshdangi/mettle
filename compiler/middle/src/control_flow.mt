@@ -1983,8 +1983,50 @@ pub parent fn lower_for_start<region r>(mut builder: Builder<region r>, read sou
                     } else {
                         try builder.take_value(base, at)
                     }
-                    builder.emit_value(Operation.Call(make_fn, alloc.vec.from_array([make_arg.slot])), make_sig.result, at)
-                    if owns_value(checked, builder.types, make_sig.result) { try builder.protect(make_sig.result, at) }
+                    var iter_res = make_sig.result
+                    if builder.types.region_parameter_of(iter_res) == present(0usize) {
+                        var backing = if let present(b) = builder.types.region_backing_of(make_arg.value_type), !b.is(SliceBacking.Anonymous) { b } else { SliceBacking.Anonymous }
+                        if backing.is(SliceBacking.Anonymous) {
+                            let cur_block = read builder.blocks[builder.current]
+                            let nparams = cur_block.parameters.len()
+                            var cursor = make_arg.slot
+                            while cursor < nparams + cur_block.instructions.len() {
+                                if cursor < nparams {
+                                    if let present(b) = builder.types.region_backing_of(cur_block.parameters[cursor]), !b.is(SliceBacking.Anonymous) {
+                                        backing = b
+                                    }
+                                    break
+                                }
+                                match read cur_block.instructions[cursor - nparams].operation {
+                                    Operation.Parameter(pidx) => {
+                                        if cursor != make_arg.slot || builder.types.is_receiver_borrow(make_arg.value_type) || builder.types.mut_product_place(make_arg.value_type).is_present() {
+                                            backing = SliceBacking.Parameter(pidx)
+                                        }
+                                        break
+                                    },
+                                    Operation.ProjectStorage(_, _, base_slot) | Operation.ProjectOptionalField(_, _, _, base_slot) | Operation.ProjectByteTail(_, base_slot) | Operation.TextBytes(base_slot) => {
+                                        if base_slot >= cursor { break }
+                                        cursor = base_slot
+                                    },
+                                    Operation.Ext(ext) => {
+                                        if ext.kind != 3u8 || ext.a >= cursor { break }
+                                        cursor = ext.a
+                                    },
+                                    Operation.Call(call_target, call_args) => {
+                                        let callee_sig = read checked[call_target.module_index].functions[call_target.index]
+                                        if !builder.types.is_receiver_borrow(callee_sig.result) { break }
+                                        let source = if let present(src) = callee_sig.result_source { src } else { 0usize }
+                                        if source >= call_args.len() || call_args[source] >= cursor { break }
+                                        cursor = call_args[source]
+                                    },
+                                    _ => { break }
+                                }
+                            }
+                        }
+                        if let present(resolved) = builder.types.with_backing(iter_res, backing) { iter_res = resolved }
+                    }
+                    builder.emit_value(Operation.Call(make_fn, alloc.vec.from_array([make_arg.slot])), iter_res, at)
+                    if owns_value(checked, builder.types, iter_res) { try builder.protect(iter_res, at) }
                     iter_base = try builder.pop_value(at)
                 }
                 let iter_place = if let present(_) = builder.types.mut_product_place(iter_base.value_type) { iter_base }

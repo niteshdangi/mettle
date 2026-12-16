@@ -1179,6 +1179,12 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
                 return store.place(Pointee.Enumeration(e), PointerAccess.Read)
             }
         }
+        if !implicit_read {
+            if let success(resolved) = capture signature_type(store, sources, declarations, layouts, mounts, libraries,
+                module_index, view, permits_aggregate, result, false, allow_owned) {
+                return resolved
+            }
+        }
         return store.byte_slice_pointer(PointerAccess.Read)
     }
     if permits_aggregate && annotation.kind.is(NodeKind.TypeApply),
@@ -1214,6 +1220,12 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
         if let success(Pointee.Product(id)) = capture product_pointee(sources, declarations, mounts, libraries, module_index, none, inner) {
             if has_byte_tail(store, layouts[id.module_index][id.index]) { return store.read_byte_product(id) }
             return if is_mut { store.place(Pointee.Product(id), PointerAccess.Mut) } else { store.place(Pointee.Product(id), PointerAccess.Read) }
+        }
+        if let success(Pointee.Scalar(s)) = capture product_pointee(sources, declarations, mounts, libraries, module_index, none, inner) {
+            return if is_mut { store.place(Pointee.Scalar(s), PointerAccess.Mut) } else { store.place(Pointee.Scalar(s), PointerAccess.Read) }
+        }
+        if let success(Pointee.Enumeration(e)) = capture product_pointee(sources, declarations, mounts, libraries, module_index, none, inner) {
+            return if is_mut { store.enumeration_data(e) } else { store.place(Pointee.Enumeration(e), PointerAccess.Read) }
         }
         return store.byte_slice_pointer(if is_mut { PointerAccess.Mut } else { PointerAccess.Read })
     }
@@ -1323,6 +1335,7 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
                 throw CheckError(CheckPhase.Type, annotation.span, "unsized product requires a readonly view")
             }
             if !permits_aggregate || (!layouts[id.module_index][id.index].value_eligible &&
+                !layouts[id.module_index][id.index].read_eligible &&
                 !(allow_owned && (owned_product_value(store, declarations, layouts, id) || layouts[id.module_index][id.index].layout.is_present()))) {
                 throw unsupported(annotation.span)
             }

@@ -357,32 +357,44 @@ pub parent fn append_enum_drop(mut out: String, read program: Program, id: EnumI
 }
 
 fn collect_store_type_id(read program: Program, id: mettle_types.TypeId, mut seen: Set<u32>, mut list: List<mettle_types.TypeId>): Unit {
-    if !program.types.contains(id) || !program.types.needs_drop(id) { return }
+    let ty = DataType.Store(id)
+    if !program.types.contains(id) || !mettle_ir.is_owned(program, ty) { return }
+    if program.types.product_of(ty).is_present() || program.types.region_product_of(ty).is_present() ||
+        program.types.enumeration_of(ty).is_present() { return }
     { let idx = id.index; if !seen.insert(idx) { return } }
     { let copied = id; list.push(copied) }
+    if let present(outcome) = program.types.outcome_of(ty) {
+        collect_store_drops(program, program.types.effect_value_type(outcome.ok), mut seen, mut list)
+        collect_store_drops(program, program.types.effect_value_type(outcome.err), mut seen, mut list)
+        return
+    }
+    if let present(payload) = program.types.optional_payload_of(ty) {
+        collect_store_drops(program, program.types.copy_value_type(payload), mut seen, mut list)
+        return
+    }
     if !program.types.is_product(id) { return }
     let record = program.types.product(id)
     match record.kind {
         mettle_types.store.records.AggregateKind.Opaque => {
             if !record.fields.is_empty() {
-                collect_store_type_id(program, record.fields[0usize].ty, mut seen, mut list)
+                collect_store_drops(program, DataType.Store(record.fields[0usize].ty), mut seen, mut list)
             }
         },
         mettle_types.store.records.AggregateKind.Uninit | mettle_types.store.records.AggregateKind.ManualDrop | mettle_types.store.records.AggregateKind.Atomic | mettle_types.store.records.AggregateKind.VarArgs | mettle_types.store.records.AggregateKind.Coroutine => {},
         mettle_types.store.records.AggregateKind.Array => {
             if !record.components.is_empty() {
-                collect_store_type_id(program, record.components[0usize], mut seen, mut list)
+                collect_store_drops(program, DataType.Store(record.components[0usize]), mut seen, mut list)
             }
         },
         mettle_types.store.records.AggregateKind.Optional => {
             if let present(payload) = program.types.optional_payload(id) {
-                collect_store_type_id(program, payload, mut seen, mut list)
+                collect_store_drops(program, DataType.Store(payload), mut seen, mut list)
             }
         },
         mettle_types.store.records.AggregateKind.Outcome => {
             if let present((ok, err)) = program.types.outcome_parts(id) {
-                collect_store_type_id(program, ok, mut seen, mut list)
-                collect_store_type_id(program, err, mut seen, mut list)
+                collect_store_drops(program, DataType.Store(ok), mut seen, mut list)
+                collect_store_drops(program, DataType.Store(err), mut seen, mut list)
             }
         },
         mettle_types.store.records.AggregateKind.Enumeration => {
@@ -390,7 +402,7 @@ fn collect_store_type_id(read program: Program, id: mettle_types.TypeId, mut see
                 for fidx in variant.fields.as_slice() {
                     let pos = fidx as usize
                     if pos < record.fields.len() {
-                        collect_store_type_id(program, record.fields[pos].ty, mut seen, mut list)
+                        collect_store_drops(program, DataType.Store(record.fields[pos].ty), mut seen, mut list)
                     }
                 }
             }
@@ -398,7 +410,7 @@ fn collect_store_type_id(read program: Program, id: mettle_types.TypeId, mut see
         _ => {
             if !record.layout.union_type {
                 for field in record.fields.as_slice() {
-                    collect_store_type_id(program, field.ty, mut seen, mut list)
+                    collect_store_drops(program, DataType.Store(field.ty), mut seen, mut list)
                 }
             }
         }
@@ -406,16 +418,9 @@ fn collect_store_type_id(read program: Program, id: mettle_types.TypeId, mut see
 }
 
 pub parent fn collect_store_drops(read program: Program, ty: DataType, mut seen: Set<u32>, mut list: List<mettle_types.TypeId>): Unit {
-    if program.types.product_of(ty).is_present() || program.types.enumeration_of(ty).is_present() { return }
-    if let present(payload) = program.types.optional_payload_of(ty) {
-        if let mettle_types.CopyPayload.Store(id) = payload { collect_store_type_id(program, id, mut seen, mut list) }
-        return
-    }
-    if let present(outcome) = program.types.outcome_of(ty) {
-        collect_store_drops(program, program.types.effect_value_type(outcome.ok), mut seen, mut list)
-        collect_store_drops(program, program.types.effect_value_type(outcome.err), mut seen, mut list)
-        return
-    }
+    if program.types.product_of(ty).is_present() || program.types.region_product_of(ty).is_present() ||
+        program.types.enumeration_of(ty).is_present() { return }
+    if let present((_, PointerAccess.Mut)) = program.types.product_place(ty) { return }
     let id = ty.id()
     collect_store_type_id(program, id, mut seen, mut list)
 }
@@ -438,13 +443,23 @@ pub parent fn append_store_drop(mut out: String, read program: Program, id: mett
     out.push_str("define internal void ")
     append_drop_address(mut out, program, ty, false)
     out.push_str("(ptr %object, i32 %unwinding) uwtable {\nentry:\n")
+    if let present(outcome) = program.types.outcome_of(ty) {
+        append_outcome_drop(mut out, program, outcome)
+        out.push_str("done:\n  ret void\n}\n\n")
+        return
+    }
+    if let present(payload) = program.types.optional_payload_of(ty) {
+        append_optional_drop(mut out, program, payload, 0usize)
+        out.push_str("done:\n  ret void\n}\n\n")
+        return
+    }
     if !program.types.contains(id) || !program.types.is_product(id) {
         out.push_str("  ret void\n}\n\n")
         return
     }
     let record = program.types.product(id)
     if let mettle_types.store.records.AggregateKind.Opaque = record.kind {
-        if !record.fields.is_empty(), program.types.needs_drop(record.fields[0usize].ty) {
+        if !record.fields.is_empty(), mettle_ir.is_owned(program, DataType.Store(record.fields[0usize].ty)) {
             let inner = record.fields[0usize].ty
             out.push_str("  call void ")
             append_drop_address(mut out, program, DataType.Store(inner), false)
@@ -484,7 +499,7 @@ pub parent fn append_store_drop(mut out: String, read program: Program, id: mett
     }
     if let mettle_types.store.records.AggregateKind.Array = record.kind {
         if !record.components.is_empty(), let present(count) = program.types.array_length(id), count > 0u64,
-            program.types.needs_drop(record.components[0usize]) {
+            mettle_ir.is_owned(program, DataType.Store(record.components[0usize])) {
             let elem = record.components[0usize]
             let present(el) = mettle_types.store.layout.object_layout(program.types, elem) else {
                 throw EmitError.InvalidIr(Span(0, 0, 0))
@@ -506,7 +521,7 @@ pub parent fn append_store_drop(mut out: String, read program: Program, id: mett
         return
     }
     if let mettle_types.store.records.AggregateKind.Optional = record.kind {
-        if let present(payload) = program.types.optional_payload(id), program.types.needs_drop(payload), stored.fields.len() >= 2usize {
+        if let present(payload) = program.types.optional_payload(id), mettle_ir.is_owned(program, DataType.Store(payload)), stored.fields.len() >= 2usize {
             let offset = stored.fields[1usize]
             out.push_str("  %tag = load i32, ptr %object\n  %present = icmp eq i32 %tag, 1\n  br i1 %present, label %drop, label %done\ndrop:\n")
             append_format(mut out, f"  %payload = getelementptr i8, ptr %object, i64 {offset}\n  call void ")
@@ -519,8 +534,8 @@ pub parent fn append_store_drop(mut out: String, read program: Program, id: mett
     }
     if let mettle_types.store.records.AggregateKind.Outcome = record.kind {
         if let present((ok, err)) = program.types.outcome_parts(id), stored.fields.len() >= 3usize {
-            let drop_ok = program.types.needs_drop(ok)
-            let drop_err = program.types.needs_drop(err)
+            let drop_ok = mettle_ir.is_owned(program, DataType.Store(ok))
+            let drop_err = mettle_ir.is_owned(program, DataType.Store(err))
             if drop_ok || drop_err {
                 out.push_str("  %tag = load i32, ptr %object\n  switch i32 %tag, label %done [\n")
                 if drop_ok { out.push_str("    i32 0, label %ok\n") }
@@ -550,7 +565,7 @@ pub parent fn append_store_drop(mut out: String, read program: Program, id: mett
         for ordinal in 0usize..record.variants.len() {
             for fidx in record.variants[ordinal].fields.as_slice() {
                 let pos = fidx as usize
-                if pos < record.fields.len() && pos < stored.fields.len() && program.types.needs_drop(record.fields[pos].ty) {
+                if pos < record.fields.len() && pos < stored.fields.len() && mettle_ir.is_owned(program, DataType.Store(record.fields[pos].ty)) {
                     active.push(ordinal)
                     break
                 }
@@ -587,7 +602,7 @@ pub parent fn append_store_drop(mut out: String, read program: Program, id: mett
             var vfields = List<(u64, mettle_types.TypeId)>()
             for fidx in record.variants[ordinal].fields.as_slice() {
                 let pos = fidx as usize
-                if pos < record.fields.len() && pos < stored.fields.len() && program.types.needs_drop(record.fields[pos].ty) {
+                if pos < record.fields.len() && pos < stored.fields.len() && mettle_ir.is_owned(program, DataType.Store(record.fields[pos].ty)) {
                     let off = stored.fields[pos]
                     let child = record.fields[pos].ty
                     vfields.push((off, child))
@@ -612,7 +627,7 @@ pub parent fn append_store_drop(mut out: String, read program: Program, id: mett
     var fields = List<(u64, mettle_types.TypeId)>()
     if !record.layout.union_type {
         for pos in 0usize..record.fields.len() {
-            if pos < stored.fields.len() && program.types.needs_drop(record.fields[pos].ty) {
+            if pos < stored.fields.len() && mettle_ir.is_owned(program, DataType.Store(record.fields[pos].ty)) {
                 let off = stored.fields[pos]
                 let child = record.fields[pos].ty
                 fields.push((off, child))

@@ -40,7 +40,10 @@ internal fn value_type_to_store_id(read store: TypeStore, read integers: Integer
         ValueType.Enumeration(e) => store.enumeration_id_type(e),
         ValueType.Optional(cp) => if let present(dt) = store.find_optional_data(cp) { present(dt.id()) } else { none },
         ValueType.Erased(shape) => if let present(id) = store.find_identity_erased(shape) { present(id.id()) } else { none },
-        ValueType.Text(_) => if let present(id) = store.find_identity_text() { present(id.id()) } else { none },
+        ValueType.Text(backing) => if let present(id) = store.find_identity_text() { present(id.id()) }
+            else if let present(dt) = store.find_text_data(SliceBacking.Anonymous) { present(dt.id()) }
+            else if let present(dt) = store.find_text_data(backing) { present(dt.id()) }
+            else { none },
         ValueType.TrackedSlice(se, _) => {
             if let present(pt) = slice_element_to_pointee(se), let present(id) = store.find_identity_slice(pt) {
                 present(id.id())
