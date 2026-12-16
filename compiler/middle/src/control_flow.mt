@@ -4,7 +4,7 @@ import mettle_frontend.{ Binding, BodyFacts, CheckedModule, SourceFile, SourceMo
 import mettle_frontend as frontend
 import mettle_ir.{ Arithmetic, Bitwise, Comparison, Edge, ExtOp, FunctionId, Instruction, Operation, Shift, Terminator }
 import mettle_syntax.{ NodeId, NodeKind, Parsed }
-import mettle_types.{ CopyPayload, DataType, FieldType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement }
+import mettle_types.{ CopyPayload, DataType, EffectPayload, FieldType, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement }
 import super.{ Builder, LocalValue, LoopFrame, LoweringError, SortTargets, Value, Work, child, find_iterator_next, find_local_slot_in_subtree, find_local_type_in_subtree, find_product_by_name, lower, operator, owns_value, value_type }
 import super.patterns.{ field_data_type, lower_nested_pattern, lower_tuple_pattern, nested_miss_edge, pattern_alternative, pattern_count }
 import super.places.lower_read_slice_element
@@ -69,6 +69,64 @@ fn sort_swap_elements<region r>(mut builder: Builder<region r>, data_ptr: Value,
     let _ = try builder.pop_value(span)
 }
 
+fn sort_runtime_function(read checked: List<CheckedModule>, name: [u8]): FunctionId? {
+    for mi in 0usize..checked.len() {
+        let functions = read checked[mi].functions
+        for fi in 0usize..functions.len() {
+            if let present(symbol) = functions[fi].c_symbol.as_view(), symbol.name.as_slice() == name {
+                return present(FunctionId(mi, fi))
+            }
+        }
+    }
+    none
+}
+
+fn sort_cache_ptr<region r>(mut builder: Builder<region r>, base: usize, span: Span): Value throws LoweringError {
+    if base + 17usize >= builder.values.len() { throw LoweringError.Inconsistent(span) }
+    builder.values[base + 17usize]
+}
+
+fn sort_cache_element<region r>(mut builder: Builder<region r>, pointer: Value, index: usize, scalar: Scalar,
+    span: Span): Value throws LoweringError {
+    builder.emit_value(Operation.PointerAdd(scalar, pointer.slot, index), pointer.value_type, span)
+    try builder.pop_value(span)
+}
+
+fn sort_cache_load<region r>(mut builder: Builder<region r>, pointer: Value, index: usize, scalar: Scalar,
+    span: Span): Value throws LoweringError {
+    let address = try sort_cache_element(mut builder, pointer, index, scalar, span)
+    builder.emit_value(Operation.Ext(ExtOp.make(5u8, DataType.from_scalar(scalar), address.slot)), DataType.from_scalar(scalar), span)
+    try builder.pop_value(span)
+}
+
+fn sort_cache_swap<region r>(mut builder: Builder<region r>, base: usize, scalar: Scalar, a: usize, b: usize,
+    span: Span): Unit throws LoweringError {
+    let pointer = try sort_cache_ptr(mut builder, base, span)
+    let pa = try sort_cache_element(mut builder, pointer, a, scalar, span)
+    let pb = try sort_cache_element(mut builder, pointer, b, scalar, span)
+    let va = try sort_cache_load(mut builder, pointer, a, scalar, span)
+    let vb = try sort_cache_load(mut builder, pointer, b, scalar, span)
+    builder.emit(Operation.Ext(ExtOp.make(6u8, DataType.from_scalar(scalar), pa.slot, vb.slot)), Scalar.Unit, span)
+    let _ = try builder.pop_value(span)
+    builder.emit(Operation.Ext(ExtOp.make(6u8, DataType.from_scalar(scalar), pb.slot, va.slot)), Scalar.Unit, span)
+    let _ = try builder.pop_value(span)
+}
+
+fn sort_cache_free<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, base: usize,
+    scalar: Scalar, length: Value, span: Span): Unit throws LoweringError {
+    let present(function) = sort_runtime_function(checked, b"mettle_rt_dealloc") else { throw LoweringError.Inconsistent(span) }
+    let pointer = try sort_cache_ptr(mut builder, base, span)
+    let raw_type = builder.types.thin_pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(Scalar.U8)))
+    builder.emit_value(Operation.PointerCast(Scalar.U8, pointer.slot), raw_type, span)
+    let raw = try builder.pop_value(span)
+    let layout = scalar.hosted_layout()
+    let size = try emit_usize(mut builder, layout.size as u128, span)
+    let alignment = try emit_usize(mut builder, layout.alignment as u128, span)
+    let bytes = try emit_umul(mut builder, length.slot, size.slot, span)
+    builder.emit(Operation.Call(function, alloc.vec.from_array([raw.slot, bytes.slot, alignment.slot])), Scalar.Unit, span)
+    let _ = try builder.pop_value(span)
+}
+
 fn sort_stk_store<region r>(mut builder: Builder<region r>, stk_ptr: Value, idx_slot: usize, val: Value, span: Span): Unit throws LoweringError {
     let usize_ty = DataType.from_scalar(Scalar.Usize)
     let ptr_ty = builder.types.thin_pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(Scalar.Usize)))
@@ -119,7 +177,56 @@ fn emit_ucmp<region r>(mut builder: Builder<region r>, op: Comparison, a: usize,
 
 pub parent fn lower_partition<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, task: Work): Unit throws LoweringError {
     match task {
-        Work.SortSlice(body_expr, slot_a, target_pt, by_key, is_list, stable, span) => {
+        Work.ArrayTryFrom(list, array, length, span) => {
+            let input = try builder.pop_value(span)
+            let place = try builder.read_value(input, span, true)
+            let fields = read checked[list.module_index].products[list.index].fields
+            let pointer_type = try field_data_type(mut builder.types, fields[0usize].field_type, span)
+            builder.emit_value(Operation.LoadField(list, 0usize, place.slot), pointer_type, span)
+            let pointer = try builder.pop_value(span)
+            builder.emit_value(Operation.LoadField(list, 1usize, place.slot), DataType.from_scalar(Scalar.Usize), span)
+            let actual = try builder.pop_value(span)
+            let expected = try emit_usize(mut builder, length as u128, span)
+            let matches = try emit_ucmp(mut builder, Comparison.Equal, actual.slot, expected.slot, span)
+            let outcome = OutcomeType(EffectPayload.Value(CopyPayload.Store(array)),
+                EffectPayload.Value(CopyPayload.Product(list)))
+            let outcome_type = builder.types.outcome_data(outcome)
+            let owned = owns_value(checked, builder.types, outcome_type)
+            let done = builder.continuation(present(outcome_type), span, owned)
+            let succeeded = builder.continuation(none, span)
+            let failed = builder.continuation(none, span)
+            let go_success = builder.edge(succeeded)
+            let go_failure = builder.edge(failed)
+            builder.close(Terminator.Branch(matches.slot, take go_success, take go_failure))
+            builder.enter(succeeded)
+            let array_type = DataType.Store(array)
+            builder.emit_value(Operation.Ext(ExtOp.make(5u8, array_type, pointer.slot)), array_type, span)
+            let values = try builder.pop_value(span)
+            let length_place = builder.types.place(Pointee.Scalar(Scalar.Usize), PointerAccess.Mut)
+            builder.emit_value(Operation.ProjectStorage(list, 1usize, place.slot), length_place, span)
+            let length_address = try builder.pop_value(span)
+            let zero = try emit_usize(mut builder, 0u128, span)
+            try builder.store(length_address, zero, span)
+            builder.drop_value(input, span)
+            builder.emit_value(Operation.ConstructOutcome(outcome, false, values.slot), outcome_type, span)
+            let result = try builder.pop_value(span)
+            if let present(root) = builder.blocks[done].result_root, let present(index) = root.root {
+                builder.blocks[builder.current].instructions.push(Instruction(Operation.InitOwned(index, result.slot), span))
+            } else { builder.values.push(result) }
+            let go_done = builder.edge(done)
+            builder.close(Terminator.Jump(take go_done))
+            builder.enter(failed)
+            let returned = try builder.take_value(input, span)
+            builder.emit_value(Operation.ConstructOutcome(outcome, true, returned.slot), outcome_type, span)
+            let result = try builder.pop_value(span)
+            if let present(root) = builder.blocks[done].result_root, let present(index) = root.root {
+                builder.blocks[builder.current].instructions.push(Instruction(Operation.InitOwned(index, result.slot), span))
+            } else { builder.values.push(result) }
+            let go_done = builder.edge(done)
+            builder.close(Terminator.Jump(take go_done))
+            builder.enter(done)
+        },
+        Work.SortSlice(body_expr, slot_a, target_pt, by_key, is_list, stable, cached, span) => {
             let input = try builder.pop_value(span)
             let (data_ptr, length, elem_pt) = if is_list {
                 let Pointee.Product(list_prod) = target_pt else { throw LoweringError.Inconsistent(span) }
@@ -168,6 +275,36 @@ pub parent fn lower_partition<region r>(mut builder: Builder<region r>, read che
                     let zv = try emit_usize(mut builder, 0u128, span)
                     builder.values.push(zv)
                 }
+                if let present(key_scalar) = cached {
+                    let present(function) = sort_runtime_function(checked, b"mettle_rt_alloc") else { throw LoweringError.Inconsistent(span) }
+                    let layout = key_scalar.hosted_layout()
+                    let size = try emit_usize(mut builder, layout.size as u128, span)
+                    let alignment = try emit_usize(mut builder, layout.alignment as u128, span)
+                    let length = builder.values[base + 1usize]
+                    let bytes = try emit_umul(mut builder, length.slot, size.slot, span)
+                    let raw_type = builder.types.thin_pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(Scalar.U8)))
+                    builder.emit_value(Operation.Call(function, alloc.vec.from_array([bytes.slot, alignment.slot])), raw_type, span)
+                    let raw = try builder.pop_value(span)
+                    builder.emit(Operation.Ext(ExtOp.make(2u8, DataType.from_scalar(Scalar.Bool), raw.slot)), Scalar.Bool, span)
+                    let failed = try builder.pop_value(span)
+                    let bad = builder.continuation(none, span)
+                    let go_bad = builder.edge(bad)
+                    builder.values.push(raw)
+                    let good = builder.continuation(none, span)
+                    let go_good = builder.edge(good)
+                    builder.close(Terminator.Branch(failed.slot, take go_bad, take go_good))
+                    builder.enter(bad)
+                    let text = builder.types.text_data(SliceBacking.Static)
+                    builder.emit_value(Operation.StaticView(b"allocation failed".to_vec(), true), text, span)
+                    let message = try builder.pop_value(span)
+                    builder.close(Terminator.Panic(message.slot))
+                    builder.enter(good)
+                    let raw = try builder.pop_value(span)
+                    let key_type = builder.types.thin_pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(key_scalar)))
+                    builder.emit_value(Operation.PointerCast(key_scalar, raw.slot), key_type, span)
+                    let pointer = try builder.pop_value(span)
+                    builder.values.push(pointer)
+                }
                 let run_hdr = builder.continuation(none, span)
                 let ins_outer_hdr = builder.continuation(none, span)
                 let ins_inner_hdr = builder.continuation(none, span)
@@ -187,7 +324,28 @@ pub parent fn lower_partition<region r>(mut builder: Builder<region r>, read che
                 let sym_push_sub = builder.continuation(none, span)
                 let cmp_hdr = builder.continuation(none, span)
                 let start_runs = builder.edge(run_hdr)
-                builder.close(Terminator.Jump(take start_runs))
+                var cache_work: (usize, usize)? = none
+                if cached.is_present() {
+                    let cache_hdr = builder.continuation(none, span)
+                    let go_cache = builder.edge(cache_hdr)
+                    builder.close(Terminator.Jump(take go_cache))
+                    builder.enter(cache_hdr)
+                    let index = builder.values[base + 3usize]
+                    let length = builder.values[base + 1usize]
+                    let more = try emit_ucmp(mut builder, Comparison.Less, index.slot, length.slot, span)
+                    let cache_body = builder.continuation(none, span)
+                    let cache_done = builder.continuation(none, span)
+                    let go_body = builder.edge(cache_body)
+                    let go_done = builder.edge(cache_done)
+                    builder.close(Terminator.Branch(more.slot, take go_body, take go_done))
+                    builder.enter(cache_done)
+                    builder.values[base + 3usize] = try emit_usize(mut builder, 0u128, span)
+                    let go_run = builder.edge(run_hdr)
+                    builder.close(Terminator.Jump(take go_run))
+                    cache_work = present((cache_body, cache_hdr))
+                } else {
+                    builder.close(Terminator.Jump(take start_runs))
+                }
 
                 // Phase 1: insertion sort runs of size 16.
                 builder.enter(run_hdr)
@@ -205,9 +363,16 @@ pub parent fn lower_partition<region r>(mut builder: Builder<region r>, read che
                 let need_merge = try emit_ucmp(mut builder, Comparison.Less, c16_m.slot, rtm_n.slot, span)
                 let merge_alloc_blk = builder.continuation(none, span)
                 let go_alloc = builder.edge(merge_alloc_blk)
-                builder.values.truncate(base)
-                let go_small_done = builder.edge(done)
+                let small_done = builder.continuation(none, span)
+                let go_small_done = builder.edge(small_done)
                 builder.close(Terminator.Branch(need_merge.slot, take go_alloc, take go_small_done))
+                builder.enter(small_done)
+                if let present(key_scalar) = cached {
+                    try sort_cache_free(mut builder, checked, base, key_scalar, builder.values[base + 1usize], span)
+                }
+                builder.values.truncate(base)
+                let go_small_exit = builder.edge(done)
+                builder.close(Terminator.Jump(take go_small_exit))
                 // Delay scratch-stack initialization until merging is actually required (len > 16).
                 builder.enter(merge_alloc_blk)
                 let z_alloc = try emit_usize(mut builder, 0u128, span)
@@ -289,6 +454,9 @@ pub parent fn lower_partition<region r>(mut builder: Builder<region r>, read che
                 let is_j = builder.values[base + 14usize]
                 let is_jm1 = builder.values[base + 15usize]
                 try sort_swap_elements(mut builder, is_dp, is_jm1.slot, is_j.slot, elem_pt, span)
+                if let present(key_scalar) = cached {
+                    try sort_cache_swap(mut builder, base, key_scalar, is_jm1.slot, is_j.slot, span)
+                }
                 builder.values[base + 7usize] = is_jm1
                 let back_ii = builder.edge(ins_inner_hdr)
                 builder.close(Terminator.Jump(take back_ii))
@@ -307,9 +475,16 @@ pub parent fn lower_partition<region r>(mut builder: Builder<region r>, read che
                 let mp_more = try emit_ucmp(mut builder, Comparison.Less, mp_w.slot, mp_n.slot, span)
                 let mp_body = builder.continuation(none, span)
                 let go_mp_body = builder.edge(mp_body)
-                builder.values.truncate(base)
-                let go_mp_done = builder.edge(done)
+                let mp_done = builder.continuation(none, span)
+                let go_mp_done = builder.edge(mp_done)
                 builder.close(Terminator.Branch(mp_more.slot, take go_mp_body, take go_mp_done))
+                builder.enter(mp_done)
+                if let present(key_scalar) = cached {
+                    try sort_cache_free(mut builder, checked, base, key_scalar, builder.values[base + 1usize], span)
+                }
+                builder.values.truncate(base)
+                let go_mp_exit = builder.edge(done)
+                builder.close(Terminator.Jump(take go_mp_exit))
                 builder.enter(mp_body)
                 builder.values[base + 4usize] = try emit_usize(mut builder, 0u128, span)
                 let go_mr = builder.edge(merge_run_hdr)
@@ -385,9 +560,16 @@ pub parent fn lower_partition<region r>(mut builder: Builder<region r>, read che
                 let nw_ok = try emit_ucmp(mut builder, Comparison.Less, nw_w.slot, nw_lim.slot, span)
                 let nw_dbl = builder.continuation(none, span)
                 let go_nw_dbl = builder.edge(nw_dbl)
-                builder.values.truncate(base)
-                let go_nw_done = builder.edge(done)
+                let nw_done = builder.continuation(none, span)
+                let go_nw_done = builder.edge(nw_done)
                 builder.close(Terminator.Branch(nw_ok.slot, take go_nw_dbl, take go_nw_done))
+                builder.enter(nw_done)
+                if let present(key_scalar) = cached {
+                    try sort_cache_free(mut builder, checked, base, key_scalar, builder.values[base + 1usize], span)
+                }
+                builder.values.truncate(base)
+                let go_nw_exit = builder.edge(done)
+                builder.close(Terminator.Jump(take go_nw_exit))
                 builder.enter(nw_dbl)
                 let nwd_w = builder.values[base + 3usize]
                 builder.values[base + 3usize] = try emit_uadd(mut builder, nwd_w.slot, nwd_w.slot, span)
@@ -459,6 +641,9 @@ pub parent fn lower_partition<region r>(mut builder: Builder<region r>, read che
                 let qn_f2 = builder.values[base + 6usize]
                 let qn_m2 = builder.values[base + 7usize]
                 try sort_swap_elements(mut builder, qn_dp, qn_f2.slot, qn_m2.slot, elem_pt, span)
+                if let present(key_scalar) = cached {
+                    try sort_cache_swap(mut builder, base, key_scalar, qn_f2.slot, qn_m2.slot, span)
+                }
                 let back_sp2 = builder.edge(sym_pop_hdr)
                 builder.close(Terminator.Jump(take back_sp2))
                 builder.enter(qn_split)
@@ -622,6 +807,9 @@ pub parent fn lower_partition<region r>(mut builder: Builder<region r>, read che
                 let rlb_a = builder.values[base + 12usize]
                 let rlb_b = builder.values[base + 13usize]
                 try sort_swap_elements(mut builder, rlb_dp, rlb_a.slot, rlb_b.slot, elem_pt, span)
+                if let present(key_scalar) = cached {
+                    try sort_cache_swap(mut builder, base, key_scalar, rlb_a.slot, rlb_b.slot, span)
+                }
                 let one_rl = try emit_usize(mut builder, 1u128, span)
                 builder.values[base + 12usize] = try emit_uadd(mut builder, rlb_a.slot, one_rl.slot, span)
                 builder.values[base + 13usize] = try emit_usub(mut builder, rlb_b.slot, one_rl.slot, span)
@@ -704,7 +892,10 @@ pub parent fn lower_partition<region r>(mut builder: Builder<region r>, read che
                 let c_lhs = builder.values[base + 14usize]
                 let c_rhs = builder.values[base + 15usize]
                 let targets = SortTargets(ins_swap, ins_next_i, quick_need_merge, sym_pop_hdr, bs_is_less, bs_not_less)
-                if by_key {
+                if let present(key_scalar) = cached {
+                    builder.work.push(Work.SortStableCached(base, key_scalar, builder.locals.len(), targets, span))
+                    builder.work.push(Work.Enter(cmp_hdr))
+                } else if by_key {
                     let arg_l = try sort_elem_arg(mut builder, checked, c_dp, c_lhs.slot, elem_pt, span)
                     let locals = builder.locals.len()
                     try builder.bind_raw(slot_a, arg_l, span, false)
@@ -718,6 +909,10 @@ pub parent fn lower_partition<region r>(mut builder: Builder<region r>, read che
                     try builder.bind_raw(slot_a + 1usize, arg_r, span, false)
                     builder.work.push(Work.SortStableFinish(false, base, locals, targets, span))
                     builder.work.push(Work.Evaluate(body_expr))
+                }
+                if let present((body, header)) = cache_work, let present(key_scalar) = cached {
+                    builder.work.push(Work.SortCacheStart(body_expr, slot_a, elem_pt, key_scalar, base, header, span))
+                    builder.work.push(Work.Enter(body))
                 }
                 return
             }
@@ -897,6 +1092,38 @@ pub parent fn lower_partition<region r>(mut builder: Builder<region r>, read che
             builder.values.truncate(base + 5usize)
             let back_inner = builder.edge(inner_hdr)
             builder.close(Terminator.Jump(take back_inner))
+        },
+        Work.SortCacheStart(body_expr, slot_a, elem_pt, scalar, base, header, span) => {
+            let data = builder.values[base]
+            let index = builder.values[base + 3usize]
+            let argument = try sort_elem_arg(mut builder, checked, data, index.slot, elem_pt, span)
+            let locals = builder.locals.len()
+            try builder.bind_raw(slot_a, argument, span, false)
+            builder.work.push(Work.SortCacheKey(scalar, base, locals, header, span))
+            builder.work.push(Work.Evaluate(body_expr))
+        },
+        Work.SortCacheKey(scalar, base, locals, header, span) => {
+            let key = try builder.pop_value(span)
+            builder.leave_scope(locals, span, true)
+            let pointer = try sort_cache_ptr(mut builder, base, span)
+            let index = builder.values[base + 3usize]
+            let address = try sort_cache_element(mut builder, pointer, index.slot, scalar, span)
+            builder.emit(Operation.Ext(ExtOp.make(6u8, DataType.from_scalar(scalar), address.slot, key.slot)), Scalar.Unit, span)
+            let _ = try builder.pop_value(span)
+            let one = try emit_usize(mut builder, 1u128, span)
+            builder.values[base + 3usize] = try emit_uadd(mut builder, index.slot, one.slot, span)
+            let next = builder.edge(header)
+            builder.close(Terminator.Jump(take next))
+        },
+        Work.SortStableCached(base, scalar, locals, targets, span) => {
+            let pointer = try sort_cache_ptr(mut builder, base, span)
+            let lhs = builder.values[base + 14usize]
+            let rhs = builder.values[base + 15usize]
+            let key_l = try sort_cache_load(mut builder, pointer, lhs.slot, scalar, span)
+            let key_r = try sort_cache_load(mut builder, pointer, rhs.slot, scalar, span)
+            builder.values.push(key_l)
+            builder.values.push(key_r)
+            builder.work.push(Work.SortStableFinish(true, base, locals, targets, span))
         },
         Work.SortStableKeyFirst(body_expr, slot_a, elem_pt, base, locals, targets, span) => {
             let key_l = try builder.pop_value(span)

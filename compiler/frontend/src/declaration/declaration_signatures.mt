@@ -4,7 +4,7 @@ import mettle_foundation.Span
 import mettle_syntax.{ IndexRange, Kind, NodeId, NodeKind, Parsed }
 import mettle_types.{ DataType, EffectPayload, EnumId, EnumRepresentation, FieldType, InlineHint, ObjectLayout, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeIdentity }
 import super.super.{ ActiveItem, AliasState, AsyncKind, CheckError, CheckPhase, Constant, ConstantType, Declarations, EnumVariant, Enumeration, Function, FunctionDeclaration, FunctionId, GenericObligations, GenericType, InherentOwner, ModuleVisibility, NominalType, ProductField, ProductHeader, ProductParameter, ProductState, SourceModule, annotation_nominal, atomic_annotation, atomic_scalar_field, bare_signature, byte_slice_annotation, byte_slice_parameter, canonical_format_message, child, constructor_header, dependent_enum_type, dependent_product_type, enumeration, generic_parameter, generic_type_argument, has_byte_tail, imported_module, integer, name, node, optional_cell_annotation, owned_product_value, parameter_annotation, primitive_scalar, product_pointee, read_product_type, receiver_borrow_payload, receiver_borrow_product, ref_cell_application, region_product_type, region_product_type_mut, require_nominal_argument_bounds, resolve_generic_obligations, scalar_array_annotation, scalar_type, signature_header, signature_type, single_read_payload, source_file, sourced_borrow, unsupported }
-import super.declaration_syntax.{ after_visibility, item_visibility }
+import super.declaration_syntax.{ after_visibility, contains_generic_parameter, item_visibility }
 import super.super.types.nominal_types.static_read_pointee
 import super.super.interface_solving.interfaces
 import super.super.interface_solving.interface_signatures.{ resolve_interface_contracts, resolve_superinterfaces }
@@ -1467,6 +1467,10 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                                         failure(_) => GenericType.Store(mettle_types.store.records.TypeId.unit())
                                     }
                                 }
+                            } else if annotation.kind.is(NodeKind.TypePointer) &&
+                                node(parsed, child(parsed, annotation, 0u32)).kind.is(NodeKind.TypePointer) &&
+                                (try contains_generic_parameter(bytes, parsed, annotation, generic.names)) {
+                                GenericType.Store(mettle_types.store.records.TypeId.unit())
                             } else if by_read {
                                 if annotation.kind.is(NodeKind.TypeSlice) && annotation.children.end - annotation.children.begin == 1u32 {
                                     if byte_slice_annotation(bytes, parsed, annotation) {

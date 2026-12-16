@@ -3986,7 +3986,7 @@ fn lower_hash_write<region r>(mut builder: Builder<region r>, read checked: List
         if lay.size == 0u64 { return }
         let (place, sz) = try spill_store_value(mut builder, checked, val, span)
         if builder.types.is_array(id), let present((elem_id, count)) = builder.types.array_parts(id) {
-            let eptr_ty = builder.types.thin_pointer(mettle_types.ThinPointer(PointerAccess.Read, Pointee.Store(elem_id)))
+            let eptr_ty = builder.types.ensure_thin_pointer(mettle_types.ThinPointer(PointerAccess.Read, Pointee.Store(elem_id)))
             let sty = builder.types.tracked_slice(SliceElement.Store(elem_id), SliceBacking.Anonymous)
             builder.emit_value(Operation.Ext(ExtOp.make(3u8, eptr_ty, place.slot)), eptr_ty, span)
             let ep = try builder.pop_value(span)

@@ -39,6 +39,7 @@ internal fn value_type_to_store_id(read store: TypeStore, read integers: Integer
         ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.ReadByteProduct(p) | ValueType.RegionProduct(p, _) | ValueType.MutReceiverResult(p) => store.product_id_type(p),
         ValueType.Enumeration(e) => store.enumeration_id_type(e),
         ValueType.Optional(cp) => if let present(dt) = store.find_optional_data(cp) { present(dt.id()) } else { none },
+        ValueType.Outcome(outcome) => if let present(dt) = store.find_outcome_data(outcome) { present(dt.id()) } else { none },
         ValueType.Erased(shape) => if let present(id) = store.find_identity_erased(shape) { present(id.id()) } else { none },
         ValueType.Text(backing) => if let present(id) = store.find_identity_text() { present(id.id()) }
             else if let present(dt) = store.find_text_data(SliceBacking.Anonymous) { present(dt.id()) }

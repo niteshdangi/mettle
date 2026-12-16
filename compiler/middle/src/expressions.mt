@@ -1078,7 +1078,12 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                 }
                 return
             }
-            if let present(Binding.SortSlice(body_expr, slot_a, target_pt, by_key, is_list, stable)) = fact.binding {
+            if let present(Binding.ArrayTryFrom(list, array, length, operand)) = fact.binding {
+                builder.work.push(Work.ArrayTryFrom(list, array, length, span))
+                builder.work.push(Work.Evaluate(operand))
+                return
+            }
+            if let present(Binding.SortSlice(body_expr, slot_a, target_pt, by_key, is_list, stable, cached)) = fact.binding {
                 let callee = parsed.nodes[child(parsed, item, 0usize).index as usize]
                 let recv = if callee.kind.is(NodeKind.Field) {
                     child(parsed, callee, 0usize)
@@ -1086,7 +1091,7 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                     let args_node = parsed.nodes[child(parsed, item, 1usize).index as usize]
                     child(parsed, args_node, 0usize)
                 }
-                builder.work.push(Work.SortSlice(body_expr, slot_a, target_pt, by_key, is_list, stable, span))
+                builder.work.push(Work.SortSlice(body_expr, slot_a, target_pt, by_key, is_list, stable, cached, span))
                 if let present(borrowed) = expressions.mutable_argument(recv) {
                     builder.work.push(Work.Borrow(borrowed, parsed.nodes[recv.index as usize].span, true))
                 } else {

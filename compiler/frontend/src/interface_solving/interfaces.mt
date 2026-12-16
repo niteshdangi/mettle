@@ -133,7 +133,7 @@ pub fn method_shape(read bytes: [u8], read parsed: Parsed, item: SyntaxNode): Me
             } else {
                 (none, present(id))
             }
-        } else { (none, present(child(parsed, prefix, 0u32))) }
+        } else { (none, present(child(parsed, item, offset + 1u32))) }
     } else { (none, none) }
     let extra = generic as u32
     if count < offset + 3u32 + extra { throw unsupported(item.span) }

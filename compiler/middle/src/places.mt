@@ -62,6 +62,16 @@ fn is_field_only_use(read source: SourceFile, read parsed: Parsed, read expressi
         let is_base = item.children.begin != item.children.end && child(parsed, item, 0usize).index as usize == previous
         if projected {
             if item.kind.is(NodeKind.Assign) && is_base { return false }
+            if item.kind.is(NodeKind.Call) && is_base {
+                let callee = parsed.nodes[previous]
+                if callee.kind.is(NodeKind.Field) && callee.children.end - callee.children.begin == 2u32 {
+                    let member = parsed.nodes[child(parsed, callee, 1usize).index as usize]
+                    let spelling = read source.bytes.as_slice()[member.span.begin as usize..member.span.end as usize]
+                    if spelling == b"as_view" || spelling == b"as_mut" || spelling == b"is_present" || spelling == b"is_none" {
+                        return false
+                    }
+                }
+            }
             if item.kind.is(NodeKind.Unary) && is_base, let present(operator) = item.operation {
                 let span = parsed.tokens[operator as usize].span
                 if read source.bytes.as_slice()[span.begin as usize..span.end as usize] == b"mut" { return false }
@@ -553,7 +563,7 @@ pub parent fn lower_read_slice_element<region r>(mut builder: Builder<region r>,
                     return
                 },
                 mettle_types.CopyPayload.Store(id) => {
-                    let pointer = builder.types.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Optional(mettle_types.CopyPayload.Store(id))))
+                    let pointer = builder.types.ensure_thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Optional(mettle_types.CopyPayload.Store(id))))
                     builder.emit_value(Operation.Ext(ExtOp.make(25u8, pointer, base.slot)), pointer, span)
                     let start = try builder.pop_value(span)
                     builder.emit_value(Operation.Ext(ExtOp.make(4u8, element, start.slot, index.slot)), pointer, span)
@@ -568,7 +578,7 @@ pub parent fn lower_read_slice_element<region r>(mut builder: Builder<region r>,
             builder.types.tracked_slice_of(element).is_none() && builder.types.region_product_of(element).is_none() &&
             builder.types.exclusive_byte_descriptor_of(element).is_none(),
             let DataType.Store(id) = element {
-            let pointer = builder.types.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Store(id)))
+            let pointer = builder.types.ensure_thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Store(id)))
             builder.emit_value(Operation.Ext(ExtOp.make(25u8, pointer, base.slot)), pointer, span)
             let start = try builder.pop_value(span)
             builder.emit_value(Operation.Ext(ExtOp.make(4u8, element, start.slot, index.slot)), pointer, span)

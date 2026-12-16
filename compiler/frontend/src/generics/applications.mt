@@ -44,7 +44,7 @@ fn pointee_to_projection_data(mut store: TypeStore, pt: Pointee): DataType? {
     }
 }
 
-fn resolve_application_projection(read sources: List<SourceModule>, mut declarations: List<Declarations>,
+internal fn resolve_application_projection(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry,
     mut applications: ProductApplications, owner: usize, read substitutions: Map<List<u8>, TypeIdentity>,
     proj: SyntaxNode, depth: usize): DataType? {
@@ -148,6 +148,22 @@ fn resolve_application_projection(read sources: List<SourceModule>, mut declarat
                     }
                 }
             }
+        } else {
+            for module_index in 0usize..declarations.len() {
+                let table = read declarations[module_index].interfaces
+                for contract_index in 0usize..table.declaration_count() {
+                    if let success(assoc_slot) = capture table.associated_index(contract_index, assoc_name, proj.span),
+                        let success(instance) = capture table.erasure_instance(contract_index, target, proj.span) {
+                        if !table.deferred_associated_type(instance, assoc_slot).is_present() &&
+                            !table.deferred_associated_default(instance, assoc_slot).is_present() {
+                            let pt = table.associated_type(instance, assoc_slot)
+                            if let present(dt) = pointee_to_projection_data(mut registry.store, pt) {
+                                return present(dt)
+                            }
+                        }
+                    }
+                }
+            }
         }
         // Fallback AST lookup for nominal_implementations (needed before register_nominal_implementations runs).
         for mod_idx in 0usize..sources.len() {
@@ -163,7 +179,10 @@ fn resolve_application_projection(read sources: List<SourceModule>, mut declarat
                 if item.kind.is(NodeKind.NegativeExtension) { continue }
                 let offset = extension.offset + (interfaces.unsafe_extension(ext_bytes, ext_parsed, extension) as u32)
                 if item.children.end - item.children.begin < offset + 3u32 { continue }
-                let target_node = node(ext_parsed, child(ext_parsed, item, offset))
+                let target_node_raw = node(ext_parsed, child(ext_parsed, item, offset))
+                let target_node = if target_node_raw.kind.is(NodeKind.TypeApply) {
+                    node(ext_parsed, child(ext_parsed, target_node_raw, 0u32))
+                } else { target_node_raw }
                 let matched_target = match target {
                     interfaces.Target.Product(p) => {
                         if let success(present(NominalType.Product(tp))) = capture annotation_nominal(sources, declarations,
@@ -204,7 +223,10 @@ fn resolve_application_projection(read sources: List<SourceModule>, mut declarat
                     if mcount < 2u32 { continue }
                     if let success(aname) = take capture name(ext_bytes, ext_parsed, node(ext_parsed, child(ext_parsed, member, 0u32))),
                         aname.as_slice() == assoc_name.as_slice() {
-                        let rhs = node(ext_parsed, child(ext_parsed, member, mcount - 1u32))
+                        let written = node(ext_parsed, child(ext_parsed, member, mcount - 1u32))
+                        let rhs = if written.kind.is(NodeKind.DefaultType) {
+                            node(ext_parsed, child(ext_parsed, written, 0u32))
+                        } else { written }
                         let empty = Map<List<u8>, TypeIdentity>()
                         if let success(rhs_pt) = capture resolve_concrete_type(sources, mut declarations, mounts, libraries,
                             mut registry, mut applications, empty, TypeWork.Target(mod_idx, rhs, TypeBindings.Empty, depth + 1usize, false)) {

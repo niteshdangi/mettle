@@ -840,6 +840,7 @@ extend Lowering {
     mut fn static_local(index: usize, ty: TypeId, mut_storage: bool, span: Span): usize {
         for slot in 0usize..self.function.locals.len() {
             if self.function.locals[slot].static_storage && self.function.locals[slot].static_index == index {
+                if mut_storage { self.function.locals[slot].mutable_binding = true }
                 return slot + 0usize
             }
         }
@@ -3188,7 +3189,12 @@ fn assign(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, r
     let target = child(source.syntax, item, 0usize)
     var value = try expression(mut state, source, facts, context, mut types, child(source.syntax, item, 1usize))
     state.exclusive = true
-    let place = try lower_place(mut state, source, facts, context, mut types, target)
+    let place = if let present(Binding.StaticScalar(sid) | Binding.StaticAtomic(sid)) = binding_of(facts, target),
+        fact_type(mut types, facts, target).is_none() {
+        Place.of_local(state.static_local(sid, value.ty, true, node(source, target).span))
+    } else {
+        try lower_place(mut state, source, facts, context, mut types, target)
+    }
     state.exclusive = false
     if operator_text(source, item).as_slice() != b"=" {
         let present(ty) = state.place_type(types, place) else { throw Unsupported(item.span, 1996u32) }

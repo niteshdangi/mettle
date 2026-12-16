@@ -11,7 +11,7 @@ import super.super.interface_solving.interface_signatures.typed_interface_signat
 import super.super.{ CallbackBound, CallbackOutput, CheckError, CheckPhase, ConstantType, Context, Declarations, FunctionDeclaration, FunctionHeader, FunctionId, GenericArgument, GenericBounds, GenericCapture, InherentOwner, NominalType,
     ConstParameter, GenericLocal, GenericLoop, GenericMoves, GenericObligations, GenericPayload, GenericSignature, GenericType, SourceModule, ValueType, child,
     has_byte_tail, integer, merge_generic_slots, name, node, owned_product_value, primitive_scalar, ProductDemand, scalar_type, source_file, unsupported };
-import super.super.types.nominal_types.{ annotation_nominal, byte_slice_annotation, inherited_read_contract, product_field_type, product_member, product_pointee, receiver_borrow_payload, single_read_payload,
+import super.super.types.nominal_types.{ annotation_nominal, byte_slice_annotation, inherited_read_contract, product_field_type, product_member, product_pointee, receiver_borrow_payload, signature_type, single_read_payload,
     thin_pointee };
 import super.super.declaration.declaration_syntax.{ const_array_count, contains_generic_parameter, dependent_pointer, enumeration, generic_parameter, parameter_annotation,
     required_parameter_count, thin_pointer_access };
@@ -52,6 +52,7 @@ fn gt_any_product(read store: mettle_types.TypeStore, value: GenericType): Produ
     let GenericType.Store(tid) = value else { return none }
     let dt = DataType.Store(tid)
     if let present(p) = store.product_or_place(dt) { return present(p) }
+    if let present((p, _)) = store.region_product_of(dt) { return present(p) }
     store.read_byte_product_of(dt)
 }
 
@@ -2021,12 +2022,16 @@ fn check_generic_projection<region r>(read context: Context<region r>, read sign
             let member = node(parsed, child(parsed, application, 2u32))
             let method = try name(bytes, parsed, member)
             let table = read context.declarations[contract.module_index].interfaces
-            let present(methods) = table.typed_methods(contract.index) else { throw unsupported(member.span) }
-            let present(declaration) = methods.get(method) else {
+            let declaration = if let present(methods) = table.typed_methods(contract.index),
+                let present(id) = methods.get(method) {
+                *id
+            } else if let present(abstract) = table.abstract_methods(contract.index).get(method) {
+                abstract.declaration
+            } else {
                 throw CheckError(CheckPhase.Type, member.span, "method is not declared by this interface")
             }
             let source = source_file(context.sources, contract.module_index)
-            let shape = try interfaces.method_shape(source.bytes.as_slice(), source.syntax, node(source.syntax, *declaration))
+            let shape = try interfaces.method_shape(source.bytes.as_slice(), source.syntax, node(source.syntax, declaration))
             let has_receiver = match shape.receiver_mode {
                 interfaces.Receiver.Static => false,
                 interfaces.Receiver.Read | interfaces.Receiver.Mut | interfaces.Receiver.Take => true
@@ -2074,7 +2079,12 @@ fn check_generic_projection<region r>(read context: Context<region r>, read sign
                 } else if formal_ann.kind.is(NodeKind.TypeName) && formal_ann.children.end - formal_ann.children.begin == 1u32,
                     let present(param_slot) = table.parameter_slot(contract.index, try name(source.bytes.as_slice(), source.syntax, formal_ann)),
                     param_slot < supplied_generics.len() {
-                    supplied_generics[param_slot]
+                    if let GenericType.Store(tid) = supplied_generics[param_slot],
+                        let present(slot) = context.types.store.generic_param_slot(tid) {
+                        if is_read_param { GenericType.Store(context.types.store.find_read_generic_param(slot).or_panic()) }
+                        else if is_mut_param { GenericType.Store(context.types.store.find_mut_generic_param(slot).or_panic()) }
+                        else { supplied_generics[param_slot] }
+                    } else { supplied_generics[param_slot] }
                 } else if formal_ann.kind.is(NodeKind.TypeName),
                     let present(sc) = primitive_scalar(read source.bytes[formal_ann.span.begin as usize..formal_ann.span.end as usize]) {
                     GenericType.Store(scalar_to_store(sc))
@@ -2106,6 +2116,11 @@ fn check_generic_projection<region r>(read context: Context<region r>, read sign
             } else if result.kind.is(NodeKind.TypeName),
                 let present(sc) = primitive_scalar(read source.bytes[result.span.begin as usize..result.span.end as usize]) {
                 GenericType.Store(scalar_to_store(sc))
+            } else if result.kind.is(NodeKind.TypeOptional),
+                let success(dt) = capture signature_type(context.types.store, context.sources,
+                    context.declarations, context.layouts, context.package_mounts[context.sources[contract.module_index].package_index],
+                    context.libraries, contract.module_index, result, true, true, false, true) {
+                GenericType.Store(dt.id())
             } else {
                 match try product_pointee(context.sources, context.declarations, context.package_mounts[context.sources[contract.module_index].package_index],
                     context.libraries, contract.module_index, none, result) {
@@ -2515,6 +2530,7 @@ fn check_generic_binding<region r>(read context: Context<region r>, read signatu
             GenericType.Store(tid) => {
                 context.types.store.generic_param_slot(tid).is_present() ||
                     store_scalar(tid).is_present() || context.types.store.product_of(DataType.Store(tid)).is_present() ||
+                    context.types.store.region_product_of(DataType.Store(tid)).is_present() ||
                     context.types.store.array_of(DataType.Store(tid)).is_present()
             },
             _ => false
@@ -3121,9 +3137,14 @@ internal fn check_generic_value<region r>(read context: Context<region r>, read 
             }
             if let present(sc) = elem_scalar {
                 GenericType.FixedArray(mettle_types.ScalarArray(sc, count))
-            } else if let present(p) = gt_product(context.types.store, first),
-                let present(dt) = context.types.store.find_tracked_slice(SliceElement.Product(p), SliceBacking.Anonymous) {
-                GenericType.Store(dt.id())
+            } else if let present(p) = gt_product(context.types.store, first) {
+                let element = context.types.store.product_data(p).id()
+                if let present(dt) = context.types.store.find_array_type(element, count as u64) {
+                    GenericType.Store(dt.id())
+                } else {
+                    moved.product_demand = present(ProductDemand.StoredArray(element, count, item.span))
+                    throw unsupported(item.span)
+                }
             } else {
                 first
             }
@@ -3527,7 +3548,9 @@ fn check_generic_copy_fields<region r>(read context: Context<region r>, read sig
     span: Span): Unit throws CheckError {
     let parsed = read context.source.syntax
     let state = read context.layouts[product.module_index][product.index]
-    if !state.value_eligible { throw unsupported(span) }
+    if !state.value_eligible && !owned_product_value(context.types.store, context.declarations, context.layouts, product) {
+        throw unsupported(span)
+    }
     if (arguments.children.end - arguments.children.begin) as usize != state.fields.len() {
         let message = if arguments.kind.is(NodeKind.Tuple) { "tuple element count does not match its type" }
             else { "constructor argument count does not match its fields" }
@@ -3544,7 +3567,9 @@ fn check_generic_copy_fields<region r>(read context: Context<region r>, read sig
         let ftid = field.field_type.id()
         let (expected, scalar) = if let present(sc) = DataType.Store(ftid).scalar() {
             (GenericType.Store(scalar_to_store(sc)), present(sc))
-        } else if context.types.store.product_of(DataType.Store(ftid)).is_present() {
+        } else if context.types.store.product_of(DataType.Store(ftid)).is_present() ||
+            context.types.store.is_pointer(ftid) || context.types.store.is_thin_pointer(DataType.Store(ftid)) ||
+            context.types.store.byte_slice_pointer_of(DataType.Store(ftid)).is_present() {
             (GenericType.Store(ftid), none)
         } else { throw unsupported(span) }
         let actual = try check_generic_value(context, signature, parameters, mut moved, operand, false, false, scalar)

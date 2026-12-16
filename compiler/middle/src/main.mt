@@ -145,6 +145,7 @@ internal fn spill_store_value<region r>(mut builder: Builder<region r>, read che
 }
 
 internal fn address_value<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, value: Value, span: Span): Value throws LoweringError {
+    if builder.types.stored_type(value.value_type).is_present() { return value }
     if builder.types.product_of(value.value_type).is_none() && builder.types.enumeration_of(value.value_type).is_none() &&
         builder.types.byte_slice_pointer_of(value.value_type).is_none() && builder.types.read_atomic_of(value.value_type).is_none() &&
         !builder.types.is_ordering(value.value_type) && builder.types.callable_of(value.value_type).is_none() &&
@@ -157,7 +158,7 @@ internal fn address_value<region r>(mut builder: Builder<region r>, read checked
         builder.types.exclusive_byte_descriptor_of(value.value_type).is_none(),
         let DataType.Store(id) = value.value_type {
         let (place, _) = try spill_store_value(mut builder, checked, value, span)
-        let ptr_ty = builder.types.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, Pointee.Store(id)))
+        let ptr_ty = builder.types.ensure_thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, Pointee.Store(id)))
         builder.emit_value(Operation.Ext(ExtOp.make(3u8, ptr_ty, place.slot)), ptr_ty, span)
         return try builder.pop_value(span)
     }
@@ -196,7 +197,7 @@ fn value_type(mut types: mettle_types.TypeStore, fact: Expression): DataType? {
     else if let present(id) = fact.product { present(types.product_data(id)) }
     else if let present(id) = fact.enumeration { present(types.enumeration_data(id)) }
     else if let present(callable) = fact.callable { present(types.callable_data(callable)) }
-    else if let present(pointer) = fact.pointer { present(types.thin_pointer(pointer)) }
+    else if let present(pointer) = fact.pointer { present(types.ensure_thin_pointer(pointer)) }
     else if let present(outcome) = fact.outcome { present(types.outcome_data(outcome)) }
     else if let present(payload) = fact.optional { present(types.optional_data(payload)) }
     else if let present(scalar) = fact.scalar { present(DataType.from_scalar(scalar)) }
@@ -257,8 +258,12 @@ copy enum Work {
     CopyOptional(usize, Span, bool), ListEnd(bool, Span),
     Bind(NodeId), Assign(NodeId), Assembly(NodeId), Project(NodeId), SliceLength(Span, bool), SliceIndex(Span, bool),
     PartitionPoint(NodeId, usize, ProductId?, Span), PartitionStep(usize, usize, usize, usize, Span),
-    SortSlice(NodeId, usize, Pointee, bool, bool, bool, Span), SortKeyFirst(NodeId, usize, Pointee, usize, usize, usize, usize, Span),
+    ArrayTryFrom(ProductId, TypeId, usize, Span),
+    SortSlice(NodeId, usize, Pointee, bool, bool, bool, Scalar?, Span), SortKeyFirst(NodeId, usize, Pointee, usize, usize, usize, usize, Span),
     SortFinishCompare(Pointee, bool, usize, usize, usize, usize, Span),
+    SortCacheStart(NodeId, usize, Pointee, Scalar, usize, usize, Span),
+    SortCacheKey(Scalar, usize, usize, usize, Span),
+    SortStableCached(usize, Scalar, usize, SortTargets, Span),
     SortStableKeyFirst(NodeId, usize, Pointee, usize, usize, SortTargets, Span),
     SortStableFinish(bool, usize, usize, SortTargets, Span),
     RetainCollection(NodeId, usize, Pointee, bool, bool, Span),
@@ -2032,9 +2037,13 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                 try lower_place_work(mut builder, task, source, parsed, expressions, checked, signature, arrays),
             Work.PartitionPoint(_, _, _, _) | Work.PartitionStep(_, _, _, _, _) =>
                 try control_flow.lower_partition(mut builder, checked, task),
-            Work.SortSlice(_, _, _, _, _, _, _) | Work.SortKeyFirst(_, _, _, _, _, _, _, _) | Work.SortFinishCompare(_, _, _, _, _, _, _) =>
+            Work.ArrayTryFrom(_, _, _, _) =>
+                try control_flow.lower_partition(mut builder, checked, task),
+            Work.SortSlice(_, _, _, _, _, _, _, _) | Work.SortKeyFirst(_, _, _, _, _, _, _, _) | Work.SortFinishCompare(_, _, _, _, _, _, _) =>
                 try control_flow.lower_partition(mut builder, checked, task),
             Work.SortStableKeyFirst(_, _, _, _, _, _, _) | Work.SortStableFinish(_, _, _, _, _) =>
+                try control_flow.lower_partition(mut builder, checked, task),
+            Work.SortCacheStart(_, _, _, _, _, _, _) | Work.SortCacheKey(_, _, _, _, _) | Work.SortStableCached(_, _, _, _, _) =>
                 try control_flow.lower_partition(mut builder, checked, task),
             Work.RetainCollection(_, _, _, _, _, _) | Work.RetainStep(_, _, _, _, _, _) | Work.ResizeWith(_, _, _, _, _) | Work.ResizeGrowStep(_, _, _, _, _, _) =>
                 try control_flow.lower_partition(mut builder, checked, task),

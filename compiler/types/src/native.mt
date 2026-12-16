@@ -707,6 +707,10 @@ extend TypeStore {
         DataType.Store(self.thin_pointer_id(pointer))
     }
 
+    pub mut fn ensure_thin_pointer(pointer: ThinPointer): DataType {
+        DataType.Store(self.thin_pointer_type(pointer))
+    }
+
     pub fn field_thin_pointer(pointer: ThinPointer): FieldType {
         FieldType.Store(self.thin_pointer_id(pointer))
     }
@@ -943,9 +947,11 @@ extend TypeStore {
     }
 
     pub fn find_array_data(array: ScalarArray): DataType? {
-        let elem = scalar_id(array.element)
+        self.find_array_type(scalar_id(array.element), array.count as u64)
+    }
+
+    pub fn find_array_type(elem: TypeId, want: u64): DataType? {
         let elem_idx = elem.index
-        let want = array.count as u64
         var key = List<u32>()
         { let k = elem_idx; key.push(k) }
         if let present(candidates) = self.lookup.aggregates.get(key) {

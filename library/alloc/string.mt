@@ -531,6 +531,8 @@ extend<A: Allocator> String<A> {
     pub fn capacity(): usize { self.v.capacity() }
     pub fn is_empty(): bool { self.v.is_empty() }
     pub fn as_bytes(): read [u8] from self { self.v.as_slice() }
+    pub fn starts_with<P: core.text.Pattern>(take pattern: P): bool { self.as_text().starts_with(take pattern) }
+    pub fn split_whitespace(): core.text.SplitWhitespace<region self> { self.as_text().split_whitespace() }
     // Safety: the bytes must be restored to well-formed UTF-8 before the
     // string is next observed as text or dropped.
     pub mut unsafe fn as_bytes_mut(): mut [u8] from self {

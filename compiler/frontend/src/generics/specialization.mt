@@ -40,11 +40,12 @@ internal fn check_generic_apply_param<region r>(read context: Context<region r>,
     let decl_bytes = decl_src.bytes.as_slice()
     let pnode = node(decl_parsed, header.parameters[param_index])
     let ann = node(decl_parsed, child(decl_parsed, pnode, parameter_annotation(decl_parsed, pnode)))
-    let ptr_acc: PointerAccess? = if ann.kind.is(NodeKind.TypePointer),
-        let success(acc) = capture thin_pointer_access(decl_bytes, decl_parsed, ann) {
-        present(acc)
-    } else { none }
-    let target = if ptr_acc.is_present() { node(decl_parsed, child(decl_parsed, ann, 0u32)) } else { ann }
+    var target = ann
+    var pointer_accesses = List<PointerAccess>()
+    while target.kind.is(NodeKind.TypePointer) {
+        pointer_accesses.push(try thin_pointer_access(decl_bytes, decl_parsed, target))
+        target = node(decl_parsed, child(decl_parsed, target, 0u32))
+    }
     if !target.kind.is(NodeKind.TypeApply) { return none }
     let head = node(decl_parsed, child(decl_parsed, target, 0u32))
     let decl_mounts = read context.package_mounts[context.sources[declaration.module_index].package_index]
@@ -52,21 +53,27 @@ internal fn check_generic_apply_param<region r>(read context: Context<region r>,
         decl_mounts, context.libraries, declaration.module_index, head) else { return none }
     let actual = try expression(context, mut body, argument, reachable)
     if let present(value) = actual {
-        let matched_prod: ProductId? = if let present(expected_acc) = ptr_acc {
-            let tp_opt: mettle_types.ThinPointer? = match value {
+        let matched_prod: ProductId? = if !pointer_accesses.is_empty() {
+            var pointer: mettle_types.ThinPointer? = match value {
                 ValueType.Store(atid) => context.types.store.thin_pointer_parts(atid),
                 _ => none
             }
-            if let present(tp) = tp_opt {
-                if let PointerAccess.Mut = expected_acc, let PointerAccess.Read = tp.access {
+            var pointee: Pointee? = none
+            for expected_acc in pointer_accesses.as_slice() {
+                let present(current) = pointer else { break }
+                if let PointerAccess.Mut = expected_acc, let PointerAccess.Read = current.access {
                     throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type")
                 }
-                match tp.pointee {
-                    Pointee.Product(p) => present(p),
-                    Pointee.Store(ptid) => store_product_id(context, ptid),
-                    _ => none
-                }
-            } else { none }
+                pointee = present(current.pointee)
+                pointer = if let Pointee.Store(ptid) = current.pointee {
+                    context.types.store.thin_pointer_parts(ptid)
+                } else { none }
+            }
+            match pointee {
+                present(Pointee.Product(p)) => present(p),
+                present(Pointee.Store(ptid)) => store_product_id(context, ptid),
+                _ => none
+            }
         } else {
             match value {
                 ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.RegionProduct(p, _) => present(p),
@@ -134,7 +141,41 @@ fn resolve_unit_type_apply<region r>(read context: Context<region r>, declaratio
             return (none, none, List<TypeIdentity>())
         }
         var resolved_ti: TypeIdentity? = none
-        if arg_ann.kind.is(NodeKind.TypeApply) {
+        if arg_ann.kind.is(NodeKind.TypeSlice) && arg_ann.children.end - arg_ann.children.begin == 1u32 {
+            let elem = node(decl_parsed, child(decl_parsed, arg_ann, 0u32))
+            if elem.kind.is(NodeKind.TypeApply) {
+                let (inner_prod, inner_miss, inner_wanted) = resolve_unit_type_apply(context, declaration_module, generic, actual_types, elem)
+                if let present(ip) = inner_prod {
+                    resolved_ti = context.types.store.find_identity_slice(Pointee.Product(ip))
+                } else if inner_miss.is_present() {
+                    return (none, inner_miss, take inner_wanted)
+                }
+            } else if elem.kind.is(NodeKind.TypeName) {
+                if elem.children.end - elem.children.begin == 1u32,
+                    let success(sp) = capture name(decl_bytes, decl_parsed, node(decl_parsed, child(decl_parsed, elem, 0u32))) {
+                    for ni in 0usize..generic.names.len() {
+                        if generic.names[ni].as_slice() == sp.as_slice() && ni < actual_types.len() {
+                            if let present(identity) = actual_types[ni].find_identity(context.types.store),
+                                let present(pt) = context.types.store.identity_pointee(identity) {
+                                resolved_ti = context.types.store.find_identity_slice(pt)
+                            }
+                            break
+                        }
+                    }
+                    if resolved_ti.is_none(), let present(sc) = primitive_scalar(sp.as_slice()) {
+                        resolved_ti = context.types.store.find_identity_slice(Pointee.Scalar(sc))
+                    }
+                }
+                if resolved_ti.is_none(), let success(present(nominal)) = capture annotation_nominal(context.sources, context.declarations,
+                    decl_mounts, context.libraries, declaration_module, elem) {
+                    resolved_ti = match nominal {
+                        NominalType.Product(product) => context.types.store.find_identity_slice(Pointee.Product(product)),
+                        NominalType.Enumeration(enumeration) => context.types.store.find_identity_slice(Pointee.Enumeration(enumeration)),
+                        _ => none
+                    }
+                }
+            }
+        } else if arg_ann.kind.is(NodeKind.TypeApply) {
             let (inner_prod, inner_miss, inner_wanted) = resolve_unit_type_apply(context, declaration_module, generic, actual_types, arg_ann)
             if let present(ip) = inner_prod {
                 resolved_ti = present(TypeIdentity.Store(context.types.store.product_data(ip).id()))
@@ -159,6 +200,7 @@ fn resolve_unit_type_apply<region r>(read context: Context<region r>, declaratio
                 resolved_ti = match nom {
                     NominalType.Product(dp) => present(TypeIdentity.Store(context.types.store.product_data(dp).id())),
                     NominalType.Enumeration(de) => present(TypeIdentity.Store(context.types.store.enumeration_data(de).id())),
+                    NominalType.Text => context.types.store.find_identity_text(),
                     _ => none
                 }
             }
@@ -2819,6 +2861,9 @@ internal fn default_witness_method<region r>(read context: Context<region r>, re
     let present(target) = context.declarations[definition.module_index].interfaces.witness_method(witness, method) else {
         if let present(contracts) = context.declarations[definition.module_index].interfaces.typed_methods(definition.index),
             contracts.contains_key(method) { return none }
+        if context.declarations[definition.module_index].interfaces.abstract_methods(definition.index).contains_key(method) {
+            return none
+        }
         throw CheckError(CheckPhase.Type, member.span, "method is not declared by this interface")
     }
     present(target)
@@ -3149,11 +3194,12 @@ internal fn intern_specialization(mut store: mettle_types.TypeStore, take reques
                     let decl_bytes = decl_src.bytes.as_slice()
                     let pnode = node(decl_parsed, header.parameters[param_slot])
                     let ann = node(decl_parsed, child(decl_parsed, pnode, parameter_annotation(decl_parsed, pnode)))
-                    let ptr_acc: PointerAccess? = if ann.kind.is(NodeKind.TypePointer),
-                        let success(acc) = capture thin_pointer_access(decl_bytes, decl_parsed, ann) {
-                        present(acc)
-                    } else { none }
-                    let target = if ptr_acc.is_present() { node(decl_parsed, child(decl_parsed, ann, 0u32)) } else { ann }
+                    var target = ann
+                    var pointer_accesses = List<PointerAccess>()
+                    while target.kind.is(NodeKind.TypePointer) {
+                        pointer_accesses.push(try thin_pointer_access(decl_bytes, decl_parsed, target))
+                        target = node(decl_parsed, child(decl_parsed, target, 0u32))
+                    }
                     if target.kind.is(NodeKind.TypeApply) {
                         let head = node(decl_parsed, child(decl_parsed, target, 0u32))
                         let head_name_node: SyntaxNode? = if head.kind.is(NodeKind.TypeName) && head.children.end - head.children.begin == 1u32 {
@@ -3220,8 +3266,15 @@ internal fn intern_specialization(mut store: mettle_types.TypeStore, take reques
                                     }
                                 }
                                 if let present(prod) = matched_prod {
-                                    if let present(acc) = ptr_acc {
-                                        resolved_unit = present(DataType.Store(store.thin_pointer_type(mettle_types.ThinPointer(acc, Pointee.Product(prod)))))
+                                    if !pointer_accesses.is_empty() {
+                                        var pointee = Pointee.Product(prod)
+                                        var index = pointer_accesses.len()
+                                        while index > 0usize {
+                                            index -= 1usize
+                                            let tid = store.thin_pointer_type(mettle_types.ThinPointer(pointer_accesses[index], pointee))
+                                            pointee = Pointee.Store(tid)
+                                            resolved_unit = present(DataType.Store(tid))
+                                        }
                                     } else {
                                         let is_read_param = param_slot < signature.takes.len() && !signature.takes[param_slot]
                                         resolved_unit = present(if is_read_param {

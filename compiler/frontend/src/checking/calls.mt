@@ -5,9 +5,9 @@ import mettle_types.{ DataType, EffectPayload, FieldType, OutcomeType, Pointee, 
 import super.super.{ ArrayOperand, Binding, Body, CheckError, CheckPhase, Context, Fact, FunctionDeclaration, FunctionId, GenericArgument, GenericSignature, GenericType, InherentOwner, IndirectEffect, NominalType, ProductDemand, Specialization, SpecializationArguments, SpecializedEffect, ValueType }
 import super.super.{ byte_pointer_intrinsic, call_argument, caller_location, check_pointer_method, checked_fact, checked_place, checked_type_identity, child, constructor_target, consuming_operand, declared_module, dependent_product_instance, expression, finish_expression, format_argument, function_target, generated_constructor, generic_type_argument, has_generic_extension_member, inherent_method_declaration, inside_module, intrinsic_path, loan_place, macro_reference_scope, module_target, name, named_type_identity, node, object_layout, operator_span, owned_product_value, pointer_method, primitive_scalar, product_pointee, readonly_array, record_read_wrappers, ref_cell_new_root, ref_cell_payload, require_call_safety, require_type, signature_type, source_file, specialize_call, specialize_read_call, specialize_typed_call, static_method_path, substitute, take_owned_place, thin_pointee, thin_pointer_access, type_query, type_query_annotation, ungroup, unshadowed_core, unsupported, value_field_type, visible_at, visible_nominal }
 import super.super.interface_solving.interface_conformance.interface_application
-import super.super.types.nominal_types.{ byte_slice_annotation, product_field_type, product_member, read_product_type }
+import super.super.types.nominal_types.{ annotation_nominal, byte_slice_annotation, product_field_type, product_member, read_product_type }
 import super.super.types.type_resolution.copy_payload_from_pointee
-import super.super.declaration.declaration_syntax.{ generic_parameter, required_parameter_count }
+import super.super.declaration.declaration_syntax.{ const_array_count, generic_parameter, required_parameter_count, scalar_array_annotation }
 import super.super.generics.obligations.{ dependent_copy_product, dependent_enum_instance, require_concrete_bounds }
 import super.patterns.coerce_placeholder_value
 import super.places.{ field_value_base, place_is_borrowed, safe_view_operand }
@@ -172,6 +172,71 @@ internal fn call_expression<region r>(read context: Context<region r>, mut body:
     let callee = node(parsed, child(parsed, item, 0))
     let arguments = node(parsed, child(parsed, item, 1))
     let callee_id = child(parsed, item, 0u32)
+    if !body.required_constant && (callee.kind.is(NodeKind.Projection) || callee.kind.is(NodeKind.TypeProjection)) &&
+        callee.children.end - callee.children.begin >= 3u32 &&
+        node(parsed, child(parsed, callee, 0u32)).kind.is(NodeKind.TypeArray),
+        let success(method) = capture name(bytes, parsed, node(parsed, child(parsed, callee, 2u32))),
+        method.as_slice() == b"try_from" {
+        let annotation = node(parsed, child(parsed, callee, 1u32))
+        if annotation.kind.is(NodeKind.TypeApply),
+            let success(present(NominalType.Interface(contract))) = capture annotation_nominal(context.sources, context.declarations,
+                context.mounts, context.libraries, context.owner.module_index, node(parsed, child(parsed, annotation, 0u32))),
+            context.declarations[contract.module_index].interfaces.declaration_name(contract.index).as_slice() == b"TryFrom" {
+            if arguments.children.end - arguments.children.begin != 1u32 {
+                throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
+            }
+            let array_node = node(parsed, child(parsed, callee, 0u32))
+            let argument = child(parsed, arguments, 0u32)
+            let actual = try expression(context, mut body, argument, reachable)
+            let present(ValueType.Product(list)) = actual else { throw unsupported(array_node.span) }
+            let present(application) = context.declarations[list.module_index].products[list.index].application.as_view() else {
+                throw unsupported(array_node.span)
+            }
+            let present(alloc_root) = context.libraries.get(b"alloc".to_vec()) else { throw unsupported(array_node.span) }
+            let present(vector) = declared_module(context.sources, *alloc_root, b"vec".to_vec()) else { throw unsupported(array_node.span) }
+            if application.origin.module_index != vector.index || application.arguments.is_empty() ||
+                context.declarations[application.origin.module_index].products[application.origin.index].name.as_slice() != b"List" {
+                throw unsupported(array_node.span)
+            }
+            let (array, length) = if let success(scalar) = capture scalar_array_annotation(bytes, parsed, array_node) {
+                if let present(dt) = context.types.store.find_array_data(scalar) { (dt.id(), scalar.count) }
+                else {
+                    body.product_demand = present(ProductDemand.ArrayType(scalar, array_node.span))
+                    throw unsupported(array_node.span)
+                }
+            } else if let present(tid) = context.declarations[context.owner.module_index].typed_annotations.get(array_node.span.begin) {
+                let present((_, count)) = context.types.store.array_parts(*tid) else { throw unsupported(array_node.span) }
+                (*tid, count as usize)
+            } else {
+                if array_node.children.end - array_node.children.begin != 2u32 { throw unsupported(array_node.span) }
+                let element = node(parsed, child(parsed, array_node, 0u32))
+                let extent = node(parsed, child(parsed, array_node, 1u32))
+                let pointee = try product_pointee(context.sources, context.declarations, context.mounts, context.libraries,
+                    context.owner.module_index, none, element)
+                let present(identity) = context.types.store.find_identity_named(pointee) else { throw unsupported(element.span) }
+                let count = try const_array_count(context, context.owner.module_index, extent)
+                if let present(dt) = context.types.store.find_array_type(identity.id(), count as u64) { (dt.id(), count) }
+                else {
+                    body.product_demand = present(ProductDemand.StoredArray(identity.id(), count, array_node.span))
+                    throw unsupported(array_node.span)
+                }
+            }
+            let present((element, _)) = context.types.store.array_parts(array) else { throw unsupported(array_node.span) }
+            if !element.same(application.arguments[0usize].id()) {
+                throw CheckError(CheckPhase.Type, node(parsed, argument).span, "array element type does not match the list element type")
+            }
+            let _ = try consuming_operand(context, mut body, argument, reachable, actual)
+            let outcome = OutcomeType(EffectPayload.Value(mettle_types.CopyPayload.Store(array)),
+                EffectPayload.Value(mettle_types.CopyPayload.Product(list)))
+            if context.types.store.find_outcome_data(outcome).is_none() {
+                body.product_demand = present(ProductDemand.OutcomeType(outcome, callee.span))
+                throw unsupported(callee.span)
+            }
+            let result = if reachable { present(ValueType.Outcome(outcome)) } else { none }
+            body.record(id, Fact(result, present(Binding.ArrayTryFrom(list, array, length, argument)), none))
+            return result
+        }
+    }
     if !body.required_constant && try ref_cell_constructor(context, mut body, callee, arguments, id, reachable, expected_value) {
         if capturing { throw unsupported(item.span) }
         return checked_fact(body, id).or_panic().scalar
@@ -823,6 +888,55 @@ fn check_direct_call<region r>(read context: Context<region r>, mut body: Body, 
 
 copy enum DirectCallTarget { Resolved(FunctionId), Checked(ValueType?) }
 
+fn contextual_interface_application<region r>(read context: Context<region r>, annotation: SyntaxNode):
+    (interfaces.InterfaceId, List<Pointee>) throws CheckError {
+    let scope = context.owner.module_index
+    if let success(application) = capture interface_application(context.sources, context.declarations,
+        context.mounts, context.libraries, scope, annotation) {
+        return application
+    }
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    if !annotation.kind.is(NodeKind.TypeApply) { throw unsupported(annotation.span) }
+    let head = node(parsed, child(parsed, annotation, 0u32))
+    let present(NominalType.Interface(contract)) = try super.super.types.nominal_types.annotation_nominal(
+        context.sources, context.declarations, context.mounts, context.libraries, scope, head) else {
+        throw CheckError(CheckPhase.Name, head.span, "unresolved interface")
+    }
+    let arguments = node(parsed, child(parsed, annotation, 1u32))
+    var supplied = List<Pointee>()
+    for pos in arguments.children.begin..arguments.children.end {
+        let raw = node(parsed, parsed.children[pos as usize])
+        if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
+        if raw.kind.is(NodeKind.TypeArgument) && raw.children.end - raw.children.begin == 2u32 { continue }
+        let argument = try generic_type_argument(parsed, parsed.children[pos as usize])
+        if argument.kind.is(NodeKind.TypeName) && argument.children.end - argument.children.begin == 1u32 {
+            let spelling = try name(bytes, parsed, node(parsed, child(parsed, argument, 0u32)))
+            var resolved: Pointee? = none
+            if let present(subs) = context.declarations[scope].member_substitutions.get(context.owner.index),
+                let present(identity) = subs.get(spelling) {
+                resolved = context.types.store.identity_pointee(*identity)
+            }
+            if resolved.is_none() && !context.type_arguments.is_empty() &&
+                context.owner.index < context.declarations[scope].parameter_owners.len() {
+                let origin = context.declarations[scope].parameter_owners[context.owner.index]
+                if origin < context.declarations[scope].function_headers.len(),
+                    let present(signature) = context.declarations[scope].function_headers[origin].generics.as_view() {
+                    for slot in 0usize..signature.names.len() {
+                        if slot < context.type_arguments.len() && signature.names[slot] == spelling {
+                            resolved = generic_arg_pointee(context.types.store, context.type_arguments[slot])
+                            break
+                        }
+                    }
+                }
+            }
+            if let present(pt) = resolved { supplied.push(pt); continue }
+        }
+        supplied.push(try product_pointee(context.sources, context.declarations, context.mounts, context.libraries, scope, none, argument))
+    }
+    (contract, take supplied)
+}
+
 fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode,
     id: NodeId, callee: SyntaxNode, arguments: SyntaxNode, reachable: bool, 
     expected_value: ValueType?, capturing: bool, projecting: bool): DirectCallTarget throws CheckError {
@@ -924,8 +1038,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                         let iface_ann = node(parsed, child(parsed, callee, 1u32))
                         let m_sp = try name(bytes, parsed, node(parsed, child(parsed, callee, 2u32)))
                         let argc = (arguments.children.end - arguments.children.begin) as usize
-                        let resolved_erased = match take capture interface_application(context.sources, context.declarations,
-                            context.mounts, context.libraries, scope, iface_ann) {
+                        let resolved_erased = match take capture contextual_interface_application(context, iface_ann) {
                             success((contract, _)) => erased_method_in(context, shape, contract, m_sp),
                             failure(_) => erased_method(context, shape, m_sp)
                         }
@@ -1052,13 +1165,56 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                 }
             }
         }
-        let selected_target = match take capture interface_application(context.sources, context.declarations,
-            context.mounts, context.libraries, scope, annotation) {
+        let selected_target = match take capture contextual_interface_application(context, annotation) {
             success((contract, supplied)) => {
                 match capture context.declarations[contract.module_index].interfaces.select(contract.index, target, take supplied, method, callee.span) {
                     success(fn_id) => present(fn_id),
                     failure(_) => {
+                        if annotation.kind.is(NodeKind.TypeApply) && arguments.children.end - arguments.children.begin == 1u32 {
+                            let arg_id = ungroup(parsed, child(parsed, arguments, 0u32))
+                            let operand = if node(parsed, arg_id).kind.is(NodeKind.Unary) {
+                                ungroup(parsed, child(parsed, node(parsed, arg_id), 0u32))
+                            } else { arg_id }
+                            if node(parsed, operand).kind.is(NodeKind.Name),
+                                let success(spelling) = capture name(bytes, parsed, node(parsed, operand)),
+                                let present(location) = context.resolve(body, spelling) {
+                                let pointee = match location.scalar {
+                                    present(ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.ReadByteProduct(p) |
+                                        ValueType.RegionProduct(p, _) | ValueType.MutReceiverResult(p)) => present(Pointee.Product(p)),
+                                    present(ValueType.Enumeration(e)) => present(Pointee.Enumeration(e)),
+                                    present(ValueType.Concrete(s)) => present(Pointee.Scalar(s)),
+                                    present(ValueType.Store(tid)) => {
+                                        let (inner, _, _) = store_unwrap_view(context, tid)
+                                        if let present(p) = store_product_id(context, inner) { present(Pointee.Product(p)) }
+                                        else if let present(e) = store_enum_id(context, inner) { present(Pointee.Enumeration(e)) }
+                                        else if let present(s) = store_scalar(inner) { present(Pointee.Scalar(s)) }
+                                        else { none }
+                                    },
+                                    _ => none
+                                }
+                                if let present(pt) = pointee {
+                                    var actual = List<Pointee>()
+                                    actual.push(pt)
+                                    if let success(fn_id) = capture context.declarations[contract.module_index].interfaces.select(
+                                        contract.index, target, take actual, method, callee.span) {
+                                        return fn_id
+                                    }
+                                }
+                            }
+                        }
                         if let interfaces.Target.Product(p) = target,
+                            (method.as_slice() == b"from" || method.as_slice() == b"try_from") &&
+                            (context.declarations[contract.module_index].interfaces.declaration_name(contract.index).as_slice() == b"From" ||
+                             context.declarations[contract.module_index].interfaces.declaration_name(contract.index).as_slice() == b"TryFrom") {
+                            if let present(d) = context.declarations[p.module_index].inherent_methods.get((0u8, p.index, method.as_slice().to_vec())),
+                                let present(fi) = context.declarations[d.module_index].definition_ids[d.index] {
+                                present(FunctionId(d.module_index, fi))
+                            } else if has_generic_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
+                                context.libraries, p, method.as_slice().to_vec(), false) {
+                                body.product_demand = present(ProductDemand.GenericMethod(p, method.as_slice().to_vec(), callee.span))
+                                throw unsupported(callee.span)
+                            } else { none }
+                        } else if let interfaces.Target.Product(p) = target,
                             let success(_) = capture context.declarations[contract.module_index].interfaces.read_instance(contract.index, p, callee.span) {
                             if let present(d) = context.declarations[p.module_index].inherent_methods.get((0u8, p.index, method.as_slice().to_vec())),
                                 let present(fi) = context.declarations[d.module_index].definition_ids[d.index] {
@@ -1136,8 +1292,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                     interfaces.Target.Enumeration(e) => context.declarations[e.module_index].enumerations[e.index].copyable
                 }
                 if !copy_ok {
-                    let (contract, supplied) = try interface_application(context.sources, context.declarations,
-                        context.mounts, context.libraries, scope, annotation)
+                    let (contract, supplied) = try contextual_interface_application(context, annotation)
                     let _ = try context.declarations[contract.module_index].interfaces.select(contract.index, target, take supplied, method, callee.span)
                 }
                 let a0 = child(parsed, arguments, 0u32)
@@ -1152,8 +1307,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
             }
         }
         else if method.as_slice() == b"key_view" && arguments.children.end - arguments.children.begin == 1u32,
-            let success((contract, supplied)) = take capture interface_application(context.sources, context.declarations,
-                context.mounts, context.libraries, scope, annotation),
+            let success((contract, supplied)) = take capture contextual_interface_application(context, annotation),
             supplied.len() == 1usize,
             match (target, supplied[0usize]) {
                 (interfaces.Target.Product(a), Pointee.Product(b)) => a.is(b),
@@ -1197,8 +1351,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
             body.record(id, Fact(res, present(Binding.Ext(24u8, eq_flag, a0, a1, NodeId(0u32))), none))
             return DirectCallTarget.Checked(res)
         } else {
-            let (contract, supplied) = try interface_application(context.sources, context.declarations,
-                context.mounts, context.libraries, scope, annotation)
+            let (contract, supplied) = try contextual_interface_application(context, annotation)
             try context.declarations[contract.module_index].interfaces.select(contract.index, target, take supplied, method, callee.span)
         }
     } else if callee.kind.is(NodeKind.Field) && node(parsed, child(parsed, callee, 0u32)).kind.is(NodeKind.GenericApply) {
@@ -2105,6 +2258,14 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                         throw CheckError(CheckPhase.Region, node(parsed, id).span, "viewed source does not outlive the required region")
                     }
                     if let present(value) = actual {
+                        if let ValueType.Array(array) = value, context.types.store.find_array_data(array).is_none() {
+                            body.product_demand = present(ProductDemand.ArrayType(array, span))
+                            throw unsupported(span)
+                        }
+                        if let ValueType.Outcome(outcome) = value, context.types.store.find_outcome_data(outcome).is_none() {
+                            body.product_demand = present(ProductDemand.OutcomeType(outcome, span))
+                            throw unsupported(span)
+                        }
                         if let ValueType.Closure(closure) = value, signature.bounds[slot].static_bound.is_present(),
                             let present(info) = checked_fact(body, closure), let present(Binding.Closure(_, true, _)) = info.binding {
                             throw CheckError(CheckPhase.Region, node(parsed, id).span, "viewed source does not outlive the required region")
@@ -2137,6 +2298,14 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                         else { none }
                     let actual = try place_argument(context, mut body, argument, reachable && completes, true, true, hint_vt)
                     if let present(value) = actual {
+                        if let ValueType.Array(array) = value, context.types.store.find_array_data(array).is_none() {
+                            body.product_demand = present(ProductDemand.ArrayType(array, span))
+                            throw unsupported(span)
+                        }
+                        if let ValueType.Outcome(outcome) = value, context.types.store.find_outcome_data(outcome).is_none() {
+                            body.product_demand = present(ProductDemand.OutcomeType(outcome, span))
+                            throw unsupported(span)
+                        }
                         if let ValueType.Closure(closure) = value, signature.bounds[slot].static_bound.is_present(),
                             let present(info) = checked_fact(body, closure), let present(Binding.Closure(_, true, _)) = info.binding {
                             throw CheckError(CheckPhase.Region, node(parsed, id).span, "viewed source does not outlive the required region")
@@ -2389,6 +2558,32 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
         if inferred[i].is_none(), let present(hint_arg) = hints[i] {
             try require_concrete_bounds(context, signature.bounds[i], hint_arg, arguments.span)
             inferred[i] = present(hint_arg)
+        }
+    }
+    for i in 0usize..signature.bounds.len() {
+        let present(subject) = inferred[i] else { continue }
+        let present(pointee) = generic_arg_pointee(context.types.store, subject) else { continue }
+        let target = match pointee {
+            Pointee.Product(product) => interfaces.Target.Product(product),
+            Pointee.Enumeration(enumeration) => interfaces.Target.Enumeration(enumeration),
+            Pointee.Scalar(scalar) => interfaces.Target.Scalar(scalar),
+            _ => { continue }
+        }
+        for obligation in super.super.generics.obligations.generic_obligations(signature.bounds[i]) {
+            if obligation.subject != i || obligation.param_equalities.is_empty() { continue }
+            let table = read context.declarations[obligation.contract.module_index].interfaces
+            let success(instance) = capture table.erasure_instance(obligation.contract.index, target, arguments.span) else { continue }
+            for entry in obligation.param_equalities {
+                let slot = entry.key
+                let parameter = entry.value
+                if parameter >= inferred.len() || inferred[parameter].is_present() { continue }
+                if table.deferred_associated_type(instance, slot).is_present() ||
+                    table.deferred_associated_default(instance, slot).is_present() { continue }
+                let associated = table.associated_type(instance, slot)
+                let value = GenericArgument.Store(context.types.store.pointee_value_type(associated).id())
+                try require_concrete_bounds(context, signature.bounds[parameter], value, arguments.span)
+                inferred[parameter] = present(value)
+            }
         }
     }
     for (arg_id, val, slot) in deferred_ints.as_slice() {
@@ -3686,6 +3881,26 @@ fn owner_word(read words: [u8], read word: [u8]): bool {
 }
 
 fn call_backing_for_value(read store: mettle_types.TypeStore, formal: DataType, actual: ValueType): SliceBacking? {
+    if let present((id, _)) = store.product_place(formal) {
+        match actual {
+            ValueType.Product(found) | ValueType.ReadProduct(found) | ValueType.ReadByteProduct(found) |
+                ValueType.MutReceiverResult(found) => {
+                if id.is(found) { return present(SliceBacking.Anonymous) }
+            },
+            ValueType.RegionProduct(found, backing) => {
+                if id.is(found) { return present(backing) }
+            },
+            ValueType.Store(tid) => {
+                if let present(found) = store.product_of(DataType.Store(tid)), id.is(found) {
+                    return present(SliceBacking.Anonymous)
+                }
+                if let present((found, backing)) = store.region_product_of(DataType.Store(tid)), id.is(found) {
+                    return present(backing)
+                }
+            },
+            _ => {}
+        }
+    }
     if let present(SliceBacking.Parameter(_)) = store.text_backing_of(formal) {
         if let ValueType.Store(tid) = actual { return store.text_backing_of(DataType.Store(tid)) }
         return actual.text_backing()

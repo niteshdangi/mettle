@@ -68,7 +68,7 @@ import checking.body_checking.{ check_body, check_body_with_detail, infer_body_r
 pub import checking.body_checking.{ literal_condition, loop_label };
 import declaration.declarations.{ check_foreign_symbols, collect, resolve_defaults };
 import generics.materialization.{ append_usize_decimal, encode_hash_type, has_generic_extension_member, materialize_binary_product,
-    materialize_generic_apply_product, materialize_generic_member, materialize_ref_cell, materialize_tuple, materialize_tuple_expr,
+    materialize_generic_apply_product, materialize_generic_enum_member, materialize_generic_member, materialize_ref_cell, materialize_tuple, materialize_tuple_expr,
     materialize_multi_generic, materialize_multi_generic_enum, materialize_unary_default, materialize_unary_enum_default,
     prematerialize_specialized_body_types };
 
@@ -522,7 +522,11 @@ copy type BinaryProductDemand { origin: ProductId; first: ProductId; second: Pro
 enum ProductDemand {
     Binary(BinaryProductDemand), RefCell(usize, Pointee, Span), Tuple(usize, NodeId, List<ValueType>),
     TupleExpr(usize, NodeId, List<ValueType>, Span),
+    ArrayType(mettle_types.ScalarArray, Span),
+    StoredArray(TypeId, usize, Span),
+    OutcomeType(mettle_types.OutcomeType, Span),
     GenericMethod(ProductId, List<u8>, Span), GenericConstructor(ProductId, Span),
+    GenericEnumMethod(EnumId, List<u8>, Span),
     RegionalWitness(interfaces.InterfaceId, ProductId, Span),
     DefaultProduct(usize, ProductId, Span), GenericApplyProduct(usize, NodeId, Span), UnaryDefault(ProductId, GenericArgument, Span),
     MultiGeneric(usize, ProductId, List<TypeIdentity>, Span),
@@ -568,9 +572,10 @@ pub copy enum Binding {
     ReadOptionalCell(CellSource, ProductId), OptionalCellArgument(CellSource, ProductId), OptionalCellParameter(usize, ProductId),
     ReplaceOptionalCell(CellSource, ProductId),
     ConstantArrayIndex(usize), StaticArrayView(usize), ArrayIndex(bool), MutableSliceIndex,
+    ArrayTryFrom(ProductId, TypeId, usize, NodeId),
     Construct(ProductId), ConstructRefCell(ProductId), Project(ProductId, usize), ProjectPlace(ProductId, usize), BorrowReceiver(NodeId), SliceLength(bool),
     PartitionPoint(NodeId, usize, ProductId?),
-    SortSlice(NodeId, usize, Pointee, bool, bool, bool),
+    SortSlice(NodeId, usize, Pointee, bool, bool, bool, Scalar?),
     RetainCollection(NodeId, usize, Pointee, bool, bool),
     ResizeWith(NodeId, NodeId, ProductId, Pointee, FunctionId),
     ByteWindows(NodeId, NodeId),
@@ -2721,6 +2726,13 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                         let key = (0u8, product.index, name.as_slice().to_vec())
                         if !declarations[product.module_index].inherent_methods.contains_key(key) { throw unsupported(span) }
                     },
+                    present(ProductDemand.GenericEnumMethod(target, name, span)) => {
+                        try materialize_generic_enum_member(sources, mut declarations, mut product_states, mounts, libraries,
+                            mut registry, mut applications, mut pending, target, name, span)
+                        link_all(sources, declarations, libraries, mut registry)
+                        let key = (1u8, target.index, name.as_slice().to_vec())
+                        if !declarations[target.module_index].inherent_methods.contains_key(key) { throw unsupported(span) }
+                    },
                     present(ProductDemand.GenericApplyProduct(scope, callee_id, span)) => {
                         let empty_env = Map<List<u8>, TypeIdentity>()
                         try materialize_generic_apply_product(sources, mut declarations, mut product_states, mounts, libraries,
@@ -2728,6 +2740,19 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                         link_all(sources, declarations, libraries, mut registry)
                         if !declarations[scope].product_applications.contains_key(span.begin) &&
                             !declarations[scope].enum_applications.contains_key(span.begin) { throw unsupported(span) }
+                    },
+                    present(ProductDemand.ArrayType(array, _)) => {
+                        let _ = registry.store.array_data(array)
+                        link_all(sources, declarations, libraries, mut registry)
+                    },
+                    present(ProductDemand.StoredArray(element, count, _)) => {
+                        let length = registry.store.constant(TypeId.usize(), count as i64)
+                        let _ = registry.store.array_type(element, length)
+                        link_all(sources, declarations, libraries, mut registry)
+                    },
+                    present(ProductDemand.OutcomeType(outcome, _)) => {
+                        let _ = registry.store.outcome_data(outcome)
+                        link_all(sources, declarations, libraries, mut registry)
                     },
                     present(_) => { panic("invalid generic body product demand") }
                 }
@@ -2812,7 +2837,9 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                                         ProductDemand.UnaryEnumDefault(origin, argument, span) =>
                                             capture materialize_unary_enum_default(sources, mut declarations, mut product_states, mounts, libraries,
                                                 mut registry, mut applications, origin, argument, span),
-                                        ProductDemand.GenericMethod(_, _, span) | ProductDemand.GenericConstructor(_, span) | ProductDemand.RegionalWitness(_, _, span) =>
+                                        ProductDemand.GenericMethod(_, _, span) | ProductDemand.GenericEnumMethod(_, _, span) |
+                                        ProductDemand.GenericConstructor(_, span) | ProductDemand.RegionalWitness(_, _, span) |
+                                        ProductDemand.ArrayType(_, span) | ProductDemand.StoredArray(_, _, span) | ProductDemand.OutcomeType(_, span) =>
                                             throw CheckError(CheckPhase.Constant, span, "unresolved demand in deferred constant initializer")
                                     }
                                     if let failure(err) = mat { throw err }
@@ -3234,6 +3261,16 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                     ProductDemand.TupleExpr(owner, tuple_id, components, span) =>
                         capture materialize_tuple_expr(sources, mut declarations, mut product_states, mounts, libraries,
                             mut registry, mut applications, owner, tuple_id, components.as_slice(), span),
+                    ProductDemand.ArrayType(array, _) => capture {
+                        let _ = registry.store.array_data(array)
+                    },
+                    ProductDemand.StoredArray(element, count, _) => capture {
+                        let length = registry.store.constant(TypeId.usize(), count as i64)
+                        let _ = registry.store.array_type(element, length)
+                    },
+                    ProductDemand.OutcomeType(outcome, _) => capture {
+                        let _ = registry.store.outcome_data(outcome)
+                    },
                     ProductDemand.GenericApplyProduct(scope, callee_id, span) => {
                         var outer_env = Map<List<u8>, TypeIdentity>()
                         if !arguments.is_empty() {
@@ -3261,6 +3298,9 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                     ProductDemand.GenericMethod(product, method_name, span) =>
                         capture materialize_generic_member(sources, mut declarations, mut product_states, mounts, libraries,
                             mut registry, mut applications, mut pending, product, method_name, false, span),
+                    ProductDemand.GenericEnumMethod(target, method_name, span) =>
+                        capture materialize_generic_enum_member(sources, mut declarations, mut product_states, mounts, libraries,
+                            mut registry, mut applications, mut pending, target, method_name, span),
                     ProductDemand.GenericConstructor(product, span) =>
                         capture materialize_generic_member(sources, mut declarations, mut product_states, mounts, libraries,
                             mut registry, mut applications, mut pending, product, b"".to_vec(), true, span),

@@ -12,7 +12,7 @@ import super.super.{ ActiveItem, Body, CheckError, CheckPhase, Context, Declarat
     GenericPayload, GenericSignature, GenericType, InterfaceRequirement, LayoutValue, NominalType, ProductDemand, ProductState, RegionalEquality, SourceModule, primitive_scalar,
     child, has_byte_tail, merge_generic_slots, name, node, scalar_type, source_file, unsupported };
 import super.super.resolution.name_lookup.same_type_identity;
-import super.super.types.nominal_types.{ annotation_nominal, product_pointee, sourced_borrow };
+import super.super.types.nominal_types.{ annotation_nominal, product_pointee, signature_type, sourced_borrow };
 import super.super.declaration.declaration_syntax.{ generic_parameter, parameter_annotation };
 import super.super.checking.places.ungroup;
 import super.super.checking.arguments.format_literal_choice;
@@ -293,8 +293,10 @@ internal fn dependent_product_type(read sources: List<SourceModule>, read declar
                 regions.as_slice(), argument.span)
         }
     }
-    if param_index == 1usize, let present(sc) = first_scalar { GenericType.DependentProduct2(origin, sc, slot) }
-    else if template.copyable { GenericType.CopyProductParameter(origin, slot) }
+    if param_index == 1usize {
+        let present(sc) = first_scalar else { throw unsupported(annotation.span) }
+        GenericType.DependentProduct2(origin, sc, slot)
+    } else if template.copyable { GenericType.CopyProductParameter(origin, slot) }
     else { GenericType.DependentProduct(origin, slot) }
 }
 
@@ -397,8 +399,7 @@ internal fn typed_bound_method(read declarations: List<Declarations>, read bound
     var method: (interfaces.InterfaceId, NodeId)? = none
     if !has_resolved_obligations(bounds) { return none }
     for requirement in generic_obligations(bounds) {
-        if !requirement.positional.is_empty() ||
-            !requirement.read_equalities.is_empty() { continue }
+        if !requirement.read_equalities.is_empty() { continue }
         let bound = requirement.contract
         let table = read declarations[bound.module_index].interfaces
         if table.is_unsafe(bound.index) { continue }
@@ -410,6 +411,15 @@ internal fn typed_bound_method(read declarations: List<Declarations>, read bound
                 }
             }
             method = present((bound, *id))
+            continue
+        }
+        if let present(abstract) = table.abstract_methods(bound.index).get(name) {
+            if let present((prev_iface, prev_id)) = method,
+                (prev_iface.module_index != bound.module_index || prev_iface.index != bound.index ||
+                    prev_id.index != abstract.declaration.index) {
+                throw CheckError(CheckPhase.Type, span, "receiver method is ambiguous across interfaces")
+            }
+            method = present((bound, abstract.declaration))
             continue
         }
         var pending = List<interfaces.InterfaceId>()
@@ -427,6 +437,13 @@ internal fn typed_bound_method(read declarations: List<Declarations>, read bound
                     }
                 }
                 method = present((parent, *pid))
+            } else if let present(abstract) = ptable.abstract_methods(parent.index).get(name) {
+                if let present((prev_iface, prev_id)) = method,
+                    (prev_iface.module_index != parent.module_index || prev_iface.index != parent.index ||
+                        prev_id.index != abstract.declaration.index) {
+                    throw CheckError(CheckPhase.Type, span, "receiver method is ambiguous across interfaces")
+                }
+                method = present((parent, abstract.declaration))
             } else {
                 for grand in ptable.parents(parent.index) { pending.push(grand.contract) }
             }
@@ -589,6 +606,68 @@ internal fn check_generic_mut_method<region r>(read context: Context<region r>, 
     let (inputs, output, error, result_source) = match take resolved_sig {
         success(sig) => take sig,
         failure(err) => {
+            if shape.error.is_none() && arguments.children.end - arguments.children.begin == shape.parameters.len() as u32 {
+                let table = read context.declarations[contract.module_index].interfaces
+                var matched = true
+                for position in 0usize..shape.parameters.len() {
+                    let parameter = node(source.syntax, shape.parameters[position])
+                    let annotation = node(source.syntax, child(source.syntax, parameter, parameter_annotation(source.syntax, parameter)))
+                    if !annotation.kind.is(NodeKind.TypeName) || annotation.children.end - annotation.children.begin != 1u32 {
+                        matched = false; break
+                    }
+                    let success(spelling) = capture name(source.bytes.as_slice(), source.syntax, node(source.syntax, child(source.syntax, annotation, 0u32))) else {
+                        matched = false; break
+                    }
+                    let present(interface_slot) = table.parameter_slot(contract.index, spelling) else { matched = false; break }
+                    var subject_slot: usize? = none
+                    var concrete: Pointee? = none
+                    for requirement in generic_obligations(signature.bounds[index]) {
+                        if requirement.contract.module_index == contract.module_index && requirement.contract.index == contract.index &&
+                            interface_slot < requirement.positional.len() {
+                            if let present(pt) = requirement.concrete_positional.get(interface_slot) {
+                                concrete = present(*pt)
+                            } else {
+                                subject_slot = present(requirement.positional[interface_slot])
+                            }
+                            break
+                        }
+                    }
+                    let argument = child(parsed, arguments, position as u32)
+                    let actual = try check_generic_value(context, signature, parameters, mut moved, argument, false, false)
+                    if let present(pt) = concrete {
+                        try require_generic_type(context.types.store, actual,
+                            GenericType.Store(context.types.store.pointee_value_type(pt).id()), node(parsed, argument).span)
+                    } else {
+                        let present(slot) = subject_slot else { matched = false; break }
+                        let expected = if let present(mode) = parameter.operation {
+                            let token = source.syntax.tokens[mode as usize].span
+                            if read source.bytes[token.begin as usize..token.end as usize] == b"read" {
+                                context.types.store.find_read_generic_param(slot).or_panic()
+                            } else if read source.bytes[token.begin as usize..token.end as usize] == b"mut" {
+                                context.types.store.find_mut_generic_param(slot).or_panic()
+                            } else { context.types.store.find_generic_param(slot).or_panic() }
+                        } else { context.types.store.find_generic_param(slot).or_panic() }
+                        if let GenericType.Store(tid) = actual, context.types.store.generic_param_slot(tid).is_present() ||
+                            context.types.store.read_generic_param_slot(tid).is_present() || context.types.store.mut_generic_param_slot(tid).is_present() {
+                            let actual_slot = if let present(s) = context.types.store.generic_param_slot(tid) { s }
+                                else if let present(s) = context.types.store.read_generic_param_slot(tid) { s }
+                                else { context.types.store.mut_generic_param_slot(tid).or_panic() }
+                            if actual_slot != slot { throw CheckError(CheckPhase.Type, node(parsed, argument).span, "argument does not match the parameter type") }
+                        } else {
+                            try require_generic_type(context.types.store, actual, GenericType.Store(expected), node(parsed, argument).span)
+                        }
+                    }
+                }
+                if matched {
+                    if let present(span) = capturing { throw CheckError(CheckPhase.Effects, span, "try/capture requires a typed throwing expression") }
+                    let result = node(source.syntax, shape.result)
+                    if let success(dt) = capture signature_type(context.types.store, context.sources, context.declarations, context.layouts,
+                        context.package_mounts[context.sources[contract.module_index].package_index], context.libraries, contract.module_index,
+                        result, true, true, false, true) {
+                        return GenericType.Store(dt.id())
+                    }
+                }
+            }
             if shape.parameters.is_empty() && shape.error.is_none() &&
                 node(source.syntax, shape.result).kind.is(NodeKind.TypeOptional) {
                 if arguments.children.begin != arguments.children.end {
@@ -840,6 +919,16 @@ fn erased_shape_implements<region r>(read context: Context<region r>, shape: usi
     false
 }
 
+fn structural_outcome_bound(read declarations: List<Declarations>, read obligation: InterfaceRequirement): bool {
+    if !obligation.read_equalities.is_empty() || !obligation.positional.is_empty() || !obligation.equalities.is_empty() {
+        return false
+    }
+    let cname = declarations[obligation.contract.module_index].interfaces.declaration_name(obligation.contract.index)
+    cname.as_slice() == b"Debug" || cname.as_slice() == b"Clone" ||
+        cname.as_slice() == b"PartialEq" || cname.as_slice() == b"Eq" ||
+        cname.as_slice() == b"PartialOrd" || cname.as_slice() == b"Ord" || cname.as_slice() == b"Hash"
+}
+
 internal fn require_concrete_bounds<region r>(read context: Context<region r>, read bounds: GenericBounds, actual: GenericArgument,
     span: Span, read all_arguments: List<GenericArgument> = List<GenericArgument>()): Unit throws CheckError {
     let store = read context.types.store
@@ -849,7 +938,8 @@ internal fn require_concrete_bounds<region r>(read context: Context<region r>, r
         has_byte_tail(store, context.layouts[id.module_index][id.index])
     } else if let GenericArgument.Store(id) = actual {
         let dt = DataType.Store(id)
-        if store.enumeration_of(dt).is_present() || store.product_of(dt).is_present() || store.is_array(id) { false }
+        if store.enumeration_of(dt).is_present() || store.product_of(dt).is_present() || store.is_array(id) ||
+            store.outcome_of(dt).is_present() || store.is_outcome(id) { false }
         else { mettle_types.store.layout.object_layout(store, id).is_none() }
     } else { false }
     if bounds.thin && unsized {
@@ -908,6 +998,21 @@ internal fn require_concrete_bounds<region r>(read context: Context<region r>, r
         }
     }
     if let GenericArgument.Store(id) = actual {
+        let dt = DataType.Store(id)
+        let outcome_parts = if let present(outcome) = store.outcome_of(dt) {
+            present((store.effect_value_type(outcome.ok).id(), store.effect_value_type(outcome.err).id()))
+        } else { store.outcome_parts(id) }
+        if let present((ok, err)) = outcome_parts {
+            var all_structural = true
+            for obligation in obligations {
+                if !structural_outcome_bound(context.declarations, obligation) { all_structural = false; break }
+            }
+            if all_structural {
+                try require_concrete_bounds(context, bounds, GenericArgument.Store(ok), span)
+                try require_concrete_bounds(context, bounds, GenericArgument.Store(err), span)
+                return
+            }
+        }
         if let present(arr) = store.array_of(DataType.Store(id)) {
             var all_structural = true
             for obligation in obligations {

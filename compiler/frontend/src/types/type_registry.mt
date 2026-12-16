@@ -22,18 +22,20 @@ import super.super.resolution.intrinsics.operator_span;
 import super.nominal_types.{ annotation_nominal, product_member };
 
 // One generic environment: written names of type and const parameters with their store identities.
-pub type TypeScope { names: List<List<u8>>; types: List<TypeId> }
+pub type TypeScope { names: List<List<u8>>; types: List<TypeId>; bounds: List<(TypeId, interfaces.InterfaceId)> }
 
 extend TypeScope {
-    pub static fn empty(): TypeScope { TypeScope(List<List<u8>>(), List<TypeId>()) }
+    pub static fn empty(): TypeScope { TypeScope(List<List<u8>>(), List<TypeId>(), List<(TypeId, interfaces.InterfaceId)>()) }
     fn duplicate(): TypeScope {
         var names = List<List<u8>>()
         var types = List<TypeId>()
+        var bounds = List<(TypeId, interfaces.InterfaceId)>()
         for position in 0usize..self.names.len() {
             names.push(self.names[position].as_slice().to_vec())
             { let copied0 = self.types[position]; types.push(copied0) }
         }
-        TypeScope(take names, take types)
+        for bound in self.bounds { bounds.push(bound) }
+        TypeScope(take names, take types, take bounds)
     }
     pub mut fn bind(read spelling: [u8], ty: TypeId) {
         self.names.push(spelling.to_vec())
@@ -46,6 +48,9 @@ extend TypeScope {
             if self.names[position].as_slice() == spelling { return present(self.types[position]) }
         }
         none
+    }
+    mut fn add_bound(subject: TypeId, contract: interfaces.InterfaceId) {
+        self.bounds.push((subject, contract))
     }
 }
 
@@ -427,6 +432,18 @@ fn bind_generic_parameters(read sources: List<SourceModule>, read declarations: 
             registry.store.declare_parameter(spelling.as_slice().to_vec(), is_copy, !is_unsized)
         }
         scope.bind(spelling.as_slice(), ty)
+        for part_pos in parameter.children.begin + 1u32..parameter.children.end {
+            let part = node(parsed, parsed.children[part_pos as usize])
+            if !part.kind.is(NodeKind.Bounds) { continue }
+            for b_pos in part.children.begin..part.children.end {
+                let bound = node(parsed, parsed.children[b_pos as usize])
+                let head = if bound.kind.is(NodeKind.TypeApply) { node(parsed, child(parsed, bound, 0u32)) } else { bound }
+                if !head.kind.is(NodeKind.TypeName) { continue }
+                if let success(present(NominalType.Interface(contract))) = capture annotation_nominal(sources, declarations, mounts, libraries, owner, head) {
+                    scope.add_bound(ty, contract)
+                }
+            }
+        }
     }
 }
 
@@ -595,6 +612,7 @@ fn annotate_node(read sources: List<SourceModule>, read declarations: List<Decla
         item.kind.is(NodeKind.Enumeration) || item.kind.is(NodeKind.Extension) || item.kind.is(NodeKind.Interface) ||
         item.kind.is(NodeKind.Alias)
     let depth = scope.names.len()
+    let bound_depth = scope.bounds.len()
     if opens_scope {
         for position in item.children.begin..item.children.end {
             let part = node(parsed, parsed.children[position as usize])
@@ -621,6 +639,7 @@ fn annotate_node(read sources: List<SourceModule>, read declarations: List<Decla
     }
     scope.names.truncate(depth)
     scope.types.truncate(depth)
+    scope.bounds.truncate(bound_depth)
 }
 
 fn library_product(read sources: List<SourceModule>, read declarations: List<Declarations>, read libraries: Map<List<u8>, usize>,
@@ -897,6 +916,25 @@ pub fn resolve_type(read sources: List<SourceModule>, read declarations: List<De
                 if spelling == b"Never" { return TypeId.never() }
                 let builtin = builtin_type(spelling)
                 if !builtin.is_unknown() { return builtin }
+            }
+            if count == 2u32 {
+                let base = try name(bytes, parsed, node(parsed, child(parsed, item, 0u32)))
+                let member = try name(bytes, parsed, node(parsed, child(parsed, item, 1u32)))
+                if let present(subject) = scope.find(base.as_slice()) {
+                    for bound in scope.bounds {
+                        if !bound.0.same(subject) { continue }
+                        let contract = bound.1
+                        let table = read declarations[contract.module_index].interfaces
+                        if let success(slot) = capture table.associated_index(contract.index, member, item.span) {
+                            let present(number) = registry.interface_numbers.get((contract.module_index, contract.index)) else { continue }
+                            let written = table.declaration_name(contract.index)
+                            let descriptor = ErasedType.new(canonical_name(sources, contract.module_index, written.as_slice()), *number)
+                            let interface_type = registry.store.erased_type(take descriptor)
+                            return registry.store.projection(subject, interface_type, slot, List<TypeId>().as_slice(),
+                                TypeId.unknown(), false, true, List<RegionId>())
+                        }
+                    }
+                }
             }
             let present(target) = try annotation_nominal(sources, declarations, mounts, libraries, owner, item) else {
                 throw CheckError(CheckPhase.Name, item.span, "unresolved or inaccessible type")

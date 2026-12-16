@@ -358,6 +358,36 @@ extend<T, A: Allocator> List<T, A> {
             i += 1usize
         }
     }
+    pub mut fn rotate_left(mid: usize): Unit {
+        if mid > self.len { panic_precondition() }
+        if mid == 0usize || mid == self.len { return () }
+        var left = 0usize
+        var right = mid
+        while left + 1usize < right {
+            right -= 1usize
+            self.swap(left, right)
+            left += 1usize
+        }
+        left = mid
+        right = self.len
+        while left + 1usize < right {
+            right -= 1usize
+            self.swap(left, right)
+            left += 1usize
+        }
+        left = 0usize
+        right = self.len
+        while left + 1usize < right {
+            right -= 1usize
+            self.swap(left, right)
+            left += 1usize
+        }
+    }
+    pub mut fn rotate_right(mid: usize): Unit {
+        if mid > self.len { panic_precondition() }
+        if mid == 0usize || mid == self.len { return () }
+        self.rotate_left(self.len - mid)
+    }
 
     // Moves all elements of `other` to the end; `other` is left empty.
     pub mut fn append(mut other: List<T, A>): Unit {
@@ -804,14 +834,13 @@ pub fn to_ascii_lowercase(): List<u8> {
 extend<T, A: Allocator> List<T, A> {
     pub mut fn dedup_by<F: mut fn(mut T, mut T): bool>(take same: F): Unit {
         if self.len < 2usize { return () }
-        var predicate = take same
         let n = self.len
         self.len = 0usize
         var guard = RetainGuard(core.ptr.from_mut(self), n, 1usize, 0usize)
         while guard.processed < n {
             let current = unsafe { self.ptr.add(guard.processed) }
             let previous = unsafe { self.ptr.add(guard.processed - guard.deleted - 1usize) }
-            let duplicate = predicate(unsafe { mut *current }, unsafe { mut *previous })
+            let duplicate = same(unsafe { mut *current }, unsafe { mut *previous })
             if duplicate {
                 guard.processed += 1usize
                 guard.deleted += 1usize

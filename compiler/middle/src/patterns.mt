@@ -1315,7 +1315,7 @@ pub parent fn lower_array_pattern<region r>(mut builder: Builder<region r>, read
             builder.emit_value(Operation.Ext(ExtOp(21u8, 1u8, 1u8, Scalar.Unit,
                 prod.module_index, prod.index, cur_base.slot, idx_slot, 0usize)), builder.types.optional_cell(prod, PointerAccess.Mut), at)
         } else if let present(CopyPayload.Store(id)) = builder.types.optional_payload_of(elem_dt), owns_value(checked, builder.types, elem_dt) {
-            let ptr_ty = builder.types.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Optional(CopyPayload.Store(id))))
+            let ptr_ty = builder.types.ensure_thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Optional(CopyPayload.Store(id))))
             builder.emit_value(Operation.Ext(ExtOp.make(25u8, ptr_ty, cur_base.slot)), ptr_ty, at)
             let base_ptr = try builder.pop_value(at)
             builder.emit_value(Operation.Ext(ExtOp.make(4u8, elem_dt, base_ptr.slot, idx_slot)), ptr_ty, at)
@@ -1331,7 +1331,7 @@ pub parent fn lower_array_pattern<region r>(mut builder: Builder<region r>, read
             builder.types.tracked_slice_of(elem_dt).is_none() && builder.types.region_product_of(elem_dt).is_none() &&
             builder.types.exclusive_byte_descriptor_of(elem_dt).is_none(),
             let DataType.Store(id) = elem_dt, owns_value(checked, builder.types, elem_dt) {
-            let ptr_ty = builder.types.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Store(id)))
+            let ptr_ty = builder.types.ensure_thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Store(id)))
             builder.emit_value(Operation.Ext(ExtOp.make(25u8, ptr_ty, cur_base.slot)), ptr_ty, at)
             let base_ptr = try builder.pop_value(at)
             builder.emit_value(Operation.Ext(ExtOp.make(4u8, elem_dt, base_ptr.slot, idx_slot)), ptr_ty, at)

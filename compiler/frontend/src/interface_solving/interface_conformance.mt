@@ -8,7 +8,7 @@ import mettle_types.TypeStore
 import super.super.types.type_registry.TypeRegistry
 import super.super.types.nominal_types.ensure_field_type
 import super.super.declaration.declaration_syntax.scalar_array_annotation
-import super.super.{ ActiveItem, AssociatedEquality, AssociatedRequirement, CheckError, CheckPhase, Declarations, Enumeration, Function, FunctionId, NominalType, ProductState, SourceModule, annotation_nominal, atomic_scalar_field, child, declared_module, function_attributes, generic_type_argument, has_byte_tail, inside_module, name, node, nominal_bound, owned_product_value, parameter_annotation, primitive_scalar, product_pointee, read_product_type, signature_type, source_file, unsupported }
+import super.super.{ ActiveItem, AssociatedEquality, AssociatedRequirement, CheckError, CheckPhase, Declarations, Enumeration, Function, FunctionId, NominalType, ProductParameter, ProductState, SourceModule, annotation_nominal, atomic_scalar_field, child, declared_module, function_attributes, generic_type_argument, has_byte_tail, inside_module, name, node, nominal_bound, owned_product_value, parameter_annotation, primitive_scalar, product_pointee, read_product_type, signature_type, source_file, unsupported }
 import super.interfaces
 import super.super.{ ProductApplications, sourced_borrow }
 import super.super.generics.materialization.materialize_implementation_types
@@ -1160,11 +1160,10 @@ internal fn materialize_interface_default(read store: mettle_types.TypeStore, re
     }
     let index = declarations[owner].functions.len()
     let target = FunctionId(owner, index)
-    if !request.generic_witness {
-        let binding = (request.definition, request.instance)
-        let default_key = index
-        let _ = declarations[owner].interface_defaults.insert(default_key, take binding)
-    } else if let interfaces.Target.Product(product) = request.target,
+    let binding = (request.definition, request.instance)
+    let default_key = index
+    let _ = declarations[owner].interface_defaults.insert(default_key, take binding)
+    if request.generic_witness, let interfaces.Target.Product(product) = request.target,
         let present(self_ti) = store.find_identity_named(Pointee.Product(product)) {
         var subs = Map<List<u8>, TypeIdentity>()
         let _ = subs.insert(b"Self".to_vec(), self_ti)
@@ -1278,6 +1277,43 @@ fn parse_decimal_u64(read text: [u8]): u64? {
         value = value * 10u64 + ((b - b'0') as u64)
     }
     if digits { present(value) } else { none }
+}
+
+fn pattern_product_identity(read store: mettle_types.TypeStore, read sources: List<SourceModule>,
+    read declarations: List<Declarations>, read mounts: List<Map<List<u8>, usize>>,
+    read libraries: Map<List<u8>, usize>, origin: ProductId,
+    take arguments: List<TypeIdentity>): TypeIdentity? {
+    let parameters = read declarations[origin.module_index].products[origin.index].parameters
+    if arguments.len() > parameters.len() { return none }
+    var resolved = take arguments
+    while resolved.len() < parameters.len() {
+        let present(default) = parameters[resolved.len()].default_type else { return none }
+        let definition = source_file(sources, origin.module_index)
+        let success(pt) = capture product_pointee(sources, declarations, mounts[sources[origin.module_index].package_index],
+            libraries, origin.module_index, none, node(definition.syntax, default)) else { return none }
+        let present(identity) = store.find_identity_named(pt) else { return none }
+        resolved.push(identity)
+    }
+    let present(product) = find_instantiated_product(declarations, origin, resolved.as_slice()) else { return none }
+    if let present(tid) = store.product_id_type(product) { present(TypeIdentity.Store(tid)) } else { none }
+}
+
+fn matches_pattern_default(read store: mettle_types.TypeStore, read sources: List<SourceModule>,
+    read declarations: List<Declarations>, read mounts: List<Map<List<u8>, usize>>,
+    read libraries: Map<List<u8>, usize>, origin: ProductId, read parameter: ProductParameter,
+    actual: TypeIdentity, read substitutions: Map<List<u8>, TypeIdentity>): bool {
+    let present(default) = parameter.default_type else { return false }
+    let source = source_file(sources, origin.module_index)
+    let annotation = node(source.syntax, default)
+    if annotation.kind.is(NodeKind.TypeName) && annotation.children.end - annotation.children.begin == 1u32,
+        let success(spelling) = capture name(source.bytes.as_slice(), source.syntax, node(source.syntax, child(source.syntax, annotation, 0u32))),
+        let present(value) = substitutions.get(spelling) {
+        return value.id().same(actual.id())
+    }
+    let success(expected) = capture product_pointee(sources, declarations, mounts[sources[origin.module_index].package_index],
+        libraries, origin.module_index, none, annotation) else { return false }
+    let present(found) = store.identity_pointee(actual) else { return false }
+    interfaces.same_associated_type(found, expected)
 }
 
 fn collect_source_array_lengths(read sources: List<SourceModule>, element: Scalar): List<u64> {
@@ -1414,6 +1450,11 @@ fn match_type_pattern(read store: mettle_types.TypeStore, read sources: List<Sou
                 elem_pat, app.arguments[arg_i], mut substitutions, const_params, mut const_subs) { return false }
             arg_i += 1usize
         }
+        let parameters = read declarations[origin.module_index].products[origin.index].parameters
+        for remaining in arg_i..app.arguments.len() {
+            if remaining >= parameters.len() || !matches_pattern_default(store, sources, declarations, mounts, libraries,
+                origin, parameters[remaining], app.arguments[remaining], substitutions) { return false }
+        }
         return true
     }
     false
@@ -1453,9 +1494,9 @@ fn resolve_pattern_identity(read store: mettle_types.TypeStore, read sources: Li
                     ext_owner, substitutions, inner) else { ok = false; break }
                 resolved.push(id)
             }
-            if ok, let present(pid) = find_instantiated_product(declarations, origin, resolved.as_slice()),
-                let present(tid) = store.product_id_type(pid) {
-                return present(TypeIdentity.Store(tid))
+            if ok, let present(identity) = pattern_product_identity(store, sources, declarations, mounts, libraries,
+                origin, take resolved) {
+                return present(identity)
             }
         }
     }
@@ -1540,8 +1581,9 @@ fn resolve_pattern_pointee(read store: mettle_types.TypeStore, read sources: Lis
                     ext_owner, substitutions, inner) else { ok = false; break }
                 resolved.push(id)
             }
-            if ok, let present(pid) = find_instantiated_product(declarations, origin, resolved.as_slice()) {
-                return present(Pointee.Product(pid))
+            if ok, let present(identity) = pattern_product_identity(store, sources, declarations, mounts, libraries,
+                origin, take resolved) {
+                return store.identity_pointee(identity)
             }
         }
     }
@@ -1692,6 +1734,31 @@ fn check_generic_bound_node(read store: mettle_types.TypeStore, read sources: Li
     if let failure(_) = capture declarations[req_iface.module_index].interfaces.require_instance(
         req_iface.index, sub_target, Map<usize, Pointee>(), bnode.span, take pos_args) {
         return false
+    }
+    true
+}
+
+fn generic_parameter_bounds_match(read store: mettle_types.TypeStore, read sources: List<SourceModule>,
+    read declarations: List<Declarations>, read mounts: List<Map<List<u8>, usize>>,
+    read libraries: Map<List<u8>, usize>, owner: usize, binder: SyntaxNode,
+    read substitutions: Map<List<u8>, TypeIdentity>, read const_subs: Map<List<u8>, u64>): bool {
+    if !binder.kind.is(NodeKind.GenericParameters) { return true }
+    let source = source_file(sources, owner)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    for pos in binder.children.begin..binder.children.end {
+        let param = node(parsed, parsed.children[pos as usize])
+        if param.operation.is_present() || param.children.end - param.children.begin < 2u32 { continue }
+        let success(spelling) = take capture name(bytes, parsed, node(parsed, child(parsed, param, 0u32))) else { continue }
+        let present(found) = substitutions.get(spelling) else { continue }
+        let present(pt) = store.identity_pointee(*found) else { continue }
+        let bounds = node(parsed, child(parsed, param, 1u32))
+        if !bounds.kind.is(NodeKind.Bounds) { continue }
+        for pos in bounds.children.begin..bounds.children.end {
+            let bound = node(parsed, parsed.children[pos as usize])
+            if !check_generic_bound_node(store, sources, declarations, mounts, libraries,
+                owner, substitutions, const_subs, pt, bound) { return false }
+        }
     }
     true
 }
@@ -1879,6 +1946,11 @@ fn try_register_generic_extension(read store: mettle_types.TypeStore, read sourc
                     pat, app.arguments[arg_i], mut substitutions, const_params, mut const_subs) { return false }
                 arg_i += 1usize
             }
+            let parameters = read declarations[app.origin.module_index].products[app.origin.index].parameters
+            for remaining in arg_i..app.arguments.len() {
+                if remaining >= parameters.len() || !matches_pattern_default(store, sources, declarations, mounts, libraries,
+                    app.origin, parameters[remaining], app.arguments[remaining], substitutions) { return false }
+            }
         } else {
             // Regional non-generic nominal type (`Foo<region r>`): accept only when every type
             // argument on the extension target is a region argument. Leave `Iterator` and
@@ -1901,25 +1973,8 @@ fn try_register_generic_extension(read store: mettle_types.TypeStore, read sourc
             }
         }
     }
-    if gp_node.kind.is(NodeKind.GenericParameters) {
-        for pos in gp_node.children.begin..gp_node.children.end {
-            let param = node(parsed, parsed.children[pos as usize])
-            if param.operation.is_present() || param.children.end - param.children.begin < 2u32 { continue }
-            let success(pname) = take capture name(bytes, parsed, node(parsed, child(parsed, param, 0u32))) else { continue }
-            let present(found_sub) = substitutions.get(pname) else { continue }
-            let present(pt) = store.identity_pointee(*found_sub) else { continue }
-            let blist = node(parsed, child(parsed, param, 1u32))
-            if blist.kind.is(NodeKind.Bounds) {
-                for bi in blist.children.begin..blist.children.end {
-                    let bnode = node(parsed, parsed.children[bi as usize])
-                    if !check_generic_bound_node(store, sources, declarations, mounts, libraries,
-                        ext_owner, substitutions, const_subs, pt, bnode) {
-                        return false
-                    }
-                }
-            }
-        }
-    }
+    if !generic_parameter_bounds_match(store, sources, declarations, mounts, libraries, ext_owner, gp_node,
+        substitutions, const_subs) { return false }
     if total == offset + 4u32 {
         let constraints = node(parsed, child(parsed, item, offset + 2u32))
         if constraints.kind.is(NodeKind.Constraints) {
@@ -1976,6 +2031,42 @@ fn try_register_generic_extension(read store: mettle_types.TypeStore, read sourc
             }
         }
         return any_registered
+    }
+    if contract.kind.is(NodeKind.TypeApply) {
+        let c_args = node(parsed, child(parsed, contract, 1u32))
+        for pos in c_args.children.begin..c_args.children.end {
+            let raw = node(parsed, parsed.children[pos as usize])
+            if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
+            if raw.kind.is(NodeKind.TypeArgument) && raw.children.end - raw.children.begin == 2u32 { continue }
+            let success(actual) = capture generic_type_argument(parsed, parsed.children[pos as usize]) else { continue }
+            if !actual.kind.is(NodeKind.TypeApply) || resolve_pattern_pointee(store, sources, declarations, mounts, libraries,
+                ext_owner, substitutions, const_subs, actual).is_present() { continue }
+            let head = node(parsed, child(parsed, actual, 0u32))
+            if !head.kind.is(NodeKind.TypeName) { continue }
+            let success(present(NominalType.Product(origin))) = capture annotation_nominal(sources, declarations,
+                module_mounts, libraries, ext_owner, head) else { continue }
+            var registered = false
+            for owner in 0usize..declarations.len() {
+                for index in 0usize..declarations[owner].products.len() {
+                    let present(app) = declarations[owner].products[index].application.as_view() else { continue }
+                    if !app.origin.is(origin) { continue }
+                    let present(identity) = store.find_identity_named(Pointee.Product(ProductId(owner, index))) else { continue }
+                    var trial = Map<List<u8>, TypeIdentity>()
+                    for entry in substitutions { let _ = trial.insert(entry.key.as_slice().to_vec(), entry.value) }
+                    var trial_consts = Map<List<u8>, u64>()
+                    for entry in const_subs { let _ = trial_consts.insert(entry.key.as_slice().to_vec(), entry.value) }
+                    if !match_type_pattern(store, sources, declarations, mounts, libraries, ext_owner, param_names,
+                        actual, identity, mut trial, const_params, mut trial_consts) ||
+                        !generic_parameter_bounds_match(store, sources, declarations, mounts, libraries, ext_owner,
+                            gp_node, trial, trial_consts) { continue }
+                    if finalize_generic_extension_witness(store, sources, mut declarations, mounts, libraries,
+                        product, ext_owner, bound, contract, members, item.span, trial, trial_consts, mut defaults) {
+                        registered = true
+                    }
+                }
+            }
+            return registered
+        }
     }
     finalize_generic_extension_witness(store, sources, mut declarations, mounts, libraries,
         product, ext_owner, bound, contract, members, item.span, substitutions, const_subs, mut defaults)

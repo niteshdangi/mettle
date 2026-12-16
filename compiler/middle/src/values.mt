@@ -1419,7 +1419,7 @@ pub parent fn lower_value_eq<region r>(mut builder: Builder<region r>, read chec
         let (l_place, sz) = try spill_store_value(mut builder, checked, left, at)
         let (r_place, _) = try spill_store_value(mut builder, checked, right, at)
         if builder.types.is_array(id), let present((elem_id, count)) = builder.types.array_parts(id) {
-            let eptr_ty = builder.types.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Store(elem_id)))
+            let eptr_ty = builder.types.ensure_thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, Pointee.Store(elem_id)))
             let sty = builder.types.tracked_slice(SliceElement.Store(elem_id), SliceBacking.Anonymous)
             builder.emit_value(Operation.Ext(ExtOp.make(3u8, eptr_ty, l_place.slot)), eptr_ty, at)
             let lp = try builder.pop_value(at)

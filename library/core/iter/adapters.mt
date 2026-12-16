@@ -105,10 +105,10 @@ extend<B, I: Iterator + BidirectionalIterator, F: mut fn(take I.(Iterator).Item)
         match take self.iter.next_back() { present(item) => present(self.f(take item)), none => none }
     }
 }
-extend<I: Iterator, F: mut fn(read I.Item): bool> Filtered<I, F> implements Iterator {
-    type Item = I.Item
+extend<I: Iterator, F: mut fn(read I.(Iterator).Item): bool> Filtered<I, F> implements Iterator {
+    type Item = I.(Iterator).Item
     fn size_hint(): (usize, usize?) { (0usize, self.iter.size_hint().1) }
-    mut fn next(): I.Item? {
+    mut fn next(): I.(Iterator).Item? {
         while true {
             match take self.iter.next() {
                 present(item) => { if self.test(read item) { return present(item) } },

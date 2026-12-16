@@ -20,7 +20,7 @@ import super.super.{ ActiveItem, BinaryProductDemand, CheckError, CheckPhase, Co
 import super.super.types.nominal_types.{ annotation_nominal, canonical_format_message, signature_type };
 import super.super.types.type_registry.{ TypeRegistry, pointer_identity, register_tuple_product };
 import super.applications.{ binary_product_key, collect_application_roots, collect_implementation_roots, intern_enum_application,
-    intern_product_application, ref_cell_header, resolve_application_fields,
+    intern_product_application, ref_cell_header, resolve_application_fields, resolve_application_projection,
     resolve_enum_application_variants };
 import super.super.declaration.declaration_syntax.{ constructor_header, contains_generic_parameter, parameter_annotation, parameter_default, signature_header, thin_pointer_access };
 import super.super.declaration.declaration_signatures.register_product_destructor;
@@ -179,6 +179,71 @@ fn find_generic_extension_member(read store: mettle_types.TypeStore, read source
             }
             return present((origin.module_index, ActiveItem(header.declaration, 0u32, false),
                 definition.syntax.children[position as usize], take substitutions))
+        }
+    }
+    if !is_constructor && member_name.as_slice() == b"to_string" {
+        for owner in 0usize..sources.len() {
+            let source = source_file(sources, owner)
+            let parsed = read source.syntax
+            let bytes = source.bytes.as_slice()
+            let module_mounts = read mounts[sources[owner].package_index]
+            for extension in declarations[owner].generic_extensions.as_slice() {
+                let item = node(parsed, extension.id)
+                if !item.kind.is(NodeKind.Extension) { continue }
+                let gp_offset = extension.offset + (interfaces.unsafe_extension(bytes, parsed, extension) as u32)
+                let total = item.children.end - item.children.begin
+                if total < gp_offset + 4u32 { continue }
+                let binder = node(parsed, child(parsed, item, gp_offset))
+                let target = node(parsed, child(parsed, item, gp_offset + 1u32))
+                let members = node(parsed, child(parsed, item, total - 1u32))
+                if !binder.kind.is(NodeKind.GenericParameters) || !target.kind.is(NodeKind.TypeName) ||
+                    target.children.end - target.children.begin != 1u32 || !members.kind.is(NodeKind.Members) { continue }
+                let success(target_name) = capture name(bytes, parsed, node(parsed, child(parsed, target, 0u32))) else { continue }
+                var matched = false
+                for gp in binder.children.begin..binder.children.end {
+                    let parameter = node(parsed, parsed.children[gp as usize])
+                    if parameter.operation.is_present() || parameter.children.end == parameter.children.begin { continue }
+                    let success(parameter_name) = capture name(bytes, parsed, node(parsed, child(parsed, parameter, 0u32))) else { continue }
+                    if parameter_name != target_name { continue }
+                    matched = true
+                    if check_bounds {
+                        for bp in (parameter.children.begin + 1u32)..parameter.children.end {
+                            let list = node(parsed, parsed.children[bp as usize])
+                            if !list.kind.is(NodeKind.Bounds) { continue }
+                            for bpos in list.children.begin..list.children.end {
+                                let bound = node(parsed, parsed.children[bpos as usize])
+                                let head = if bound.kind.is(NodeKind.TypeApply) { node(parsed, child(parsed, bound, 0u32)) } else { bound }
+                                if !head.kind.is(NodeKind.TypeName) { continue }
+                                let success(bound_name) = capture name(bytes, parsed, node(parsed, child(parsed, head, head.children.end - head.children.begin - 1u32))) else { continue }
+                                if bound_name.as_slice() == b"Copy" {
+                                    if !concrete.copyable { matched = false; break }
+                                } else if bound_name.as_slice() == b"unsized" || bound_name.as_slice() == b"Sized" { continue }
+                                else if let success(present(NominalType.Interface(contract))) = capture annotation_nominal(sources, declarations,
+                                    module_mounts, libraries, owner, head) {
+                                    if let failure(_) = capture declarations[contract.module_index].interfaces.erasure_instance(
+                                        contract.index, interfaces.Target.Product(product), target.span) {
+                                        matched = false; break
+                                    }
+                                }
+                            }
+                            if !matched { break }
+                        }
+                    }
+                    break
+                }
+                if !matched { continue }
+                for pos in members.children.begin..members.children.end {
+                    let mid = parsed.children[pos as usize]
+                    let method = node(parsed, mid)
+                    if !method.kind.is(NodeKind.Function) { continue }
+                    let success(shape) = capture interfaces.method_shape(bytes, parsed, method) else { continue }
+                    if shape.name != member_name { continue }
+                    let present(identity) = store.find_identity_named(Pointee.Product(product)) else { continue }
+                    var substitutions = Map<List<u8>, TypeIdentity>()
+                    let _ = substitutions.insert(take target_name, identity)
+                    return present((owner, extension, mid, take substitutions))
+                }
+            }
         }
     }
     let present(app) = declarations[product.module_index].products[product.index].application.as_view() else {
@@ -394,16 +459,8 @@ fn find_generic_extension_member(read store: mettle_types.TypeStore, read source
                         if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
                         let success(actual) = capture generic_type_argument(parsed, parsed.children[pos as usize]) else { matched = false; break }
                         if arg_i >= app.arguments.len() { matched = false; break }
-                        if actual.kind.is(NodeKind.TypeName) && actual.children.end - actual.children.begin == 1u32 {
-                            let success(sp) = take capture name(bytes, parsed, node(parsed, child(parsed, actual, 0u32))) else { matched = false; break }
-                            if let present(sc) = primitive_scalar(sp.as_slice()) {
-                                let ok_sc = if let present(Pointee.Scalar(actual_sc)) = store.identity_pointee(app.arguments[arg_i]) { actual_sc.is(sc) } else { false }
-                                if !ok_sc { matched = false; break }
-                            } else {
-                                let arg_val = app.arguments[arg_i]
-                                let _ = substitutions.insert(take sp, arg_val)
-                            }
-                        } else { matched = false; break }
+                        if !match_extension_argument(store, sources, declarations, mounts, libraries, owner, actual,
+                            app.arguments[arg_i], mut substitutions) { matched = false; break }
                         arg_i += 1usize
                     }
                 }
@@ -559,6 +616,241 @@ internal fn has_generic_extension_member(read store: mettle_types.TypeStore, rea
         return true
     }
     find_generic_extension_member(store, sources, declarations, mounts, libraries, product, member_name, is_constructor, false).is_present()
+}
+
+fn match_extension_argument(read store: mettle_types.TypeStore, read sources: List<SourceModule>,
+    read declarations: List<Declarations>, read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
+    owner: usize, actual: SyntaxNode, identity: TypeIdentity, mut substitutions: Map<List<u8>, TypeIdentity>): bool {
+    let source = source_file(sources, owner)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    if actual.kind.is(NodeKind.TypeGroup) && actual.children.end - actual.children.begin == 1u32 {
+        return match_extension_argument(store, sources, declarations, mounts, libraries, owner,
+            node(parsed, child(parsed, actual, 0u32)), identity, mut substitutions)
+    }
+    if actual.kind.is(NodeKind.TypeSlice) && actual.children.end - actual.children.begin == 1u32 {
+        if !store.is_slice(identity.id()) { return false }
+        return match_extension_argument(store, sources, declarations, mounts, libraries, owner,
+            node(parsed, child(parsed, actual, 0u32)), TypeIdentity.Store(store.slice(identity.id()).element), mut substitutions)
+    }
+    if actual.kind.is(NodeKind.TypeApply) {
+        let head = node(parsed, child(parsed, actual, 0u32))
+        let present(Pointee.Product(product)) = store.identity_pointee(identity) else { return false }
+        let present(app) = declarations[product.module_index].products[product.index].application.as_view() else { return false }
+        let success(present(NominalType.Product(origin))) = capture annotation_nominal(sources, declarations,
+            mounts[sources[owner].package_index], libraries, owner, head) else { return false }
+        if !origin.is(app.origin) { return false }
+        let args = node(parsed, child(parsed, actual, 1u32))
+        var slot = 0usize
+        for pos in args.children.begin..args.children.end {
+            let arg = node(parsed, parsed.children[pos as usize])
+            if arg.kind.is(NodeKind.TypeRegionArgument) { continue }
+            if slot >= app.arguments.len() || !match_extension_argument(store, sources, declarations, mounts, libraries,
+                owner, arg, app.arguments[slot], mut substitutions) { return false }
+            slot += 1usize
+        }
+        return slot == app.arguments.len() || slot == declarations[origin.module_index].products[origin.index].parameters.len()
+    }
+    if !actual.kind.is(NodeKind.TypeName) || actual.children.end - actual.children.begin != 1u32 { return false }
+    let success(spelling) = capture name(bytes, parsed, node(parsed, child(parsed, actual, 0u32))) else { return false }
+    if let present(scalar) = primitive_scalar(spelling.as_slice()) {
+        return if let present(Pointee.Scalar(found)) = store.identity_pointee(identity) { found.is(scalar) } else { false }
+    }
+    if spelling.as_slice() == b"Text" { return store.identity_is_text(identity) }
+    if let success(present(nominal)) = capture annotation_nominal(sources, declarations,
+        mounts[sources[owner].package_index], libraries, owner, actual) {
+        return match nominal {
+            NominalType.Product(product) => if let present(Pointee.Product(found)) = store.identity_pointee(identity) { found.is(product) } else { false },
+            NominalType.Enumeration(enumeration) => if let present(Pointee.Enumeration(found)) = store.identity_pointee(identity) { found.is(enumeration) } else { false },
+            NominalType.Text => store.identity_is_text(identity),
+            _ => false
+        }
+    }
+    if let present(previous) = substitutions.get(spelling) { return previous.id().same(identity.id()) }
+    let _ = substitutions.insert(spelling, identity)
+    true
+}
+
+fn find_generic_enum_extension_member(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
+    target: EnumId, read member_name: List<u8>): (usize, ActiveItem, NodeId, Map<List<u8>, TypeIdentity>)? {
+    let concrete = read declarations[target.module_index].enumerations[target.index]
+    let origin = if let present(app) = concrete.application.as_view() { app.origin } else { target }
+    for owner in 0usize..sources.len() {
+        let source = source_file(sources, owner)
+        let parsed = read source.syntax
+        let bytes = source.bytes.as_slice()
+        let module_mounts = read mounts[sources[owner].package_index]
+        for extension in declarations[owner].generic_extensions.as_slice() {
+            let item = node(parsed, extension.id)
+            let offset = extension.offset + (interfaces.unsafe_extension(bytes, parsed, extension) as u32)
+            let total = item.children.end - item.children.begin
+            if total != offset + 3u32 { continue }
+            let binder = node(parsed, child(parsed, item, offset))
+            let written = node(parsed, child(parsed, item, offset + 1u32))
+            let members = node(parsed, child(parsed, item, offset + 2u32))
+            if !binder.kind.is(NodeKind.GenericParameters) || !members.kind.is(NodeKind.Members) { continue }
+            let head = if written.kind.is(NodeKind.TypeApply) { node(parsed, child(parsed, written, 0u32)) } else { written }
+            let success(present(NominalType.Enumeration(found))) = capture annotation_nominal(sources, declarations,
+                module_mounts, libraries, owner, head) else { continue }
+            if !found.is(origin) { continue }
+            var substitutions = Map<List<u8>, TypeIdentity>()
+            if let present(app) = concrete.application.as_view() {
+                let template = read declarations[origin.module_index].enumerations[origin.index]
+                var slot = 0usize
+                if written.kind.is(NodeKind.TypeApply) {
+                    let args = node(parsed, child(parsed, written, 1u32))
+                    for pos in args.children.begin..args.children.end {
+                        let arg = node(parsed, parsed.children[pos as usize])
+                        if arg.kind.is(NodeKind.TypeRegionArgument) { continue }
+                        if slot >= app.arguments.len() { break }
+                        if arg.kind.is(NodeKind.TypeName) && arg.children.end - arg.children.begin == 1u32,
+                            let success(sp) = capture name(bytes, parsed, node(parsed, child(parsed, arg, 0u32))) {
+                            let _ = substitutions.insert(sp, app.arguments[slot])
+                        }
+                        slot += 1usize
+                    }
+                }
+                for i in 0usize..template.parameters.len() {
+                    if i < app.arguments.len() && !substitutions.contains_key(template.parameters[i].name) {
+                        let _ = substitutions.insert(template.parameters[i].name.as_slice().to_vec(), app.arguments[i])
+                    }
+                }
+            }
+            for pos in members.children.begin..members.children.end {
+                let mid = parsed.children[pos as usize]
+                let method = node(parsed, mid)
+                if !method.kind.is(NodeKind.Function) { continue }
+                let success(shape) = capture interfaces.method_shape(bytes, parsed, method) else { continue }
+                if shape.name == member_name { return present((owner, extension, mid, take substitutions)) }
+            }
+        }
+    }
+    none
+}
+
+internal fn has_generic_enum_extension_member(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>, target: EnumId, read member_name: List<u8>): bool {
+    find_generic_enum_extension_member(sources, declarations, mounts, libraries, target, member_name).is_present()
+}
+
+internal fn materialize_generic_enum_member(read sources: List<SourceModule>, mut declarations: List<Declarations>,
+    mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
+    mut registry: TypeRegistry, mut applications: ProductApplications, mut pending: Deque<DefinitionWork>,
+    target: EnumId, read member_name: List<u8>, span: Span): Unit throws CheckError {
+    let present((ext_owner, extension, member_id, raw_subs)) = take find_generic_enum_extension_member(sources, declarations, mounts, libraries, target, member_name) else {
+        throw CheckError(CheckPhase.Name, span, "unresolved or inaccessible function")
+    }
+    var substitutions = take raw_subs
+    let _ = substitutions.insert(b"Self".to_vec(), registry.store.identity_named(Pointee.Enumeration(target)))
+    let source = source_file(sources, ext_owner)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    let member = node(parsed, member_id)
+    var offset = 0u32
+    let count = member.children.end - member.children.begin
+    while offset < count && node(parsed, child(parsed, member, offset)).kind.is(NodeKind.Attribute) { offset += 1u32 }
+    let (_, header, locals) = try signature_header(mut registry.store, bytes, parsed, ActiveItem(member_id, offset, false),
+        sources[ext_owner].parent.is_present(), present(InherentOwner.Enumeration(target)))
+    var stored_header = take header
+    stored_header.visibility = ModuleVisibility.Public
+    if stored_header.region_binder.is_none() {
+        let ext = node(parsed, extension.id)
+        let binder_offset = extension.offset + (interfaces.unsafe_extension(bytes, parsed, extension) as u32)
+        let binder = node(parsed, child(parsed, ext, binder_offset))
+        if binder.kind.is(NodeKind.GenericParameters) {
+            for pos in binder.children.begin..binder.children.end {
+                let parameter = node(parsed, parsed.children[pos as usize])
+                if parameter.operation.is_present() && parameter.children.end > parameter.children.begin {
+                    let token = parsed.tokens[parameter.operation.or_panic() as usize].span
+                    if read bytes[token.begin as usize..token.end as usize] == b"region" {
+                        stored_header.region_binder = present(child(parsed, parameter, 0u32))
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let header_idx = declarations[ext_owner].function_headers.len()
+    let declaration = FunctionDeclaration(ext_owner, header_idx)
+    let _ = declarations[target.module_index].inherent_methods.insert((1u8, target.index, member_name.as_slice().to_vec()), declaration)
+    if stored_header.generics.is_present() {
+        let module_mounts = read mounts[sources[ext_owner].package_index]
+        var resolved = List<GenericObligations>()
+        if let present(sig) = stored_header.generics.as_view() {
+            for p in 0usize..sig.bounds.len() {
+                resolved.push(try super.obligations.resolve_generic_obligations(mut registry.store, sources, declarations,
+                    module_mounts, libraries, ext_owner, sig.bounds, p, sig.regions, sig.names))
+            }
+        }
+        if stored_header.generics.is_present() {
+            let sig = stored_header.generics.as_mut().or_panic()
+            var p = 0usize
+            for ob in take resolved {
+                sig.bounds[p].nominal = take ob
+                p += 1usize
+            }
+            if let GenericType.DeferredResult(rid) = sig.result {
+                let ann = node(parsed, rid)
+                if !(try contains_generic_parameter(bytes, parsed, ann, sig.names)),
+                    let success(dt) = capture resolve_substituted_target_type(sources, mut declarations, mut layouts, mounts, libraries,
+                        mut registry, mut applications, ext_owner, InherentOwner.Enumeration(target), substitutions, ann, b"", true) {
+                    sig.result = GenericType.Store(dt.id())
+                }
+            }
+            for p in 0usize..sig.parameters.len() {
+                if let GenericType.DeferredParameter(pid, by_read) = sig.parameters[p] {
+                    let ann = node(parsed, pid)
+                    if !(try contains_generic_parameter(bytes, parsed, ann, sig.names)),
+                        let success(dt) = capture resolve_substituted_target_type(sources, mut declarations, mut layouts, mounts, libraries,
+                            mut registry, mut applications, ext_owner, InherentOwner.Enumeration(target), substitutions, ann,
+                            if by_read { b"read" } else { b"" }, false) {
+                        sig.parameters[p] = GenericType.Store(dt.id())
+                    }
+                }
+            }
+        }
+        let _ = push_aligned_header(mut declarations[ext_owner], take stored_header, none, take locals)
+        return
+    }
+    let fn_idx = declarations[ext_owner].functions.len()
+    var params = List<DataType>()
+    if let present(receiver) = stored_header.method_receiver {
+        params.push(match receiver.access {
+            interfaces.Receiver.Take => registry.store.enumeration_data(target),
+            _ => registry.store.place(Pointee.Enumeration(target), if let interfaces.Receiver.Mut = receiver.access {
+                PointerAccess.Mut
+            } else { PointerAccess.Read })
+        })
+    }
+    for pid in stored_header.parameters.as_slice() {
+        let parameter = node(parsed, *pid)
+        let annotation = node(parsed, child(parsed, parameter, parameter_annotation(parsed, parameter)))
+        let acc = if let present(mode) = parameter.operation {
+            let token = parsed.tokens[mode as usize].span
+            read bytes[token.begin as usize..token.end as usize]
+        } else { b"" }
+        params.push(try resolve_substituted_target_type(sources, mut declarations, mut layouts, mounts, libraries,
+            mut registry, mut applications, ext_owner, InherentOwner.Enumeration(target), substitutions, annotation, acc, false))
+    }
+    let result = try resolve_substituted_target_type(sources, mut declarations, mut layouts, mounts, libraries,
+        mut registry, mut applications, ext_owner, InherentOwner.Enumeration(target), substitutions,
+        node(parsed, stored_header.result), b"", true)
+    let error = if let present(eid) = stored_header.error {
+        present(try resolve_substituted_target_type(sources, mut declarations, mut layouts, mounts, libraries,
+            mut registry, mut applications, ext_owner, InherentOwner.Enumeration(target), substitutions, node(parsed, eid), b"", true))
+    } else { none }
+    let h_decl = stored_header.declaration
+    let h_body = stored_header.body
+    let h_hint = stored_header.inline_hint
+    let h_unsafe = stored_header.unsafe_call
+    let h_track = stored_header.track_caller
+    let param_owner = push_aligned_header(mut declarations[ext_owner], take stored_header, present(fn_idx), take locals)
+    declarations[ext_owner].parameter_owners.push(param_owner)
+    declarations[ext_owner].functions.push(Function(h_decl, h_body, result, take params, true, 0usize, h_hint,
+        h_unsafe, h_track, none, error, none, none, List<usize>()))
+    let _ = declarations[ext_owner].member_substitutions.insert(fn_idx, take substitutions)
+    pending.push_back(DefinitionWork(FunctionId(ext_owner, fn_idx), List<GenericArgument>()))
 }
 
 internal fn materialize_implementation_types(read sources: List<SourceModule>, mut declarations: List<Declarations>,
@@ -939,6 +1231,15 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
     read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry, mut applications: ProductApplications,
     owner: usize, product: ProductId, read substitutions: Map<List<u8>, TypeIdentity>,
     annotation: SyntaxNode, read access: [u8], is_result: bool): DataType throws CheckError {
+    try resolve_substituted_target_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
+        mut applications, owner, InherentOwner.Product(product), substitutions, annotation, access, is_result)
+}
+
+fn resolve_substituted_target_type(read sources: List<SourceModule>, mut declarations: List<Declarations>,
+    mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
+    read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry, mut applications: ProductApplications,
+    owner: usize, target: InherentOwner, read substitutions: Map<List<u8>, TypeIdentity>,
+    annotation: SyntaxNode, read access: [u8], is_result: bool): DataType throws CheckError {
     let source = source_file(sources, owner)
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
@@ -949,17 +1250,29 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
     if ann.kind.is(NodeKind.TypeName) && ann.children.end - ann.children.begin == 1u32 {
         let sp = try name(bytes, parsed, node(parsed, child(parsed, ann, 0u32)))
         if sp.as_slice() == b"Self" {
-            let self_id = registry.store.identity_named(Pointee.Product(product))
+            let self_id = if let present(found) = substitutions.get(sp) { *found } else {
+                match target {
+                    InherentOwner.Product(product) => registry.store.identity_named(Pointee.Product(product)),
+                    InherentOwner.Enumeration(enumeration) => registry.store.identity_named(Pointee.Enumeration(enumeration)),
+                    _ => TypeIdentity.unknown()
+                }
+            }
             return try identity_to_data(mut registry.store, self_id, declarations, layouts, access, ann.span)
         }
         if let present(found) = substitutions.get(sp) {
             return try identity_to_data(mut registry.store, *found, declarations, layouts, access, ann.span)
         }
     }
+    if ann.kind.is(NodeKind.TypeProjection) ||
+        (ann.kind.is(NodeKind.TypeName) && ann.children.end - ann.children.begin == 2u32),
+        let present(resolved) = resolve_application_projection(sources, mut declarations, mounts, libraries, mut registry,
+            mut applications, owner, substitutions, ann, 0usize) {
+        return resolved
+    }
     if ann.kind.is(NodeKind.TypeOptional) {
         let inner = node(parsed, child(parsed, ann, 0u32))
-        let res = try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
-            mut applications, owner, product, substitutions, inner, b"", false)
+        let res = try resolve_substituted_target_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
+            mut applications, owner, target, substitutions, inner, b"", false)
         if let present(payload) = registry.store.copy_payload(res) {
             if let mettle_types.CopyPayload.ReadEnumeration(e) = payload,
                 declarations[e.module_index].enumerations[e.index].copyable {
@@ -992,10 +1305,10 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
         if arguments.children.end - arguments.children.begin == 2u32 {
             let ok_s = try generic_type_argument(parsed, child(parsed, arguments, 0u32))
             let err_s = try generic_type_argument(parsed, child(parsed, arguments, 1u32))
-            let ok = try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
-                mut applications, owner, product, substitutions, ok_s, b"", false)
-            let err = try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
-                mut applications, owner, product, substitutions, err_s, b"", false)
+            let ok = try resolve_substituted_target_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
+                mut applications, owner, target, substitutions, ok_s, b"", false)
+            let err = try resolve_substituted_target_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
+                mut applications, owner, target, substitutions, err_s, b"", false)
             if let present(ok_p) = registry.store.effect_payload(ok),
                 let present(err_p) = registry.store.effect_payload(err) {
                 return registry.store.outcome_data(OutcomeType(ok_p, err_p))
@@ -1012,21 +1325,21 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
             let op = try operator_span(parsed, view)
             let mode = read bytes[op.begin as usize..op.end as usize]
             let inner = node(parsed, child(parsed, view, 0u32))
-            return try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
-                mut applications, owner, product, substitutions, inner, mode, false)
+            return try resolve_substituted_target_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
+                mut applications, owner, target, substitutions, inner, mode, false)
         }
     }
     if ann.kind.is(NodeKind.TypeBorrow) && ann.children.end - ann.children.begin == 1u32 {
         let op = try operator_span(parsed, ann)
         let mode = read bytes[op.begin as usize..op.end as usize]
         let inner = node(parsed, child(parsed, ann, 0u32))
-        return try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
-            mut applications, owner, product, substitutions, inner, mode, false)
+        return try resolve_substituted_target_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
+            mut applications, owner, target, substitutions, inner, mode, false)
     }
     if ann.kind.is(NodeKind.TypeSlice) && ann.children.end - ann.children.begin == 1u32 {
         let elem = node(parsed, child(parsed, ann, 0u32))
-        let resolved_elem = try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
-            mut applications, owner, product, substitutions, elem, b"", false)
+        let resolved_elem = try resolve_substituted_target_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
+            mut applications, owner, target, substitutions, elem, b"", false)
         if read access == b"mut" {
             if let present(Scalar.U8) = resolved_elem.scalar() {
                 return registry.store.mutable_bytes(SliceBacking.Anonymous)
@@ -1046,16 +1359,16 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
         let pt = node(parsed, child(parsed, ann, 0u32))
         if pt.kind.is(NodeKind.TypeSlice) && pt.children.end - pt.children.begin == 1u32 {
             let elem = node(parsed, child(parsed, pt, 0u32))
-            let resolved_elem = try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
-                mut applications, owner, product, substitutions, elem, b"", false)
+            let resolved_elem = try resolve_substituted_target_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
+                mut applications, owner, target, substitutions, elem, b"", false)
             if let present(Scalar.U8) = resolved_elem.scalar() {
                 return registry.store.byte_slice_pointer(acc)
             }
             let slice_tid = registry.store.slice_type(resolved_elem.id())
             return DataType.Store(registry.store.pointer_type(slice_tid, mode))
         }
-        let res = try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
-            mut applications, owner, product, substitutions, pt, b"", false)
+        let res = try resolve_substituted_target_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
+            mut applications, owner, target, substitutions, pt, b"", false)
         return if let present(_) = registry.store.pointer_of(res) { DataType.Store(registry.store.pointer_type(res.id(), mode)) } else if let present(s) = res.scalar() { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Scalar(s))) } else if let present(p) = registry.store.product_of(res) { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Product(p))) } else if let present(e) = registry.store.enumeration_of(res) { registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Enumeration(e))) } else if let present(shape) = registry.store.erased_of(res) { registry.store.erased_data(shape) } else if let present(payload) = registry.store.optional_payload_of(res) { DataType.Store(registry.store.thin_pointer_type(mettle_types.ThinPointer(acc, Pointee.from_optional(payload)))) } else if registry.store.is_text_data(res) || registry.store.tracked_slice_of(res).is_present() || registry.store.mutable_bytes_of(res).is_present() || registry.store.region_product_of(res).is_present() || registry.store.exclusive_byte_descriptor_of(res).is_present() {
             if let present(tid) = declarations[owner].typed_annotations.get(pt.span.begin) {
                 return registry.store.thin_pointer(mettle_types.ThinPointer(acc, Pointee.Store(*tid)))
@@ -1080,8 +1393,8 @@ fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: 
         if ann.kind.is(NodeKind.TypeTuple) {
             var comps = List<TypeId>()
             for pos in ann.children.begin..ann.children.end {
-                let comp = try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
-                    mut applications, owner, product, substitutions, node(parsed, parsed.children[pos as usize]), b"", false)
+                let comp = try resolve_substituted_target_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
+                    mut applications, owner, target, substitutions, node(parsed, parsed.children[pos as usize]), b"", false)
                 comps.push(comp.id())
             }
             let size = comps.len() as u32

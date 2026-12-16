@@ -13,6 +13,7 @@ import super.erasure.{ erased_call, erased_local, store_erased_shape }
 import super.store_support.{ copy_payload_to_store_id, identity_to_generic_arg, identity_to_value_type, is_mutable_slice_value, require_value_type, slice_element_to_pointee, store_deref_info, store_enum_id, store_generic_arg, store_index_info, store_is_bytes, store_is_text, store_product_id, store_scalar, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar }
 import super.super.interface_solving.interfaces
 import super.super.types.nominal_types.{ product_pointee, read_product_type, signature_type }
+import super.super.generics.materialization.has_generic_enum_extension_member
 
 internal copy enum ReceiverCall { Checked(ValueType?), Resolve(FunctionId?, bool) }
 
@@ -454,6 +455,33 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
             record_read_wrappers(mut body, parsed, base, receiver_id, input)
             value_receiver = true
             instance = present(target)
+        } else if let present(enumeration) = enum_input, !body.required_constant,
+            has_generic_enum_extension_member(context.sources, context.declarations, context.package_mounts,
+                context.libraries, enumeration, try name(bytes, parsed, member)) {
+            let target = try inherent_method_declaration(context, InherentOwner.Enumeration(enumeration), member, true)
+            if let present(declaration) = target,
+                let present(generic) = context.declarations[declaration.module_index].function_headers[declaration.index].generics.as_view() {
+                if let present(method) = context.declarations[declaration.module_index].function_headers[declaration.index].method_receiver,
+                    let interfaces.Receiver.Take = method.access {
+                    if explicit.is_present() { throw CheckError(CheckPhase.Ownership, receiver_node.span, "consuming enum method requires an owned receiver") }
+                    if value_is_owned(context, input) && placed.is_present() {
+                        let moved = try take_owned_place(context, mut body, base, base, reachable, true)
+                        if moved.is_none() { throw unsupported(receiver_node.span) }
+                    }
+                } else if let present(place) = placed.as_view() {
+                    try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Shared, false)
+                }
+                record_read_wrappers(mut body, parsed, base, receiver_id, input)
+                let types = if callee.kind.is(NodeKind.GenericApply) { present(node(parsed, child(parsed, callee, 1u32))) } else { none }
+                let value = try specialize_typed_call(context, mut body, id, declaration, generic, types, arguments, reachable, capturing, false, none)
+                body.record(id, Fact(value, none, none))
+                return ReceiverCall.Checked(value)
+            }
+            if target.is_none() && has_generic_enum_extension_member(context.sources, context.declarations,
+                context.package_mounts, context.libraries, enumeration, try name(bytes, parsed, member)) {
+                body.product_demand = present(ProductDemand.GenericEnumMethod(enumeration, try name(bytes, parsed, member), callee.span))
+                throw unsupported(callee.span)
+            }
         } else if !body.required_constant && spelling == b"cmp" && arguments.children.end - arguments.children.begin == 1u32,
             let present(enumeration) = enum_input,
             !context.declarations[enumeration.module_index].enumerations[enumeration.index].has_payloads {
@@ -994,7 +1022,8 @@ fn validate_sort_param_annotation<region r>(read context: Context<region r>, par
 }
 
 internal fn check_sort_call<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
-    closure_arg: NodeId, known_elem: Pointee?, list: ProductId?, by_key: bool, stable: bool, reachable: bool): ValueType? throws CheckError {
+    closure_arg: NodeId, known_elem: Pointee?, list: ProductId?, by_key: bool, stable: bool, reachable: bool,
+    cached: bool = false): ValueType? throws CheckError {
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
     let closure = node(parsed, ungroup(parsed, closure_arg))
@@ -1040,10 +1069,12 @@ internal fn check_sort_call<region r>(read context: Context<region r>, mut body:
         let id1 = try name(bytes, parsed, node(parsed, child(parsed, p1, 0u32)))
         body.bind_local(take id1, super.super.Local(present(elem_vt), Binding.Local(slot_a + 1usize), false))
     }
+    var key_scalar: Scalar? = none
     if by_key {
         let ret_ann = node(parsed, child(parsed, closure, 1u32))
         let key_pt = try product_pointee(context.sources, context.declarations, context.mounts, context.libraries, context.owner.module_index, none, ret_ann)
         let Pointee.Scalar(key_sc) = key_pt else { throw unsupported(ret_ann.span) }
+        if cached { key_scalar = present(key_sc) }
         let exp_key = ValueType.Concrete(key_sc)
         let res_k = try expression(context, mut body, closure_body, reachable, false, false, present(exp_key))
         try require_value_type(context, mut body, res_k, exp_key, node(parsed, closure_body).span)
@@ -1077,7 +1108,7 @@ internal fn check_sort_call<region r>(read context: Context<region r>, mut body:
     body.restore_scope(mark)
     let res = present(ValueType.Concrete(Scalar.Unit))
     let (target_pt, is_list) = if let present(lp) = list { (Pointee.Product(lp), true) } else { (elem_pt, false) }
-    body.record(id, Fact(res, present(Binding.SortSlice(closure_body, slot_a, target_pt, by_key, is_list, stable)), none))
+    body.record(id, Fact(res, present(Binding.SortSlice(closure_body, slot_a, target_pt, by_key, is_list, stable, key_scalar)), none))
     res
 }
 
@@ -1201,8 +1232,8 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
         let part_res = try check_partition_call(context, mut body, id, arguments, element, present(product), reachable)
         return part_res
     }
-    if (spelling == b"sort_by" || spelling == b"sort_by_key" || spelling == b"sort_unstable_by" || spelling == b"sort_unstable_by_key") && arguments.children.end - arguments.children.begin == 1u32,
-        can_inline_sort_closure(context, child(parsed, arguments, 0u32), spelling == b"sort_by_key" || spelling == b"sort_unstable_by_key"),
+    if (spelling == b"sort_by" || spelling == b"sort_by_key" || spelling == b"sort_by_cached_key" || spelling == b"sort_unstable_by" || spelling == b"sort_unstable_by_key") && arguments.children.end - arguments.children.begin == 1u32,
+        can_inline_sort_closure(context, child(parsed, arguments, 0u32), spelling == b"sort_by_key" || spelling == b"sort_by_cached_key" || spelling == b"sort_unstable_by_key"),
         let present(application) = context.declarations[product.module_index].products[product.index].application.as_view(),
         !application.arguments.is_empty(), let present(pointee) = context.types.store.identity_pointee(application.arguments[0usize]),
         let present(alloc_root) = context.libraries.get(b"alloc".to_vec()),
@@ -1215,8 +1246,9 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
             let _ = body.mutable_arguments.insert(base.index, MutArgument.Temporary(receiver_id))
         }
         let sort_res = try check_sort_call(context, mut body, id, child(parsed, arguments, 0u32), present(pointee), present(product),
-            spelling == b"sort_by_key" || spelling == b"sort_unstable_by_key",
-            spelling == b"sort_by" || spelling == b"sort_by_key", reachable)
+            spelling == b"sort_by_key" || spelling == b"sort_by_cached_key" || spelling == b"sort_unstable_by_key",
+            spelling == b"sort_by" || spelling == b"sort_by_key" || spelling == b"sort_by_cached_key", reachable,
+            spelling == b"sort_by_cached_key")
         return ReceiverCall.Checked(sort_res)
     }
     if (spelling == b"retain" || spelling == b"retain_mut") && arguments.children.end - arguments.children.begin == 1u32,
@@ -1276,6 +1308,20 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
         return ReceiverCall.Checked(res)
     }
     var value_receiver = false
+    if let present(place) = placed.as_view(), place.path.root.parameter && place.path.root.index == 0usize &&
+        place.path.fields.is_empty(),
+        let present(binding) = context.declarations[context.owner.module_index].interface_defaults.get(context.owner.index) {
+        let definition = binding.0
+        let witness = binding.1
+        if context.declarations[definition.module_index].interfaces.abstract_methods(definition.index).contains_key(spelling.to_vec()) &&
+            context.declarations[definition.module_index].interfaces.witness_method(witness, spelling.to_vec()).is_none() &&
+            try inherent_instance_target(context, InherentOwner.Product(product), member).is_none() &&
+            has_generic_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
+                context.libraries, product, spelling.to_vec(), false) {
+            body.product_demand = present(ProductDemand.GenericMethod(product, spelling.to_vec(), callee.span))
+            throw unsupported(callee.span)
+        }
+    }
     let bound = if let present(place) = placed.as_view() {
         if let present(target) = try default_witness_method(context, place, member) { present(target) }
         else { try bound_instance_method(context, place, product, member) }
@@ -2588,8 +2634,8 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
                 return try check_partition_call(context, mut body, id, arguments, se, none, reachable)
             }
         }
-        if (spelling == b"sort_by" || spelling == b"sort_unstable_by" || spelling == b"sort_by_key" || spelling == b"sort_unstable_by_key") && arguments.children.end - arguments.children.begin == 1u32 &&
-            can_inline_sort_closure(context, child(parsed, arguments, 0u32), spelling == b"sort_by_key" || spelling == b"sort_unstable_by_key") {
+        if (spelling == b"sort_by" || spelling == b"sort_unstable_by" || spelling == b"sort_by_key" || spelling == b"sort_by_cached_key" || spelling == b"sort_unstable_by_key") && arguments.children.end - arguments.children.begin == 1u32 &&
+            can_inline_sort_closure(context, child(parsed, arguments, 0u32), spelling == b"sort_by_key" || spelling == b"sort_by_cached_key" || spelling == b"sort_unstable_by_key") {
             let is_mut_slice = is_mutable_slice_value(context, body, receiver_id, actual)
             if !is_mut_slice {
                 throw CheckError(CheckPhase.Ownership, receiver_node.span, "sort requires a mutable slice")
@@ -2619,8 +2665,9 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
                 } else { none }
             }
             return ReceiverCall.Checked(try check_sort_call(context, mut body, id, child(parsed, arguments, 0u32), known_elem, none,
-                spelling == b"sort_by_key" || spelling == b"sort_unstable_by_key",
-                spelling == b"sort_by" || spelling == b"sort_by_key", reachable))
+                spelling == b"sort_by_key" || spelling == b"sort_by_cached_key" || spelling == b"sort_unstable_by_key",
+                spelling == b"sort_by" || spelling == b"sort_by_key" || spelling == b"sort_by_cached_key", reachable,
+                spelling == b"sort_by_cached_key"))
         }
     }
     if view_measure {

@@ -870,7 +870,7 @@ extend<K: Ord, V, A: Allocator> SortedMap<K, V, A> {
                     let found = search_node(node, key)
                     let leaf = (*node).leaf
                     if !leaf { node = node_child(node, found.0) }
-                    positions.push(take found.0)
+                    positions.push(found.0)
                     if leaf { break }
                 }
             }
