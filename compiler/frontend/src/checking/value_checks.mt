@@ -1403,6 +1403,21 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
     finish_expression(mut body, id, scalar, binding, byte_view)
 }
 
+// A generic enum declared in scope whose every parameter has a default type.
+fn defaulted_enum_template<region r>(read context: Context<region r>, read spelling: List<u8>): bool {
+    let scope = read context.declarations[context.owner.module_index]
+    let target = if let present(found) = scope.type_names.get(spelling) { present(*found) }
+        else if let present(imported) = scope.imports.get(spelling) { imported.nominal }
+        else { none }
+    let present(NominalType.Enumeration(origin)) = target else { return false }
+    let template = read context.declarations[origin.module_index].enumerations[origin.index]
+    if template.parameters.is_empty() { return false }
+    for parameter in template.parameters.as_slice() {
+        if parameter.default_type.is_none() { return false }
+    }
+    true
+}
+
 internal fn check_name_or_field<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode, id: NodeId,
     reachable: bool, byte_view: bool, expected_value: ValueType?, projecting: bool, array_operand: ArrayOperand): ValueType? throws CheckError {
     let bytes = context.source.bytes.as_slice()
@@ -1681,7 +1696,26 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                 _ => none
             }
             var enum_const: usize? = none
-            if let present(owner) = try enum_owner(context, body, base_node, expected_enum) {
+            // A generic enum named without arguments or an expected type takes its declared
+            // defaults (`Defaulted.Empty`), materialized as for `Defaulted<...>.Empty`.
+            let bare_enum = expected_enum.is_none() && base_node.kind.is(NodeKind.Name)
+            let defaulted_enum = context.declarations[context.owner.module_index].enum_applications.get(base_node.span.begin)
+            let resolved_owner = if bare_enum, let present(eid) = defaulted_enum { present(*eid) }
+                else if bare_enum {
+                    match capture enum_owner(context, body, base_node, expected_enum) {
+                        success(o) => o,
+                        failure(error) => {
+                            if let CheckPhase.Feature = error.phase {
+                                let spelling = try name(bytes, parsed, base_node)
+                                if defaulted_enum_template(context, spelling) {
+                                    body.product_demand = present(ProductDemand.GenericApplyProduct(context.owner.module_index, base, base_node.span))
+                                }
+                            }
+                            throw error
+                        }
+                    }
+                } else { try enum_owner(context, body, base_node, expected_enum) }
+            if let present(owner) = resolved_owner {
                 let enumeration = read context.declarations[owner.module_index].enumerations[owner.index]
                 let member = node(parsed, child(parsed, item, 1u32))
                 let spelling = try name(bytes, parsed, member)

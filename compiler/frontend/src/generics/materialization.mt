@@ -993,8 +993,10 @@ internal fn materialize_generic_apply_product(read sources: List<SourceModule>, 
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
     let callee = node(parsed, callee_id)
-    let path = node(parsed, child(parsed, callee, 0u32))
-    let actuals = node(parsed, child(parsed, callee, 1u32))
+    // A bare name (`Defaulted.Empty`) applies only declared defaults.
+    let bare = callee.kind.is(NodeKind.Name)
+    let path = if bare { callee } else { node(parsed, child(parsed, callee, 0u32)) }
+    let actuals = if bare { callee } else { node(parsed, child(parsed, callee, 1u32)) }
     let module_mounts = read mounts[sources[scope].package_index]
     let target = if path.kind.is(NodeKind.Name) {
         let sp = try name(bytes, parsed, path)
@@ -1060,7 +1062,8 @@ internal fn materialize_generic_apply_product(read sources: List<SourceModule>, 
     let mode = if outer_env.is_empty() { TypeBindings.Empty } else { TypeBindings.Outer }
     var args = with_capacity<TypeIdentity>(param_count)
     var supplied_count = 0usize
-    for pos in actuals.children.begin..actuals.children.end {
+    let first_actual = if bare { actuals.children.end } else { actuals.children.begin }
+    for pos in first_actual..actuals.children.end {
         let raw = node(parsed, parsed.children[pos as usize])
         if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
         let actual = try generic_type_argument(parsed, parsed.children[pos as usize])

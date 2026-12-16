@@ -755,9 +755,11 @@ internal fn substitute(read store: mettle_types.TypeStore, value: GenericType, r
                 (scalar.is_signed() && (count & (1u128 << (scalar.integer_width() - 1u32))) != 0u128) { return none }
             let array = mettle_types.ScalarArray(element, count as usize)
             if array.hosted_layout().is_none() { return none }
-            if mode == 1u8 { present(store.place(Pointee.Array(array), PointerAccess.Read)) }
-            else if mode == 2u8 { present(store.place(Pointee.Array(array), PointerAccess.Mut)) }
-            else { store.find_array_data(array) }
+            if mode == 1u8 {
+                if let present(found) = store.find_place(Pointee.Array(array), PointerAccess.Read) { present(DataType.Store(found)) } else { none }
+            } else if mode == 2u8 {
+                if let present(found) = store.find_place(Pointee.Array(array), PointerAccess.Mut) { present(DataType.Store(found)) } else { none }
+            } else { store.find_array_data(array) }
         },
         GenericType.DirectCallback(slot, _) => match arguments[slot] {
             GenericArgument.Store(_) => generic_value_argument(store, arguments[slot]),
@@ -805,9 +807,13 @@ internal fn substitute_value(read store: mettle_types.TypeStore, value: GenericT
                 (scalar.is_signed() && (count & (1u128 << (scalar.integer_width() - 1u32))) != 0u128) { return none }
             let array = mettle_types.ScalarArray(element, count as usize)
             if array.hosted_layout().is_none() { return none }
-            if mode == 1u8 { present(ValueType.from_data(store, store.place(Pointee.Array(array), PointerAccess.Read))) }
-            else if mode == 2u8 { present(ValueType.from_data(store, store.place(Pointee.Array(array), PointerAccess.Mut))) }
-            else { present(ValueType.Array(array)) }
+            if mode == 1u8 {
+                let present(found) = store.find_place(Pointee.Array(array), PointerAccess.Read) else { return none }
+                present(ValueType.from_data(store, DataType.Store(found)))
+            } else if mode == 2u8 {
+                let present(found) = store.find_place(Pointee.Array(array), PointerAccess.Mut) else { return none }
+                present(ValueType.from_data(store, DataType.Store(found)))
+            } else { present(ValueType.Array(array)) }
         },
         GenericType.Store(id) => {
             if let present((index, _)) = store.read_slice_generic_param_of(id) {
@@ -863,8 +869,8 @@ fn substitute_mut(mut store: mettle_types.TypeStore, value: GenericType, read ar
                 (scalar.is_signed() && (count & (1u128 << (scalar.integer_width() - 1u32))) != 0u128) { return none }
             let array = mettle_types.ScalarArray(element, count as usize)
             if array.hosted_layout().is_none() { return none }
-            present(if mode == 1u8 { store.place(Pointee.Array(array), PointerAccess.Read) }
-                else if mode == 2u8 { store.place(Pointee.Array(array), PointerAccess.Mut) } else { store.array_data(array) })
+            present(if mode == 1u8 { store.ensure_place(Pointee.Array(array), PointerAccess.Read) }
+                else if mode == 2u8 { store.ensure_place(Pointee.Array(array), PointerAccess.Mut) } else { store.array_data(array) })
         },
         GenericType.Store(tid) => {
             if let present(index) = store.generic_param_slot(tid) {
@@ -2087,6 +2093,12 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
                 }
                 inferred[slot] = present(identity)
                 let array = mettle_types.ScalarArray(element, count)
+                // An inferred length can name an array whose views were never interned.
+                if mode != 0u8 && context.types.store.find_place(Pointee.Array(array),
+                    if mode == 1u8 { PointerAccess.Read } else { PointerAccess.Mut }).is_none() {
+                    body.product_demand = present(ProductDemand.ArrayType(array, span))
+                    throw unsupported(span)
+                }
                 if mode == 1u8 {
                     let required = context.types.store.place(Pointee.Array(array), PointerAccess.Read)
                     completes = (try call_argument(context, mut body, argument, reachable && completes, required)) && completes

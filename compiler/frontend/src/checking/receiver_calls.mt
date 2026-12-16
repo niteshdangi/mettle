@@ -105,6 +105,23 @@ internal fn partition_predicate<region r>(read context: Context<region r>, argum
     (child(parsed, parameter, 0u32), predicate)
 }
 
+// `Enum<Args>.Variant(...)`: the explicit application, materialized on demand like a unit variant's.
+fn applied_enum_owner<region r>(read context: Context<region r>, mut body: Body, base: NodeId, receiver_node: SyntaxNode,
+    expected: EnumId?): EnumId? throws CheckError {
+    if let present(eid) = context.declarations[context.owner.module_index].enum_applications.get(receiver_node.span.begin) {
+        return present(*eid)
+    }
+    match capture enum_owner(context, body, receiver_node, expected) {
+        success(found) => found,
+        failure(error) => {
+            if let CheckPhase.Feature = error.phase {
+                body.product_demand = present(ProductDemand.GenericApplyProduct(context.owner.module_index, base, receiver_node.span))
+            }
+            throw error
+        }
+    }
+}
+
 internal fn check_receiver_call<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode,
     id: NodeId, callee: SyntaxNode, path: SyntaxNode, arguments: SyntaxNode, reachable: bool, 
     capturing: bool, byte_view: bool, expected_value: ValueType?): ReceiverCall throws CheckError {
@@ -206,7 +223,11 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
         present(ValueType.Store(tid)) => store_enum_id(context, tid),
         _ => none
     }
-    if !is_value, !body.required_constant, let present(owner) = try enum_owner(context, body, receiver_node, expected_enum),
+    let receiver_enum = if is_value || body.required_constant { none }
+        else if receiver_node.kind.is(NodeKind.GenericApply) {
+            try applied_enum_owner(context, mut body, base, receiver_node, expected_enum)
+        } else { try enum_owner(context, body, receiver_node, expected_enum) }
+    if let present(owner) = receiver_enum,
         context.declarations[owner.module_index].enumerations[owner.index].variant_indices.contains_key(try name(bytes, parsed, member)) {
         let enumeration = read context.declarations[owner.module_index].enumerations[owner.index]
         if !enumeration.has_payloads || (!enumeration.copyable && !enumeration.value_eligible && enumeration.payload_layout.is_none()) {
@@ -1845,7 +1866,11 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                 return ReceiverCall.Checked(res)
             }
         }
-        if spelling == b"cmp" && arguments.children.end - arguments.children.begin == 1u32 {
+        // A generic `implements Ord` extension (e.g. `List<T>: Ord`) is materialized below; the
+        // structural compare is only for products without a `cmp` of their own.
+        if spelling == b"cmp" && arguments.children.end - arguments.children.begin == 1u32 &&
+            (!sized || !has_generic_extension_member(context.types.store, context.sources, context.declarations,
+                context.package_mounts, context.libraries, product, b"cmp".to_vec(), false)) {
             let arg0 = child(parsed, arguments, 0u32)
             let exp_arg = if !sized { ValueType.ReadByteProduct(product) } else { ValueType.ReadProduct(product) }
             let av = try expression(context, mut body, arg0, reachable, false, false, present(exp_arg))

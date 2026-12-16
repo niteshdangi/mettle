@@ -228,6 +228,14 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                     continue
                 }
                 let target = try product_pointee(sources, declarations, package_mounts, libraries, id.module_index, none, pointee)
+                // A viewed scalar payload (`Value(read i32 from r)`) is a thin read pointer.
+                if let Pointee.Scalar(scalar) = target, scalar.has_scalar_storage() {
+                    let present(_) = layout.append(ObjectLayout(8u64, 8u64)) else {
+                        throw CheckError(CheckPhase.Type, annotation.span, "enum size exceeds target address space")
+                    }
+                    types.push(store.ensure_place(Pointee.Scalar(scalar), PointerAccess.Read))
+                    continue
+                }
                 let Pointee.Product(product) = target else { throw unsupported(pointee.span) }
                 let fat = has_byte_tail(store, layouts[product.module_index][product.index])
                 let present(_) = layout.append(ObjectLayout(if fat { 16u64 } else { 8u64 }, 8u64)) else {

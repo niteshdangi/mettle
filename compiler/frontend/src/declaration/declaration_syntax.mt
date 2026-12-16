@@ -533,11 +533,28 @@ internal fn signature_header(mut store: mettle_types.TypeStore, read bytes: [u8]
     let generics = if generic {
         let generics = node(parsed, child(parsed, item, offset + 1u32))
         let parameter = node(parsed, child(parsed, generics, 0u32))
-        if generics.children.end - generics.children.begin == 1u32,
-            let present(token) = parameter.operation,
-            let marker = parsed.tokens[token as usize].span,
-            read bytes[marker.begin as usize..marker.end as usize] == b"region" {
-            if parameter.children.end - parameter.children.begin != 1u32 { throw unsupported(generics.span) }
+        // Region-only binders (`<region a, region b>`) have nothing to specialize, so they take the
+        // region-binder path; the first region is the binder, as for extension binders.
+        var only_regions = generics.children.end > generics.children.begin
+        var region_names = List<List<u8>>()
+        for at in generics.children.begin..generics.children.end {
+            let candidate = node(parsed, parsed.children[at as usize])
+            var is_region = false
+            if let present(token) = candidate.operation {
+                let marker = parsed.tokens[token as usize].span
+                if read bytes[marker.begin as usize..marker.end as usize] == b"region" { is_region = true }
+            }
+            if !is_region { only_regions = false; break }
+            if candidate.children.end - candidate.children.begin != 1u32 { throw unsupported(generics.span) }
+            let spelling = try name(bytes, parsed, node(parsed, child(parsed, candidate, 0u32)))
+            for existing in region_names.as_slice() {
+                if existing.as_slice() == spelling.as_slice() {
+                    throw CheckError(CheckPhase.Name, candidate.span, "duplicate region parameter")
+                }
+            }
+            region_names.push(take spelling)
+        }
+        if only_regions {
             region_binder = present(child(parsed, parameter, 0u32))
             none
         } else {

@@ -268,7 +268,7 @@ internal fn same_type_identity(a: TypeIdentity, b: TypeIdentity): bool {
 }
 
 internal fn generated_constructor<region r>(read context: Context<region r>, nominal: ProductId?, span: Span,
-    expected_value: ValueType? = none): ProductId? throws CheckError {
+    expected_value: ValueType? = none, generic_template: bool = false): ProductId? throws CheckError {
     if let present(target) = nominal {
         let target_prod = read context.declarations[target.module_index].products[target.index]
         if target_prod.name.as_slice() == b"VaList" {
@@ -289,13 +289,15 @@ internal fn generated_constructor<region r>(read context: Context<region r>, nom
             id = exp
         }
         let owner = read context.declarations[context.owner.module_index]
+        // A generic template body is checked with its header index as owner, not a function index.
+        let function_owner = !generic_template && context.owner.index < owner.parameter_owners.len()
         if id.is(target) && !context.declarations[target.module_index].products[target.index].parameters.is_empty() {
             let tpl = read context.declarations[target.module_index].products[target.index]
             let pcount = tpl.parameters.len()
             var wanted = List<TypeIdentity>()
             var all_found = true
-            let subs_opt = owner.member_substitutions.get(context.owner.index)
-            let hdr_idx = owner.parameter_owners[context.owner.index]
+            let subs_opt = owner.member_substitutions.get(if function_owner { context.owner.index } else { usize.MAX })
+            let hdr_idx = if function_owner { owner.parameter_owners[context.owner.index] } else { owner.function_headers.len() }
             let gen_opt = if !context.type_arguments.is_empty() && hdr_idx < owner.function_headers.len() {
                 owner.function_headers[hdr_idx].generics.as_view()
             } else { none }
@@ -317,7 +319,7 @@ internal fn generated_constructor<region r>(read context: Context<region r>, nom
                 var self_ti: TypeIdentity? = none
                 if let present(subs) = subs_opt, let present(st) = subs.get(b"Self".to_vec()) {
                     self_ti = present(*st)
-                } else if owner.interface_defaults.contains_key(context.owner.index) {
+                } else if function_owner && owner.interface_defaults.contains_key(context.owner.index) {
                     let fn_params = read owner.functions[context.owner.index].parameters
                     if !fn_params.is_empty() {
                         self_ti = if let present((p, _)) = context.types.store.product_place(fn_params[0usize]) { context.types.store.find_identity_named(Pointee.Product(p)) } else if let present(p) = context.types.store.product_of(fn_params[0usize]) { context.types.store.find_identity_named(Pointee.Product(p)) } else if let present(p) = context.types.store.read_byte_product_of(fn_params[0usize]) { context.types.store.find_identity_named(Pointee.Product(p)) } else { none }
@@ -343,7 +345,7 @@ internal fn generated_constructor<region r>(read context: Context<region r>, nom
                 }
             }
         }
-        if owner.interface_defaults.contains_key(context.owner.index) {
+        if function_owner && owner.interface_defaults.contains_key(context.owner.index) {
             let function = read owner.functions[context.owner.index]
             if !function.parameters.is_empty(), context.types.store.product_of(function.parameters[0usize]).is_present(),
                 let present(result) = context.types.store.product_of(function.result),
@@ -352,7 +354,7 @@ internal fn generated_constructor<region r>(read context: Context<region r>, nom
                 id = result
             }
         }
-        if !context.type_arguments.is_empty() {
+        if function_owner && !context.type_arguments.is_empty() {
             let header = read owner.function_headers[owner.parameter_owners[context.owner.index]]
             if let present(generic) = header.generics.as_view(),
                 let present((origin, _)) = dependent_product_parts(generic.result), origin.is(target),

@@ -2012,6 +2012,27 @@ pub parent fn lower_call<region r>(mut builder: Builder<region r>, read sources:
                 }
             }
         }
+    } else if item.kind.is(NodeKind.Call), let present(Binding.Construct(prod)) = fact.binding {
+        // A generated constructor names its fields; arguments run in source order.
+        let args_node = parsed.nodes[child(parsed, item, 1usize).index as usize]
+        let supplied_n = (args_node.children.end - args_node.children.begin) as usize
+        let pfields = read checked[prod.module_index].products[prod.index].fields
+        if supplied_n == count && supplied_n == pfields.len() {
+            for ai in 0usize..supplied_n {
+                let raw_arg = parsed.children[args_node.children.begin as usize + ai]
+                if parsed.nodes[raw_arg.index as usize].kind.is(NodeKind.NamedArgument) {
+                    let lbl_node = parsed.nodes[child(parsed, parsed.nodes[raw_arg.index as usize], 0usize).index as usize]
+                    let lbl = read source.bytes.as_slice()[lbl_node.span.begin as usize..lbl_node.span.end as usize]
+                    for fi in 0usize..pfields.len() {
+                        if pfields[fi].name.as_slice() == lbl {
+                            param_map[ai] = fi
+                            any_named = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
     }
     while index > 0usize {
         index -= 1usize
@@ -2050,8 +2071,8 @@ pub parent fn lower_call<region r>(mut builder: Builder<region r>, read sources:
             let loaded = try builder.load(value, item.span)
             arguments[index] = loaded.slot
         } else if let present(Binding.Construct(prod)) = fact.binding,
-            index < checked[prod.module_index].products[prod.index].fields.len() {
-            let fdt = try field_data_type(mut builder.types, checked[prod.module_index].products[prod.index].fields[index].field_type, item.span)
+            target_idx < checked[prod.module_index].products[prod.index].fields.len() {
+            let fdt = try field_data_type(mut builder.types, checked[prod.module_index].products[prod.index].fields[target_idx].field_type, item.span)
             if let present(coerced) = try coerce_call_arg(mut builder, checked, value, fdt, id.index, item.span, mut temp_forget_roots) {
                 arguments[index] = coerced.slot
             } else if let present(st) = builder.types.stored_type(value.value_type), !owns_value(checked, builder.types, st), builder.types.stored_type(fdt).is_none() {
@@ -2084,8 +2105,8 @@ pub parent fn lower_call<region r>(mut builder: Builder<region r>, read sources:
             target_idx < checked[t.module_index].functions[t.index].parameters.len() {
             present(checked[t.module_index].functions[t.index].parameters[target_idx])
         } else if let present(Binding.Construct(prod)) = fact.binding,
-            position < checked[prod.module_index].products[prod.index].fields.len() {
-            match capture field_data_type(mut builder.types, checked[prod.module_index].products[prod.index].fields[position].field_type, item.span) {
+            target_idx < checked[prod.module_index].products[prod.index].fields.len() {
+            match capture field_data_type(mut builder.types, checked[prod.module_index].products[prod.index].fields[target_idx].field_type, item.span) {
                 success(dt) => present(dt),
                 failure(_) => none
             }
@@ -2115,7 +2136,7 @@ pub parent fn lower_call<region r>(mut builder: Builder<region r>, read sources:
             }
         } else {
             moved = true
-            let dst_pos = if any_named { target_idx } else { position }
+            let dst_pos = if any_named && call_target_opt.is_present() { target_idx } else { position }
             move_arguments.push((dst_pos, value))
         }
         if did_borrow, let present(r) = value.root {
@@ -2482,6 +2503,16 @@ pub parent fn lower_call<region r>(mut builder: Builder<region r>, read sources:
         present(Binding.Construct(product)) => {
             let present(raw_result) = value_type(mut builder.types, fact) else { throw LoweringError.Inconsistent(item.span) }
             let result = if builder.types.region_product_of(raw_result).is_present() { raw_result } else { builder.types.product_data(product) }
+            if any_named {
+                var reordered = with_capacity<usize>(arguments.len())
+                reordered.resize(arguments.len(), 0usize)
+                for ai in 0usize..arguments.len() {
+                    if ai < param_map.len() && param_map[ai] < reordered.len() {
+                        reordered[param_map[ai]] = arguments[ai]
+                    }
+                }
+                arguments = reordered
+            }
             builder.emit_value(Operation.Construct(product, take arguments), result, item.span)
             if owns_value(checked, builder.types, result) { try builder.protect(result, item.span) }
             for tr in temp_borrowed_roots.as_slice() {

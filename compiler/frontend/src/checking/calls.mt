@@ -1712,13 +1712,37 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
             if arguments.children.end - arguments.children.begin != fields.len() as u32 {
                 throw CheckError(CheckPhase.Type, item.span, "constructor argument count does not match its fields")
             }
+            // Arguments are checked in source order; a named argument selects its field.
+            var field_order = List<usize>()
+            var supplied = List<bool>()
+            supplied.resize(fields.len(), false)
+            for position in 0usize..fields.len() {
+                let raw = node(parsed, child(parsed, arguments, position as u32))
+                var selected = position
+                if raw.kind.is(NodeKind.NamedArgument) && raw.children.end - raw.children.begin == 2u32 {
+                    let spelled = try name(bytes, parsed, node(parsed, child(parsed, raw, 0u32)))
+                    selected = fields.len()
+                    for candidate in 0usize..fields.len() {
+                        if fields[candidate].name.as_slice() == spelled.as_slice() { selected = candidate; break }
+                    }
+                    if selected == fields.len() { throw CheckError(CheckPhase.Name, raw.span, "unknown field") }
+                }
+                if supplied[selected] { throw CheckError(CheckPhase.Name, raw.span, "duplicate constructor field argument") }
+                supplied[selected] = true
+                field_order.push(selected)
+            }
             var completes = true
-            for field_index in 0usize..fields.len() {
+            for position in 0usize..fields.len() {
+                let field_index = field_order[position]
                 let field = read fields[field_index]
                 if !(try super.places.product_field_visible(context, product, field_index, context.owner.module_index)) {
                     throw CheckError(CheckPhase.Name, callee.span, "constructor has a private product field")
                 }
-                let argument = child(parsed, arguments, field_index as u32)
+                let raw_argument = child(parsed, arguments, position as u32)
+                let argument = if node(parsed, raw_argument).kind.is(NodeKind.NamedArgument) &&
+                    node(parsed, raw_argument).children.end - node(parsed, raw_argument).children.begin == 2u32 {
+                    child(parsed, node(parsed, raw_argument), 1u32)
+                } else { raw_argument }
                 let span = node(parsed, argument).span
             if let present(view) = super.places.stored_scalar_view(context, product, field_index) {
                 completes = (try call_argument(context, mut body, argument, reachable && completes, view)) && completes
@@ -1827,7 +1851,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                 let expected = try value_field_type(context.types.store, field.field_type, span)
                 let owner = read context.declarations[context.owner.module_index]
                 let has_owner_fn = !body.required_constant && context.owner.index < owner.functions.len()
-                let actual = if field_index == 0usize && first_value.is_present() {
+                let actual = if position == 0usize && field_index == 0usize && first_value.is_present() {
                     first_value
                 } else if has_owner_fn && owner.interface_defaults.contains_key(context.owner.index) &&
                     owner.functions[context.owner.index].result.is(context.types.store.product_data(product)),

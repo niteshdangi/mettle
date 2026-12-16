@@ -1414,10 +1414,28 @@ extend<T: PartialEq<U>, U, A1: Allocator, A2: Allocator> List<T, A1> implements 
 }
 extend<T: Eq, A: Allocator> List<T, A> implements Eq {}
 extend<T: PartialOrd, A1: Allocator, A2: Allocator> List<T, A1> implements PartialOrd<List<T, A2>> {
-    fn partial_cmp(read other: List<T, A2>): Ordering? { self.as_slice().partial_cmp(other.as_slice()) }
+    fn partial_cmp(read other: List<T, A2>): Ordering? {
+        var i = 0usize
+        while i < self.len && i < other.len {
+            match self.as_slice()[i].partial_cmp(read other.as_slice()[i]) {
+                present(order) => if !order.is_eq() { return present(order) },
+                none => { return none }
+            }
+            i += 1usize
+        }
+        present(self.len.cmp(other.len))
+    }
 }
 extend<T: Ord, A: Allocator> List<T, A> implements Ord {
-    fn cmp(read other: List<T, A>): Ordering { self.as_slice().cmp(other.as_slice()) }
+    fn cmp(read other: List<T, A>): Ordering {
+        var i = 0usize
+        while i < self.len && i < other.len {
+            let order = self.as_slice()[i].cmp(read other.as_slice()[i])
+            if !order.is_eq() { return order }
+            i += 1usize
+        }
+        self.len.cmp(other.len)
+    }
 }
 // Hashes exactly like the slice view, so `List<T>` and `[T]` agree.
 extend<T: Hash, A: Allocator> List<T, A> implements Hash {

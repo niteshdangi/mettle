@@ -1523,7 +1523,7 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
                 return result
             }
         }
-        let present(product) = try generated_constructor(context, target, application.span) else {
+        let present(product) = try generated_constructor(context, target, application.span, none, true) else {
             let args = node(parsed, child(parsed, item, 1u32))
             if signature.constant || args.children.end - args.children.begin != 1u32 ||
                 macro_reference_scope(source, application.span.begin).is_present() { throw unsupported(application.span) }

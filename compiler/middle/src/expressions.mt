@@ -535,7 +535,14 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                                                     child(parsed, arg_n, 1usize)
                                                 } else { arg_id }
                                                 if expr_id.index == id.index {
-                                                    let fi = (ai - args_node.children.begin) as usize
+                                                    var fi = (ai - args_node.children.begin) as usize
+                                                    if arg_n.kind.is(NodeKind.NamedArgument) && arg_n.children.end - arg_n.children.begin >= 2u32 {
+                                                        let lbl_node = parsed.nodes[child(parsed, arg_n, 0usize).index as usize]
+                                                        let lbl = read source.bytes.as_slice()[lbl_node.span.begin as usize..lbl_node.span.end as usize]
+                                                        for pi in 0usize..pfields.len() {
+                                                            if pfields[pi].name.as_slice() == lbl { fi = pi; break }
+                                                        }
+                                                    }
                                                     if fi < pfields.len(), let success(fdt) = capture field_data_type(mut builder.types, pfields[fi].field_type, span) {
                                                         inferred = present(fdt)
                                                         matched_field = true
