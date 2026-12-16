@@ -1179,8 +1179,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                                 let success(spelling) = capture name(bytes, parsed, node(parsed, operand)),
                                 let present(location) = context.resolve(body, spelling) {
                                 let pointee = match location.scalar {
-                                    present(ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.ReadByteProduct(p) |
-                                        ValueType.RegionProduct(p, _) | ValueType.MutReceiverResult(p)) => present(Pointee.Product(p)),
+                                    present(ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.ReadByteProduct(p) | ValueType.RegionProduct(p, _) | ValueType.MutReceiverResult(p)) => present(Pointee.Product(p)),
                                     present(ValueType.Enumeration(e)) => present(Pointee.Enumeration(e)),
                                     present(ValueType.Concrete(s)) => present(Pointee.Scalar(s)),
                                     present(ValueType.Store(tid)) => {
@@ -3997,8 +3996,7 @@ fn owner_word(read words: [u8], read word: [u8]): bool {
 fn call_backing_for_value(read store: mettle_types.TypeStore, formal: DataType, actual: ValueType): SliceBacking? {
     if let present((id, _)) = store.product_place(formal) {
         match actual {
-            ValueType.Product(found) | ValueType.ReadProduct(found) | ValueType.ReadByteProduct(found) |
-                ValueType.MutReceiverResult(found) => {
+            ValueType.Product(found) | ValueType.ReadProduct(found) | ValueType.ReadByteProduct(found) | ValueType.MutReceiverResult(found) => {
                 if id.is(found) { return present(SliceBacking.Anonymous) }
             },
             ValueType.RegionProduct(found, backing) => {
