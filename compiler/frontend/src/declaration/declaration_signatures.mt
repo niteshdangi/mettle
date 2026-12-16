@@ -1661,7 +1661,21 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                         else if writable { store.place(Pointee.Scalar(scalar), PointerAccess.Mut) }
                         else { store.place(Pointee.Scalar(scalar), PointerAccess.Read) }
                     },
-                    InherentOwner.Text => store.text_data(SliceBacking.Anonymous)
+                    InherentOwner.Text => store.text_data(SliceBacking.Anonymous),
+                    InherentOwner.Slice(element) => {
+                        let slice_tid = store.slice_type(element)
+                        let slice_identity = TypeIdentity.Store(slice_tid)
+                        let slice_pointee = store.identity_slice_element(slice_identity)
+                        if store.identity_is_text(slice_identity) {
+                            if writable { store.mutable_bytes(SliceBacking.Anonymous) } else { store.text_data(SliceBacking.Anonymous) }
+                        } else if writable {
+                            DataType.Store(store.view_type(slice_tid, mettle_types.store.records.ParameterMode.Mut))
+                        } else if let present(pt) = slice_pointee, let present(se) = SliceElement.from_pointee(pt) {
+                            store.backing_view(SliceBacking.Anonymous, se)
+                        } else {
+                            DataType.Store(store.view_type(slice_tid, mettle_types.store.records.ParameterMode.Read))
+                        }
+                    }
                 }
                 parameters.push(receiver_type)
             }

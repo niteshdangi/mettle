@@ -882,6 +882,163 @@ internal fn materialize_generic_enum_member(read sources: List<SourceModule>, mu
     let _ = declarations[ext_owner].member_substitutions.insert(fn_idx, take substitutions)
 }
 
+// The member `member_name` of an `extend<T> [T]` block whose binder accepts `element`: a
+// non-generic instance method, with the binder parameter substituted by the element type.
+fn find_generic_slice_extension_member(read store: mettle_types.TypeStore, read sources: List<SourceModule>,
+    read declarations: List<Declarations>, element: TypeId, read member_name: List<u8>): (usize, ActiveItem, NodeId, Map<List<u8>, TypeIdentity>)? {
+    let element_identity = TypeIdentity.Store(element)
+    for owner in 0usize..sources.len() {
+        if declarations[owner].generic_extensions.is_empty() { continue }
+        let source = source_file(sources, owner)
+        let parsed = read source.syntax
+        let bytes = source.bytes.as_slice()
+        for extension in declarations[owner].generic_extensions.as_slice() {
+            let item = node(parsed, extension.id)
+            if !item.kind.is(NodeKind.Extension) { continue }
+            let offset = extension.offset + (interfaces.unsafe_extension(bytes, parsed, extension) as u32)
+            let total = item.children.end - item.children.begin
+            if total != offset + 3u32 { continue }
+            let binder = node(parsed, child(parsed, item, offset))
+            let written = node(parsed, child(parsed, item, offset + 1u32))
+            let members = node(parsed, child(parsed, item, offset + 2u32))
+            if !binder.kind.is(NodeKind.GenericParameters) || !members.kind.is(NodeKind.Members) { continue }
+            if !written.kind.is(NodeKind.TypeSlice) || written.children.end - written.children.begin != 1u32 { continue }
+            let written_element = node(parsed, child(parsed, written, 0u32))
+            if !written_element.kind.is(NodeKind.TypeName) || written_element.children.end - written_element.children.begin != 1u32 { continue }
+            let success(element_name) = capture name(bytes, parsed, node(parsed, child(parsed, written_element, 0u32))) else { continue }
+            var bound = false
+            var unbound = false
+            for gp in binder.children.begin..binder.children.end {
+                let parameter = node(parsed, parsed.children[gp as usize])
+                if parameter.children.end == parameter.children.begin { continue }
+                if let present(operation) = parameter.operation {
+                    let marker = parsed.tokens[operation as usize].span
+                    if read bytes[marker.begin as usize..marker.end as usize] != b"region" { unbound = true }
+                    continue
+                }
+                let success(parameter_name) = capture name(bytes, parsed, node(parsed, child(parsed, parameter, 0u32))) else {
+                    unbound = true
+                    continue
+                }
+                if parameter_name == element_name { bound = true } else { unbound = true }
+            }
+            if !bound || unbound { continue }
+            var substitutions = Map<List<u8>, TypeIdentity>()
+            let _ = substitutions.insert(element_name.as_slice().to_vec(), element_identity)
+            if !meets_copy_bounds(store, sources, declarations, owner, binder, substitutions) { continue }
+            for pos in members.children.begin..members.children.end {
+                let mid = parsed.children[pos as usize]
+                let method = node(parsed, mid)
+                if !method.kind.is(NodeKind.Function) { continue }
+                let success(shape) = capture interfaces.method_shape(bytes, parsed, method) else { continue }
+                if shape.name != member_name { continue }
+                let instance = match shape.receiver_mode {
+                    interfaces.Receiver.Read | interfaces.Receiver.Mut => true,
+                    _ => false
+                }
+                var generic = false
+                for ci in method.children.begin..method.children.end {
+                    if node(parsed, parsed.children[ci as usize]).kind.is(NodeKind.GenericParameters) {
+                        generic = true
+                        break
+                    }
+                }
+                if !instance || generic { return none }
+                return present((owner, extension, mid, take substitutions))
+            }
+        }
+    }
+    none
+}
+
+internal fn has_generic_slice_extension_member(read store: mettle_types.TypeStore, read sources: List<SourceModule>,
+    read declarations: List<Declarations>, element: TypeId, read member_name: List<u8>): bool {
+    find_generic_slice_extension_member(store, sources, declarations, element, member_name).is_present()
+}
+
+// Materializes a member of `extend<T> [T]` for slices of `element`, registered as an inherent
+// method of `InherentOwner.Slice(element)`; its receiver is the slice view the method's access asks for.
+internal fn materialize_generic_slice_member(read sources: List<SourceModule>, mut declarations: List<Declarations>,
+    mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
+    mut registry: TypeRegistry, mut applications: ProductApplications, mut pending: Deque<DefinitionWork>,
+    element: TypeId, read member_name: List<u8>, span: Span): Unit throws CheckError {
+    let present((ext_owner, extension, member_id, raw_subs)) = take find_generic_slice_extension_member(registry.store,
+        sources, declarations, element, member_name) else {
+        throw CheckError(CheckPhase.Name, span, "unresolved or inaccessible function")
+    }
+    var substitutions = take raw_subs
+    let slice_identity = TypeIdentity.Store(registry.store.slice_type(element))
+    let _ = substitutions.insert(b"Self".to_vec(), slice_identity)
+    let target = InherentOwner.Slice(element)
+    let source = source_file(sources, ext_owner)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    let member = node(parsed, member_id)
+    var offset = 0u32
+    let count = member.children.end - member.children.begin
+    while offset < count && node(parsed, child(parsed, member, offset)).kind.is(NodeKind.Attribute) { offset += 1u32 }
+    let (_, header, locals) = try signature_header(mut registry.store, bytes, parsed, ActiveItem(member_id, offset, false),
+        sources[ext_owner].parent.is_present(), present(target))
+    if header.generics.is_present() { throw unsupported(span) }
+    let present(method_receiver) = header.method_receiver else { throw unsupported(span) }
+    let writes = if let interfaces.Receiver.Mut = method_receiver.access { true } else { false }
+    var stored_header = take header
+    if stored_header.region_binder.is_none() {
+        let ext = node(parsed, extension.id)
+        let binder_offset = extension.offset + (interfaces.unsafe_extension(bytes, parsed, extension) as u32)
+        let binder = node(parsed, child(parsed, ext, binder_offset))
+        if binder.kind.is(NodeKind.GenericParameters) {
+            for pos in binder.children.begin..binder.children.end {
+                let parameter = node(parsed, parsed.children[pos as usize])
+                if parameter.children.end > parameter.children.begin, let present(operation) = parameter.operation {
+                    let token = parsed.tokens[operation as usize].span
+                    if read bytes[token.begin as usize..token.end as usize] == b"region" {
+                        stored_header.region_binder = present(child(parsed, parameter, 0u32))
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let mut_access = b"mut"
+    let access_len = if writes { 3usize } else { 0usize }
+    var params = List<DataType>()
+    params.push(try identity_to_data(mut registry.store, slice_identity, declarations, layouts,
+        mut_access[0usize..access_len], span))
+    for pid in stored_header.parameters.as_slice() {
+        let parameter = node(parsed, pid)
+        let annotation = node(parsed, child(parsed, parameter, parameter_annotation(parsed, parameter)))
+        let acc = if let present(mode) = parameter.operation {
+            let token = parsed.tokens[mode as usize].span
+            read bytes[token.begin as usize..token.end as usize]
+        } else { b"" }
+        params.push(try resolve_substituted_target_type(sources, mut declarations, mut layouts, mounts, libraries,
+            mut registry, mut applications, ext_owner, target, substitutions, annotation, acc, false))
+    }
+    let result = try resolve_substituted_target_type(sources, mut declarations, mut layouts, mounts, libraries,
+        mut registry, mut applications, ext_owner, target, substitutions,
+        node(parsed, stored_header.result), b"", true)
+    let error = if let present(eid) = stored_header.error {
+        present(try resolve_substituted_target_type(sources, mut declarations, mut layouts, mounts, libraries,
+            mut registry, mut applications, ext_owner, target, substitutions, node(parsed, eid), b"", true))
+    } else { none }
+    let header_idx = declarations[ext_owner].function_headers.len()
+    let fn_idx = declarations[ext_owner].functions.len()
+    let _ = declarations[0usize].inherent_methods.insert((4u8, element.index as usize, member_name.as_slice().to_vec()),
+        FunctionDeclaration(ext_owner, header_idx))
+    let h_decl = stored_header.declaration
+    let h_body = stored_header.body
+    let h_hint = stored_header.inline_hint
+    let h_unsafe = stored_header.unsafe_call
+    let h_track = stored_header.track_caller
+    let param_owner = push_aligned_header(mut declarations[ext_owner], take stored_header, present(fn_idx), take locals)
+    declarations[ext_owner].parameter_owners.push(param_owner)
+    declarations[ext_owner].functions.push(Function(h_decl, h_body, result, take params, true, 0usize, h_hint,
+        h_unsafe, h_track, none, error, none, none, List<usize>()))
+    pending.push_back(DefinitionWork(FunctionId(ext_owner, fn_idx), List<GenericArgument>()))
+    let _ = declarations[ext_owner].member_substitutions.insert(fn_idx, take substitutions)
+}
+
 internal fn materialize_implementation_types(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
     mut registry: TypeRegistry, mut applications: ProductApplications, owner: usize, members: SyntaxNode): Unit throws CheckError {

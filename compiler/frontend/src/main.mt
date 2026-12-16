@@ -64,11 +64,11 @@ import checking.places.{ cell_payload, cell_result_match, checked_fact, checked_
     take_owned_place, ungroup };
 import checking.arguments.{ call_argument, check_slice_range, format_argument, place_argument, raw_witness_call, readonly_array,
     record_read_wrappers };
-import checking.body_checking.{ check_body, check_body_with_detail, infer_body_result, expression, finish_expression, tagged_expression };
+import checking.body_checking.{ check_body, check_body_reporting, check_body_with_detail, infer_body_result, expression, finish_expression, tagged_expression };
 pub import checking.body_checking.{ literal_condition, loop_label };
 import declaration.declarations.{ check_foreign_symbols, collect, resolve_defaults };
 import generics.materialization.{ append_usize_decimal, encode_hash_type, has_generic_extension_member, materialize_binary_product,
-    materialize_generic_apply_product, materialize_generic_enum_member, materialize_generic_member, materialize_ref_cell, materialize_tuple, materialize_tuple_expr,
+    materialize_generic_apply_product, materialize_generic_enum_member, materialize_generic_member, materialize_generic_slice_member, materialize_ref_cell, materialize_tuple, materialize_tuple_expr,
     materialize_multi_generic, materialize_multi_generic_enum, materialize_unary_default, materialize_unary_enum_default,
     prematerialize_specialized_body_types };
 
@@ -78,6 +78,45 @@ pub copy type CheckError {
     pub phase: CheckPhase
     pub span: Span
     pub message: read Text from static
+}
+
+// An error reported beside others: checking goes on past an error in one independent item
+// (a function body, a constant), so each keeps the detail its own check left.
+pub type ReportedError {
+    pub error: CheckError
+    pub detail: String
+}
+
+fn same_error(first: CheckError, second: CheckError): bool {
+    first.span.source == second.span.source && first.span.begin == second.span.begin &&
+        first.span.end == second.span.end && first.message == second.message
+}
+
+// Records an error of one item with the detail its check left, clearing that detail for the next
+// item. A repeat of an error already recorded (the same failure reached again) is dropped.
+fn record_error(mut reported: List<ReportedError>, error: CheckError, mut detail: String): Unit {
+    let text = core.mem.replace(mut detail, alloc.string.from_text(""))
+    for index in 0usize..reported.len() {
+        if same_error(reported[index].error, error) { return }
+    }
+    reported.push(ReportedError(error, take text))
+}
+
+// The error to throw once checking stops: the first recorded error, with its detail, and the
+// others in `extra` in the order they were found. `error` is the error that stopped checking;
+// it is the first recorded one, or a later failure that is reported after the recorded ones.
+fn first_reported(error: CheckError, mut reported: List<ReportedError>, mut detail: String,
+    mut extra: List<ReportedError>): CheckError {
+    if reported.is_empty() { return error }
+    if !same_error(reported[0usize].error, error) { record_error(mut reported, error, mut detail) }
+    let first = reported[0usize].error
+    detail = core.mem.replace(mut reported[0usize].detail, alloc.string.from_text(""))
+    for index in 1usize..reported.len() {
+        let shown = reported[index].error
+        let text = core.mem.replace(mut reported[index].detail, alloc.string.from_text(""))
+        extra.push(ReportedError(shown, take text))
+    }
+    first
 }
 
 copy type TypeMismatch { span: Span; expected: ValueType; actual: ValueType }
@@ -286,7 +325,7 @@ extend Function {
 
 pub copy type DefaultArguments { pub first_parameter: usize; pub first_helper: usize }
 
-copy enum InherentOwner { Product(ProductId), Enumeration(EnumId), Scalar(Scalar), Text }
+copy enum InherentOwner { Product(ProductId), Enumeration(EnumId), Scalar(Scalar), Text, Slice(TypeId) }
 copy type MethodReceiver { owner: InherentOwner; annotation: NodeId?; access: interfaces.Receiver }
 
 type FunctionHeader {
@@ -530,6 +569,7 @@ enum ProductDemand {
     OutcomeType(mettle_types.OutcomeType, Span),
     GenericMethod(ProductId, List<u8>, Span), GenericConstructor(ProductId, Span),
     GenericEnumMethod(EnumId, List<u8>, Span),
+    GenericSliceMethod(TypeId, List<u8>, Span),
     RegionalWitness(interfaces.InterfaceId, ProductId, Span),
     DefaultProduct(usize, ProductId, Span), GenericApplyProduct(usize, NodeId, Span), UnaryDefault(ProductId, GenericArgument, Span),
     MultiGeneric(usize, ProductId, List<TypeIdentity>, Span),
@@ -1262,6 +1302,10 @@ type Body {
     inferring_result: bool
     detail: String
     mismatch: TypeMismatch?
+    // Whether an error in a statement of the function's own body block is recorded in `recovered`
+    // and the next statement checked, so the body reports each independent error.
+    recovering: bool
+    recovered: List<ReportedError>
 }
 
 type CheckedPlace { path: PlacePath; target: Local; read_only: bool; borrowed_field: bool }
@@ -1958,7 +2002,8 @@ extend InherentOwner {
             InherentOwner.Product(id) => (id.module_index, 0u8, id.index),
             InherentOwner.Enumeration(id) => (id.module_index, 1u8, id.index),
             InherentOwner.Scalar(scalar) => (0usize, 2u8, scalar as usize),
-            InherentOwner.Text => (0usize, 3u8, 0usize)
+            InherentOwner.Text => (0usize, 3u8, 0usize),
+            InherentOwner.Slice(element) => (0usize, 4u8, element.index as usize)
         }
     }
 }
@@ -2641,22 +2686,42 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
 
 pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: List<Map<List<u8>, usize>>,
     executable: bool, mut detail: String, read libraries: Map<List<u8>, usize> = Map<List<u8>, usize>()): List<CheckedModule> throws CheckError {
+    var extra = List<ReportedError>()
+    try check_modules_reporting(sources, mounts, executable, mut detail, mut extra, libraries)
+}
+
+// Checks as check_modules_with_detail does, and leaves in `extra` the errors found beside the
+// thrown one (in other functions or constants), in the order they were found.
+pub fn check_modules_reporting(read sources: List<SourceModule>, read mounts: List<Map<List<u8>, usize>>,
+    executable: bool, mut detail: String, mut extra: List<ReportedError>,
+    read libraries: Map<List<u8>, usize> = Map<List<u8>, usize>()): List<CheckedModule> throws CheckError {
     let empty_queries = QueryCache.new()
-    let (modules, _, _, _, _) = try check_modules_impl(sources, mounts, executable, mut detail, libraries, false, 0u64, empty_queries)
+    var reported = List<ReportedError>()
+    let (modules, _, _, _, _) = match take capture check_modules_impl(sources, mounts, executable, mut detail, libraries, false, 0u64,
+        empty_queries, mut reported) {
+        success(result) => take result,
+        failure(error) => { throw first_reported(error, mut reported, mut detail, mut extra) }
+    }
     take modules
 }
 
 pub fn check_modules_with_queries(read sources: List<SourceModule>, read mounts: List<Map<List<u8>, usize>>,
     executable: bool, mut detail: String, read libraries: Map<List<u8>, usize>,
     config_fingerprint: u64, read queries: QueryCache): (List<CheckedModule>, QuerySnapshot, QueryStats, Set<(usize, usize)>, Map<(usize, usize), (usize, bool, usize, List<(usize, usize, usize)>)>) throws CheckError {
-    let (modules, snapshot_opt, stats, reused_fns, spec_keys_by_fn) = try check_modules_impl(sources, mounts, executable, mut detail, libraries,
-        true, config_fingerprint, queries)
+    var reported = List<ReportedError>()
+    var extra = List<ReportedError>()
+    let (modules, snapshot_opt, stats, reused_fns, spec_keys_by_fn) = match take capture check_modules_impl(sources, mounts, executable,
+        mut detail, libraries, true, config_fingerprint, queries, mut reported) {
+        success(result) => take result,
+        failure(error) => { throw first_reported(error, mut reported, mut detail, mut extra) }
+    }
     (take modules, snapshot_opt.or_panic(), stats, take reused_fns, take spec_keys_by_fn)
 }
 
 fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<List<u8>, usize>>,
     executable: bool, mut detail: String, read libraries: Map<List<u8>, usize>,
-    record_queries: bool, config_fingerprint: u64, read queries: QueryCache): (List<CheckedModule>, QuerySnapshot?, QueryStats, Set<(usize, usize)>, Map<(usize, usize), (usize, bool, usize, List<(usize, usize, usize)>)>) throws CheckError {
+    record_queries: bool, config_fingerprint: u64, read queries: QueryCache,
+    mut reported: List<ReportedError>): (List<CheckedModule>, QuerySnapshot?, QueryStats, Set<(usize, usize)>, Map<(usize, usize), (usize, bool, usize, List<(usize, usize, usize)>)>) throws CheckError {
     if sources.is_empty() { throw unsupported(Span(0, 0, 0)) }
     var clock = std.time.now()
     var registry = TypeRegistry.new(sources.len())
@@ -2764,6 +2829,13 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                         let key = (1u8, target.index, name.as_slice().to_vec())
                         if !declarations[target.module_index].inherent_methods.contains_key(key) { throw unsupported(span) }
                     },
+                    present(ProductDemand.GenericSliceMethod(element, name, span)) => {
+                        try materialize_generic_slice_member(sources, mut declarations, mut product_states, mounts, libraries,
+                            mut registry, mut applications, mut pending, element, name, span)
+                        link_all(sources, declarations, libraries, mut registry)
+                        let key = (4u8, element.index as usize, name.as_slice().to_vec())
+                        if !declarations[0usize].inherent_methods.contains_key(key) { throw unsupported(span) }
+                    },
                     present(ProductDemand.GenericApplyProduct(scope, callee_id, span)) => {
                         let empty_env = Map<List<u8>, TypeIdentity>()
                         try materialize_generic_apply_product(sources, mut declarations, mut product_states, mounts, libraries,
@@ -2868,7 +2940,7 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                                         ProductDemand.UnaryEnumDefault(origin, argument, span) =>
                                             capture materialize_unary_enum_default(sources, mut declarations, mut product_states, mounts, libraries,
                                                 mut registry, mut applications, origin, argument, span),
-                                        ProductDemand.GenericMethod(_, _, span) | ProductDemand.GenericEnumMethod(_, _, span) | ProductDemand.GenericConstructor(_, span) | ProductDemand.RegionalWitness(_, _, span) | ProductDemand.ArrayType(_, span) | ProductDemand.StoredArray(_, _, span) | ProductDemand.OutcomeType(_, span) =>
+                                        ProductDemand.GenericMethod(_, _, span) | ProductDemand.GenericEnumMethod(_, _, span) | ProductDemand.GenericSliceMethod(_, _, span) | ProductDemand.GenericConstructor(_, span) | ProductDemand.RegionalWitness(_, _, span) | ProductDemand.ArrayType(_, span) | ProductDemand.StoredArray(_, _, span) | ProductDemand.OutcomeType(_, span) =>
                                             throw CheckError(CheckPhase.Constant, span, "unresolved demand in deferred constant initializer")
                                     }
                                     if let failure(err) = mat { throw err }
@@ -2930,12 +3002,18 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                         (if let CheckPhase.Constant = error.phase { error.message == "non-const function cannot be called in a constant expression" } else { false }) ||
                         mistyped_literal {
                         detail = alloc.string.from_text("")
-                        if constant.is_static {
-                            throw CheckError(CheckPhase.Constant, error.span, "static initializer requires a validated constant expression")
+                        let shown = if constant.is_static {
+                            CheckError(CheckPhase.Constant, error.span, "static initializer requires a validated constant expression")
+                        } else {
+                            CheckError(CheckPhase.Constant, error.span, "constant initializer requires a validated constant expression")
                         }
-                        throw CheckError(CheckPhase.Constant, error.span, "constant initializer requires a validated constant expression")
+                        record_error(mut reported, shown, mut detail)
+                    } else {
+                        record_error(mut reported, error, mut detail)
                     }
-                    throw error
+                    // The error is this constant's own: the remaining items are still checked.
+                    initializers.push(BodyFacts.empty())
+                    continue
                 }
             }
         }
@@ -3178,6 +3256,9 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
         let _ = enqueued.insert((id.module_index, id.index))
         let arguments = take work.arguments
         let owner = id.module_index
+        // After an error only the package's own bodies are checked for further errors: library
+        // bodies reached from it report nothing of the package's own.
+        if !reported.is_empty() && library_packages.contains(sources[owner].package_index) { continue }
         if record_queries && can_reuse && arguments.is_empty() &&
             eligible_concrete.contains((owner, id.index)) && !dirty_fns.contains((owner, id.index)) {
             if let present(prev) = queries.snapshot.as_view(), let present(pe) = prev.functions.get((owner, id.index)) {
@@ -3270,10 +3351,19 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                     } else { ValueType.body_result(registry.store, function.result) }
                     (expected, false)
                 }
-                match take capture check_body_with_detail(context, function.body, expected, false, function.unsafe_call, asynchronous, mut detail) {
+                var more = List<ReportedError>()
+                match take capture check_body_reporting(context, function.body, expected, false, function.unsafe_call, asynchronous, mut detail, mut more) {
                     success(d) => take d,
                     failure(error) => {
-                        throw error
+                        // An error in one body does not stop checking the other bodies; checking
+                        // stops before constant evaluation, which needs every body.
+                        record_error(mut reported, error, mut detail)
+                        for index in 0usize..more.len() {
+                            let shown = more[index].error
+                            var text = core.mem.replace(mut more[index].detail, alloc.string.from_text(""))
+                            record_error(mut reported, shown, mut text)
+                        }
+                        continue
                     }
                 }
             }
@@ -3335,6 +3425,9 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                     ProductDemand.GenericEnumMethod(target, method_name, span) =>
                         capture materialize_generic_enum_member(sources, mut declarations, mut product_states, mounts, libraries,
                             mut registry, mut applications, mut pending, target, method_name, span),
+                    ProductDemand.GenericSliceMethod(element, method_name, span) =>
+                        capture materialize_generic_slice_member(sources, mut declarations, mut product_states, mounts, libraries,
+                            mut registry, mut applications, mut pending, element, method_name, span),
                     ProductDemand.GenericConstructor(product, span) =>
                         capture materialize_generic_member(sources, mut declarations, mut product_states, mounts, libraries,
                             mut registry, mut applications, mut pending, product, b"".to_vec(), true, span),
@@ -3675,7 +3768,13 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
         }
     }
     phase_time("check bodies", mut clock)
-    let values = try constants.evaluate(sources, constant_items, initializers)
+    if !reported.is_empty() { throw reported[0usize].error }
+    var evaluation_errors = List<CheckError>()
+    let values = try constants.evaluate(sources, constant_items, initializers, mut evaluation_errors)
+    for index in 0usize..evaluation_errors.len() {
+        record_error(mut reported, evaluation_errors[index], mut detail)
+    }
+    if !reported.is_empty() { throw reported[0usize].error }
     var constant_arrays = List<CheckedConstantArray>()
     var statics = List<(mettle_types.StaticInitializer, Span)>()
     for index in 0usize..constant_items.len() {

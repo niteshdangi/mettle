@@ -3,7 +3,7 @@ import alloc.vec.List
 import core.text.Text
 import mettle_foundation.Span
 import mettle_syntax.{ NodeId, NodeKind, SyntaxNode }
-import mettle_types.{ DataType, EffectPayload, EnumId, FieldType, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeIdentity }
+import mettle_types.{ DataType, EffectPayload, EnumId, FieldType, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeId, TypeIdentity }
 import super.super.{ Binding, CheckError, CheckPhase, CheckedPlace, ConstantType, Context, Body, Fact, FunctionId, GenericArgument, InherentOwner, IntegerMethod, MutArgument, NominalType, ProductDemand, ValueType, append_usize_decimal, bound_instance_method, check_pointer_method, checked_fact, checked_place, child, constant_target, consuming_operand, copy_payload_from_pointee, declared_module, default_witness_method, dependent_product_instance, encode_hash_type, enum_witness_method, enumeration, expression, field_value_base, finish_expression, has_generic_extension_member, inherent_instance_target, inherent_method_declaration, loan_place, module_target, name, node, operator_span, place_argument, pointer_method, raw_witness_call, record_read_wrappers, ref_cell_payload, require_call_safety, require_type, scalar_witness_method, source_file, specialize_consuming_method, specialize_read_call, specialize_typed_call, take_owned_place, tuple_key_from_values, ungroup, unsupported }
 import super.super.resolution.intrinsics.{ pointer_pointee, require_pointer_value_type }
 import super.patterns.{ coerce_placeholder_value, enum_owner }
@@ -13,7 +13,7 @@ import super.erasure.{ erased_call, erased_local, store_erased_shape }
 import super.store_support.{ copy_payload_to_store_id, identity_to_generic_arg, identity_to_value_type, is_mutable_slice_value, require_value_type, slice_element_to_pointee, store_deref_info, store_enum_id, store_generic_arg, store_index_info, store_is_bytes, store_is_text, store_product_id, store_scalar, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar }
 import super.super.interface_solving.interfaces
 import super.super.types.nominal_types.{ product_pointee, read_product_type, signature_type }
-import super.super.generics.materialization.has_generic_enum_extension_member
+import super.super.generics.materialization.{ has_generic_enum_extension_member, has_generic_slice_extension_member }
 
 internal copy enum ReceiverCall { Checked(ValueType?), Resolve(FunctionId?, bool) }
 
@@ -680,6 +680,50 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
         }
     }
     ReceiverCall.Resolve(instance, value_receiver)
+}
+
+// The element type of a slice receiver value, for members of `extend<T> [T]`.
+fn slice_receiver_element<region r>(read context: Context<region r>, actual: ValueType): TypeId? {
+    match actual {
+        ValueType.TrackedSlice(element, _) => {
+            let present(pointee) = slice_element_to_pointee(element) else { return none }
+            let present(identity) = context.types.store.find_identity_named(pointee) else { return none }
+            present(identity.id())
+        },
+        ValueType.MutableBytes(_) => {
+            let present(identity) = context.types.store.find_identity_named(Pointee.Scalar(Scalar.U8)) else { return none }
+            present(identity.id())
+        },
+        ValueType.Store(tid) => {
+            let (inner, _, _) = store_unwrap_view(context, tid)
+            context.types.store.slice_element(inner)
+        },
+        _ => none
+    }
+}
+
+// The materialized member of `extend<T> [T]` named by `member` for slices of `element`. When the
+// member exists but is not materialized yet, records the demand so the checking loop materializes it.
+fn generic_slice_target<region r>(read context: Context<region r>, mut body: Body, callee: SyntaxNode, member: SyntaxNode,
+    receiver_node: SyntaxNode, receiver_id: NodeId, value: ValueType, element: TypeId): FunctionId? throws CheckError {
+    let bytes = context.source.bytes.as_slice()
+    let parsed = read context.source.syntax
+    let member_name = try name(bytes, parsed, member)
+    let present(method) = try inherent_method_declaration(context, InherentOwner.Slice(element), member, true) else {
+        if has_generic_slice_extension_member(context.types.store, context.sources, context.declarations, element, member_name) {
+            body.product_demand = present(ProductDemand.GenericSliceMethod(element, member_name, callee.span))
+            throw unsupported(callee.span)
+        }
+        return none
+    }
+    let header = read context.declarations[method.module_index].function_headers[method.index]
+    let present(receiver_access) = header.method_receiver else { return none }
+    let writes = if let interfaces.Receiver.Mut = receiver_access.access { true } else { false }
+    if writes && !is_mutable_slice_value(context, body, receiver_id, value) {
+        throw CheckError(CheckPhase.Ownership, receiver_node.span, "mut view requires a mutable place")
+    }
+    let present(index) = context.declarations[method.module_index].definition_ids[method.index] else { return none }
+    present(FunctionId(method.module_index, index))
 }
 
 fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
@@ -3188,6 +3232,11 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
         let res = if completes { present(ValueType.Concrete(Scalar.Unit)) } else { none }
         body.record(id, Fact(res, none, none))
         return ReceiverCall.Checked(res)
+    }
+    if !body.required_constant && !view_measure && !integer_bytes && integer_method.is_none(),
+        let present(value) = input, let present(element) = slice_receiver_element(context, value),
+        let present(target) = try generic_slice_target(context, mut body, callee, member, receiver_node, receiver_id, value, element) {
+        return ReceiverCall.Resolve(present(target), true)
     }
     let present(method) = integer_method else { throw unsupported(callee.span) }
     let scalar = if let present(value) = input {

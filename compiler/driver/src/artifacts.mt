@@ -6,10 +6,10 @@ import alloc.string.new
 import alloc.vec.List
 import mettle_backend_llvm.{ CallerSite, LinkError, OptLevel, OverflowChecks, caller_spans, compile_object, compile_shared_library, compile_static_library, emit_ir, link_executable }
 import mettle_foundation.Span
-import mettle_pipeline.{ compile_modules_with_detail, source_file }
+import mettle_pipeline.{ ReportedError, compile_modules_reporting, source_file }
 import mettle_syntax.macros.Origin
 import super.native_ir.format_native_ir
-import super.report_compile_error
+import super.report_compile_errors
 import super.sources.{ PackageSources, regular_source }
 
 pub parent copy enum BuildArtifact { Llvm, Object, Executable, StaticLibrary, SharedLibrary, NativeIr, Package }
@@ -304,9 +304,10 @@ pub parent fn build_llvm_targets(read loaded: PackageSources, read targets: [Bui
     }
     if targets.is_empty() { return 0 }
     var detail = alloc.string.from_text("")
-    let verified = match take capture compile_modules_with_detail(loaded.sources, loaded.mounts, loaded.executable, mut detail, loaded.libraries) {
+    var extra = List<ReportedError>()
+    let verified = match take capture compile_modules_reporting(loaded.sources, loaded.mounts, loaded.executable, mut detail, mut extra, loaded.libraries) {
         success(verified) => take verified,
-        failure(error) => { return try report_compile_error(loaded, error, detail.as_text()) }
+        failure(error) => { return try report_compile_errors(loaded, error, detail.as_text(), extra) }
     }
     var needs_native_ir = false
     var needs_llvm = false
