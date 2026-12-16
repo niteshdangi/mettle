@@ -699,7 +699,16 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
     let scalar_pointer_match = if let present((pointee_scalar, _)) = scalar_pointer_place, let present(ValueType.Concrete(found)) = actual {
         found.is(pointee_scalar)
     } else { false }
-    let matching_read = scalar_pointer_match || pointer_read || actual_ptr_read || product_value_match || mut_byte_slice_match || read_byte_slice_match || read_byte_product_match || slice_or_mut_bytes_match || region_product_match || match (actual, parameter, product_place, read_product_place) {
+    // A foreign parameter of callable type is a C code pointer (`*const u8`); a callable value converts to it.
+    let callable_pointer_match = if let present(pointer) = context.types.store.pointer_of(parameter),
+        let Pointee.Scalar(Scalar.U8) = pointer.pointee, let PointerAccess.Read = pointer.access {
+        match actual {
+            present(ValueType.Callable(_)) => true,
+            present(ValueType.Store(tid)) => context.types.store.callable_of(DataType.Store(tid)).is_present(),
+            _ => false
+        }
+    } else { false }
+    let matching_read = scalar_pointer_match || callable_pointer_match || pointer_read || actual_ptr_read || product_value_match || mut_byte_slice_match || read_byte_slice_match || read_byte_product_match || slice_or_mut_bytes_match || region_product_match || match (actual, parameter, product_place, read_product_place) {
         (present(ValueType.MutReceiverResult(found)), _, present(expected), _) =>
             found.module_index == expected.module_index && found.index == expected.index,
         (present(ValueType.RegionProduct(found, _)), _, present(expected), _) =>
