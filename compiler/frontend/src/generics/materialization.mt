@@ -815,10 +815,10 @@ internal fn materialize_generic_enum_member(read sources: List<SourceModule>, mu
     }
     let fn_idx = declarations[ext_owner].functions.len()
     var params = List<DataType>()
-    if let present(receiver) = stored_header.method_receiver {
-        params.push(match receiver.access {
+    if let present(method_receiver) = stored_header.method_receiver {
+        params.push(match method_receiver.access {
             interfaces.Receiver.Take => registry.store.enumeration_data(target),
-            _ => registry.store.place(Pointee.Enumeration(target), if let interfaces.Receiver.Mut = receiver.access {
+            _ => registry.store.place(Pointee.Enumeration(target), if let interfaces.Receiver.Mut = method_receiver.access {
                 PointerAccess.Mut
             } else { PointerAccess.Read })
         })

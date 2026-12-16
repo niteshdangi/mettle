@@ -888,8 +888,7 @@ fn check_direct_call<region r>(read context: Context<region r>, mut body: Body, 
 
 copy enum DirectCallTarget { Resolved(FunctionId), Checked(ValueType?) }
 
-fn contextual_interface_application<region r>(read context: Context<region r>, annotation: SyntaxNode):
-    (interfaces.InterfaceId, List<Pointee>) throws CheckError {
+fn contextual_interface_application<region r>(read context: Context<region r>, annotation: SyntaxNode): (interfaces.InterfaceId, List<Pointee>) throws CheckError {
     let scope = context.owner.module_index
     if let success(application) = capture interface_application(context.sources, context.declarations,
         context.mounts, context.libraries, scope, annotation) {
