@@ -16,7 +16,7 @@ import super.super.{ BinaryProductDemand, Binding, Body, CallbackBound, Callback
     ValueType, child, has_byte_tail, name, node, owned_product_value, primitive_scalar, ref_cell_instance,
     ref_cell_payload, require_type, source_file, take_owned_place, unsupported };
 import super.super.types.nominal_types.{ annotation_nominal, inherited_read_contract, product_pointee, read_product_type, signature_type,
-    thin_pointee };
+    sourced_borrow, thin_pointee };
 import super.super.declaration.declaration_syntax.{ contains_generic_parameter, enumeration, generic_parameter, parameter_annotation,
     parameter_default, required_parameter_count, thin_pointer_access };
 import super.generic_bodies.{ dependent_product_parts, generic_type_argument, require_call_safety };
@@ -207,7 +207,14 @@ fn resolve_unit_type_apply<region r>(read context: Context<region r>, declaratio
         }
         if let present(ti) = resolved_ti { wanted.push(ti) } else { return (none, none, List<TypeIdentity>()) }
     }
-    if wanted.is_empty() { return (none, none, List<TypeIdentity>()) }
+    if wanted.is_empty() {
+        // A product generic only over regions is named by its own origin.
+        let origin_header = read context.declarations[origin.module_index].products[origin.index]
+        if origin_header.parameters.is_empty() && !origin_header.regions.is_empty() {
+            return (present(origin), none, List<TypeIdentity>())
+        }
+        return (none, none, List<TypeIdentity>())
+    }
     let origin_params = read context.declarations[origin.module_index].products[origin.index].parameters
     let orig_mounts = read context.package_mounts[context.sources[origin.module_index].package_index]
     if wanted.len() < origin_params.len() {
@@ -304,7 +311,14 @@ fn resolve_unit_enum_apply<region r>(read context: Context<region r>, declaratio
         }
         if let present(ti) = resolved_ti { wanted.push(ti) } else { return (none, none, List<TypeIdentity>()) }
     }
-    if wanted.is_empty() { return (none, none, List<TypeIdentity>()) }
+    if wanted.is_empty() {
+        // An enumeration generic only over regions is named by its own origin.
+        let origin_header = read context.declarations[origin.module_index].enumerations[origin.index]
+        if origin_header.parameters.is_empty() && !origin_header.regions.is_empty() {
+            return (present(origin), none, List<TypeIdentity>())
+        }
+        return (none, none, List<TypeIdentity>())
+    }
     let origin_params = read context.declarations[origin.module_index].enumerations[origin.index].parameters
     let orig_mounts = read context.package_mounts[context.sources[origin.module_index].package_index]
     if wanted.len() < origin_params.len() {
@@ -341,14 +355,46 @@ fn resolve_unit_enum_apply<region r>(read context: Context<region r>, declaratio
     (none, present(origin), take wanted)
 }
 
+// The copy payload one argument of a deferred `Outcome<..>` annotation names at this call.
+fn unit_annotation_payload<region r>(read context: Context<region r>, declaration_module: usize,
+    read generic: GenericSignature, read actual_types: [GenericArgument], annotation: SyntaxNode): mettle_types.CopyPayload? {
+    if annotation.kind.is(NodeKind.TypeApply) {
+        let (matched, _, _) = resolve_unit_type_apply(context, declaration_module, generic, actual_types, annotation)
+        if let present(p) = matched { return present(mettle_types.CopyPayload.Product(p)) }
+        return none
+    }
+    if !annotation.kind.is(NodeKind.TypeName) { return none }
+    let decl_src = source_file(context.sources, declaration_module)
+    let decl_bytes = decl_src.bytes.as_slice()
+    let spelling = read decl_bytes[annotation.span.begin as usize..annotation.span.end as usize]
+    if let present(sc) = primitive_scalar(spelling) { return present(mettle_types.CopyPayload.Scalar(sc)) }
+    for si in 0usize..generic.names.len() {
+        if generic.names[si].as_slice() == spelling && si < actual_types.len() {
+            let present(pt) = generic_arg_pointee(context.types.store, actual_types[si]) else { return none }
+            return context.types.store.copy_payload(context.types.store.pointee_value_type(pt))
+        }
+    }
+    let decl_mounts = read context.package_mounts[context.sources[declaration_module].package_index]
+    if let success(present(NominalType.Product(p))) = capture annotation_nominal(context.sources, context.declarations,
+        decl_mounts, context.libraries, declaration_module, annotation) {
+        return present(mettle_types.CopyPayload.Product(p))
+    }
+    if let success(present(NominalType.Enumeration(e))) = capture annotation_nominal(context.sources, context.declarations,
+        decl_mounts, context.libraries, declaration_module, annotation) {
+        return present(mettle_types.CopyPayload.Enumeration(e))
+    }
+    none
+}
+
 internal fn resolve_generic_unit_result<region r>(read context: Context<region r>, mut body: Body,
     declaration: FunctionDeclaration, read generic: GenericSignature, read actual_types: [GenericArgument],
-    expected_value: ValueType?, span: Span): (DataType?, ValueType) throws CheckError {
+    expected_value: ValueType?, span: Span, annotation: NodeId? = none): (DataType?, ValueType) throws CheckError {
     let header = read context.declarations[declaration.module_index].function_headers[declaration.index]
     let decl_src = source_file(context.sources, declaration.module_index)
     let decl_parsed = read decl_src.syntax
     let decl_bytes = decl_src.bytes.as_slice()
-    var res_id = header.result
+    // The declared result, or another annotation of the same signature (its throws type).
+    var res_id = if let present(annotated) = annotation { annotated } else { header.result }
     var res_node = node(decl_parsed, res_id)
     var is_optional = false
     if res_node.kind.is(NodeKind.TypeOptional) && res_node.children.end - res_node.children.begin == 1u32 {
@@ -487,6 +533,40 @@ internal fn resolve_generic_unit_result<region r>(read context: Context<region r
             } else {
                 body.product_demand = present(ProductDemand.TupleExpr(declaration.module_index, res_id, take elems, span))
                 throw unsupported(span)
+            }
+        }
+    } else if !is_optional && ptr_acc.is_none() && target_node.kind.is(NodeKind.TypeOutcome) &&
+        target_node.children.end - target_node.children.begin == 2u32 {
+        // A written `Outcome<R, E>` result over a generic parameter was deferred as Unit.
+        let out_args = node(decl_parsed, child(decl_parsed, target_node, 1u32))
+        if out_args.children.end - out_args.children.begin == 2u32,
+            let success(ok_n) = capture generic_type_argument(decl_parsed, child(decl_parsed, out_args, 0u32)),
+            let success(err_n) = capture generic_type_argument(decl_parsed, child(decl_parsed, out_args, 1u32)),
+            let present(ok_cp) = unit_annotation_payload(context, declaration.module_index, generic, actual_types, ok_n),
+            let present(err_cp) = unit_annotation_payload(context, declaration.module_index, generic, actual_types, err_n) {
+            let outcome = OutcomeType(EffectPayload.Value(ok_cp), EffectPayload.Value(err_cp))
+            return (context.types.store.find_outcome_data(outcome), ValueType.Outcome(outcome))
+        }
+    }
+    if found_res.is_none() && !is_optional && ptr_acc.is_none() {
+        // A borrowed nominal result (`mut T from r`, `read T from r`) is a place of that product.
+        let mutable_borrow = (try sourced_borrow(decl_bytes, decl_parsed, res_node, b"mut")).is_present()
+        let borrowed = if mutable_borrow { try sourced_borrow(decl_bytes, decl_parsed, res_node, b"mut") }
+            else { try sourced_borrow(decl_bytes, decl_parsed, res_node, b"read") }
+        if let present((payload, _)) = borrowed {
+            var borrowed_product: ProductId? = none
+            if payload.kind.is(NodeKind.TypeApply) {
+                let (matched, _, _) = resolve_unit_type_apply(context, declaration.module_index, generic, actual_types, payload)
+                borrowed_product = matched
+            } else if payload.kind.is(NodeKind.TypeName),
+                let success(present(NominalType.Product(p))) = capture annotation_nominal(context.sources, context.declarations,
+                    context.package_mounts[context.sources[declaration.module_index].package_index], context.libraries, declaration.module_index, payload) {
+                borrowed_product = present(p)
+            }
+            if let present(p) = borrowed_product {
+                found_res = present(if mutable_borrow { context.types.store.place(Pointee.Product(p), PointerAccess.Mut) }
+                    else if has_byte_tail(context.types.store, context.layouts[p.module_index][p.index]) { context.types.store.read_byte_product(p) }
+                    else { context.types.store.place(Pointee.Product(p), PointerAccess.Read) })
             }
         }
     }
@@ -2646,6 +2726,13 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
                 throw unsupported(span)
             }
             context.types.store.product_data(err_prod)
+        } else if let GenericType.Store(err_tid) = abstract, err_tid.same(mettle_types.store.records.TypeId.unit()),
+            let present(err_node) = header.error {
+            // A nested generic throws type (`E<P<T>>`) was deferred as Unit; resolve it per call.
+            let (err_data, _) = try resolve_generic_unit_result(context, mut body, declaration, generic,
+                actual_types.as_slice(), none, span, present(err_node))
+            let present(resolved) = err_data else { throw unsupported(span) }
+            resolved
         } else {
             let present(resolved) = substitute(context.types.store, abstract, actual_types.as_slice(), context.layouts) else { throw unsupported(span) }
             resolved

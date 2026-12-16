@@ -108,7 +108,7 @@ internal fn materialize_closure_env(read sources: List<SourceModule>, mut declar
     registry.store.register_native_product(id, { let copied0 = ty; copied0 }, false)
     let _ = registry.products.insert((id.module_index, id.index), ty)
     let header = ProductHeader(expr_node, take env_name, node(parsed, expr_node),
-        Map<List<u8>, usize>(), List<ProductParameter>(), none, none, copyable, false,
+        Map<List<u8>, usize>(), List<ProductParameter>(), none, none, false, copyable,
         ModuleVisibility.Private, none, none, 0u8)
     declarations[owner].products.push(take header)
     layouts[owner].push(ProductState(take fields, none, false, copyable, true, none))

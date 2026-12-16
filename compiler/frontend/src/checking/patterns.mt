@@ -696,7 +696,7 @@ internal fn is_mut_borrow_expr(read bytes: [u8], read parsed: Parsed, id: NodeId
             if c.kind.is(NodeKind.Field) {
                 let m = node(parsed, child(parsed, c, 1u32)).span
                 let ms = read bytes[m.begin as usize..m.end as usize]
-                if ms == b"as_mut" || ms == b"get_mut" || ms == b"borrow_mut" || ms == b"or_insert" { return true }
+                if ms == b"as_mut" || ms == b"get_mut" || ms == b"get_unchecked_mut" || ms == b"borrow_mut" || ms == b"or_insert" { return true }
                 if ms == b"or_panic" { cursor = child(parsed, c, 0u32); continue }
             }
         }

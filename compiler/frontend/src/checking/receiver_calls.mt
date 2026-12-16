@@ -1689,13 +1689,15 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                 }
             }
         }
-        if spelling == b"get" && arguments.children.begin == arguments.children.end,
+        // `UnsafeCell.get` and `Cell.as_ptr` both address the offset-zero payload as `ptr<mut T>`.
+        if (spelling == b"get" || spelling == b"as_ptr") && arguments.children.begin == arguments.children.end,
             let present(app) = context.declarations[product.module_index].products[product.index].application.as_view(),
             !app.arguments.is_empty(),
             let present(core_root) = context.libraries.get(b"core".to_vec()),
             let present(cell_mod) = declared_module(context.sources, *core_root, b"cell".to_vec()),
             app.origin.module_index == cell_mod.index,
-            context.declarations[app.origin.module_index].products[app.origin.index].name.as_slice() == b"UnsafeCell" {
+            (spelling == b"get" && context.declarations[app.origin.module_index].products[app.origin.index].name.as_slice() == b"UnsafeCell" ||
+                spelling == b"as_ptr" && context.declarations[app.origin.module_index].products[app.origin.index].name.as_slice() == b"Cell") {
             if let present(pt) = context.types.store.identity_pointee(app.arguments[0usize]) {
                 if let present(place) = placed.as_view() {
                     try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Shared)

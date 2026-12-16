@@ -1231,8 +1231,11 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
             failure(_) => {
                 // Fallback when a parameterized interface arg (e.g. From<Heap<Text, A>>) uses an enclosing member type parameter:
                 // peek the single call argument's resolved type to select the concrete witness.
-                var fallback: FunctionId? = none
-                if annotation.kind.is(NodeKind.TypeApply) && arguments.children.end - arguments.children.begin == 1u32 {
+                // An argument naming the specialized function's own type parameter (`R.(RangeBounds<Q>)`)
+                // takes that parameter's actual type.
+                var fallback: FunctionId? = try specialized_interface_witness(context, body, scope, annotation,
+                    target, method, callee.span)
+                if fallback.is_none() && annotation.kind.is(NodeKind.TypeApply) && arguments.children.end - arguments.children.begin == 1u32 {
                     let head = node(parsed, child(parsed, annotation, 0u32))
                     if head.kind.is(NodeKind.TypeName),
                         let success(present(NominalType.Interface(contract))) = capture super.super.types.nominal_types.annotation_nominal(
@@ -1813,6 +1816,10 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                 if let present(value) = actual {
                     if let ValueType.RegionProduct(found, origin) = value, found.is(nested) {
                         let present(common) = backing.common(origin) else { throw unsupported(span) }
+                        backing = common
+                    } else if let ValueType.Product(found) = value, found.is(nested) {
+                        // An owned regional value (a specialized by-value parameter) carries no named backing.
+                        let present(common) = backing.common(SliceBacking.Anonymous) else { throw unsupported(span) }
                         backing = common
                     } else { throw CheckError(CheckPhase.Type, span, "regional field requires the declared nominal product") }
                 } else { completes = false }
@@ -2673,6 +2680,13 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
             context.types.store.product_data(product)
         } else if let GenericType.CopyProductParameter(origin, slot) = abstract {
             context.types.store.product_data(try dependent_copy_product(context, mut body, origin, actual_types[slot], span))
+        } else if let GenericType.Store(err_tid) = abstract, err_tid.same(mettle_types.store.records.TypeId.unit()),
+            let present(err_node) = header.error {
+            // A nested generic throws type (`E<P<T>>`) was deferred as Unit; resolve it per call.
+            let (err_data, _) = try resolve_generic_unit_result(context, mut body, declaration, signature,
+                actual_types.as_slice(), none, span, present(err_node))
+            let present(err_resolved) = err_data else { throw unsupported(span) }
+            err_resolved
         } else if let present(sub) = substitute(context.types.store, abstract, actual_types.as_slice(), context.layouts) {
             sub
         } else {
@@ -3010,6 +3024,19 @@ fn generic_application_call<region r>(read context: Context<region r>, mut body:
             present(origin)
         } else { none }
     }
+    if let present(origin) = generic_product_origin,
+        context.declarations[origin.module_index].products[origin.index].parameters.is_empty(),
+        context.declarations[origin.module_index].constructors.get(origin.index).is_none(),
+        context.layouts[origin.module_index][origin.index].region_field.is_present() {
+        // `P<region s>(..)` over a product generic only over regions: the generated constructor
+        // tracks the backing of its regional fields exactly as the unapplied `P(..)` does.
+        let checked = match try resolve_direct_target(context, mut body, item, id, path, arguments,
+            reachable, expected_value, capturing, projecting) {
+            DirectCallTarget.Resolved(_) => { throw unsupported(callee.span) },
+            DirectCallTarget.Checked(result) => result
+        }
+        return checked
+    }
     if let present(origin) = generic_product_origin {
         let scope = ref_scope
         let exp_prod = match expected_value {
@@ -3104,9 +3131,64 @@ fn generic_application_call<region r>(read context: Context<region r>, mut body:
     return value
 }
 
+// Selects the witness of a qualified interface call whose interface arguments name
+// the specialized function's own type parameters, which the plain annotation cannot resolve.
+fn specialized_interface_witness<region r>(read context: Context<region r>, read body: Body, scope: usize,
+    annotation: SyntaxNode, target: interfaces.Target, read method: List<u8>, span: Span): FunctionId? throws CheckError {
+    if body.required_constant || context.type_arguments.is_empty() || !annotation.kind.is(NodeKind.TypeApply) { return none }
+    if context.owner.index >= context.declarations[scope].parameter_owners.len() { return none }
+    let origin = context.declarations[scope].parameter_owners[context.owner.index]
+    if origin >= context.declarations[scope].function_headers.len() { return none }
+    let present(gen_sig) = context.declarations[scope].function_headers[origin].generics.as_view() else { return none }
+    let source = source_file(context.sources, scope)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    let head = node(parsed, child(parsed, annotation, 0u32))
+    if !head.kind.is(NodeKind.TypeName) { return none }
+    let present(NominalType.Interface(contract)) = try super.super.types.nominal_types.annotation_nominal(
+        context.sources, context.declarations, context.mounts, context.libraries, scope, head) else { return none }
+    var supplied = List<Pointee>()
+    var substituted = false
+    let interface_arguments = node(parsed, child(parsed, annotation, 1u32))
+    for offset in interface_arguments.children.begin..interface_arguments.children.end {
+        let raw = node(parsed, parsed.children[offset as usize])
+        if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
+        if raw.kind.is(NodeKind.TypeArgument) && raw.children.end - raw.children.begin == 2u32 { continue }
+        let argument = try generic_type_argument(parsed, parsed.children[offset as usize])
+        var slot: usize? = none
+        if argument.kind.is(NodeKind.TypeName) {
+            let spelling = read bytes[argument.span.begin as usize..argument.span.end as usize]
+            for ni in 0usize..gen_sig.names.len() {
+                if gen_sig.names[ni].as_slice() == spelling { slot = present(ni); break }
+            }
+        }
+        if let present(index) = slot {
+            if index >= context.type_arguments.len() { return none }
+            let present(pointee) = generic_arg_pointee(context.types.store, context.type_arguments[index]) else { return none }
+            supplied.push(pointee)
+            substituted = true
+        } else {
+            let success(pointee) = capture product_pointee(context.sources, context.declarations, context.mounts,
+                context.libraries, scope, none, argument) else { return none }
+            supplied.push(pointee)
+        }
+    }
+    if !substituted { return none }
+    if let success(fn_id) = capture context.declarations[contract.module_index].interfaces.select(
+        contract.index, target, take supplied, method, span) {
+        return present(fn_id)
+    }
+    none
+}
+
 fn stable_read_result<region r>(read context: Context<region r>, read body: Body, id: NodeId): SliceBacking? {
     let parsed = read context.source.syntax
-    let id = ungroup(parsed, id)
+    // A field projected from a borrowed call result lives in the same backing place.
+    var cursor = ungroup(parsed, id)
+    while node(parsed, cursor).kind.is(NodeKind.Field) {
+        cursor = ungroup(parsed, child(parsed, node(parsed, cursor), 0u32))
+    }
+    let id = cursor
     let item = node(parsed, id)
     if !item.kind.is(NodeKind.Call) { return none }
     let present(fact) = checked_fact(body, id) else { return none }
@@ -3137,6 +3219,21 @@ fn stable_read_result<region r>(read context: Context<region r>, read body: Body
             _ => present(SliceBacking.Anonymous)
         }
     } else { none }
+}
+
+// A `mut` receiver that is the caller's own receiver-place parameter forwards
+// that parameter's region; any other receiver gives an anonymous backing.
+fn mut_receiver_backing<region r>(read context: Context<region r>, read body: Body, id: NodeId): SliceBacking {
+    if let present(source) = body.mutable_arguments.get(id.index),
+        let super.super.MutArgument.Parameter(index) = *source,
+        context.owner.index < context.declarations[context.owner.module_index].functions.len() {
+        let parameters = read context.declarations[context.owner.module_index].functions[context.owner.index].parameters
+        if index < parameters.len() && (context.types.store.mut_product_place(parameters[index]).is_present() ||
+            context.types.store.is_receiver_borrow(parameters[index])) {
+            return SliceBacking.Parameter(index)
+        }
+    }
+    SliceBacking.Anonymous
 }
 
 fn read_argument_backing<region r>(read context: Context<region r>, read body: Body, id: NodeId, span: Span): SliceBacking throws CheckError {
@@ -3323,6 +3420,8 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
         let parameter = signature.parameters[0usize]
         let backing = if context.types.store.is_receiver_borrow(parameter) {
             try read_argument_backing(context, body, base, span)
+        } else if context.types.store.mut_product_place(parameter).is_present() {
+            mut_receiver_backing(context, body, base)
         } else {
             let present(fact) = checked_fact(body, base) else { throw unsupported(span) }
             let present(actual) = fact.scalar else { throw unsupported(span) }
@@ -3333,6 +3432,21 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
         }
         let present(resolved) = value_with_backing(result_value, backing) else { throw unsupported(span) }
         result_value = resolved
+    } else if first == 1usize, signature.result_source.is_none() || signature.result_source == present(0usize),
+        !signature.parameters.is_empty(),
+        context.types.store.is_receiver_borrow(signature.parameters[0usize]),
+        let present((_, SliceBacking.Anonymous)) = result_value.slice(),
+        !body.required_constant && context.owner.index < context.declarations[context.owner.module_index].functions.len() {
+        // A slice viewed from a read receiver lives in the storage of the
+        // borrowed parameter that the receiver place is rooted at.
+        let callee = node(parsed, child(parsed, node(parsed, id), 0u32))
+        let base = ungroup(parsed, child(parsed, callee, 0u32))
+        if let present(place) = try checked_place(context, mut body, base),
+            place.path.root.parameter && !place.borrowed_field,
+            context.types.store.is_receiver_borrow(context.declarations[context.owner.module_index].functions[context.owner.index].parameters[place.path.root.index]),
+            let present(resolved) = value_with_backing(result_value, SliceBacking.Parameter(place.path.root.index)) {
+            result_value = resolved
+        }
     }
     if body.default_argument && (signature.error.is_present() || signature.track_caller) {
         throw unsupported(callee_span)
