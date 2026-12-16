@@ -890,9 +890,10 @@ copy enum DirectCallTarget { Resolved(FunctionId), Checked(ValueType?) }
 
 fn contextual_interface_application<region r>(read context: Context<region r>, annotation: SyntaxNode): (interfaces.InterfaceId, List<Pointee>) throws CheckError {
     let scope = context.owner.module_index
-    if let success(application) = capture interface_application(context.sources, context.declarations,
+    match take capture interface_application(context.sources, context.declarations,
         context.mounts, context.libraries, scope, annotation) {
-        return application
+        success(application) => { return take application }
+        failure(_) => {}
     }
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()

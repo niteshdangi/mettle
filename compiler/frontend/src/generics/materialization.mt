@@ -706,14 +706,18 @@ fn find_generic_enum_extension_member(read sources: List<SourceModule>, read dec
                         if slot >= app.arguments.len() { break }
                         if arg.kind.is(NodeKind.TypeName) && arg.children.end - arg.children.begin == 1u32,
                             let success(sp) = capture name(bytes, parsed, node(parsed, child(parsed, arg, 0u32))) {
-                            let _ = substitutions.insert(sp, app.arguments[slot])
+                            let key = sp.as_slice().to_vec()
+                            let argument = app.arguments[slot]
+                            let _ = substitutions.insert(key, argument)
                         }
                         slot += 1usize
                     }
                 }
                 for i in 0usize..template.parameters.len() {
                     if i < app.arguments.len() && !substitutions.contains_key(template.parameters[i].name) {
-                        let _ = substitutions.insert(template.parameters[i].name.as_slice().to_vec(), app.arguments[i])
+                        let key = template.parameters[i].name.as_slice().to_vec()
+                        let argument = app.arguments[i]
+                        let _ = substitutions.insert(key, argument)
                     }
                 }
             }
@@ -761,8 +765,8 @@ internal fn materialize_generic_enum_member(read sources: List<SourceModule>, mu
         if binder.kind.is(NodeKind.GenericParameters) {
             for pos in binder.children.begin..binder.children.end {
                 let parameter = node(parsed, parsed.children[pos as usize])
-                if parameter.operation.is_present() && parameter.children.end > parameter.children.begin {
-                    let token = parsed.tokens[parameter.operation.or_panic() as usize].span
+                if parameter.children.end > parameter.children.begin, let present(operation) = parameter.operation {
+                    let token = parsed.tokens[operation as usize].span
                     if read bytes[token.begin as usize..token.end as usize] == b"region" {
                         stored_header.region_binder = present(child(parsed, parameter, 0u32))
                         break
@@ -852,8 +856,8 @@ internal fn materialize_generic_enum_member(read sources: List<SourceModule>, mu
     declarations[ext_owner].parameter_owners.push(param_owner)
     declarations[ext_owner].functions.push(Function(h_decl, h_body, result, take params, true, 0usize, h_hint,
         h_unsafe, h_track, none, error, none, none, List<usize>()))
-    let _ = declarations[ext_owner].member_substitutions.insert(fn_idx, take substitutions)
     pending.push_back(DefinitionWork(FunctionId(ext_owner, fn_idx), List<GenericArgument>()))
+    let _ = declarations[ext_owner].member_substitutions.insert(fn_idx, take substitutions)
 }
 
 internal fn materialize_implementation_types(read sources: List<SourceModule>, mut declarations: List<Declarations>,
