@@ -2927,6 +2927,29 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
         body_states.push(take owner_states)
         counts.push(take owner_counts)
     }
+    // Functions named only by a static or constant initializer (a function-pointer table such as core's
+    // no-op waker vtable) are never demanded by a checked body, so lazy library checking would leave them
+    // bodiless and the IR verifier rejects their addresses. Demand them here.
+    for init_facts in initializers.as_slice() {
+        for entry in init_facts.expressions.as_slice() {
+            if let present(expr) = entry {
+                let ref_fn = match expr.binding {
+                    present(Binding.Function(t) | Binding.EnumComparison(t)) => present(t),
+                    present(Binding.ValueReceiverCall(t)) => present(t),
+                    present(Binding.ThrowingCall(t, _, _)) => present(t),
+                    present(Binding.CaptureCall(t, _, _)) => present(t),
+                    present(Binding.FunctionAddress(t)) => present(t),
+                    _ => none
+                }
+                if let present(t) = ref_fn {
+                    if t.module_index < body_states.len() && t.index < body_states[t.module_index].len() &&
+                        enqueued.insert((t.module_index, t.index)) {
+                        pending.push_back(DefinitionWork(t, List<GenericArgument>()))
+                    }
+                }
+            }
+        }
+    }
     if record_queries {
         var declared_product_counts = with_capacity<usize>(sources.len())
         var declared_enum_counts = with_capacity<usize>(sources.len())
