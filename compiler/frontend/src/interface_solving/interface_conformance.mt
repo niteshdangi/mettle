@@ -1288,9 +1288,8 @@ fn pattern_product_identity(read store: mettle_types.TypeStore, read sources: Li
     var resolved = take arguments
     while resolved.len() < parameters.len() {
         let present(default) = parameters[resolved.len()].default_type else { return none }
-        let definition = source_file(sources, origin.module_index)
         let success(pt) = capture product_pointee(sources, declarations, mounts[sources[origin.module_index].package_index],
-            libraries, origin.module_index, none, node(definition.syntax, default)) else { return none }
+            libraries, origin.module_index, none, default) else { return none }
         let present(identity) = store.find_identity_named(pt) else { return none }
         resolved.push(identity)
     }
@@ -1304,7 +1303,7 @@ fn matches_pattern_default(read store: mettle_types.TypeStore, read sources: Lis
     actual: TypeIdentity, read substitutions: Map<List<u8>, TypeIdentity>): bool {
     let present(default) = parameter.default_type else { return false }
     let source = source_file(sources, origin.module_index)
-    let annotation = node(source.syntax, default)
+    let annotation = default
     if annotation.kind.is(NodeKind.TypeName) && annotation.children.end - annotation.children.begin == 1u32,
         let success(spelling) = capture name(source.bytes.as_slice(), source.syntax, node(source.syntax, child(source.syntax, annotation, 0u32))),
         let present(value) = substitutions.get(spelling) {

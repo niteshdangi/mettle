@@ -1195,7 +1195,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                                     actual.push(pt)
                                     if let success(fn_id) = capture context.declarations[contract.module_index].interfaces.select(
                                         contract.index, target, take actual, method, callee.span) {
-                                        return fn_id
+                                        return DirectCallTarget.Resolved(fn_id)
                                     }
                                 }
                             }

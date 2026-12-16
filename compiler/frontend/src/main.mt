@@ -247,6 +247,9 @@ fn format_value_type<region r>(read context: Context<region r>, mut body: Body, 
     }
 }
 
+// A demand that only interns a type cannot fail; this gives its capture block a typed throwing expression.
+fn demand_materialized(): Unit throws CheckError {}
+
 internal fn format_type_mismatch<region r>(read context: Context<region r>, mut body: Body,
     expected: ValueType, actual: ValueType, mut out: String): Unit {
     var want = alloc.string.from_text("")
@@ -3261,13 +3264,16 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                             mut registry, mut applications, owner, tuple_id, components.as_slice(), span),
                     ProductDemand.ArrayType(array, _) => capture {
                         let _ = registry.store.array_data(array)
+                        try demand_materialized()
                     },
                     ProductDemand.StoredArray(element, count, _) => capture {
                         let length = registry.store.constant(TypeId.usize(), count as i64)
                         let _ = registry.store.array_type(element, length)
+                        try demand_materialized()
                     },
                     ProductDemand.OutcomeType(outcome, _) => capture {
                         let _ = registry.store.outcome_data(outcome)
+                        try demand_materialized()
                     },
                     ProductDemand.GenericApplyProduct(scope, callee_id, span) => {
                         var outer_env = Map<List<u8>, TypeIdentity>()

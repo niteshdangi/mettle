@@ -34,7 +34,7 @@ extend TypeScope {
             names.push(self.names[position].as_slice().to_vec())
             { let copied0 = self.types[position]; types.push(copied0) }
         }
-        for bound in self.bounds { bounds.push(bound) }
+        for position in 0usize..self.bounds.len() { let copied = self.bounds[position]; bounds.push(copied) }
         TypeScope(take names, take types, take bounds)
     }
     pub mut fn bind(read spelling: [u8], ty: TypeId) {

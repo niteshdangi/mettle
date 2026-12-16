@@ -776,7 +776,7 @@ internal fn materialize_generic_enum_member(read sources: List<SourceModule>, mu
     let _ = declarations[target.module_index].inherent_methods.insert((1u8, target.index, member_name.as_slice().to_vec()), declaration)
     if stored_header.generics.is_present() {
         let module_mounts = read mounts[sources[ext_owner].package_index]
-        var resolved = List<GenericObligations>()
+        var resolved = List<super.super.GenericObligations>()
         if let present(sig) = stored_header.generics.as_view() {
             for p in 0usize..sig.bounds.len() {
                 resolved.push(try super.obligations.resolve_generic_obligations(mut registry.store, sources, declarations,
@@ -824,7 +824,7 @@ internal fn materialize_generic_enum_member(read sources: List<SourceModule>, mu
         })
     }
     for pid in stored_header.parameters.as_slice() {
-        let parameter = node(parsed, *pid)
+        let parameter = node(parsed, pid)
         let annotation = node(parsed, child(parsed, parameter, parameter_annotation(parsed, parameter)))
         let acc = if let present(mode) = parameter.operation {
             let token = parsed.tokens[mode as usize].span
