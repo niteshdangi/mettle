@@ -398,11 +398,6 @@ pub parent fn coerce_call_arg<region r>(mut builder: Builder<region r>, read che
     }
     // A `read x` / `mut x` place passed where a thin pointer is stored or expected (a scalar view field such
     // as `v: read i32 from r`, or a view generic argument) is the place's address, not its loaded value.
-    // A callable value passed to a foreign code-pointer parameter.
-    if builder.types.pointer_of(pty).is_present(), builder.types.callable_of(value.value_type).is_present() {
-        builder.emit_value(Operation.Ext(ExtOp.make(3u8, pty, value.slot)), pty, span)
-        return present(try builder.pop_value(span))
-    }
     if let present(tp) = builder.types.pointer_of(pty) {
         let writable = if let PointerAccess.Mut = tp.access { true } else { false }
         let src: Value? = if value.root.is_present() {
