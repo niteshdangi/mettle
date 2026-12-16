@@ -29,7 +29,7 @@ extend Text {
 
 // A successful match reports its byte length on a UTF-8 scalar boundary.
 // Empty matches stop trimming; a predicate is called only on a present scalar.
-interface Pattern {
+pub interface Pattern {
     mut fn match_front(read text: Text): usize?;
     mut fn match_back(read text: Text): usize?;
     mut fn search(read text: Text, reverse: bool): (usize, usize)? {
