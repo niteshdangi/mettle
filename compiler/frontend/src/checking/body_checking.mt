@@ -1422,8 +1422,10 @@ internal fn infer_body_result<region r>(read context: Context<region r>, root: N
     let checked = match capture expression(context, mut body, root, true, false, false, none) {
         success(found) => found,
         failure(error) => {
-            let pending = core.mem.replace(mut body.product_demand, none)
-            if let present(demand) = take pending { demands.push(take demand) }
+            match take core.mem.replace(mut body.product_demand, none) {
+                present(demand) => { demands.push(take demand) },
+                none => {}
+            }
             throw error
         }
     }
@@ -1504,14 +1506,13 @@ internal fn check_body_reporting<region r>(read context: Context<region r>, root
 
 // The first recorded statement error, its detail appended to `detail`, the others moved to `more`.
 fn take_recovered(mut body: Body, mut detail: alloc.string.String, mut more: List<super.super.ReportedError>): CheckError {
-    let first = body.recovered[0usize].error
     detail.push_str(body.recovered[0usize].detail.as_text())
     for index in 1usize..body.recovered.len() {
         let shown = body.recovered[index].error
         let text = core.mem.replace(mut body.recovered[index].detail, alloc.string.from_text(""))
         more.push(super.super.ReportedError(shown, take text))
     }
-    first
+    super.super.first_recorded(mut body.recovered)
 }
 
 fn check_body_impl<region r>(read context: Context<region r>, root: NodeId, expected: ValueType,

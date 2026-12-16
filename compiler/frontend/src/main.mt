@@ -107,15 +107,24 @@ fn record_error(mut reported: List<ReportedError>, error: CheckError, mut detail
 // it is the first recorded one, or a later failure that is reported after the recorded ones.
 fn first_reported(error: CheckError, mut reported: List<ReportedError>, mut detail: String,
     mut extra: List<ReportedError>): CheckError {
-    if reported.is_empty() { return error }
-    if !same_error(reported[0usize].error, error) { record_error(mut reported, error, mut detail) }
-    let first = reported[0usize].error
+    // Recording drops a repeat, so `error` is added only when it is a later, new failure.
+    record_error(mut reported, error, mut detail)
     detail = core.mem.replace(mut reported[0usize].detail, alloc.string.from_text(""))
     for index in 1usize..reported.len() {
         let shown = reported[index].error
         let text = core.mem.replace(mut reported[index].detail, alloc.string.from_text(""))
         extra.push(ReportedError(shown, take text))
     }
+    first_recorded(mut reported)
+}
+
+// The first recorded error, left in place. The seed compiler tracks an error copied out of the
+// list as a view of it, so the record is taken out and put back to get an owned copy.
+pub fn first_recorded(mut reported: List<ReportedError>): CheckError {
+    var head = reported.remove(0usize)
+    let first = head.error
+    let text = core.mem.replace(mut head.detail, alloc.string.from_text(""))
+    reported.insert(0usize, ReportedError(first, take text))
     first
 }
 
@@ -3768,13 +3777,13 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
         }
     }
     phase_time("check bodies", mut clock)
-    if !reported.is_empty() { throw reported[0usize].error }
+    if !reported.is_empty() { throw first_recorded(mut reported) }
     var evaluation_errors = List<CheckError>()
     let values = try constants.evaluate(sources, constant_items, initializers, mut evaluation_errors)
     for index in 0usize..evaluation_errors.len() {
         record_error(mut reported, evaluation_errors[index], mut detail)
     }
-    if !reported.is_empty() { throw reported[0usize].error }
+    if !reported.is_empty() { throw first_recorded(mut reported) }
     var constant_arrays = List<CheckedConstantArray>()
     var statics = List<(mettle_types.StaticInitializer, Span)>()
     for index in 0usize..constant_items.len() {

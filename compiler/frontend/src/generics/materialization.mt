@@ -886,7 +886,6 @@ internal fn materialize_generic_enum_member(read sources: List<SourceModule>, mu
 // non-generic instance method, with the binder parameter substituted by the element type.
 fn find_generic_slice_extension_member(read store: mettle_types.TypeStore, read sources: List<SourceModule>,
     read declarations: List<Declarations>, element: TypeId, read member_name: List<u8>): (usize, ActiveItem, NodeId, Map<List<u8>, TypeIdentity>)? {
-    let element_identity = TypeIdentity.Store(element)
     for owner in 0usize..sources.len() {
         if declarations[owner].generic_extensions.is_empty() { continue }
         let source = source_file(sources, owner)
@@ -924,7 +923,7 @@ fn find_generic_slice_extension_member(read store: mettle_types.TypeStore, read 
             }
             if !bound || unbound { continue }
             var substitutions = Map<List<u8>, TypeIdentity>()
-            let _ = substitutions.insert(element_name.as_slice().to_vec(), element_identity)
+            let _ = substitutions.insert(element_name.as_slice().to_vec(), TypeIdentity.Store(element))
             if !meets_copy_bounds(store, sources, declarations, owner, binder, substitutions) { continue }
             for pos in members.children.begin..members.children.end {
                 let mid = parsed.children[pos as usize]
@@ -967,8 +966,9 @@ internal fn materialize_generic_slice_member(read sources: List<SourceModule>, m
         throw CheckError(CheckPhase.Name, span, "unresolved or inaccessible function")
     }
     var substitutions = take raw_subs
-    let slice_identity = TypeIdentity.Store(registry.store.slice_type(element))
-    let _ = substitutions.insert(b"Self".to_vec(), slice_identity)
+    let slice_id = registry.store.slice_type(element)
+    let slice_identity = TypeIdentity.Store(slice_id)
+    let _ = substitutions.insert(b"Self".to_vec(), TypeIdentity.Store(slice_id))
     let target = InherentOwner.Slice(element)
     let source = source_file(sources, ext_owner)
     let parsed = read source.syntax
