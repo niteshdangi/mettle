@@ -316,9 +316,7 @@ internal fn resolve_enum_application_variants(read sources: List<SourceModule>, 
                 } else if pointee.kind.is(NodeKind.TypeName) && pointee.children.end - pointee.children.begin == 1u32,
                     let present(argument) = substitutions.get((try name(definition.bytes.as_slice(), parsed, node(parsed, child(parsed, pointee, 0u32))))) {
                     let arg = *argument
-                    if registry.store.identity_is_text(arg) {
-                        registry.store.text_data(SliceBacking.Anonymous)
-                    } else if arg.is_unknown() || registry.store.identity_slice_element(arg).is_present() {
+                    if arg.is_unknown() || registry.store.identity_is_text(arg) || registry.store.identity_slice_element(arg).is_present() {
                         registry.store.byte_slice_pointer(PointerAccess.Read)
                     } else if let present(pt) = registry.store.identity_pointee(arg) {
                         if let Pointee.Product(prod) = pt,
