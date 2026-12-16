@@ -210,8 +210,11 @@ pub parent fn lower_partition<region r>(mut builder: Builder<region r>, read che
             builder.drop_value(input, span)
             builder.emit_value(Operation.ConstructOutcome(outcome, false, values.slot), outcome_type, span)
             let result = try builder.pop_value(span)
-            if let present(root) = builder.blocks[done].result_root, let present(index) = root.root {
-                builder.blocks[builder.current].instructions.push(Instruction(Operation.InitOwned(index, result.slot), span))
+            var init_root: usize? = none
+            if let present(root) = builder.blocks[done].result_root, let present(index) = root.root { init_root = present(index) }
+            if let present(index) = init_root {
+                let current = builder.current
+                builder.blocks[current].instructions.push(Instruction(Operation.InitOwned(index, result.slot), span))
             } else { builder.values.push(result) }
             let go_done = builder.edge(done)
             builder.close(Terminator.Jump(take go_done))
@@ -219,8 +222,11 @@ pub parent fn lower_partition<region r>(mut builder: Builder<region r>, read che
             let returned = try builder.take_value(input, span)
             builder.emit_value(Operation.ConstructOutcome(outcome, true, returned.slot), outcome_type, span)
             let result = try builder.pop_value(span)
-            if let present(root) = builder.blocks[done].result_root, let present(index) = root.root {
-                builder.blocks[builder.current].instructions.push(Instruction(Operation.InitOwned(index, result.slot), span))
+            var init_root: usize? = none
+            if let present(root) = builder.blocks[done].result_root, let present(index) = root.root { init_root = present(index) }
+            if let present(index) = init_root {
+                let current = builder.current
+                builder.blocks[current].instructions.push(Instruction(Operation.InitOwned(index, result.slot), span))
             } else { builder.values.push(result) }
             let go_done = builder.edge(done)
             builder.close(Terminator.Jump(take go_done))
@@ -368,7 +374,8 @@ pub parent fn lower_partition<region r>(mut builder: Builder<region r>, read che
                 builder.close(Terminator.Branch(need_merge.slot, take go_alloc, take go_small_done))
                 builder.enter(small_done)
                 if let present(key_scalar) = cached {
-                    try sort_cache_free(mut builder, checked, base, key_scalar, builder.values[base + 1usize], span)
+                    let cache_value = builder.values[base + 1usize]
+                    try sort_cache_free(mut builder, checked, base, key_scalar, cache_value, span)
                 }
                 builder.values.truncate(base)
                 let go_small_exit = builder.edge(done)
@@ -480,7 +487,8 @@ pub parent fn lower_partition<region r>(mut builder: Builder<region r>, read che
                 builder.close(Terminator.Branch(mp_more.slot, take go_mp_body, take go_mp_done))
                 builder.enter(mp_done)
                 if let present(key_scalar) = cached {
-                    try sort_cache_free(mut builder, checked, base, key_scalar, builder.values[base + 1usize], span)
+                    let cache_value = builder.values[base + 1usize]
+                    try sort_cache_free(mut builder, checked, base, key_scalar, cache_value, span)
                 }
                 builder.values.truncate(base)
                 let go_mp_exit = builder.edge(done)
@@ -565,7 +573,8 @@ pub parent fn lower_partition<region r>(mut builder: Builder<region r>, read che
                 builder.close(Terminator.Branch(nw_ok.slot, take go_nw_dbl, take go_nw_done))
                 builder.enter(nw_done)
                 if let present(key_scalar) = cached {
-                    try sort_cache_free(mut builder, checked, base, key_scalar, builder.values[base + 1usize], span)
+                    let cache_value = builder.values[base + 1usize]
+                    try sort_cache_free(mut builder, checked, base, key_scalar, cache_value, span)
                 }
                 builder.values.truncate(base)
                 let go_nw_exit = builder.edge(done)
