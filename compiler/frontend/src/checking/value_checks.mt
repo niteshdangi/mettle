@@ -346,7 +346,8 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
                 shape = node(parsed, child(parsed, shape, 0u32))
             }
             if shape.kind.is(NodeKind.TypeApply) || shape.kind.is(NodeKind.TypeTuple) ||
-                shape.kind.is(NodeKind.TypeOptional) || shape.kind.is(NodeKind.TypeArray) {
+                shape.kind.is(NodeKind.TypeOptional) || shape.kind.is(NodeKind.TypeArray) ||
+                shape.kind.is(NodeKind.TypeOutcome) {
                 throw CheckError(CheckPhase.Type, item.span, "invalid scalar conversion")
             }
             let source = try expression(context, mut body, operand, reachable)
@@ -1334,11 +1335,20 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
                                     let success(fn_id) = capture context.declarations[contract.module_index].interfaces.select(
                                         contract.index, interfaces.Target.Product(product), List<Pointee>(), b"index_range".to_vec(), item.span) {
                                     let sig = read context.declarations[fn_id.module_index].functions[fn_id.index]
-                                    let valid_bounds = sig.parameters.len() == 3usize &&
+                                    var valid_bounds = sig.parameters.len() == 3usize &&
                                         sig.parameters[1usize].is_scalar(Scalar.Usize) &&
                                         if let present(eid) = context.types.store.enumeration_of(sig.parameters[2usize]) {
                                             context.declarations[eid.module_index].enumerations[eid.index].name.as_slice() == b"RangeEnd"
                                         } else { false }
+                                    // Every bound a `RangeEnd` variant carries is a `usize` position.
+                                    if valid_bounds, let present(eid) = context.types.store.enumeration_of(sig.parameters[2usize]) {
+                                        let variants = read context.declarations[eid.module_index].enumerations[eid.index].variants
+                                        for vi in 0usize..variants.len() {
+                                            for ti in 0usize..variants[vi].types.len() {
+                                                if !variants[vi].types[ti].is_scalar(Scalar.Usize) { valid_bounds = false }
+                                            }
+                                        }
+                                    }
                                     if !valid_bounds {
                                         throw CheckError(CheckPhase.Type, item.span, "range indexing protocol requires bounds usize and core.ops.RangeEnd")
                                     }

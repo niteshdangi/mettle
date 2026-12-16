@@ -438,6 +438,19 @@ internal fn register_nominal_implementations(read store: mettle_types.TypeStore,
                     let expected_dt = if read def_bytes[decl_ann.span.begin as usize..decl_ann.span.end as usize] == b"Self" { subject_dt }
                         else { try signature_type(store, sources, declarations, layouts, def_mounts, libraries, definition.module_index, decl_ann, true, false, true, true) }
                     let impl_ann = node(parsed, child(parsed, mnode, c_offset + 1u32))
+                    // `const VALUE = Other(1)` has no annotation: a constructor of a local product names its type.
+                    if c_offset + 2u32 >= c_children && impl_ann.kind.is(NodeKind.Call) && impl_ann.children.end > impl_ann.children.begin {
+                        let callee = node(parsed, child(parsed, impl_ann, 0u32))
+                        if callee.kind.is(NodeKind.Name), let present(expected_product) = store.product_of(expected_dt),
+                            let success(spelled) = take capture name(bytes, parsed, callee),
+                            let present(found_type) = declarations[owner].type_names.get(spelled),
+                            let NominalType.Product(constructed) = *found_type {
+                            if !constructed.is(expected_product) {
+                                throw CheckError(CheckPhase.Type, mnode.span, "associated constant value does not match its declared type")
+                            }
+                            continue
+                        }
+                    }
                     let actual_dt = if read bytes[impl_ann.span.begin as usize..impl_ann.span.end as usize] == b"Self" { subject_dt }
                         else { try signature_type(store, sources, declarations, layouts, module_mounts, libraries, owner, impl_ann, true, false, true, true) }
                     if !expected_dt.is(actual_dt) {

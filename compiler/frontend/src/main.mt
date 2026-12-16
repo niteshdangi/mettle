@@ -2907,12 +2907,14 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                         (initializer.kind.is(NodeKind.Boolean) || initializer.kind.is(NodeKind.Integer) ||
                          initializer.kind.is(NodeKind.Floating) || initializer.kind.is(NodeKind.Character) ||
                          initializer.kind.is(NodeKind.Byte) || initializer.kind.is(NodeKind.Text))
-                    if constant.is_static &&
-                        ((if let CheckPhase.Feature = error.phase { error.message == "unsupported expression in native required constant" } else { false }) ||
-                         (if let CheckPhase.Constant = error.phase { error.message == "non-const function cannot be called in a constant expression" } else { false }) ||
-                         mistyped_literal) {
+                    if (if let CheckPhase.Feature = error.phase { error.message == "unsupported expression in native required constant" } else { false }) ||
+                        (if let CheckPhase.Constant = error.phase { error.message == "non-const function cannot be called in a constant expression" } else { false }) ||
+                        mistyped_literal {
                         detail = alloc.string.from_text("")
-                        throw CheckError(CheckPhase.Constant, error.span, "static initializer requires a validated constant expression")
+                        if constant.is_static {
+                            throw CheckError(CheckPhase.Constant, error.span, "static initializer requires a validated constant expression")
+                        }
+                        throw CheckError(CheckPhase.Constant, error.span, "constant initializer requires a validated constant expression")
                     }
                     throw error
                 }

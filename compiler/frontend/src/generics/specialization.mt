@@ -2025,8 +2025,23 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
                 } else { false }
                 if !is_env { throw unsupported(annotation.span) }
             }
+            // A view type argument borrowed from a non-static source cannot satisfy a Static bound.
+            if generic.bounds[index].static_bound.is_present(),
+                annotation.kind.is(NodeKind.TypeSources), annotation.children.end - annotation.children.begin == 2u32 {
+                let source_bytes = context.source.bytes.as_slice()
+                let origin = node(parsed, child(parsed, annotation, 1u32))
+                if read source_bytes[origin.span.begin as usize..origin.span.end as usize] != b"static" {
+                    throw CheckError(CheckPhase.Region, node(parsed, id).span, "viewed source does not outlive the required region")
+                }
+            }
             // An explicit argument's bound failure is reported at the call.
-            try require_concrete_bounds(context, generic.bounds[index], actual, node(parsed, id).span)
+            match capture require_concrete_bounds(context, generic.bounds[index], actual, node(parsed, id).span) {
+                success(_) => {},
+                failure(error) => {
+                    super.obligations.describe_unsatisfied_obligation(context, mut body, generic.bounds[index], actual, error)
+                    throw error
+                }
+            }
             inferred.push(present(actual))
         } else { inferred.push(none) }
     }

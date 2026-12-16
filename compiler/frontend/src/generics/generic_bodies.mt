@@ -339,7 +339,8 @@ internal fn generic_signature(mut store: mettle_types.TypeStore, read bytes: [u8
             annotation.kind.is(NodeKind.TypeTuple) || annotation.kind.is(NodeKind.TypeSources) ||
             annotation.kind.is(NodeKind.TypeErased) || annotation.kind.is(NodeKind.TypePinned) ||
             annotation.kind.is(NodeKind.TypeSlice) || annotation.kind.is(NodeKind.TypeArray) ||
-            annotation.kind.is(NodeKind.TypeGroup) || annotation.kind.is(NodeKind.TypeBorrow) {
+            annotation.kind.is(NodeKind.TypeGroup) || annotation.kind.is(NodeKind.TypeBorrow) ||
+            annotation.kind.is(NodeKind.TypeProjection) {
             GenericType.DeferredParameter(annotation_id, false)
         } else { throw unsupported(annotation.span) }
         var owned = false
@@ -416,7 +417,7 @@ internal fn generic_signature(mut store: mettle_types.TypeStore, read bytes: [u8
         annotation.kind.is(NodeKind.TypeOutcome) || annotation.kind.is(NodeKind.TypeSources) ||
         annotation.kind.is(NodeKind.TypeErased) || annotation.kind.is(NodeKind.TypePinned) ||
         annotation.kind.is(NodeKind.TypeArray) || annotation.kind.is(NodeKind.TypeGroup) ||
-        annotation.kind.is(NodeKind.TypeBorrow) ||
+        annotation.kind.is(NodeKind.TypeBorrow) || annotation.kind.is(NodeKind.TypeProjection) ||
         (try single_read_payload(bytes, parsed, annotation)).is_present() {
         GenericType.DeferredResult(result)
     }
@@ -1104,8 +1105,11 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
                     if c0.as_slice() == b"core" && c1.as_slice() == b"intrinsics" &&
                         member_sp.as_slice() == b"fn_addr" &&
                         arguments.children.end - arguments.children.begin == 1u32 {
-                        let _ = try check_generic_value(context, signature, parameters, mut moved,
+                        let address_of = try check_generic_value(context, signature, parameters, mut moved,
                             child(parsed, arguments, 0u32), false, false)
+                        if unbounded_address_operand(context, signature, address_of) {
+                            throw CheckError(CheckPhase.Type, item.span, "function address requires a function-pointer type or bound")
+                        }
                         return GenericType.Store(scalar_to_store(Scalar.Usize))
                     }
                     if c0.as_slice() == b"core" && c1.as_slice() == b"ptr" &&
@@ -1586,8 +1590,11 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
                     if c0.as_slice() == b"core" && c1.as_slice() == b"intrinsics" &&
                         member_name.as_slice() == b"fn_addr" &&
                         args.children.end - args.children.begin == 1u32 {
-                        let _ = try check_generic_value(context, signature, parameters, mut moved,
+                        let address_of = try check_generic_value(context, signature, parameters, mut moved,
                             child(parsed, args, 0u32), false, false)
+                        if unbounded_address_operand(context, signature, address_of) {
+                            throw CheckError(CheckPhase.Type, item.span, "function address requires a function-pointer type or bound")
+                        }
                         return GenericType.Store(mettle_types.store.records.TypeId.usize())
                     }
                 }
@@ -3078,6 +3085,19 @@ fn check_generic_if<region r>(read context: Context<region r>, read signature: G
     try require_generic_type(context.types.store, rhs, lhs, item.span)
     for index in 0usize..moved.slots.len() { moved.slots[index] = moved.slots[index] || consequent[index] }
     lhs
+}
+
+// `fn_addr` of a bare type parameter: nothing bounds it to a function pointer.
+fn unbounded_address_operand<region r>(read context: Context<region r>, read signature: GenericSignature, value: GenericType): bool {
+    let GenericType.Store(tid) = value else { return false }
+    let present(slot) = context.types.store.generic_param_slot(tid) else { return false }
+    if slot >= signature.bounds.len() { return false }
+    let bounds = read signature.bounds[slot]
+    if bounds.callback.is_present() || bounds.static_bound.is_present() || bounds.unsized || bounds.copyable { return false }
+    match read bounds.nominal {
+        GenericObligations.Resolved(obligations) => obligations.is_empty(),
+        GenericObligations.Unresolved(written) => written.is_empty()
+    }
 }
 
 internal fn check_generic_value<region r>(read context: Context<region r>, read signature: GenericSignature,

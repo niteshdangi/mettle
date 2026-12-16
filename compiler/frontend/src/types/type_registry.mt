@@ -330,6 +330,7 @@ fn validate_module_parameters(read sources: List<SourceModule>, read declaration
                 if is_type_node(candidate.kind) {
                     try check_tuple_prefix_sized(sources, declarations, mounts, libraries, mut registry, owner, scope, candidate, name_node.span)
                     try check_associated_family_arguments(sources, declarations, mounts, libraries, mut registry, owner, scope, candidate, name_node.span)
+                    try check_projection_implementation(sources, declarations, mounts, libraries, owner, scope, candidate, name_node.span)
                     break
                 }
             }
@@ -568,6 +569,98 @@ fn check_associated_family_arguments(read sources: List<SourceModule>, read decl
             }
         }
     }
+}
+
+// `Unrelated.(Family).Item` names a projection whose concrete base must implement the interface.
+// Only a base and an interface of the checked package are decided here: their implementations
+// can only be written in that package.
+fn check_projection_implementation(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>, owner: usize,
+    read scope: TypeScope, annotation: SyntaxNode, span: Span): Unit throws CheckError {
+    let source = source_file(sources, owner)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    var current = annotation
+    while current.kind.is(NodeKind.TypeGroup) || current.kind.is(NodeKind.TypeSources) ||
+        current.kind.is(NodeKind.TypeBorrow) || current.kind.is(NodeKind.TypeOptional) {
+        if current.children.begin >= current.children.end { return }
+        current = node(parsed, child(parsed, current, 0u32))
+    }
+    if !current.kind.is(NodeKind.TypeProjection) { return }
+    let proj_count = current.children.end - current.children.begin
+    if proj_count != 3u32 && proj_count != 4u32 { return }
+    let base = node(parsed, child(parsed, current, 0u32))
+    if !base.kind.is(NodeKind.TypeName) || base.children.end - base.children.begin != 1u32 { return }
+    let spelling = read bytes[base.span.begin as usize..base.span.end as usize]
+    if spelling == b"Self" || scope.find(spelling).is_present() { return }
+    let success(present(target)) = capture annotation_nominal(sources, declarations, mounts, libraries, owner, base) else { return }
+    var target_module = 0usize
+    var declaration_id = NodeId(0u32)
+    if let NominalType.Product(product) = target {
+        if product.index >= declarations[product.module_index].products.len() { return }
+        target_module = product.module_index
+        declaration_id = declarations[product.module_index].products[product.index].declaration
+    } else if let NominalType.Enumeration(enumeration) = target {
+        if enumeration.index >= declarations[enumeration.module_index].enumerations.len() { return }
+        target_module = enumeration.module_index
+        declaration_id = declarations[enumeration.module_index].enumerations[enumeration.index].declaration
+    } else { return }
+    // `type Number implements Family { ... }` implements the interface at its declaration.
+    let target_src = source_file(sources, target_module)
+    let target_parsed = read target_src.syntax
+    let declared = node(target_parsed, declaration_id)
+    for position in declared.children.begin..declared.children.end {
+        if node(target_parsed, target_parsed.children[position as usize]).kind.is(NodeKind.Bounds) { return }
+    }
+    let iface_node = node(parsed, child(parsed, current, 1u32))
+    let iface_head = if iface_node.kind.is(NodeKind.TypeApply) && iface_node.children.end > iface_node.children.begin {
+        node(parsed, child(parsed, iface_node, 0u32))
+    } else { iface_node }
+    let success(present(NominalType.Interface(contract))) = capture annotation_nominal(sources, declarations,
+        mounts, libraries, owner, iface_head) else { return }
+    let package = sources[owner].package_index
+    if sources[target_module].package_index != package || sources[contract.module_index].package_index != package { return }
+    for mod_idx in 0usize..sources.len() {
+        if sources[mod_idx].package_index != package { continue }
+        let ext_src = source_file(sources, mod_idx)
+        let ext_parsed = read ext_src.syntax
+        let ext_bytes = ext_src.bytes.as_slice()
+        let ext_scope = read declarations[mod_idx]
+        for pass in 0u8..2u8 {
+            let extensions = if pass == 0u8 { ext_scope.generic_extensions.as_slice() } else { ext_scope.nominal_implementations.as_slice() }
+            for extension in extensions {
+                let item = node(ext_parsed, extension.id)
+                if item.kind.is(NodeKind.NegativeExtension) { continue }
+                let binder_index = extension.offset + (interfaces.unsafe_extension(ext_bytes, ext_parsed, extension) as u32)
+                let has_binder = item.children.end - item.children.begin > binder_index &&
+                    node(ext_parsed, child(ext_parsed, item, binder_index)).kind.is(NodeKind.GenericParameters)
+                let offset = binder_index + (has_binder as u32)
+                if item.children.end - item.children.begin < offset + 2u32 { return }
+                let contract_node = node(ext_parsed, child(ext_parsed, item, offset + 1u32))
+                let contract_head = if contract_node.kind.is(NodeKind.TypeApply) && contract_node.children.end > contract_node.children.begin {
+                    node(ext_parsed, child(ext_parsed, contract_node, 0u32))
+                } else { contract_node }
+                let success(present(NominalType.Interface(implemented))) = capture annotation_nominal(sources, declarations,
+                    mounts, libraries, mod_idx, contract_head) else { return }
+                if implemented.module_index != contract.module_index || implemented.index != contract.index { continue }
+                // A blanket implementation may cover the base; leave that to the later solver.
+                if pass == 0u8 || has_binder { return }
+                let target_node_raw = node(ext_parsed, child(ext_parsed, item, offset))
+                let target_node = if target_node_raw.kind.is(NodeKind.TypeApply) && target_node_raw.children.end > target_node_raw.children.begin {
+                    node(ext_parsed, child(ext_parsed, target_node_raw, 0u32))
+                } else { target_node_raw }
+                let success(present(implementing)) = capture annotation_nominal(sources, declarations,
+                    mounts, libraries, mod_idx, target_node) else { return }
+                if let NominalType.Product(left) = implementing, let NominalType.Product(right) = target,
+                    left.module_index == right.module_index && left.index == right.index { return }
+                if let NominalType.Enumeration(left) = implementing, let NominalType.Enumeration(right) = target,
+                    left.module_index == right.module_index && left.index == right.index { return }
+                // An alias or another spelling of the base is left to the later solver.
+                if let NominalType.Alias(_) = implementing { return }
+            }
+        }
+    }
+    throw CheckError(CheckPhase.Type, span, "unsatisfied interface bound: projection base does not implement this interface")
 }
 
 fn annotate_node(read sources: List<SourceModule>, read declarations: List<Declarations>,

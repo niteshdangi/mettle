@@ -929,6 +929,25 @@ fn structural_outcome_bound(read declarations: List<Declarations>, read obligati
         cname.as_slice() == b"PartialOrd" || cname.as_slice() == b"Ord" || cname.as_slice() == b"Hash"
 }
 
+// An unsatisfied single interface obligation names the interface and the type it is missing for.
+internal fn describe_unsatisfied_obligation<region r>(read context: Context<region r>, mut body: Body, read bounds: GenericBounds,
+    actual: GenericArgument, error: CheckError): Unit {
+    if error.message != "unsatisfied interface obligation: type does not implement this interface" { return }
+    if !has_resolved_obligations(bounds) { return }
+    let obligations = generic_obligations(bounds)
+    if obligations.len() != 1usize { return }
+    let GenericArgument.Store(tid) = actual else { return }
+    let contract = obligations[0usize].contract
+    let interface_name = context.declarations[contract.module_index].interfaces.declaration_name(contract.index)
+    if interface_name.is_empty() { return }
+    var detail = alloc.string.from_text("unsatisfied interface obligation: no implementation of 'any ")
+    detail.push_str(alloc.string.String.from_utf8_lossy(interface_name.as_slice()).as_text())
+    detail.push_str("' is available for '")
+    super.super.format_type_identity(context, TypeIdentity.Store(tid), mut detail)
+    detail.push_str("'")
+    body.detail = take detail
+}
+
 internal fn require_concrete_bounds<region r>(read context: Context<region r>, read bounds: GenericBounds, actual: GenericArgument,
     span: Span, read all_arguments: List<GenericArgument> = List<GenericArgument>()): Unit throws CheckError {
     let store = read context.types.store
@@ -1098,6 +1117,7 @@ fn thread_denied_identity<region r>(read context: Context<region r>, argument: T
         return match cp {
             mettle_types.CopyPayload.Product(id) => thread_denied_product(context, id, is_shared),
             mettle_types.CopyPayload.ReadProduct(id) => thread_denied_product(context, id, true),
+            mettle_types.CopyPayload.Store(inner) => store.is_pointer(inner),
             _ => false
         }
     }
@@ -1221,6 +1241,8 @@ fn thread_denied_product<region r>(read context: Context<region r>, product: Pro
                 pending.push((inner, is_shared))
             } else if let present(mettle_types.CopyPayload.ReadProduct(inner)) = store.optional_payload_of(dt) {
                 pending.push((inner, true))
+            } else if let present(mettle_types.CopyPayload.Store(inner)) = store.optional_payload_of(dt), store.is_pointer(inner) {
+                return true
             } else if let present(inner) = store_product_id(context, tid) {
                 pending.push((inner, is_shared))
             }

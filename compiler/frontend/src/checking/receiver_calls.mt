@@ -1637,6 +1637,17 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                     _ => none
                 }
             } else { none }
+            // `Cell.get` copies the payload out, so it exists only for `Copy` payloads.
+            if elem_vt_opt.is_none() && spelling == b"get",
+                let present(pt) = store.identity_pointee(arg0) {
+                let owned_payload = match pt {
+                    Pointee.Product(_) | Pointee.Enumeration(_) => true,
+                    _ => false
+                }
+                if owned_payload {
+                    throw CheckError(CheckPhase.Type, callee.span, "invalid primitive operation or operand types")
+                }
+            }
             if let present(elem_vt) = elem_vt_opt {
                 if let present(place) = placed.as_view() {
                     try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Shared)
@@ -1711,6 +1722,15 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                     return ReceiverCall.Checked(present(elem_vt))
                 }
             }
+        }
+        // `UnsafeCell.get_ref`/`get_mut` form ordinary views of the shared-mutable payload: unsafe.
+        if (spelling == b"get_ref" || spelling == b"get_mut") && arguments.children.begin == arguments.children.end,
+            let present(app) = context.declarations[product.module_index].products[product.index].application.as_view(),
+            let present(core_root) = context.libraries.get(b"core".to_vec()),
+            let present(cell_mod) = declared_module(context.sources, *core_root, b"cell".to_vec()),
+            app.origin.module_index == cell_mod.index,
+            context.declarations[app.origin.module_index].products[app.origin.index].name.as_slice() == b"UnsafeCell" {
+            try super.super.require_call_safety(true, body.unsafe_context, callee.span)
         }
         // `UnsafeCell.get` and `Cell.as_ptr` both address the offset-zero payload as `ptr<mut T>`.
         if (spelling == b"get" || spelling == b"as_ptr") && arguments.children.begin == arguments.children.end,

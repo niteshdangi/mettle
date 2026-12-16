@@ -31,8 +31,28 @@ internal fn unshadowed_core<region r>(read context: Context<region r>, read body
 
 internal fn unshadowed_core_module<region r>(read context: Context<region r>, scope: usize, read spelling: List<u8>): bool {
     spelling.as_slice() == b"core" && !context.package_mounts[context.sources[scope].package_index].contains_key(spelling) &&
-        !shadows_library(context.sources, scope, spelling) &&
+        (!shadows_library(context.sources, scope, spelling) || core_overlay_keeps_intrinsics(context, scope, spelling)) &&
         imported_module(context.declarations, scope, spelling).is_none()
+}
+
+// A local `module core` that only declares non-intrinsic modules (such as `iter` or `ops`) overlays
+// those protocols; the library's intrinsic namespaces (`core.ptr`, `core.mem`, ...) stay reachable.
+fn core_overlay_keeps_intrinsics<region r>(read context: Context<region r>, scope: usize, read spelling: List<u8>): bool {
+    var root = scope
+    while let present(parent) = context.sources[root].parent { root = parent }
+    let found = if let present(link) = declared_module(context.sources, scope, spelling) {
+        present(link)
+    } else {
+        declared_module(context.sources, root, spelling)
+    }
+    let present(overlay) = found else { return false }
+    let modules = read context.sources[overlay.index].modules
+    !modules.contains_key(b"intrinsics".to_vec()) && !modules.contains_key(b"ptr".to_vec()) &&
+        !modules.contains_key(b"mem".to_vec()) && !modules.contains_key(b"cell".to_vec()) &&
+        !modules.contains_key(b"pin".to_vec()) && !modules.contains_key(b"hint".to_vec()) &&
+        !modules.contains_key(b"slice".to_vec()) && !modules.contains_key(b"arch".to_vec()) &&
+        !modules.contains_key(b"sync".to_vec()) && !modules.contains_key(b"any".to_vec()) &&
+        !modules.contains_key(b"marker".to_vec())
 }
 
 internal fn intrinsic_root<region r>(read context: Context<region r>, callee: SyntaxNode, read expected: [u8],

@@ -1450,6 +1450,25 @@ fn export_body_detail<region r>(read context: Context<region r>, mut body: Body,
                 super.super.format_type_mismatch(context, mut body, mismatch.expected, mismatch.actual, mut detail)
             }
         }
+    } else if let CheckPhase.Name = error.phase, error.message == "ambiguous import" {
+        // Name the used item: the written path's last component.
+        let parsed = read context.source.syntax
+        let bytes = context.source.bytes.as_slice()
+        let end = error.span.end as usize
+        if !parsed.nodes.is_empty() && parsed.nodes[0usize].span.source == error.span.source &&
+            error.span.begin < error.span.end && end <= bytes.len() {
+            var start = error.span.begin as usize
+            var at = start
+            while at < end {
+                if bytes[at] == 46u8 { start = at + 1usize }
+                at += 1usize
+            }
+            if start < end {
+                detail.push_str("ambiguous import for '")
+                detail.push_str(alloc.string.String.from_utf8_lossy(read bytes[start..end]).as_text())
+                detail.push_str("'")
+            }
+        }
     }
 }
 

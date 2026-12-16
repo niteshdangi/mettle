@@ -616,6 +616,15 @@ internal fn call_expression<region r>(read context: Context<region r>, mut body:
                         throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types")
                     }
                     let annotation = try generic_type_argument(parsed, child(parsed, types, 0u32))
+                    // An unchecked conversion target must be a concrete integer, not an abstract generic parameter.
+                    if method == b"to_int_unchecked", !context.type_arguments.is_empty(),
+                        context.owner.index < context.declarations[context.owner.module_index].parameter_owners.len(),
+                        let origin = context.declarations[context.owner.module_index].parameter_owners[context.owner.index],
+                        origin < context.declarations[context.owner.module_index].function_headers.len(),
+                        let present(signature) = context.declarations[context.owner.module_index].function_headers[origin].generics.as_view(),
+                        let present(_) = try generic_parameter(bytes, parsed, annotation, signature.names) {
+                        throw CheckError(CheckPhase.Feature, item.span, "unchecked float conversion requires a concrete integer target")
+                    }
                     let ident = try named_type_identity(context, annotation)
                     let present(sc) = store_scalar(ident.id()) else {
                         throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types")
@@ -2314,7 +2323,7 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                                     throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
                                 }
                             } else {
-                                try require_concrete_bounds(context, signature.bounds[slot], identity, span)
+                                try require_concrete_bounds(context, signature.bounds[slot], identity, node(parsed, id).span)
                                 inferred[slot] = present(identity)
                             }
                         } else {
@@ -2352,7 +2361,7 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                                     throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
                                 }
                             } else {
-                                try require_concrete_bounds(context, signature.bounds[slot], identity, span)
+                                try require_concrete_bounds(context, signature.bounds[slot], identity, node(parsed, id).span)
                                 inferred[slot] = present(identity)
                             }
                         } else { throw unsupported(span) }
@@ -2372,7 +2381,7 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                                 throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
                             }
                         } else {
-                            try require_concrete_bounds(context, signature.bounds[slot], identity, span)
+                            try require_concrete_bounds(context, signature.bounds[slot], identity, node(parsed, id).span)
                             inferred[slot] = present(identity)
                         }
                     }
@@ -2395,7 +2404,7 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                                 throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
                             }
                         } else {
-                            try require_concrete_bounds(context, signature.bounds[slot], identity, span)
+                            try require_concrete_bounds(context, signature.bounds[slot], identity, node(parsed, id).span)
                             inferred[slot] = present(identity)
                         }
                     }
@@ -2420,7 +2429,7 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                                     throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
                                 }
                             } else {
-                                try require_concrete_bounds(context, signature.bounds[slot], identity, span)
+                                try require_concrete_bounds(context, signature.bounds[slot], identity, node(parsed, id).span)
                                 inferred[slot] = present(identity)
                             }
                         }
@@ -2461,7 +2470,7 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                                 throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
                             }
                         } else {
-                            try require_concrete_bounds(context, signature.bounds[slot], identity, span)
+                            try require_concrete_bounds(context, signature.bounds[slot], identity, node(parsed, id).span)
                             inferred[slot] = present(identity)
                         }
                     }
@@ -2503,7 +2512,7 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                         let present(app) = context.declarations[prod.module_index].products[prod.index].application.as_view(),
                         app.origin.is(origin), !app.arguments.is_empty(),
                         let present(identity) = identity_to_generic_arg(context, app.arguments[app.arguments.len() - 1usize]) {
-                        try require_concrete_bounds(context, signature.bounds[slot], identity, span)
+                        try require_concrete_bounds(context, signature.bounds[slot], identity, node(parsed, id).span)
                         inferred[slot] = present(identity)
                     }
                     completes = completes && actual.is_present()
@@ -2528,7 +2537,7 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                         let present(app) = context.declarations[found.module_index].enumerations[found.index].application.as_view(),
                         app.origin.is(origin), !app.arguments.is_empty(),
                         let present(identity) = identity_to_generic_arg(context, app.arguments[0usize]) {
-                        try require_concrete_bounds(context, signature.bounds[slot], identity, span)
+                        try require_concrete_bounds(context, signature.bounds[slot], identity, node(parsed, id).span)
                         inferred[slot] = present(identity)
                     }
                     completes = completes && actual.is_present()
@@ -2557,7 +2566,7 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                                 throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
                             }
                         } else {
-                            try require_concrete_bounds(context, signature.bounds[slot], identity, span)
+                            try require_concrete_bounds(context, signature.bounds[slot], identity, node(parsed, id).span)
                             inferred[slot] = present(identity)
                         }
                     }
@@ -2572,7 +2581,7 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                             throw CheckError(CheckPhase.Type, span, "conflicting inferred generic arguments")
                         }
                     } else {
-                        try require_concrete_bounds(context, signature.bounds[slot], identity, span)
+                        try require_concrete_bounds(context, signature.bounds[slot], identity, node(parsed, id).span)
                         inferred[slot] = present(identity)
                     }
                 }
@@ -2623,7 +2632,7 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
         try require_type(context.types.store, mut body, present(val), ValueType.Concrete(target_scalar), arg_span)
         if inferred[slot].is_none() {
             let identity = GenericArgument.Store(DataType.from_scalar(target_scalar).id())
-            try require_concrete_bounds(context, signature.bounds[slot], identity, arg_span)
+            try require_concrete_bounds(context, signature.bounds[slot], identity, node(parsed, id).span)
             inferred[slot] = present(identity)
         }
     }
@@ -3087,7 +3096,11 @@ fn generic_application_call<region r>(read context: Context<region r>, mut body:
             let signature = read context.declarations[target.module_index].functions[target.index]
             let supplied = (arguments.children.end - arguments.children.begin) as usize
             if supplied != signature.parameters.len() {
-                throw CheckError(CheckPhase.Type, item.span, "function argument count does not match its parameters")
+                let bname = context.declarations[origin.module_index].products[origin.index].name.as_slice()
+                body.detail = alloc.string.from_text("no constructor of '")
+                body.detail.push_str(alloc.string.String.from_utf8_lossy(bname).as_text())
+                body.detail.push_str("' accepts this argument shape")
+                throw CheckError(CheckPhase.Type, item.span, "no constructor accepts this argument shape")
             }
             var completes = true
             for pos in 0usize..supplied {
@@ -4074,6 +4087,27 @@ fn call_backing_for_value(read store: mettle_types.TypeStore, formal: DataType, 
             return present(backing)
         }
         return none
+    }
+    // A by-value (`take`) receiver of a regional product: its formal is the plain product, and
+    // the result's region comes from the actual value's own backing.
+    if let present(id) = store.product_of(formal) {
+        match actual {
+            ValueType.Product(found) => {
+                if id.is(found) { return present(SliceBacking.Anonymous) }
+            },
+            ValueType.RegionProduct(found, backing) => {
+                if id.is(found) { return present(backing) }
+            },
+            ValueType.Store(tid) => {
+                if let present(found) = store.product_of(DataType.Store(tid)), id.is(found) {
+                    return present(SliceBacking.Anonymous)
+                }
+                if let present((found, backing)) = store.region_product_of(DataType.Store(tid)), id.is(found) {
+                    return present(backing)
+                }
+            },
+            _ => {}
+        }
     }
     none
 }

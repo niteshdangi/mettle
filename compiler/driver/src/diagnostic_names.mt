@@ -18,8 +18,9 @@ pub parent fn describe_name(read source: SourceFile, error: CheckError, mut out:
     let unknown_type = message == "unresolved or inaccessible type" || message == "unresolved type alias target"
     let unknown_field = message == "unknown field"
     let private_field = message == "private or restricted field"
+    let non_const = message == "call to non-const function in a constant expression"
     if !importing && !function && !value && !duplicate && !immutable && !moved && !loop_name &&
-        !unknown_type && !unknown_field && !private_field && !uninitialized && message != "duplicate parameter" { return }
+        !unknown_type && !unknown_field && !private_field && !uninitialized && !non_const && message != "duplicate parameter" { return }
 
     let bytes = source.bytes.as_slice()
     var path = from_text("")
@@ -59,7 +60,7 @@ pub parent fn describe_name(read source: SourceFile, error: CheckError, mut out:
         }
         if !next_word {
             if value && path.as_text() == "self" { break }
-            if raw != b"." || !(importing || function || value || unknown_type || immutable || uninitialized || moved) { break }
+            if raw != b"." || !(importing || function || value || unknown_type || immutable || uninitialized || moved || non_const) { break }
             next_word = true
             continue
         }
@@ -93,6 +94,7 @@ pub parent fn describe_name(read source: SourceFile, error: CheckError, mut out:
     else if immutable { out.push_str("cannot assign immutable binding") }
     else if moved || uninitialized { out.push_str("binding") }
     else if unknown_type { out.push_str("unresolved or inaccessible type") }
+    else if non_const { out.push_str("call to non-const function") }
     else { out.push_str(message) }
     out.push_str(" '")
     out.push_str(path.as_text())
@@ -101,6 +103,7 @@ pub parent fn describe_name(read source: SourceFile, error: CheckError, mut out:
     if moved { out.push_str(" may have been moved") }
     if uninitialized { out.push_str(" may be uninitialized") }
     if private_field { out.push_str(" is inaccessible") }
+    if non_const { out.push_str(" in a constant expression") }
 }
 
 fn type_syntax(kind: NodeKind): bool {

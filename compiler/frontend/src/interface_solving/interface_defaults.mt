@@ -2,7 +2,7 @@ import alloc.hash_map.{ Map }
 import alloc.vec.{ List }
 import mettle_syntax.{ NodeId, NodeKind, SyntaxNode }
 import mettle_types.{ DataType, EnumId, Pointee, ProductId, Scalar }
-import super.super.{ BinaryProductDemand, Body, CheckError, CheckPhase, Context, Declarations, Enumeration, FunctionDeclaration, InherentOwner, NominalType, ProductDemand, ProductState, SourceFile, SourceModule, Specialization, SpecializationArguments, SpecializedEffect, ValueType, annotation_nominal, binary_product_key, child, enumeration, expression, function_attributes, generic_type_argument, inside_module, integer, name, node, nominal_bound, operator_span, owned_product_value, primitive_scalar, product_member, signature_type, source_file, take_owned_place, ungroup, unsupported, visible_inherent_method }
+import super.super.{ BinaryProductDemand, Body, CheckError, CheckPhase, Context, Declarations, Enumeration, FunctionDeclaration, GenericType, InherentOwner, NominalType, ProductDemand, ProductState, SourceFile, SourceModule, Specialization, SpecializationArguments, SpecializedEffect, ValueType, annotation_nominal, binary_product_key, child, enumeration, expression, function_attributes, generic_type_argument, inside_module, integer, name, node, nominal_bound, operator_span, owned_product_value, primitive_scalar, product_member, signature_type, source_file, take_owned_place, ungroup, unsupported, visible_inherent_method }
 import super.interfaces
 import super.super.checking.patterns.optional_pattern
 import super.interface_signatures.{ consuming_associated_slot, consuming_result_origin, consuming_self_constraint, family_method_error, typed_interface_signature }
@@ -444,6 +444,12 @@ internal fn check_safe_typed_contracts(read store: mettle_types.TypeStore, read 
                     continue
                 }
                 if shape.receiver_mode as u32 == interfaces.Receiver.Take as u32 {
+                    // A by-value receiver needs a sized `Self`, from the header or a method `where` clause.
+                    if !table.sized_bound(index) && shape.constraints.is_none() && shape.type_binder.is_none() {
+                        throw CheckError(CheckPhase.Type,
+                            super.super.declaration.declaration_syntax.function_keyword_span(source.bytes.as_slice(), source.syntax, member),
+                            "interface's 'Self' is unsized unless declared 'interface Name: Sized'")
+                    }
                     if shape.type_binder.is_present() {
                         let _ = try consuming_generic_default(sources, declarations, mounts, libraries,
                             interfaces.InterfaceId(owner, index), shape)
@@ -548,6 +554,33 @@ fn check_abstract_optional_default(read sources: List<SourceModule>, read declar
     if !succeeded || !failed { throw CheckError(CheckPhase.Type, item.span, "non-exhaustive match") }
 }
 
+// `require_sized(self)` in a default body: a generic parameter without `unsized` requires a Sized
+// argument, and an interface's Self is not known to be Sized.
+fn self_passed_as_sized(read store: mettle_types.TypeStore, read bytes: [u8], read parsed: mettle_syntax.Parsed,
+    read declarations: List<Declarations>, owner: usize, call: SyntaxNode): bool throws CheckError {
+    let scope = read declarations[owner]
+    if !call.kind.is(NodeKind.Call) || call.children.end - call.children.begin != 2u32 { return false }
+    let callee = node(parsed, child(parsed, call, 0u32))
+    if !callee.kind.is(NodeKind.Name) { return false }
+    let spelling = try name(bytes, parsed, callee)
+    let present(index) = scope.names.get(spelling) else { return false }
+    if *index >= scope.function_headers.len() { return false }
+    let present(signature) = scope.function_headers[*index].generics.as_view() else { return false }
+    let arguments = node(parsed, child(parsed, call, 1u32))
+    for position in arguments.children.begin..arguments.children.end {
+        let argument = node(parsed, ungroup(parsed, parsed.children[position as usize]))
+        if !argument.kind.is(NodeKind.Name) || read bytes[argument.span.begin as usize..argument.span.end as usize] != b"self" { continue }
+        let at = (position - arguments.children.begin) as usize
+        if at >= signature.parameters.len() { continue }
+        let GenericType.Store(tid) = signature.parameters[at] else { continue }
+        var slot = signature.bounds.len()
+        if let present(found) = store.generic_param_slot(tid) { slot = found }
+        else if let present(found) = store.read_generic_param_slot(tid) { slot = found }
+        if slot < signature.bounds.len() && !signature.bounds[slot].unsized { return true }
+    }
+    false
+}
+
 internal fn check_abstract_interface_defaults(read store: mettle_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     read layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
     read libraries: Map<List<u8>, usize>): Unit throws CheckError {
@@ -575,7 +608,13 @@ internal fn check_abstract_interface_defaults(read store: mettle_types.TypeStore
                 let initial = node(parsed, statement)
                 if initial.semicolon { throw unsupported(initial.span) }
                 var value = node(parsed, ungroup(parsed, statement))
-                if !result.is_scalar(Scalar.Bool) { throw unsupported(value.span) }
+                if !result.is_scalar(Scalar.Bool) {
+                    let sized_self = try self_passed_as_sized(store, bytes, parsed, declarations, owner, value)
+                    if sized_self && result.is_scalar(Scalar.Unit) {
+                        throw CheckError(CheckPhase.Type, value.span, "interface Self does not satisfy Sized")
+                    }
+                    throw unsupported(value.span)
+                }
                 while value.kind.is(NodeKind.Unary) {
                     let span = try operator_span(parsed, value)
                     if read bytes[span.begin as usize..span.end as usize] != b"!" { throw unsupported(span) }

@@ -1196,6 +1196,14 @@ extend Table {
             let id = parsed.children[index as usize]
             let member = node(parsed, id)
             if member.kind.is(NodeKind.AssociatedType) || member.kind.is(NodeKind.Constant) { continue }
+            // A local interface method is never unsafe, so an unsafe implementation adds a precondition.
+            if member.kind.is(NodeKind.Function) && member.children.end > member.children.begin {
+                let leading = node(parsed, child(parsed, member, 0u32))
+                if leading.kind.is(NodeKind.Modifier) && read bytes[leading.span.begin as usize..leading.span.end as usize] == b"unsafe" {
+                    throw CheckError(CheckPhase.Type, super.super.declaration.declaration_syntax.function_keyword_span(bytes, parsed, member),
+                        "implementation method contract does not match interface")
+                }
+            }
             let (has_receiver, method, result, ids, locals) = try method_signature(bytes, parsed, member, true)
             let body = child(parsed, member, member.children.end - member.children.begin - 1u32)
             if !node(parsed, body).kind.is(NodeKind.Block) { throw unsupported(member.span) }
