@@ -2948,7 +2948,7 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
         for signature in checked[0usize].callables.as_slice() {
             var parameters = with_capacity<DataType>(signature.parameters.len())
             for parameter in signature.parameters.as_slice() { parameters.push(parameter) }
-            callables.push(mettle_types.CallableSignature(take parameters, signature.result, signature.error, signature.outcome, signature.unsafe_call))
+            callables.push(mettle_types.CallableSignature(take parameters, signature.result, signature.error, signature.outcome, signature.unsafe_call, signature.c_abi))
         }
     }
     if let present(error) = first_error { throw error }

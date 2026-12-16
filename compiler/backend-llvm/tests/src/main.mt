@@ -47,6 +47,7 @@ fn main(): i32 {
     if case.same(os_str_from_text("safe")) { return cross_module_checked(checks) }
     if case.same(os_str_from_text("cfg")) { return guarded_join(checks) }
     if case.same(os_str_from_text("product-storage")) { return product_storage(checks) }
+    if case.same(os_str_from_text("foreign-callback")) { return foreign_callback(checks) }
     1
 }
 
@@ -61,6 +62,36 @@ fn straight_line(take parameters: List<Scalar>, result: Scalar,
     Function(take types, DataType.from_scalar(result),
         from_array([Block(List<DataType>(), take instructions, Terminator.Return(returned), span)]), span, InlineHint.Default, false, false, none, none, none,
         List<mettle_ir.OwnedRoot>())
+}
+
+fn foreign_callback(checks: OverflowChecks): i32 {
+    let span = Span(1, 0, 1)
+    let narrow = DataType.from_scalar(Scalar.I8)
+    let contract = mettle_types.CallableSignature(from_array([narrow]), Scalar.I8, none, none, false, true)
+    var store = mettle_types.TypeStore.new()
+    let _ = store.define_native_callable(0usize, contract)
+    let callback = store.callable_data(0usize)
+    let step = Function(from_array([narrow]), narrow, from_array([Block(List<DataType>(), from_array([
+        Instruction(Operation.Parameter(0usize), span),
+        Instruction(Operation.Integer(Scalar.I8, 1u128), span),
+        Instruction(Operation.Arithmetic(Arithmetic.Add, Scalar.I8, 0usize, 1usize), span)
+    ]), Terminator.Return(2usize), span)]), span, InlineHint.Never, false, false,
+        present(mettle_types.CSymbol(b"step".to_vec(), false)), none, none, List<mettle_ir.OwnedRoot>())
+    let apply = Function(from_array([callback, narrow]), narrow, from_array([Block(List<DataType>(), from_array([
+        Instruction(Operation.Parameter(0usize), span),
+        Instruction(Operation.Parameter(1usize), span),
+        Instruction(Operation.IndirectCall(0usize, 0usize, from_array([1usize]), false), span)
+    ]), Terminator.Return(2usize), span)]), span, InlineHint.Never, false, false,
+        none, none, none, List<mettle_ir.OwnedRoot>())
+    let entry = straight_line(List<Scalar>(), Scalar.I32, from_array([
+        Instruction(Operation.FunctionAddress(FunctionId(0usize, 1usize), 0usize), span),
+        Instruction(Operation.Integer(Scalar.I8, 41u128), span),
+        Instruction(Operation.Call(FunctionId(0usize, 2usize), from_array([0usize, 1usize])), span),
+        Instruction(Operation.Cast(Scalar.I8, Scalar.I32, 2usize), span)
+    ]), 3usize, span)
+    let modules = from_array([Module(from_array([take entry, take step, take apply]), List<Product?>(), List<Enumeration?>())])
+    write_artifact(Program(take modules, present(FunctionId(0, 0)), from_array([take contract]),
+        List<mettle_ir.StaticArray>(), List<mettle_ir.StaticStorage>(), List<mettle_types.ErasedShape>(), take store), checks)
 }
 
 fn product_storage(checks: OverflowChecks): i32 {

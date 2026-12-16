@@ -1038,9 +1038,11 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
     // `some I` results hide a concrete type inferred from the body (main.mt infer_results).
     if result && annotation.kind.is(NodeKind.TypeOpaque) { return DataType.from_scalar(Scalar.Unit) }
     if annotation.kind.is(NodeKind.TypeCallable) {
-        if permits_aggregate, let present(id) = declarations[module_index].callable_types.get(annotation.span.begin) {
-            return store.callable_data(*id)
+        if let present(id) = declarations[module_index].callable_types.get(annotation.span.begin) {
+            let ty = store.callable_data(*id)
+            if permits_aggregate || store.is_c_value(ty) { return ty }
         }
+        if !permits_aggregate { throw unsupported(annotation.span) }
         return store.thin_pointer(mettle_types.ThinPointer(PointerAccess.Read, Pointee.Scalar(Scalar.U8)))
     }
     if permits_aggregate && annotation.kind.is(NodeKind.TypeOptional) {

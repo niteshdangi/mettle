@@ -22,36 +22,66 @@ extend Origins {
     pub fn len(): usize { self.items.len() }
     pub fn is_empty(): bool { self.items.is_empty() }
 
-    pub fn contains(id: usize): bool {
-        for index in 0usize..self.items.len() {
-            if self.items[index] == id { return true }
+    fn lower_bound(id: usize): usize {
+        var first = 0usize
+        var end = self.items.len()
+        while first < end {
+            let mid = first + (end - first) / 2usize
+            if self.items[mid] < id { first = mid + 1usize } else { end = mid }
         }
-        false
+        first
+    }
+
+    pub fn contains(id: usize): bool {
+        let index = self.lower_bound(id)
+        index < self.items.len() && self.items[index] == id
     }
 
     pub mut fn insert(id: usize): bool {
-        var merged = List<usize>()
-        var placed = false
-        for index in 0usize..self.items.len() {
-            let item = self.items[index]
-            if item == id { return false }
-            if !placed && item > id {
-                { let copied0 = id; merged.push(copied0) }
-                placed = true
-            }
-            { let copied0 = item; merged.push(copied0) }
-        }
-        if !placed { { let copied0 = id; merged.push(copied0) } }
-        self.items = take merged
+        let index = self.lower_bound(id)
+        if index < self.items.len() && self.items[index] == id { return false }
+        { let copied0 = id; self.items.insert(index, copied0) }
+        true
+    }
+
+    pub mut fn remove(id: usize): bool {
+        let index = self.lower_bound(id)
+        if index == self.items.len() || self.items[index] != id { return false }
+        let _ = self.items.remove(index)
         true
     }
 
     pub mut fn join(read other: Origins): bool {
-        var changed = false
-        for index in 0usize..other.items.len() {
-            if { let copied0 = other.items[index]; self.insert(copied0) } { changed = true }
+        if other.is_empty() { return false }
+        if other.len() == 1usize {
+            let id = other.items[0usize]
+            return self.insert(id)
         }
-        changed
+        // Skip the common prefix without allocating if all incoming ids are present.
+        var left = 0usize
+        var right = 0usize
+        while right < other.len() {
+            let id = other.items[right]
+            while left < self.len() && self.items[left] < id { left += 1usize }
+            if left == self.len() || self.items[left] != id { break }
+            left += 1usize
+            right += 1usize
+        }
+        if right == other.len() { return false }
+
+        var merged = alloc.vec.with_capacity<usize>(self.len() + other.len() - right)
+        for index in 0usize..left { let id = self.items[index]; merged.push(id) }
+        while left < self.len() && right < other.len() {
+            let a = self.items[left]
+            let b = other.items[right]
+            if a <= b { left += 1usize }
+            if b <= a { right += 1usize }
+            merged.push(if a < b { a } else { b })
+        }
+        for index in left..self.len() { let id = self.items[index]; merged.push(id) }
+        for index in right..other.len() { let id = other.items[index]; merged.push(id) }
+        self.items = take merged
+        true
     }
 }
 

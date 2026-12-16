@@ -473,7 +473,7 @@ internal fn store_types_storage_compatible(read store: TypeStore, actual: TypeId
         let ac = read store.callable(actual)
         let ec = read store.callable(expected)
         if ac.parameters.len() != ec.parameters.len() || ac.variadic != ec.variadic { return false }
-        if ac.unsafe_call != ec.unsafe_call { return false }
+        if ac.unsafe_call != ec.unsafe_call || ac.abi.as_slice() != ec.abi.as_slice() { return false }
         if !store_types_storage_compatible(store, ac.result, ec.result) { return false }
         if !ac.error.is_unknown() || !ec.error.is_unknown() {
             if ac.error.is_unknown() || ec.error.is_unknown() { return false }

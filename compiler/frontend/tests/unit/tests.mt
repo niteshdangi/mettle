@@ -21,6 +21,54 @@ fn check_test_source(read source: [u8]): (Parsed, CheckedModule) throws CheckErr
 }
 
 @test
+fn foreign_callable_contract_checks_abi_and_safety(): Unit {
+    let c_source = """
+        extern "C" { unsafe fn accept(callback: extern "C" fn(i8): i8): Unit; }
+        extern "C" fn increment(value: i8): i8 { value + 1i8 }
+        fn run(): Unit {
+            let callback: extern "C" fn(i8): i8 = increment
+            let _ = callback(41i8)
+            unsafe { accept(callback) }
+        }
+        """
+    let _ = (capture check_test_source(c_source.as_bytes())).or_panic()
+
+    let failure(abi) = take capture check_test_source("""
+        extern "C" { unsafe fn accept(callback: extern "C" fn(i8): i8): Unit; }
+        fn increment(value: i8): i8 { value + 1i8 }
+        fn run(): Unit { unsafe { accept(increment) } }
+        """.as_bytes()) else { panic("accepted a native function as a C callback") }
+    let CheckPhase.Type = abi.phase else { panic("expected a callable ABI error") }
+
+    let failure(typed_abi) = take capture check_test_source("""
+        extern "C" { unsafe fn accept(callback: extern "C" fn(i8): i8): Unit; }
+        fn increment(value: i8): i8 { value + 1i8 }
+        fn run(): Unit {
+            let callback: fn(i8): i8 = increment
+            unsafe { accept(callback) }
+        }
+        """.as_bytes()) else { panic("converted a typed native function pointer to the C ABI") }
+    let CheckPhase.Type = typed_abi.phase else { panic("expected a typed callable ABI error") }
+
+    let failure(safety) = take capture check_test_source("""
+        fn run(callback: unsafe extern "C" fn(i8): i8): i8 { callback(1i8) }
+        """.as_bytes()) else { panic("accepted a call through an unsafe C callback outside unsafe") }
+    let CheckPhase.Unsafe = safety.phase else { panic("expected an unsafe call error") }
+}
+
+@test
+fn repeat_length_reports_excessive_evaluation_depth(): Unit {
+    var source = b"fn run(): Unit { let _ = [0u8; 1".to_vec()
+    for _ in 0usize..160usize { source.extend_from_slice(b" + 1") }
+    source.extend_from_slice(b"] }")
+    let failure(error) = take capture check_test_source(source.as_slice()) else {
+        panic("repeat length exceeded the evaluation depth without a diagnostic")
+    }
+    let CheckPhase.Limit = error.phase else { panic("expected an array length limit error") }
+    assert(error.message == "array length evaluation depth limit exceeded", "wrong repeat length diagnostic")
+}
+
+@test
 fn sourced_optional_cell_parameter(): Unit {
     let prefix = """
         type State { count: i32 }

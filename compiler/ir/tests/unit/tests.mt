@@ -3,6 +3,26 @@ import alloc.vec.List
 import mettle_foundation.Span
 import mettle_types.{ AssemblyOperand, AssemblyOptions, AssemblyPiece, AssemblyRegister, CallableSignature, CopyPayload, DataType, EffectPayload, EnumId, EnumRepresentation, InlineHint, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement, TypeId, TypeIdentity }
 import super.{ Arithmetic, ArrayArgument, Assembly, Block, Edge, Enumeration, ExtOp, Function, FunctionId, Instruction, InvalidIr, InvokeTarget, Module, Operation, OwnedRoot, Product, Program, Shift, StaticArray, StaticId, StaticStorage, Terminator, VariantFields, Violation, product, verify }
+import super.borrow_flow.Origins
+
+@test
+fn origin_join_merges_interleaved_ids(): Unit {
+    var left = Origins(alloc.vec.from_array([2usize, 4usize, 8usize]))
+    let right = Origins(alloc.vec.from_array([1usize, 2usize, 5usize, 8usize, 9usize]))
+    assert(left.join(right), "union must report newly added ids")
+    assert(left.items.as_slice() == [1usize, 2usize, 4usize, 5usize, 8usize, 9usize],
+        "union must retain all ids in order without duplicates")
+    assert(!left.join(right), "joining a subset must report no change")
+    assert(!left.insert(5usize), "inserting an existing id must report no change")
+    assert(left.insert(0usize) && left.insert(6usize) && left.insert(10usize),
+        "insertion must work before, within, and after the existing ids")
+    assert(left.items.as_slice() == [0usize, 1usize, 2usize, 4usize, 5usize, 6usize, 8usize, 9usize, 10usize],
+        "insertion must preserve sorted order")
+    assert(left.remove(0usize) && left.remove(5usize) && left.remove(10usize) && !left.remove(10usize),
+        "removal must work at either end and report absent ids")
+    assert(left.items.as_slice() == [1usize, 2usize, 4usize, 6usize, 8usize, 9usize],
+        "removal must preserve sorted order")
+}
 
 @test
 fn reject_forged_callable_targets(): Unit {
@@ -16,6 +36,7 @@ fn reject_forged_callable_targets(): Unit {
         Operation.FunctionAddress(FunctionId(0usize, 3usize), 0usize)
     ]) {
         var store = mettle_types.TypeStore.new()
+        let _ = store.register_native_callable(0usize)
         store.intern_native_views()
         let pointer = store.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Read, mettle_types.Pointee.Scalar(Scalar.U8)))
         let instructions = alloc.vec.from_array([
@@ -37,7 +58,7 @@ fn reject_forged_callable_targets(): Unit {
                 false, variant == 0usize, none, effect, none, List<OwnedRoot>()))
         }
         let module_ir = Module(take functions, List<Product?>(), List<Enumeration?>())
-        let contracts = alloc.vec.from_array([mettle_types.CallableSignature(alloc.vec.from_array([scalar]), Scalar.I32, none, none, false)])
+        let contracts = alloc.vec.from_array([mettle_types.CallableSignature(alloc.vec.from_array([scalar]), Scalar.I32, none, none, false, false)])
         let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, take contracts, List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>(), take store)) else {
             core.panic.panic("verifier admitted a forged callable target")
         }
@@ -71,8 +92,9 @@ fn reject_forged_indirect_arguments_and_effects(): Unit {
         let functions = alloc.vec.from_array([Function(take parameters, DataType.from_scalar(Scalar.I32), take blocks,
             span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
         let contracts = alloc.vec.from_array([
-            CallableSignature(alloc.vec.from_array([DataType.from_scalar(Scalar.I32)]), Scalar.I32, none, none, false),
-            CallableSignature(alloc.vec.from_array([DataType.from_scalar(Scalar.I32)]), Scalar.I32, present(CopyPayload.Scalar(Scalar.I32)), none, false)
+            CallableSignature(alloc.vec.from_array([DataType.from_scalar(Scalar.I32)]), Scalar.I32, none, none, false, false),
+            CallableSignature(alloc.vec.from_array([DataType.from_scalar(Scalar.I32)]), Scalar.I32,
+                present(CopyPayload.Scalar(Scalar.I32)), none, false, false)
         ])
         let modules = alloc.vec.from_array([Module(take functions, List<Product?>(), List<Enumeration?>())])
         let failure(error) = capture verify(Program(take modules, none, take contracts, List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>(), take store)) else {
@@ -123,7 +145,7 @@ fn reject_forged_stored_callable_operands(): Unit {
         ])
         let modules = alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())])
         let contracts = alloc.vec.from_array([CallableSignature(
-            alloc.vec.from_array([mut_byte, holder_place]), Scalar.I32, none, none, false)])
+            alloc.vec.from_array([mut_byte, holder_place]), Scalar.I32, none, none, false, false)])
         let failure(error) = capture verify(Program(take modules, none, take contracts, List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>(), take store)) else {
             core.panic.panic("verifier admitted a forged stored callback operand")
         }
@@ -302,7 +324,7 @@ fn constructed_storage_result_cannot_alias_parameter(): Unit {
 }
 
 @test
-fn reject_whole_value_of_array_bearing_product_with_borrowed_storage(): Unit {
+fn verify_whole_value_of_array_bearing_product_with_borrowed_storage(): Unit throws InvalidIr {
     let span = Span(1, 2, 3)
     let inner = ProductId(0usize, 0usize)
     let outer = ProductId(0usize, 1usize)
@@ -330,10 +352,7 @@ fn reject_whole_value_of_array_bearing_product_with_borrowed_storage(): Unit {
         let functions = alloc.vec.from_array([Function(alloc.vec.from_array([parameter]), scalar, take blocks,
             span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
         let modules = alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())])
-        let failure(error) = capture verify(Program(take modules, none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>(), take store)) else {
-            core.panic.panic("verifier admitted an array-bearing aggregate value")
-        }
-        let Violation.Product = error.violation else { core.panic.panic("incorrect array-bearing product diagnostic") }
+        let _ = try verify(Program(take modules, none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>(), take store))
     }
 }
 
@@ -407,21 +426,34 @@ fn reject_write_through_read_projection(): Unit {
 }
 
 @test
-fn reject_returned_scalar_storage(): Unit {
+fn verify_returned_scalar_storage_source(): Unit throws InvalidIr {
     let span = Span(1, 2, 3)
-    var store = mettle_types.TypeStore.new()
-    store.intern_native_views()
-    let place = store.place(Pointee.Scalar(Scalar.I32), PointerAccess.Mut)
-    let instructions = alloc.vec.from_array([Instruction(Operation.Parameter(0usize), span)])
-    let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(0usize), span)])
-    let functions = alloc.vec.from_array([
-        Function(alloc.vec.from_array([place]), place, take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
-    ])
-    let module_ir = Module(take functions, List<Product?>(), List<Enumeration?>())
-    let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<mettle_types.CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>(), take store)) else {
-        core.panic.panic("verifier admitted an escaping scalar place")
+    let scalar = DataType.from_scalar(Scalar.I32)
+    for (value, accepted) in [(0usize, true), (1usize, false), (3usize, false)] {
+        var store = mettle_types.TypeStore.new()
+        store.intern_native_views()
+        let place = store.place(Pointee.Scalar(Scalar.I32), PointerAccess.Mut)
+        let instructions = alloc.vec.from_array([
+            Instruction(Operation.Parameter(0usize), span),
+            Instruction(Operation.Parameter(1usize), span),
+            Instruction(Operation.Integer(Scalar.I32, 0u128), span),
+            Instruction(Operation.LocalStorage(scalar, 2usize), span)
+        ])
+        let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(value), span)])
+        let functions = alloc.vec.from_array([
+            Function(alloc.vec.from_array([place, place]), place, take blocks, span, InlineHint.Default,
+                false, false, none, none, present(0usize), List<OwnedRoot>())
+        ])
+        let module_ir = Module(take functions, List<Product?>(), List<Enumeration?>())
+        let result = capture verify(Program(alloc.vec.from_array([take module_ir]), none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>(), take store))
+        match take result {
+            success(_) => assert(accepted, "verifier admitted a scalar place from the wrong source"),
+            failure(error) => {
+                if accepted { throw error }
+                let Violation.Return = error.violation else { core.panic.panic("incorrect storage return diagnostic") }
+            }
+        }
     }
-    let Violation.Return = error.violation else { core.panic.panic("incorrect storage return diagnostic") }
 }
 
 @test
@@ -625,9 +657,11 @@ fn reject_region_product_escape(): Unit {
         store.register_native_product(id, tid)
         store.intern_native_views()
         let anon_bytes = store.tracked_slice(SliceElement.Byte, SliceBacking.Anonymous)
+        let _ = store.region_product(id, SliceBacking.Anonymous)
+        let _ = store.region_product(id, SliceBacking.Parameter(0usize))
         let parameters = alloc.vec.from_array([
-            if let SliceBacking.Static = backing { anon_bytes } else { store.tracked_slice(SliceElement.Byte, SliceBacking.Parameter(0usize)) },
-            anon_bytes
+            store.tracked_slice(SliceElement.Byte, SliceBacking.Parameter(0usize)),
+            store.tracked_slice(SliceElement.Byte, SliceBacking.Parameter(1usize))
         ])
         let ops = alloc.vec.from_array([
             Instruction(Operation.Parameter(0usize), span),
@@ -1549,7 +1583,7 @@ fn reject_forged_optional_payloads(): Unit {
 }
 
 @test
-fn optional_cell_requires_an_owned_replacement_and_exposes_only_a_read_payload(): Unit throws InvalidIr {
+fn optional_cell_consumes_its_replacement_and_projects_read_or_mut(): Unit throws InvalidIr {
     let span = Span(1, 2, 3)
     let id = ProductId(0usize, 0usize)
     let payload = CopyPayload.Product(id)
@@ -1587,10 +1621,10 @@ fn optional_cell_requires_an_owned_replacement_and_exposes_only_a_read_payload()
         let statics = alloc.vec.from_array([StaticStorage(mettle_types.StaticInitializer.EmptyOptionalCell(id), span)])
         let result = capture verify(Program(take modules, none, List<CallableSignature>(), List<StaticArray>(), take statics, List<mettle_types.ErasedShape>(), take store))
         match take result {
-            success(_) => { if mode != 0u32 { core.panic.panic("verifier admitted an invalid optional cell program") } },
+            success(_) => { if mode == 1u32 { core.panic.panic("verifier admitted reuse of a consumed optional cell replacement") } },
             failure(error) => {
                 match (mode, error.violation) {
-                    (1u32, Violation.Ownership) | (2u32, Violation.EdgeArguments) => {},
+                    (1u32, Violation.Ownership) => {},
                     _ => throw error
                 }
             }
@@ -2046,12 +2080,16 @@ fn specialize_generic_function_const_param_and_queries(): Unit {
     let res2 = super.borrow_ir.BorrowValue(present(2usize), mettle_types.TypeId.usize(), super.borrow_ir.ValueAccess.Owned)
     let arg_u64 = super.borrow_ir.BorrowValue(present(3usize), mettle_types.TypeId.u64(), super.borrow_ir.ValueAccess.Owned)
     let res3 = super.borrow_ir.BorrowValue(present(4usize), mettle_types.TypeId.usize(), super.borrow_ir.ValueAccess.Owned)
-    var args_a1 = List<mettle_types.TypeId>(); args_a1.push(mettle_types.TypeId.i32()); args_a1.push(c8)
+    var args_a1 = List<mettle_types.TypeId>(); args_a1.push(mettle_types.TypeId.i32())
+    { let copied = c8; args_a1.push(copied) }
     var args_a2 = List<mettle_types.TypeId>(); args_a2.push(mettle_types.TypeId.i32()); args_a2.push(c8)
     var args_b = List<mettle_types.TypeId>(); args_b.push(mettle_types.TypeId.u64()); args_b.push(c4)
-    var ops1 = List<super.borrow_ir.BorrowValue>(); ops1.push(arg_i32)
-    var ops2 = List<super.borrow_ir.BorrowValue>(); ops2.push(arg_i32)
-    var ops3 = List<super.borrow_ir.BorrowValue>(); ops3.push(arg_u64)
+    var ops1 = List<super.borrow_ir.BorrowValue>()
+    { let copied = arg_i32; ops1.push(copied) }
+    var ops2 = List<super.borrow_ir.BorrowValue>()
+    { let copied = arg_i32; ops2.push(copied) }
+    var ops3 = List<super.borrow_ir.BorrowValue>()
+    { let copied = arg_u64; ops3.push(copied) }
     e_insts.push(super.borrow_ir.BorrowInstruction(super.borrow_ir.BorrowOp.Constant, arg_i32, List<super.borrow_ir.BorrowValue>(),
         none, none, span, 0usize, List<usize>(), none, List<u8>(), 0i64, List<mettle_types.TypeId>(),
         mettle_types.TypeId.unknown(), true, mettle_types.TypeId.unknown(), mettle_types.TypeId.unknown(), none))
@@ -2087,9 +2125,15 @@ fn specialize_generic_function_const_param_and_queries(): Unit {
     let out = (take capture super.specialize.specialize_with_queries(src, mut store, mut queries)).or_panic()
     assert(out.functions.len() == 3usize, "expected main + 2 deduplicated generic specializations")
     let main_idx = out.entry.or_panic()
-    let call1 = out.functions[main_idx].blocks[0usize].instructions[1usize].callee.or_panic()
-    let call2 = out.functions[main_idx].blocks[0usize].instructions[2usize].callee.or_panic()
-    let call3 = out.functions[main_idx].blocks[0usize].instructions[4usize].callee.or_panic()
+    let present(call1) = out.functions[main_idx].blocks[0usize].instructions[1usize].callee else {
+        core.panic.panic("missing first specialized call target")
+    }
+    let present(call2) = out.functions[main_idx].blocks[0usize].instructions[2usize].callee else {
+        core.panic.panic("missing second specialized call target")
+    }
+    let present(call3) = out.functions[main_idx].blocks[0usize].instructions[4usize].callee else {
+        core.panic.panic("missing third specialized call target")
+    }
     assert(call1 == call2, "identical generic instantiations must deduplicate")
     assert(call1 != call3, "distinct generic instantiations must produce distinct functions")
     assert(out.functions[call1].blocks[0usize].instructions[0usize].number == 8i64, "const param N=8 must evaluate to 8")
@@ -2137,6 +2181,7 @@ fn verify_va_list_ext_ops(): Unit {
     let unit = DataType.from_scalar(Scalar.Unit)
     for mode in [0u8, 1u8, 2u8, 3u8] {
         var store = mettle_types.TypeStore.new()
+        store.intern_native_views()
         let ptr = store.thin_pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(Scalar.U8)))
         let insts = alloc.vec.from_array([
             Instruction(Operation.Parameter(0usize), span),
@@ -2242,9 +2287,10 @@ fn cyclic_blocks_detects_self_loops_and_scc_cycles(): Unit {
 fn verify_ext_pointer_offset_atomic_field_store_and_fat_ptr_rules(): Unit {
     let span = Span(1u32, 0u32, 1u32)
     let unit = DataType.from_scalar(Scalar.Unit)
-    // F39: ExtOp(4) accepts flags 0..=3 (inbounds/wrapping add/sub), rejects flags == 4.
+    // ExtOp(4) accepts inbounds and wrapping offsets.
     for flag in [0u8, 1u8, 2u8, 3u8, 4u8] {
         var store = mettle_types.TypeStore.new()
+        store.intern_native_views()
         let ptr = store.thin_pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(Scalar.U8)))
         let insts = alloc.vec.from_array([
             Instruction(Operation.Parameter(0usize), span),
@@ -2264,6 +2310,7 @@ fn verify_ext_pointer_offset_atomic_field_store_and_fat_ptr_rules(): Unit {
     // F41: Reject 128-bit atomic load.
     {
         var store = mettle_types.TypeStore.new()
+        store.intern_native_views()
         let place128 = store.place(Pointee.Scalar(Scalar.U128), PointerAccess.Mut)
         let insts = alloc.vec.from_array([
             Instruction(Operation.Parameter(0usize), span),
@@ -2284,6 +2331,7 @@ fn verify_ext_pointer_offset_atomic_field_store_and_fat_ptr_rules(): Unit {
         let pid = ProductId(0usize, 0usize)
         let tid = store.declare_product(b"Boxed".to_vec(), true)
         store.register_native_product(pid, tid)
+        store.intern_native_views()
         let products = alloc.vec.from_array([present(Product(alloc.vec.from_array([DataType.from_scalar(Scalar.I32)]),
             span, false, none, true, none))])
         let place = store.place(Pointee.Product(pid), PointerAccess.Mut)
@@ -2402,6 +2450,7 @@ fn verify_ownership_hardening_slice_branch_join_ext_and_cell_coercion(): Unit {
         let pid = ProductId(0usize, 0usize)
         let tid = store.declare_product(b"CellTarget".to_vec(), false)
         store.register_native_product(pid, tid)
+        store.intern_native_views()
         let products = alloc.vec.from_array([present(Product(alloc.vec.from_array([DataType.from_scalar(Scalar.I32)]),
             span, false, none, false, none))])
         let cell_read = store.optional_cell(pid, PointerAccess.Read)
@@ -2429,6 +2478,7 @@ fn verify_ownership_hardening_slice_branch_join_ext_and_cell_coercion(): Unit {
         let parent_id = ProductId(0usize, 1usize)
         let parent_tid = store.declare_product(b"ParentOwned".to_vec(), false)
         store.register_native_product(parent_id, parent_tid)
+        store.intern_native_views()
         let child_ty = store.product_data(child_id)
         let parent_ty = store.product_data(parent_id)
         let products = alloc.vec.from_array([
@@ -2457,6 +2507,7 @@ fn verify_ownership_hardening_slice_branch_join_ext_and_cell_coercion(): Unit {
         let pid = ProductId(0usize, 0usize)
         let tid = store.declare_product(b"OwnedItem".to_vec(), false)
         store.register_native_product(pid, tid)
+        store.intern_native_views()
         let owned_ty = store.product_data(pid)
         let borrow_ty = store.place(Pointee.Product(pid), PointerAccess.Read)
         let products = alloc.vec.from_array([present(Product(alloc.vec.from_array([DataType.from_scalar(Scalar.I32)]),
@@ -2465,15 +2516,17 @@ fn verify_ownership_hardening_slice_branch_join_ext_and_cell_coercion(): Unit {
             Instruction(Operation.Parameter(2usize), span),
             Instruction(Operation.BorrowOwned(0usize, false), span),
             Instruction(Operation.BorrowOwned(1usize, false), span)
-        ]), Terminator.Branch(0usize, Edge(1usize, alloc.vec.from_array([1usize])), Edge(1usize, alloc.vec.from_array([2usize]))), span)
+        ]), Terminator.Branch(0usize, Edge(2usize, alloc.vec.from_array([1usize])), Edge(1usize, alloc.vec.from_array([2usize]))), span)
         let b1 = Block(alloc.vec.from_array([borrow_ty]), alloc.vec.from_array([
             Instruction(Operation.DropOwned(0usize), span),
             Instruction(Operation.LoadField(pid, 0usize, 0usize), span),
             Instruction(Operation.DropOwned(1usize), span),
             Instruction(Operation.Unit, span)
         ]), Terminator.Return(4usize), span)
+        let b2 = Block(alloc.vec.from_array([borrow_ty]), List<Instruction>(),
+            Terminator.Jump(Edge(1usize, alloc.vec.from_array([0usize]))), span)
         let func = Function(alloc.vec.from_array([owned_ty, owned_ty, DataType.from_scalar(Scalar.Bool)]), unit,
-            alloc.vec.from_array([take b0, take b1]), span, InlineHint.Default, false, false, none, none, none,
+            alloc.vec.from_array([take b0, take b1, take b2]), span, InlineHint.Default, false, false, none, none, none,
             alloc.vec.from_array([OwnedRoot(owned_ty, present(0usize)), OwnedRoot(owned_ty, present(1usize))]))
         let prog = Program(alloc.vec.from_array([Module(alloc.vec.from_array([take func]), take products, List<Enumeration?>())]),
             none, List<CallableSignature>(), List<StaticArray>(), List<StaticStorage>(), List<mettle_types.ErasedShape>(), take store)
@@ -2494,8 +2547,8 @@ fn verify_enum_union_layout_does_not_sum_variant_payloads(): Unit {
     let _ = tags.insert(0u128)
     let _ = tags.insert(1u128)
     let variants = alloc.vec.from_array([
-        VariantFields(0usize, alloc.vec.from_array([half])),
-        VariantFields(1usize, alloc.vec.from_array([half]))
+        VariantFields(1usize, alloc.vec.from_array([half])),
+        VariantFields(2usize, alloc.vec.from_array([half]))
     ])
     let enums = alloc.vec.from_array([present(Enumeration(EnumRepresentation.Native, take tags, take variants, true, span))])
     let block = Block(List<DataType>(), alloc.vec.from_array([Instruction(Operation.Unit, span)]), Terminator.Return(0usize), span)

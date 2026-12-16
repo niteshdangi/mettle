@@ -1037,11 +1037,14 @@ fn literal_array_count(read bytes: [u8], extent: SyntaxNode): usize throws Check
 
 internal fn const_array_count<region r>(read context: Context<region r>, module_index: usize, extent: SyntaxNode): usize throws CheckError {
     var visiting = Set<(usize, usize)>()
-    try const_array_count_guarded(context, module_index, extent, mut visiting, extent.span)
+    try const_array_count_guarded(context, module_index, extent, mut visiting, extent.span, 0usize)
 }
 
 fn const_array_count_guarded<region r>(read context: Context<region r>, module_index: usize, extent: SyntaxNode,
-    mut visiting: Set<(usize, usize)>, use_span: Span): usize throws CheckError {
+    mut visiting: Set<(usize, usize)>, use_span: Span, depth: usize): usize throws CheckError {
+    if depth >= 128usize {
+        throw CheckError(CheckPhase.Limit, use_span, "array length evaluation depth limit exceeded")
+    }
     let source = source_file(context.sources, module_index)
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
@@ -1105,7 +1108,7 @@ fn const_array_count_guarded<region r>(read context: Context<region r>, module_i
             throw CheckError(CheckPhase.Constant, report_span, "cycle in constant evaluation")
         }
         let cs = source_file(context.sources, c.module_index)
-        let outcome = capture const_array_count_guarded(context, c.module_index, node(cs.syntax, c.initializer), mut visiting, report_span)
+        let outcome = capture const_array_count_guarded(context, c.module_index, node(cs.syntax, c.initializer), mut visiting, report_span, depth + 1usize)
         let _ = visiting.remove((c.module_index, index))
         return match outcome {
             success(n) => n,
@@ -1185,7 +1188,7 @@ fn const_array_count_guarded<region r>(read context: Context<region r>, module_i
                                     if !visiting.insert((c.module_index, ic)) {
                                         throw CheckError(CheckPhase.Constant, report_span, "cycle in constant evaluation")
                                     }
-                                    let outcome = capture const_array_count_guarded(context, c.module_index, node(cparsed, child(cparsed, args, fi as u32)), mut visiting, report_span)
+                                    let outcome = capture const_array_count_guarded(context, c.module_index, node(cparsed, child(cparsed, args, fi as u32)), mut visiting, report_span, depth + 1usize)
                                     let _ = visiting.remove((c.module_index, ic))
                                     return match outcome {
                                         success(n) => n,
@@ -1246,7 +1249,7 @@ fn const_array_count_guarded<region r>(read context: Context<region r>, module_i
                 throw CheckError(CheckPhase.Constant, report_span, "cycle in constant evaluation")
             }
             let cs = source_file(context.sources, c.module_index)
-            let outcome = capture const_array_count_guarded(context, c.module_index, node(cs.syntax, c.initializer), mut visiting, report_span)
+            let outcome = capture const_array_count_guarded(context, c.module_index, node(cs.syntax, c.initializer), mut visiting, report_span, depth + 1usize)
             let _ = visiting.remove((c.module_index, index))
             return match outcome {
                 success(n) => n,
@@ -1260,8 +1263,8 @@ fn const_array_count_guarded<region r>(read context: Context<region r>, module_i
         let sp = read bytes[op.begin as usize..op.end as usize]
         if sp == b"+" || sp == b"-" || sp == b"*" || sp == b"/" || sp == b"%" ||
             sp == b"<<" || sp == b">>" || sp == b"&" || sp == b"|" || sp == b"^" {
-            let left = try const_array_count_guarded(context, module_index, node(parsed, child(parsed, item, 0u32)), mut visiting, use_span)
-            let right = try const_array_count_guarded(context, module_index, node(parsed, child(parsed, item, 1u32)), mut visiting, use_span)
+            let left = try const_array_count_guarded(context, module_index, node(parsed, child(parsed, item, 0u32)), mut visiting, use_span, depth + 1usize)
+            let right = try const_array_count_guarded(context, module_index, node(parsed, child(parsed, item, 1u32)), mut visiting, use_span, depth + 1usize)
             let result = try super.constants.binary(sp, Scalar.Usize, Scalar.Usize, left as u128, right as u128, item.span)
             if result > usize.MAX as u128 {
                 throw CheckError(CheckPhase.Limit, item.span, "array size exceeds target address space")

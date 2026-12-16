@@ -416,6 +416,7 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
             }
             let ValueType.Callable(contract) = res_vt else { throw unsupported(item.span) }
             let c_sig = read context.declarations[0usize].callables[contract]
+            if c_sig.c_abi { throw unsupported(item.span) }
             let (res_ty, spec_res_vt): (DataType?, ValueType?) = if let present(o) = c_sig.outcome {
                 (context.types.store.find_outcome_data(o), present(ValueType.Outcome(o)))
             } else if let present(rt) = substitute(context.types.store, generic.result, actual_types.as_slice(), context.layouts) { (present(rt), none) }
@@ -524,7 +525,7 @@ fn inferred_callable<region r>(read context: Context<region r>, read generic: su
     let callables = read context.declarations[0usize].callables
     for index in 0usize..callables.len() {
         let signature = read callables[index]
-        if signature.unsafe_call != unsafe_call || !signature.result.is(result) ||
+        if signature.c_abi || signature.unsafe_call != unsafe_call || !signature.result.is(result) ||
             signature.error.is_present() || signature.outcome.is_present() ||
             signature.parameters.len() != generic.parameters.len() { continue }
         var matches = true
@@ -1853,6 +1854,10 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
             if signature.unsafe_call && !expected.unsafe_call {
                 throw CheckError(CheckPhase.Type, item.span, "expected fn, found unsafe fn")
             }
+            if expected.c_abi != signature.c_symbol.is_present() {
+                throw CheckError(CheckPhase.Type, item.span, "function item does not match the callable contract")
+            }
+            if let present(symbol) = signature.c_symbol.as_view(), symbol.variadic { throw unsupported(item.span) }
             let fsrc = source_file(context.sources, declaration.module_index)
             let fdecl = node(fsrc.syntax, context.declarations[declaration.module_index].function_headers[declaration.index].declaration)
             var fi = 0u32
@@ -1957,6 +1962,9 @@ fn closure_expression<region r>(read context: Context<region r>, mut body: Body,
         present(tid)
     } else { none }
     if !is_async {
+        if let present(index) = contract, context.declarations[0usize].callables[index].c_abi {
+            throw CheckError(CheckPhase.Type, item.span, "closure is not compatible with a foreign function pointer")
+        }
         if let present(index) = contract, context.declarations[0usize].callables[index].parameters.len() != arity as usize {
             throw CheckError(CheckPhase.Type, next_child.span, "closure or function is not compatible with the function pointer")
         }
@@ -2130,7 +2138,7 @@ fn closure_expression<region r>(read context: Context<region r>, mut body: Body,
         for index in 0usize..context.declarations[0usize].callables.len() {
             if let present(wanted) = contract, wanted != index { continue }
             let signature = read context.declarations[0usize].callables[index]
-            if signature.unsafe_call || signature.error.is_present() || signature.outcome.is_present() ||
+            if signature.c_abi || signature.unsafe_call || signature.error.is_present() || signature.outcome.is_present() ||
                 signature.parameters.len() != arity as usize { continue }
             let present(actual) = result else { continue }
             let present(scalar) = value_scalar(context, mut body, actual) else { continue }

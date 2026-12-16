@@ -207,7 +207,7 @@ fn is_cell(read types: TypeStore, ty: TypeId): bool {
 
 fn last_uses(mut live: Origins, read available: Origins, read point: Point): Origins {
     var result = intersect(live, available)
-    result = without(result, point.defines)
+    for id in point.defines.items.as_slice() { let _ = result.remove(id) }
     let _ = result.join(point.uses)
     result
 }
@@ -229,8 +229,7 @@ fn rewind(mut available: Origins, mut counts: List<Definition>, read entry: Orig
             if counts[index].id != id { continue }
             counts[index].remaining -= 1usize
             if counts[index].remaining == 0usize && !entry.contains(id) {
-                let removed = Origins.single(id)
-                available = without(available, removed)
+                let _ = available.remove(id)
             }
         }
     }
@@ -417,14 +416,18 @@ pub fn check_loans(read function: BorrowFunction, read types: TypeStore, read fa
         }
     }
 
-    var external = Origins.empty()
-    for id in 0usize..facts.loans.items.len() {
-        if facts.loans.find(id).is_present() { let _ = external.insert(id + 0usize) }
-    }
+    var external_flags = List<bool>()
+    external_flags.extend_from_slice(facts.loans.used.as_slice())
     for block in 0usize..facts.points.len() {
         for index in 0usize..facts.points[block].len() {
-            external = without(external, facts.points[block][index].defines)
+            for id in facts.points[block][index].defines.items.as_slice() {
+                if id < external_flags.len() { external_flags[id] = false }
+            }
         }
+    }
+    var external = Origins.empty()
+    for id in 0usize..external_flags.len() {
+        if external_flags[id] { external.items.push(id + 0usize) }
     }
 
     let order = reverse_postorder(function)
@@ -458,8 +461,7 @@ pub fn check_loans(read function: BorrowFunction, read types: TypeStore, read fa
                 at -= 1usize
                 let instruction = read function.blocks[block].instructions[at]
                 if let present(id) = instruction.result.id {
-                    let defined = Origins.single(id)
-                    live = without(live, defined)
+                    let _ = live.remove(id)
                 }
                 if let BorrowOp.Phi = instruction.op {} else {
                     for operand in 0usize..instruction.operands.len() {

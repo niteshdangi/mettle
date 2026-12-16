@@ -474,8 +474,13 @@ pub parent fn verify_call(read program: Program, read block: Block, read values:
 pub parent fn verify_callable(read program: Program, contract: usize, span: Span): Unit throws InvalidIr {
     if contract >= program.callables.len() { throw InvalidIr(Violation.CallTarget, span) }
     let signature = read program.callables[contract]
+    if signature.c_abi && (signature.error.is_present() || signature.outcome.is_present() ||
+        !DataType.from_scalar(signature.result).is_c_value()) { throw InvalidIr(Violation.CallTarget, span) }
     if let present(error) = signature.error { try verify_payload(program, error, span) }
     for parameter in signature.parameters.as_slice() {
+        if signature.c_abi && (!program.types.is_c_value(parameter) || parameter.is_scalar(Scalar.Never)) {
+            throw InvalidIr(Violation.Parameter, span)
+        }
         if is_owned(program, parameter) { throw InvalidIr(Violation.Ownership, span) }
         if let present(payload) = program.types.optional_payload_of(parameter) { try verify_payload(program, payload, span) }
         if program.types.read_enumeration_place(parameter).is_present() || program.types.mutable_bytes_of(parameter).is_present() || program.types.exclusive_byte_descriptor_of(parameter).is_present() {
@@ -2142,12 +2147,14 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
             },
             Operation.FunctionAddress(target, contract) => {
                 let present(callee) = lookup(program, target) else { throw InvalidIr(Violation.CallTarget, span) }
-                if !has_implementation(callee) || contract >= program.callables.len() || callee.c_symbol.is_present() ||
+                if !has_implementation(callee) || contract >= program.callables.len() ||
                     callee.track_caller || is_destructor(program, target, callee) {
                     throw InvalidIr(Violation.CallTarget, span)
                 }
                 try verify_callable(program, contract, span)
                 let signature = read program.callables[contract]
+                if signature.c_abi != callee.c_symbol.is_present() { throw InvalidIr(Violation.CallTarget, span) }
+                if let present(symbol) = callee.c_symbol.as_view(), symbol.variadic { throw InvalidIr(Violation.CallTarget, span) }
                 if callee.unsafe_call && !signature.unsafe_call {
                     throw InvalidIr(Violation.CallTarget, span)
                 }

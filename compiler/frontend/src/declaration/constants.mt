@@ -1632,7 +1632,7 @@ fn extract_type_arg_names(read bytes: [u8], read parsed: Parsed, callee: SyntaxN
         let inner = if targ.kind.is(NodeKind.TypeArgument) && targ.children.end > targ.children.begin {
             node(parsed, child(parsed, targ, 0u32))
         } else { targ }
-        result.push((read bytes[inner.span.begin as usize..inner.span.end as usize]).to_vec())
+        result.push(bytes[inner.span.begin as usize..inner.span.end as usize].to_vec())
     }
     result
 }

@@ -703,9 +703,9 @@ For sized address-only products with scalar and fixed-array fields and no
 destructor or region field, IR can construct a place from one initialized
 operand of the exact type for each field. LLVM stores the scalar fields and
 copies the arrays into the product's stack slot without forming a whole product
-SSA value. Plain products made entirely of scalars, fixed arrays and other
-plain products also support whole-object transfers. This does not admit
-destructors, borrowed fields or tagged storage into the array-backed value path.
+SSA value. Plain products also support whole-object transfers, including
+products that carry shared views such as `text` alongside fixed arrays.
+Copying a shared view copies the reference, not its backing storage.
 A function without a receiver-borrow source can return such a place
 only by directly constructing it or by finishing field-wise construction. In
 either case LLVM writes into a fresh caller-provided result slot, never a
@@ -859,6 +859,10 @@ Validated `@inline` hints travel on function definitions through IR to LLVM.
 The IR verifier checks
 operands, edge arguments, reachability, call signatures and returns before
 exposing an immutable verified program. Owned values are not admitted yet.
+Nonvariadic C function pointers with supported scalar results and C-compatible
+parameters retain their ABI and safety qualifiers in native checking and LLVM
+emission, including when passed to a foreign function as callbacks.
+
 `mettle-selfhost build INPUT -o OUTPUT` compiles scalar standalone files and
 packages with executable entries for hosted Linux x86-64. It verifies emitted
 LLVM with the pinned `llvm-as` from `PATH`, then links with pinned Clang and

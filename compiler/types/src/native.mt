@@ -335,6 +335,7 @@ extend TypeStore {
         desc.abi_result = res_tid
         desc.error = err_tid
         desc.unsafe_call = sig.unsafe_call
+        if sig.c_abi { desc.abi = b"C".to_vec() }
         let entry_idx = self.entry_index(tid)
         self.callables[entry_idx] = take desc
         tid
@@ -1476,6 +1477,7 @@ extend TypeStore {
 
     pub fn is_c_value(value: DataType): bool {
         if let present(pointer) = self.pointer_of(value) { return !pointer.is_scalar_pointee(Scalar.Char) }
+        if self.callable_of(value).is_present() { return self.callable(value.id()).abi.as_slice() == b"C" }
         value.is_c_value()
     }
 

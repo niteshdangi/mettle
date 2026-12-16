@@ -2360,16 +2360,20 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
                 }
                 append_c_symbol(mut out, symbol.name)
                 out.push_str("(")
+                var first = true
                 for pi in 0usize..function.parameters.len() {
-                    if pi > 0usize { out.push_str(", ") }
-                    append_c_parameter(mut out, program, function.parameters[pi])
+                    let parameter = function.parameters[pi]
+                    if is_unit_type(parameter) { continue }
+                    if !first { out.push_str(", ") }
+                    first = false
+                    append_c_parameter(mut out, program, parameter)
                     append_format(mut out, f" %p{pi}")
                 }
                 out.push_str(")\n")
                 if is_void { out.push_str("  ret void\n}\n\n") }
                 else {
                     out.push_str("  ret ")
-                    append_c_result(mut out, program, function.result)
+                    append_data_type(mut out, program, function.result)
                     out.push_str(" %r\n}\n\n")
                 }
             }

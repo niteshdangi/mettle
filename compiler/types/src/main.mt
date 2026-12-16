@@ -204,6 +204,7 @@ pub type CallableSignature {
     pub error: CopyPayload?
     pub outcome: OutcomeType?
     pub unsafe_call: bool
+    pub c_abi: bool
 }
 
 pub copy enum SliceElement { Byte, Product(ProductId), Scalar(Scalar), Enumeration(EnumId), Optional(CopyPayload), Text, Store(TypeId) }

@@ -654,7 +654,7 @@ fn transfer_exchange(mut state: State, read function: BorrowFunction, read types
             state.loans.ensure(id)
             let old_targets = state.loans.items[id].targets.len()
             let old_parents = state.loans.items[id].parents.len()
-            state.loans.items[id].exclusive = view_is_mut(types, instruction.result.ty)
+            state.loans.items[id].exclusive = name == b"cell.get_mut" || view_is_mut(types, instruction.result.ty)
             state.loans.items[id].interior_payload = true
             let base = flat(state, instruction.operands[0usize])
             let _ = state.loans.items[id].parents.join(base)
@@ -1763,6 +1763,7 @@ fn prepare(mut state: State, read function: BorrowFunction, read types: TypeStor
                 BorrowOp.ErasedUpcast | BorrowOp.UnsizeView | BorrowOp.SliceBorrowRead | BorrowOp.SliceBorrowMut | BorrowOp.EraseView | BorrowOp.BorrowRead | BorrowOp.BorrowMut | BorrowOp.ReserveMut | BorrowOp.ViewRead | BorrowOp.ViewMut | BorrowOp.ArrayBorrowRead | BorrowOp.ArrayBorrowMut => { own = true },
                 BorrowOp.Machine => {
                     if name_is(instruction.text, b"storage.from_mut") { count = 1usize } else if starts(instruction.text, b"cell.") && (types.is_view(instruction.result.ty) ||
+                        name_is(instruction.text, b"cell.get_ref") || name_is(instruction.text, b"cell.get_mut") ||
                         name_is(instruction.text, b"cell.try_borrow_unguarded")) { own = true }
                 },
                 BorrowOp.OpaqueRepack => {

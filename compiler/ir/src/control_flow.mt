@@ -93,7 +93,9 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
                         _ => { throw InvalidIr(Violation.Return, block.span) }
                     }
                 }
-            } else if (program.types.is_receiver_borrow(function.result) || slice_result) && cell_result_source(program, function).is_none() {
+            } else if (program.types.is_receiver_borrow(function.result) ||
+                program.types.scalar_place(function.result).is_present() || slice_result) &&
+                cell_result_source(program, function).is_none() {
                 let source = function.result_source
                 let byte_receiver = if program.types.read_byte_product_of(function.result).is_present() { source.is_none() } else { slice_result || program.types.is_text_data(function.result) }
                 var place = value

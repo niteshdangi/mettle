@@ -1518,7 +1518,7 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
                 for index in 0usize..declarations[0usize].callables.len() {
                     let signature = read declarations[0usize].callables[index]
                     if signature.parameters.len() == cb_params.len() && signature.result.is(result) &&
-                        signature.error.is_none() && signature.outcome.is_none() && !signature.unsafe_call {
+                        signature.error.is_none() && signature.outcome.is_none() && !signature.unsafe_call && !signature.c_abi {
                         var eq = true
                         for pi in 0usize..cb_params.len() {
                             if !signature.parameters[pi].is(cb_params[pi]) { eq = false; break }
@@ -1531,7 +1531,7 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
                 }
                 let idx = if let present(index) = contract { index } else {
                     let next_idx = declarations[0usize].callables.len()
-                    declarations[0usize].callables.push(mettle_types.CallableSignature(take cb_params, result, none, none, false))
+                    declarations[0usize].callables.push(mettle_types.CallableSignature(take cb_params, result, none, none, false, false))
                     // A contract first seen here gets its native type, as collect_callable_types gives the others.
                     let _ = registry.store.define_native_callable(next_idx, read declarations[0usize].callables[next_idx])
                     next_idx

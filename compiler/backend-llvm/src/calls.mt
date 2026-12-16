@@ -331,7 +331,8 @@ pub parent fn append_indirect_call(mut out: String, mut allocas: String, read pr
         append_format(mut out, f"  %invoke.{block_id} = ")
     } else { out.push_str("  ") }
     out.push_str("call ")
-    append_result_type(mut out, program, result, error)
+    if contract.c_abi { append_c_result(mut out, program, result) }
+    else { append_result_type(mut out, program, result, error) }
     out.push_str(" ")
     append_value(mut out, value_at(program, block, block_id, base, target))
     out.push_str("(")
@@ -341,7 +342,8 @@ pub parent fn append_indirect_call(mut out: String, mut allocas: String, read pr
         if is_unit_type(parameter) { continue }
         if !first { out.push_str(", ") }
         first = false
-        append_data_type(mut out, program, parameter)
+        if contract.c_abi { append_c_parameter(mut out, program, parameter) }
+        else { append_data_type(mut out, program, parameter) }
         out.push_str(" ")
         if position < arguments.len() {
             let slot = arguments[position]

@@ -1003,11 +1003,27 @@ fn callable_signature(read store: mettle_types.TypeStore, read sources: List<Sou
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
     let count = item.children.end - item.children.begin
-    let off = if count > 0u32 && (node(parsed, child(parsed, item, 0u32)).kind.is(NodeKind.TypeModifier) || node(parsed, child(parsed, item, 0u32)).kind.is(NodeKind.Modifier)) { 1u32 } else { 0u32 }
+    var off = 0u32
+    var is_unsafe = false
+    var c_abi = false
+    while off < count {
+        let part = node(parsed, child(parsed, item, off))
+        if !part.kind.is(NodeKind.TypeModifier) && !part.kind.is(NodeKind.Modifier) { break }
+        let present(operation) = part.operation else { return none }
+        let token = parsed.tokens[operation as usize].span
+        let word = read bytes[token.begin as usize..token.end as usize]
+        if word == b"unsafe" {
+            is_unsafe = true
+        } else if word == b"extern" && part.children.end - part.children.begin == 1u32 {
+            let abi = node(parsed, child(parsed, part, 0u32)).span
+            if read bytes[abi.begin as usize..abi.end as usize] != b"\"C\"" { return none }
+            c_abi = true
+        } else { return none }
+        off += 1u32
+    }
     if count < off + 2u32 || count > off + 3u32 { return none }
     let list = node(parsed, child(parsed, item, off))
     if !list.kind.is(NodeKind.TypeParameters) { return none }
-    let is_unsafe = off > 0u32
     let res_node = node(parsed, child(parsed, item, off + 1u32))
     let (result, outcome) = if let present(s) = callable_scalar(source, res_node) { (s, none) }
         else if res_node.kind.is(NodeKind.TypeOutcome) {
@@ -1093,7 +1109,14 @@ fn callable_signature(read store: mettle_types.TypeStore, read sources: List<Sou
         }
         parameters.push(value)
     }
-    present(CallableSignature(take parameters, result, error, outcome, is_unsafe))
+    if c_abi {
+        if error.is_present() || outcome.is_present() || result.is(Scalar.Never) ||
+            !DataType.from_scalar(result).is_c_value() { return none }
+        for parameter in parameters.as_slice() {
+            if !store.is_c_value(parameter) || parameter.is_scalar(Scalar.Never) { return none }
+        }
+    }
+    present(CallableSignature(take parameters, result, error, outcome, is_unsafe, c_abi))
 }
 
 fn append_callable_key(read store: mettle_types.TypeStore, mut key: List<usize>, value: DataType): Unit {
@@ -1123,6 +1146,7 @@ internal fn collect_callable_types(mut store: mettle_types.TypeStore, read sourc
             var key = List<usize>()
             key.push(signature.result as usize)
             key.push(signature.unsafe_call as usize)
+            key.push(signature.c_abi as usize)
             if let present(o) = signature.outcome {
                 key.push(7usize)
                 append_callable_key(store, mut key, store.effect_value_type(o.ok))
