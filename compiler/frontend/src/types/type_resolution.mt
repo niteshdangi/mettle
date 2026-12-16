@@ -726,6 +726,61 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                         work.push(TypeWork.Argument(ApplicationFrame(origin, false, scope, annotation, 0usize, bindings, environment,
                             0usize, annotation.span, depth, alias_rhs)))
                     } else { values.push(try concrete_nominal(declarations, target, annotation.span)) }
+                } else if (annotation.kind.is(NodeKind.TypeSources) || annotation.kind.is(NodeKind.TypeBorrow)) &&
+                    declarations[scope].typed_annotations.get(annotation.span.begin).is_none() {
+                    // A view written where a type argument stands (a parameter default such as
+                    // `P = read Text from r`) resolves to the same pointer identity as an explicit argument.
+                    let view = if annotation.kind.is(NodeKind.TypeSources) && annotation.children.end > annotation.children.begin {
+                        node(parsed, child(parsed, annotation, 0u32))
+                    } else { annotation }
+                    let access = if let present(op) = view.operation,
+                        read source.bytes[parsed.tokens[op as usize].span.begin as usize..parsed.tokens[op as usize].span.end as usize] == b"mut" {
+                        PointerAccess.Mut
+                    } else { PointerAccess.Read }
+                    var inner_node = if view.kind.is(NodeKind.TypeBorrow) && view.children.end > view.children.begin {
+                        node(parsed, child(parsed, view, 0u32))
+                    } else { view }
+                    while inner_node.kind.is(NodeKind.TypeGroup) && inner_node.children.end > inner_node.children.begin {
+                        inner_node = node(parsed, child(parsed, inner_node, 0u32))
+                    }
+                    let inner_substituted = if inner_node.kind.is(NodeKind.TypeName) && inner_node.children.end - inner_node.children.begin == 1u32 {
+                        let spelling = try name(source.bytes.as_slice(), parsed, node(parsed, child(parsed, inner_node, 0u32)))
+                        match bindings {
+                            TypeBindings.Empty => none,
+                            TypeBindings.Outer => if let present(value) = outer.get(spelling) { present(*value) } else { none },
+                            TypeBindings.Local(index) => if let present(value) = environments[index].substitutions.get(spelling) {
+                                present(*value)
+                            } else { none }
+                        }
+                    } else { none }
+                    let is_unsized_target = if let present(sub) = inner_substituted {
+                        registry.store.identity_pointee(sub).is_none()
+                    } else if byte_slice_annotation(source.bytes.as_slice(), parsed, inner_node) ||
+                        inner_node.kind.is(NodeKind.TypeSlice) || inner_node.kind.is(NodeKind.TypeErased) {
+                        true
+                    } else if inner_node.kind.is(NodeKind.TypeName),
+                        let present(NominalType.Text) = try annotation_nominal(sources, declarations,
+                            package_mounts, libraries, scope, inner_node) {
+                        true
+                    } else { false }
+                    let tid = if is_unsized_target {
+                        registry.store.byte_slice_pointer(access).id()
+                    } else if let present(sub) = inner_substituted,
+                        let present(payload) = registry.store.identity_pointee(sub) {
+                        pointer_identity(sources, declarations, libraries, mut registry, access, payload)
+                    } else {
+                        let resolved = if let TypeBindings.Local(index) = bindings {
+                            capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
+                                mut applications, environments[index].substitutions, TypeWork.Target(scope, inner_node, TypeBindings.Outer, depth + 1usize, false))
+                        } else {
+                            capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
+                                mut applications, outer, TypeWork.Target(scope, inner_node, bindings, depth + 1usize, false))
+                        }
+                        let success(payload) = resolved else { throw unsupported(annotation.span) }
+                        pointer_identity(sources, declarations, libraries, mut registry, access, payload)
+                    }
+                    if tid.is_unknown() { throw unsupported(annotation.span) }
+                    values.push(Pointee.Store(tid))
                 } else {
                     values.push(try product_pointee(sources, declarations, package_mounts, libraries, scope, none, annotation))
                 }

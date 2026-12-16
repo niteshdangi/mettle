@@ -399,9 +399,12 @@ fn find_generic_extension_member(read store: mettle_types.TypeStore, read source
         }
         return none
     }
-    for pass in 0usize..2usize {
-        let want_impl = pass == 1usize
+    // Pass 1 takes implementations whose type parameters the receiver binds; pass 2 the rest, so that
+    // `List<T>: PartialEq<[U]>` cannot shadow `List<T>: PartialEq<List<U>>` for `list.eq(read other_list)`.
+    for pass in 0usize..3usize {
+        let want_impl = pass >= 1usize
         if is_constructor && want_impl { break }
+        if pass == 2usize && !check_bounds { break }
         for owner in 0usize..sources.len() {
             if want_impl {
                 let source = source_file(sources, owner)
@@ -527,6 +530,8 @@ fn find_generic_extension_member(read store: mettle_types.TypeStore, read source
                         }
                     }
                 }
+                if pass == 1usize && check_bounds &&
+                    !extension_parameters_bound(parsed, bytes, node(parsed, child(parsed, item, gp_offset)), substitutions) { continue }
                 for pos in members.children.begin..members.children.end {
                     let mid = parsed.children[pos as usize]
                     let mnode = node(parsed, mid)
@@ -553,11 +558,15 @@ fn find_generic_extension_member(read store: mettle_types.TypeStore, read source
                 if want_impl {
                     let contract = node(parsed, child(parsed, item, offset + 1u32))
                     let c_head = if contract.kind.is(NodeKind.TypeApply) { node(parsed, child(parsed, contract, 0u32)) } else { contract }
+                    // An interface default reaches the product only through an implementation whose bounds it meets
+                    // (`Heap<I>: Iterator` needs `I: Iterator`); otherwise `Iterator.eq` would shadow `PartialEq.eq`.
                     if c_head.kind.is(NodeKind.TypeName),
                         let success(present(NominalType.Interface(bound))) = capture annotation_nominal(sources, declarations,
                             module_mounts, libraries, owner, c_head),
                         let present(tmethods) = declarations[bound.module_index].interfaces.typed_methods(bound.index),
-                        let present(def_mid) = tmethods.get(member_name) {
+                        let present(def_mid) = tmethods.get(member_name),
+                        !(check_bounds && declarations[bound.module_index].interfaces.lacks_instance(bound.index,
+                            interfaces.Target.Product(product), item.span)) {
                         let dp = read source_file(sources, bound.module_index).syntax
                         let dn = node(dp, *def_mid)
                         let dc = dn.children.end - dn.children.begin
@@ -570,6 +579,19 @@ fn find_generic_extension_member(read store: mettle_types.TypeStore, read source
         }
     }
     none
+}
+
+// Whether the receiver binds every type parameter of an extension binder; regions and constants aside.
+fn extension_parameters_bound(read parsed: Parsed, read bytes: [u8], binder: SyntaxNode,
+    read substitutions: Map<List<u8>, TypeIdentity>): bool {
+    if !binder.kind.is(NodeKind.GenericParameters) { return true }
+    for pos in binder.children.begin..binder.children.end {
+        let param = node(parsed, parsed.children[pos as usize])
+        if param.operation.is_present() || param.children.begin >= param.children.end { continue }
+        let success(spelling) = take capture name(bytes, parsed, node(parsed, child(parsed, param, 0u32))) else { continue }
+        if !substitutions.contains_key(spelling) { return false }
+    }
+    true
 }
 
 fn is_maybe_uninit_product(read sources: List<SourceModule>, read declarations: List<Declarations>,
@@ -1233,6 +1255,40 @@ fn identity_to_data(mut store: mettle_types.TypeStore, identity: TypeIdentity, r
     DataType.Store(identity.id())
 }
 
+// The region named by a single region argument, as in `P<region r>`.
+fn single_region_argument(read parsed: Parsed, annotation: SyntaxNode): SyntaxNode? {
+    if !annotation.kind.is(NodeKind.TypeApply) { return none }
+    let arguments = node(parsed, child(parsed, annotation, 1u32))
+    if arguments.children.end - arguments.children.begin != 1u32 { return none }
+    let actual = node(parsed, child(parsed, arguments, 0u32))
+    if !actual.kind.is(NodeKind.TypeRegionArgument) || actual.children.end - actual.children.begin != 1u32 { return none }
+    present(node(parsed, child(parsed, actual, 0u32)))
+}
+
+// Whether `origin` names the member's own region binder or a region parameter of its extension.
+fn member_binds_region(read bytes: [u8], read parsed: Parsed, extension: NodeId, member_binder: NodeId?,
+    origin: SyntaxNode): bool throws CheckError {
+    if !origin.kind.is(NodeKind.Name) { return false }
+    let spelling = read bytes[origin.span.begin as usize..origin.span.end as usize]
+    if spelling == b"static" || spelling == b"self" { return false }
+    if let present(binder) = member_binder {
+        if (try name(bytes, parsed, node(parsed, binder))).as_slice() == spelling { return true }
+    }
+    let ext_node = node(parsed, extension)
+    for ci in ext_node.children.begin..ext_node.children.end {
+        let ch = node(parsed, parsed.children[ci as usize])
+        if !ch.kind.is(NodeKind.GenericParameters) { continue }
+        for gi in ch.children.begin..ch.children.end {
+            let param = node(parsed, parsed.children[gi as usize])
+            let present(token) = param.operation else { continue }
+            let marker = parsed.tokens[token as usize].span
+            if read bytes[marker.begin as usize..marker.end as usize] != b"region" || param.children.end == param.children.begin { continue }
+            if (try name(bytes, parsed, node(parsed, child(parsed, param, 0u32)))).as_slice() == spelling { return true }
+        }
+    }
+    false
+}
+
 fn resolve_substituted_type(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
     read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry, mut applications: ProductApplications,
@@ -1773,6 +1829,12 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
                         }
                     }
                 }
+                // A throwing `mut Self from self` result carries no effect payload as a place;
+                // keep the mutable view an inherent extension gives it.
+                if stored_header.error.is_present(), let present(super.super.GenericType.Store(rtid)) = rres,
+                    registry.store.mut_product_place(DataType.Store(rtid)).is_present() {
+                    rres = present(super.super.GenericType.Store(registry.store.byte_slice_pointer(PointerAccess.Mut).id()))
+                }
             }
             (rres, rerr, take rparams)
         }
@@ -1807,6 +1869,7 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
         params.push(recv)
     }
     var format_params = List<usize>()
+    var member_region_source: usize? = none
     for parameter_index in 0usize..header.parameters.len() {
         let pid = header.parameters[parameter_index]
         let pnode = node(parsed, pid)
@@ -1878,12 +1941,55 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
         } else { b"" }
         let pty = try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry, mut applications,
             ext_owner, product, substitutions, pann, acc, false)
+        // A static member of a regional extension borrows through the parameter
+        // that names a region it binds, as a free function with a region binder does.
+        if !is_constructor && header.method_receiver.is_none() && (acc == b"read" || acc == b"") {
+            let slot = params.len()
+            if pann.kind.is(NodeKind.TypeSources) && pann.children.end - pann.children.begin == 2u32,
+                (try member_binds_region(bytes, parsed, extension.id, header.region_binder, node(parsed, child(parsed, pann, 1u32)))) {
+                let view = node(parsed, child(parsed, pann, 0u32))
+                if view.kind.is(NodeKind.TypeSlice) && view.children.end - view.children.begin == 1u32 {
+                    let elem = try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
+                        mut applications, ext_owner, product, substitutions, node(parsed, child(parsed, view, 0u32)), b"", false)
+                    if let present(se) = registry.store.slice_element_from_data(elem) {
+                        if member_region_source.is_none() { member_region_source = present(slot) }
+                        params.push(registry.store.tracked_slice(se, SliceBacking.Parameter(slot)))
+                        continue
+                    }
+                } else if let present(SliceBacking.Anonymous) = registry.store.text_backing_of(pty) {
+                    if member_region_source.is_none() { member_region_source = present(slot) }
+                    params.push(registry.store.text_data(SliceBacking.Parameter(slot)))
+                    continue
+                }
+            } else if let present(origin) = single_region_argument(parsed, pann),
+                (try member_binds_region(bytes, parsed, extension.id, header.region_binder, origin)),
+                let present(rp) = registry.store.product_of(pty),
+                layouts[rp.module_index][rp.index].region_field.is_present() {
+                if member_region_source.is_none() { member_region_source = present(slot) }
+                params.push(registry.store.region_product(rp, SliceBacking.Parameter(slot)))
+                continue
+            }
+        }
         params.push(pty)
     }
     let res_ty = if is_constructor { registry.store.place(Pointee.Product(product), PointerAccess.Mut) }
         else {
-            try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry, mut applications,
+            let resolved = try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry, mut applications,
                 ext_owner, product, substitutions, node(parsed, header.result), b"", true)
+            // A static member has no receiver for the regional result to borrow from.
+            if header.method_receiver.is_none(), let present((rp, SliceBacking.Parameter(_))) = registry.store.region_product_of(resolved),
+                let present(origin) = single_region_argument(parsed, node(parsed, header.result)) {
+                if read bytes[origin.span.begin as usize..origin.span.end as usize] == b"static" {
+                    registry.store.region_product(rp, SliceBacking.Static)
+                } else if let present(source) = member_region_source,
+                    (try member_binds_region(bytes, parsed, extension.id, header.region_binder, origin)) {
+                    registry.store.region_product(rp, SliceBacking.Parameter(source))
+                } else { resolved }
+            } else if header.error.is_present() && registry.store.mut_product_place(resolved).is_present() {
+                // A throwing `mut Self from self` result carries no effect payload as a place;
+                // keep the mutable view an inherent extension gives it.
+                registry.store.byte_slice_pointer(PointerAccess.Mut)
+            } else { resolved }
         }
     let err_ty = if let present(eid) = header.error {
         present(try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry, mut applications,

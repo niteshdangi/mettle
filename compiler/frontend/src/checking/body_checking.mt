@@ -1417,7 +1417,14 @@ internal fn infer_body_result<region r>(read context: Context<region r>, root: N
         alloc.string.from_text(""), none)
     body.expressions.reserve_exact(count)
     for _ in 0usize..count { body.expressions.push(none) }
-    let present(value) = try expression(context, mut body, root, true, false, false, none) else { return none }
+    let present(value) = try expression(context, mut body, root, true, false, false, none) else {
+        // A body that never yields its value (`loop {}`) has the result Never, unless an early
+        // `return` decides the result instead.
+        for index in begin..(begin + count) {
+            if node(parsed, NodeId(index as u32)).kind.is(NodeKind.Return) { return none }
+        }
+        return present(ValueType.Concrete(Scalar.Never))
+    }
     match value {
         ValueType.Concrete(scalar) => if scalar.is(Scalar.Unit) { none } else { present(value) },
         ValueType.Integer(_) => present(ValueType.Concrete(body.integers.known(value).or(Scalar.I32))),

@@ -1570,6 +1570,16 @@ extend Table {
         throw CheckError(CheckPhase.Type, span, "interface witness does not satisfy the required associated type equality")
     }
 
+    // Whether `target` is known not to implement the interface: its arguments complete from
+    // their defaults and no instance is registered for it.
+    pub fn lacks_instance(interface_index: usize, target: Target, span: Span): bool {
+        let definition = read self.declarations[interface_index]
+        var arguments = List<Pointee>()
+        if let failure(_) = capture definition.complete_arguments(target, mut arguments, span) { return false }
+        let key = target.key(arguments.as_slice())
+        !definition.ordinary.contains_key(key) && !definition.fallbacks.contains_key(key)
+    }
+
     // Erasure (port of bootstrap/types/erasure.cpp): the instance a concrete target erases through.
     pub fn erasure_instance(interface_index: usize, target: Target, span: Span): usize throws CheckError {
         let definition = read self.declarations[interface_index]

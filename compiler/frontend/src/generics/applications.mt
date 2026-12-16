@@ -44,6 +44,65 @@ fn pointee_to_projection_data(mut store: TypeStore, pt: Pointee): DataType? {
     }
 }
 
+// `extend<I: Iterator> I implements OwnedIterable { type IntoIter = I }` is registered only after
+// applications are collected, so a field written `U.IntoIter` for an iterator `U` resolves to `U` here.
+fn blanket_owned_iterable(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>, read applications: ProductApplications,
+    contract: interfaces.InterfaceId?, product: ProductId): bool {
+    let present(core_root) = libraries.get(b"core".to_vec()) else { return false }
+    let present(iter_mod) = declared_module(sources, *core_root, b"iter".to_vec()) else { return false }
+    let present(iter_nom) = declarations[iter_mod.index].type_names.get(b"Iterator".to_vec()) else { return false }
+    let NominalType.Interface(iterator) = *iter_nom else { return false }
+    if let present(requested) = contract {
+        let present(owned_nom) = declarations[iter_mod.index].type_names.get(b"OwnedIterable".to_vec()) else { return false }
+        let NominalType.Interface(owned) = *owned_nom else { return false }
+        if requested.module_index != owned.module_index || requested.index != owned.index { return false }
+    }
+    let base = declarations[product.module_index].products.len()
+    var origin = product
+    if product.index < base {
+        if let present(app) = declarations[product.module_index].products[product.index].application.as_view() { origin = app.origin }
+    } else {
+        let present(app) = applications.pending[product.module_index][product.index - base].application.as_view() else { return false }
+        origin = app.origin
+    }
+    for mod_idx in 0usize..sources.len() {
+        let ext_src = source_file(sources, mod_idx)
+        let ext_parsed = read ext_src.syntax
+        let ext_bytes = ext_src.bytes.as_slice()
+        let ext_mounts = read mounts[sources[mod_idx].package_index]
+        let scope = read declarations[mod_idx]
+        for pass in 0u8..2u8 {
+            let extensions = if pass == 0u8 { scope.generic_extensions.as_slice() } else { scope.nominal_implementations.as_slice() }
+            for ext in extensions {
+                let item = node(ext_parsed, ext.id)
+                if item.kind.is(NodeKind.NegativeExtension) { continue }
+                let binder_index = ext.offset + (interfaces.unsafe_extension(ext_bytes, ext_parsed, ext) as u32)
+                let has_binder = item.children.end - item.children.begin > binder_index &&
+                    node(ext_parsed, child(ext_parsed, item, binder_index)).kind.is(NodeKind.GenericParameters)
+                let offset = binder_index + (has_binder as u32)
+                if item.children.end - item.children.begin < offset + 3u32 { continue }
+                let target_node = node(ext_parsed, child(ext_parsed, item, offset))
+                let head = if target_node.kind.is(NodeKind.TypeApply) { node(ext_parsed, child(ext_parsed, target_node, 0u32)) } else { target_node }
+                if !head.kind.is(NodeKind.TypeName) { continue }
+                let contract_node = node(ext_parsed, child(ext_parsed, item, offset + 1u32))
+                let contract_head = if contract_node.kind.is(NodeKind.TypeApply) {
+                    node(ext_parsed, child(ext_parsed, contract_node, 0u32))
+                } else { contract_node }
+                if !contract_head.kind.is(NodeKind.TypeName) { continue }
+                let success(present(NominalType.Interface(ic))) = capture annotation_nominal(sources, declarations,
+                    ext_mounts, libraries, mod_idx, contract_head) else { continue }
+                if ic.module_index != iterator.module_index || ic.index != iterator.index { continue }
+                if let success(present(NominalType.Product(tp))) = capture annotation_nominal(sources, declarations,
+                    ext_mounts, libraries, mod_idx, head), tp.is(origin) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
 internal fn resolve_application_projection(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry,
     mut applications: ProductApplications, owner: usize, read substitutions: Map<List<u8>, TypeIdentity>,
@@ -237,6 +296,10 @@ internal fn resolve_application_projection(read sources: List<SourceModule>, mut
                     }
                 }
             }
+        }
+        if assoc_name.as_slice() == b"IntoIter", let interfaces.Target.Product(product) = target,
+            blanket_owned_iterable(sources, declarations, mounts, libraries, applications, contract_opt, product) {
+            return present(registry.store.product_data(product))
         }
     }
     if assoc_name.as_slice() == b"Owned" {

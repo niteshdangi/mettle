@@ -1458,6 +1458,9 @@ extend<region r> Context<region r> {
                 !self.declarations[id.module_index].products[id.index].copyable,
             present(ValueType.Enumeration(id)) => !self.declarations[id.module_index].enumerations[id.index].copyable,
             present(ValueType.Store(tid)) => !self.types.store.is_copy(tid),
+            // An optional read view (`(read P from r)?`) is a copyable view, never an owner of P.
+            present(ValueType.Optional(mettle_types.CopyPayload.ReadProduct(_))) => false,
+            present(ValueType.Optional(mettle_types.CopyPayload.ReadEnumeration(_))) => false,
             present(ValueType.Optional(payload)) => self.owns_value(present(ValueType.from_data(self.types.store, self.types.store.copy_value_type(payload)))),
             present(ValueType.Outcome(outcome)) =>
                 self.owns_value(present(ValueType.from_data(self.types.store, self.types.store.effect_value_type(outcome.ok)))) ||
@@ -2160,7 +2163,12 @@ fn infer_results(read sources: List<SourceModule>, mut declarations: List<Declar
             candidates.push(FunctionId(owner, index))
         }
     }
-    let max_rounds = candidates.len() + 2usize
+    // Results start at Never (no value yet), so a call to a function whose result is still being
+    // inferred, as in mutual recursion, does not decide the caller's result.
+    for id in candidates.as_slice() {
+        declarations[id.module_index].functions[id.index].result = DataType.from_scalar(Scalar.Never)
+    }
+    let max_rounds = candidates.len() * 2usize + 2usize
     var round = 0usize
     while !candidates.is_empty() && round < max_rounds {
         round += 1usize
@@ -2215,7 +2223,8 @@ fn infer_results(read sources: List<SourceModule>, mut declarations: List<Declar
                 present(ValueType.Store(tid)) => present(if let present(sc) = checking.store_support.store_scalar(tid) { DataType.from_scalar(sc) } else { DataType.Store(tid) }),
                 _ => none
             }
-            if let present(result) = inferred_data, !declarations[id.module_index].functions[id.index].result.is(result) {
+            let result = if let present(found) = inferred_data { found } else { DataType.from_scalar(Scalar.Unit) }
+            if !declarations[id.module_index].functions[id.index].result.is(result) {
                 declarations[id.module_index].functions[id.index].result = result
                 changed = true
             }

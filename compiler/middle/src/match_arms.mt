@@ -1450,6 +1450,9 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
                     let consume_info = if any_owned_field { present((owner, ordinal, source_root, pattern, first)) } else { none }
                     let drop_r = if any_owned_field { none } else { present(source_root) }
                     arms.push((branch_id, pattern, target, fields, List<usize?>(), drop_r, guard_id, present(missed), List<usize>(), List<(usize, usize)>(), false, consume_info))
+                    // This arm enters through the read arm `target`; `matched` has no predecessor but
+                    // every block needs a terminator.
+                    builder.blocks[matched].terminator = present(Terminator.Abort)
                     builder.enter(missed)
                 } else {
                     let yes = builder.edge(matched)

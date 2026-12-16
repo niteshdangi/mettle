@@ -120,6 +120,38 @@ internal fn check_generic_apply_param<region r>(read context: Context<region r>,
     present(actual.is_present())
 }
 
+// The identity a plain type name stands for in a generic signature: a generic
+// parameter's argument, a scalar, or a nominal type.
+fn unit_type_name_identity<region r>(read context: Context<region r>, declaration_module: usize,
+    read generic: GenericSignature, read actual_types: [GenericArgument], annotation: SyntaxNode): TypeIdentity? {
+    let decl_src = source_file(context.sources, declaration_module)
+    let decl_parsed = read decl_src.syntax
+    let decl_bytes = decl_src.bytes.as_slice()
+    let decl_mounts = read context.package_mounts[context.sources[declaration_module].package_index]
+    if annotation.children.end - annotation.children.begin == 1u32,
+        let success(sp) = take capture name(decl_bytes, decl_parsed, node(decl_parsed, child(decl_parsed, annotation, 0u32))) {
+        for ni in 0usize..generic.names.len() {
+            if generic.names[ni].as_slice() == sp.as_slice() && ni < actual_types.len() {
+                return actual_types[ni].find_identity(context.types.store)
+            }
+        }
+        if let present(sc) = primitive_scalar(sp.as_slice()) {
+            return present(TypeIdentity.Store(scalar_to_store(sc)))
+        }
+    }
+    if let success(present(nom)) = capture annotation_nominal(context.sources, context.declarations,
+        decl_mounts, context.libraries, declaration_module, annotation) {
+        let found: TypeIdentity? = match nom {
+            NominalType.Product(dp) => present(TypeIdentity.Store(context.types.store.product_data(dp).id())),
+            NominalType.Enumeration(de) => present(TypeIdentity.Store(context.types.store.enumeration_data(de).id())),
+            NominalType.Text => context.types.store.find_identity_text(),
+            _ => none
+        }
+        return found
+    }
+    none
+}
+
 fn resolve_unit_type_apply<region r>(read context: Context<region r>, declaration_module: usize,
     read generic: GenericSignature, read actual_types: [GenericArgument], target_node: SyntaxNode): (ProductId?, ProductId?, List<TypeIdentity>) {
     let decl_src = source_file(context.sources, declaration_module)
@@ -181,6 +213,28 @@ fn resolve_unit_type_apply<region r>(read context: Context<region r>, declaratio
                 resolved_ti = present(TypeIdentity.Store(context.types.store.product_data(ip).id()))
             } else if inner_miss.is_present() {
                 return (none, inner_miss, take inner_wanted)
+            }
+        } else if arg_ann.kind.is(NodeKind.TypeTuple) {
+            // A tuple argument (`E<(G, TimedOut)>`) names the interned tuple product of its members.
+            var key = List<u32>()
+            for member_pos in arg_ann.children.begin..arg_ann.children.end {
+                let member = node(decl_parsed, decl_parsed.children[member_pos as usize])
+                var member_ti: TypeIdentity? = none
+                if member.kind.is(NodeKind.TypeApply) {
+                    let (member_prod, member_miss, member_wanted) = resolve_unit_type_apply(context, declaration_module, generic, actual_types, member)
+                    if let present(mp) = member_prod {
+                        member_ti = present(TypeIdentity.Store(context.types.store.product_data(mp).id()))
+                    } else if member_miss.is_present() {
+                        return (none, member_miss, take member_wanted)
+                    }
+                } else if member.kind.is(NodeKind.TypeName) {
+                    member_ti = unit_type_name_identity(context, declaration_module, generic, actual_types, member)
+                }
+                let present(ti) = member_ti else { return (none, none, List<TypeIdentity>()) }
+                key.push(ti.id().index)
+            }
+            if let present(tuple) = context.tuples.get(key) {
+                resolved_ti = present(TypeIdentity.Store(context.types.store.product_data(*tuple).id()))
             }
         } else if arg_ann.kind.is(NodeKind.TypeName) {
             if arg_ann.children.end - arg_ann.children.begin == 1u32,

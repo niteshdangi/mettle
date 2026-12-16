@@ -2225,11 +2225,15 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
                             continue
                         }
                         if cnode.kind.is(NodeKind.Name) {
+                            // Lowering binds each element name from its recorded slot, in every alternative.
+                            let sp = try name(bytes, parsed, cnode)
                             if bind {
-                                let sp = try name(bytes, parsed, cnode)
                                 let slot = Binding.Local(body.local_count)
                                 body.local_count += 1usize
                                 body.bind_local(take sp, Local(present(ety), slot, false))
+                                body.record(cid, Fact(present(ety), present(slot), none))
+                            } else if let present(existing) = context.resolve(body, sp) {
+                                body.record(cid, Fact(present(ety), present(existing.binding), none))
                             }
                         } else if cnode.kind.is(NodeKind.PatternAt) || cnode.kind.is(NodeKind.PatternArray) {
                             let _ = try check_subpattern(context, mut body, cid, ety, false, bind)
