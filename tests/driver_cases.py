@@ -557,8 +557,8 @@ def debug_info():
     invoke(["build", source, "-o", debug_ir, "--emit", "llvm", "-g"])
     invoke(["build", source, "-o", release, "--emit", "object", "-g",
             "--profile", "release"])
-    assert plain[0].read_bytes() == plain[1].read_bytes()
-    assert debug[0].read_bytes() == debug[1].read_bytes()
+    assert plain[0].read_bytes() == plain[1].read_bytes(), "plain object changed"
+    assert debug[0].read_bytes() == debug[1].read_bytes(), "debug object changed"
     assert plain[0].read_bytes() != debug[0].read_bytes()
     # Without -g no DWARF or source path may appear. ELF objects still carry
     # the standard STT_FILE symbol naming the source's basename; Mach-O has none.
@@ -609,7 +609,7 @@ def debug_info():
     slot = re.search(r'#dbg_declare\(ptr (%\d+), ' +
                      re.escape(moved.group(1)) + r',', ir_text)
     assert slot, ir_text
-    assert re.search(r'store ptr null, ptr ' + re.escape(slot.group(1)) +
+    assert re.search(r'store volatile ptr null, ptr ' + re.escape(slot.group(1)) +
                      r'\b', ir_text), ir_text
     release_info = processes.run(
         [str(dwarfdump), "--debug-info", str(release)],
@@ -743,7 +743,7 @@ def debugger_workflow():
     assert "stop reason = breakpoint" in text, text
     assert f"debuggee.mt:{main_line}" in text, text
     assert f"debuggee.mt:{inspect_line}" in text, text
-    assert "base" in text and "i32" in text, text
+    assert "base = 41" in text and "result = 42" in text, text
     assert "List len=1 cap=" in text, text
     assert "slice len=2" in text, text
     assert "DebugChoice" in text and "Value" in text, text
@@ -1111,7 +1111,7 @@ def driver_git_host_outputs_preserve_package_paths():
         git(repository, "config", "user.name", "Mettle package test")
         git(repository, "config", "user.email", "packages-test@example.invalid")
         git(repository, "add", ".")
-        git(repository, "commit", "-m", "script and macro inputs")
+        git(repository, "commit", "--no-gpg-sign", "-m", "script and macro inputs")
         revision = git(repository, "rev-parse", "HEAD")
         url = repository.as_uri()
         edit(app / "package.mettle", "__GIT_URL__", url)
@@ -1223,7 +1223,7 @@ def driver_git_host_outputs_preserve_package_paths():
         assert snapshot() == original
         edit(repository / "spec.txt", "{ 42 }", "{ 43 }")
         git(repository, "add", "spec.txt")
-        git(repository, "commit", "-m", "changed declared input")
+        git(repository, "commit", "--no-gpg-sign", "-m", "changed declared input")
         changed = git(repository, "rev-parse", "HEAD")
         assert changed != revision
         alias.unlink()

@@ -1,5 +1,7 @@
 import core.ptr
 
+const WITHOUT: ptr<mut u8> = core.ptr.without_provenance_mut<u8>(16usize)
+
 fn main(): i32 {
     var value = 12u32
     let pointer = core.ptr.from_mut(value)
@@ -14,6 +16,8 @@ fn main(): i32 {
 
     let exposed = core.ptr.with_exposed_provenance_mut<u8>(8usize)
     let without = core.ptr.without_provenance_mut<u8>(16usize)
-    if exposed.addr() != 8usize || without.addr() != 16usize { return 4 }
+    if exposed.addr() != 8usize || without.addr() != 16usize || WITHOUT != without {
+        return 4
+    }
     0
 }

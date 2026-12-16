@@ -833,11 +833,16 @@ loans(const ir::Program &program, Diagnostics &diagnostics,
           if (!candidate[f])
             continue;
           for (auto [oldC, newC] : candidateEdges[f]) {
-            const bool changed =
-                oldC == std::numeric_limits<std::size_t>::max()
-                    ? summaries.get(newC) != FunctionEffects{}
-                    : summaries.get(newC) != *previous->effects[oldC];
-            if (changed) {
+            const bool hadCallee =
+                oldC != std::numeric_limits<std::size_t>::max();
+            const auto *old =
+                hadCallee ? previous->effects[oldC].get() : nullptr;
+            // Without a stored summary, the previous callee must also be
+            // reused.
+            const bool missing =
+                hadCallee && !old && !candidate[newC] && !reusable[newC];
+            if (missing ||
+                summaries.get(newC) != (old ? *old : EffectSummaries::none())) {
               candidate[f] = false;
               scheduled[f] = true;
               pending.emplace(rank[f], f);

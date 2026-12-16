@@ -1893,9 +1893,11 @@ def check_ir_shape(run, args, directory, evidence):
     bodies = {name: body for name, _, body in functions(cleanup)}
     if bodies["@mettle.run.body"].count("call void @mettle_rt_replace(") > 1:
         raise AssertionError("Initializing the temporary guard uses replacement cleanup")
-    unwind = bodies["@mettle.run.unwind"]
-    if unwind.count("call void @mettle_rt_cleanup(") != 1:
-        raise AssertionError("The guard initializer has a separate unwind slot")
+    for function in ("run", "transfer"):
+        unwind = bodies[f"@mettle.{function}.unwind"]
+        drops = re.findall(r"\bcall void @mettle(?:_rt_cleanup|\.drop\.\d+)\(", unwind)
+        if len(drops) != 1:
+            raise AssertionError(f"{function} must have exactly one unwind cleanup")
     repeated = bodies["@mettle.repeated.body"]
     if repeated.count("call void @mettle.repeated.scope(") != 2:
         raise AssertionError("Early return and fallthrough duplicate scope cleanup")
@@ -1904,8 +1906,6 @@ def check_ir_shape(run, args, directory, evidence):
     pair = bodies['@"mettle.Pair.init$init0.body"']
     if pair.count("call void @mettle_rt_replace(") != 1:
         raise AssertionError("Only the live constructor field needs replacement cleanup")
-    if bodies["@mettle.transfer.unwind"].count("call void @mettle_rt_cleanup(") != 1:
-        raise AssertionError("The immediate ownership transfer has a redundant unwind slot")
     obj = directory / "shape-cleanup-run"
     run([args.compiler, "build", directory / "shape-cleanup.mt",
          "-o", obj, "--profile", "release"])
@@ -1917,15 +1917,18 @@ def check_ir_shape(run, args, directory, evidence):
     variadic = emit_llvm("shape-variadic", VARIADIC_SOURCE)
     starts = 0
     for name, parameters, body in functions(variadic):
-        arguments = set(re.findall(r"%\d+(?=[,)]|$)", parameters))
-        started = set(re.findall(r"llvm\.va_start\.p0\(ptr (%\w+)\)", body))
+        arguments = set(re.findall(r"%[-\w.]+(?=,|$)", parameters))
+        started = re.findall(r"llvm\.va_start\.p0\(ptr (%\w+)\)", body)
+        ended = re.findall(r"llvm\.va_end\.p0\(ptr (%\w+)\)", body)
         starts += len(started)
-        for cursor in re.findall(r"llvm\.va_end\.p0\(ptr (%\w+)\)", body):
-            if cursor in arguments and cursor not in started:
-                raise AssertionError(f"{name} ends a cursor it did not start:\n{variadic}")
+        # Drop glue owns the frame's va_copy, not the incoming C cursor.
+        if not re.fullmatch(r"@mettle\.drop\.\d+", name):
+            for cursor in arguments.intersection(ended):
+                if cursor not in started:
+                    raise AssertionError(f"{name} ends a cursor it did not start:\n{variadic}")
         for cursor in started:
-            if f"llvm.va_end.p0(ptr {cursor})" not in body:
-                raise AssertionError(f"{name} starts a cursor it never ends:\n{variadic}")
+            if ended.count(cursor) != 1:
+                raise AssertionError(f"{name} must end its incoming cursor once:\n{variadic}")
     if starts != 1:
         raise AssertionError("Expected exactly one physical va_start:\n" + variadic)
     evidence["cases"].append({"name": "variadic-va-start-end-same-function",

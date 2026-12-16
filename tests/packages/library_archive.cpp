@@ -111,10 +111,15 @@ void testStoreAccounting(const std::filesystem::path &root) {
     store.prune();
     expect(store.usage().bytes <= 1 && !fs::exists(orphan),
            "interrupted publications must recover accounting before budgeting");
+    const auto indexedTime = fs::last_write_time(entry.parent_path());
     std::ofstream(entry) << "text\n" << std::string(1024, 'x');
+    // Model a separate writer even if both mutations land on the same tick.
+    fs::last_write_time(entry.parent_path(),
+                        indexedTime - std::chrono::seconds(2));
+    expect(fs::is_regular_file(entry), "must publish an unindexed entry");
     Store legacyWriter(root, {1, 0});
     legacyWriter.prune();
-    expect(legacyWriter.usage().bytes <= 1,
+    expect(legacyWriter.usage().bytes <= 1 && !fs::exists(entry),
            "unindexed publications must be accounted before enforcing budgets");
   }
   {

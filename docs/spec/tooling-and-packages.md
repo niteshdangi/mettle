@@ -864,8 +864,9 @@ the temporary object, so the link step runs `dsymutil` to write `OUTPUT.dSYM`
 (warning if it is missing); `--emit object` keeps DWARF in the object.
 Lexical blocks carry source scopes; named locals start unavailable until
 initialized, become unavailable after moves/drops or scope exit, and regain a
-location after a whole-place store. Optimizer-generated `inlinedAt` locations
-use source subprograms and call-site locations; `@inline`, `@inline(always)`
+location after a whole-place store. Builds with `-g` keep the address slots
+that DWARF uses for these locations in memory. Optimizer-generated `inlinedAt`
+locations use source subprograms and call-site locations; `@inline`, `@inline(always)`
 and `@inline(never)` map to LLVM optimization hints.
 Remaining gaps include subprogram parameter/return types, some unsupported
 layouts, concrete dynamic types for sized erased values, monomorphization

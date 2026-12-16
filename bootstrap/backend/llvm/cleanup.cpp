@@ -1034,9 +1034,10 @@ llvm::Function *LoweringContext::dropGlue(Type valueType) {
   auto saved = builder.saveIP();
   auto *fnType = llvm::FunctionType::get(
       builder.getVoidTy(), {builder.getPtrTy(), builder.getInt32Ty()}, false);
-  auto *fn = llvm::Function::Create(
-      fnType, llvm::GlobalValue::InternalLinkage,
-      "mettle.drop." + std::to_string(valueType.index()), &module);
+  // Type indices can differ between cold and cached library imports.
+  const auto ordinal = std::to_string(dropGlues.size());
+  auto *fn = llvm::Function::Create(fnType, llvm::GlobalValue::InternalLinkage,
+                                    "mettle.drop." + ordinal, &module);
   dropGlues.emplace(valueType.index(), fn);
   auto *entry = llvm::BasicBlock::Create(context, "entry", fn);
   builder.SetInsertPoint(entry);
@@ -1084,15 +1085,19 @@ llvm::Function *LoweringContext::dropGlue(Type valueType) {
   auto makeFieldStep = [&](unsigned fieldIdx) -> Step {
     Type ftype = fieldType(valueType, fieldIdx);
     auto *childGlue = dropGlue(ftype);
+    const bool wideParent =
+        types.pointerMetadata(valueType) != PointerMetadata::None;
     std::uint64_t falign = alignment(valueType);
     std::uint64_t offset = fieldOffset(valueType, fieldIdx);
     if (offset)
       falign = std::min(falign, offset & (~offset + 1));
-    bool needReloc = falign < alignment(ftype);
+    bool needReloc = types.isSized(ftype) && falign < alignment(ftype);
     return Step{
         true, [=, this](llvm::Value *unw, llvm::BasicBlock *normalDest,
                         llvm::BasicBlock *unwindDest) {
-          llvm::Value *fptr = fieldPointer(addr, valueType, fieldIdx);
+          auto owner = valueType;
+          auto *fptr = wideParent ? fieldAddress(addr, owner, fieldIdx)
+                                  : fieldPointer(addr, owner, fieldIdx);
           if (needReloc) {
             auto *aligned = temporary(ftype);
             builder.CreateMemCpy(aligned, aligned->getAlign(), fptr,
@@ -1272,9 +1277,9 @@ llvm::Function *LoweringContext::dropGlue(Type valueType) {
     }
     llvm::Function *payloadFn = nullptr;
     if (!prefixSteps.empty()) {
-      payloadFn = llvm::Function::Create(
-          fnType, llvm::GlobalValue::InternalLinkage,
-          "mettle.drop.payload." + std::to_string(valueType.index()), &module);
+      payloadFn =
+          llvm::Function::Create(fnType, llvm::GlobalValue::InternalLinkage,
+                                 "mettle.drop.payload." + ordinal, &module);
       prefixSteps.push_back(Step{
           true, [=](llvm::Value *unw, llvm::BasicBlock *normalDest,
                     llvm::BasicBlock *unwindDest) {

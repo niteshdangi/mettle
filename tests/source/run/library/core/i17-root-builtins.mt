@@ -2,7 +2,7 @@
 import core.text.Text
 
 const INVOCATION_LINE: u32 = line!()
-const CONTENT: read Text from static = include_str!("i17-char-escape-fused.mt")
+const CONTENT: read Text from static = include_str!("i17-ascii-escape-default.mt")
 const SETTING: read Text from static = env!("PATH")
 
 module included {
@@ -14,7 +14,7 @@ module scope {
 }
 
 fn main(): i32 {
-    let bytes = include_bytes!("i17-char-escape-fused.mt")
+    let bytes = include_bytes!("i17-ascii-escape-default.mt")
     if INVOCATION_LINE != 4u32 || column!() == 0u32 { return 1 }
     if !file!().ends_with("i17-root-builtins.mt") || scope.path() != "scope" { return 2 }
     if concat!("Mettle", " ", 2, true) != "Mettle 2true" { return 3 }

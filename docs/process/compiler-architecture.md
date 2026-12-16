@@ -488,7 +488,8 @@ Immutable witness tables record the receiver metadata kind and concrete alignmen
 then method entries and verified parent-interface links. Calls reconstruct a
 slice handle when needed, rather than retaining an address into a temporary
 handle. Structural unsized tails use their concrete alignment, including through
-erased upcasts. Metadata temporaries are allocated at function entry, not once per
+erased upcasts. Cleanup projects structural slice tails with their original
+element count. Metadata temporaries are allocated at function entry, not once per
 loop iteration. These are compiler-private representations, not stable foreign ABIs.
 Erasing a witness-metadata implementor itself, rather than upcasting its existing
 interface or structurally unsizing its tail, still requires a sized adapter.

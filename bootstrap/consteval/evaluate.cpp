@@ -2719,6 +2719,11 @@ private:
         value.exclusive = value.writable = false;
       return value;
     }
+    if (name == "needs_drop" || name == "mem.needs_drop") {
+      if (!argumentType)
+        return unsupported(node.span, "this constant drop query");
+      return boolValue(host.needsDrop(*argumentType));
+    }
     if (name == "size_of" || name == "align_of" || name == "mem.size_of" ||
         name == "mem.align_of") {
       auto layout = argumentType ? host.layout(*argumentType) : std::nullopt;
@@ -2826,16 +2831,18 @@ private:
       value.bytes.clear();
       return value;
     }
-    if (name == "ptr.null" || name == "ptr.null_mut" ||
-        name == "ptr.without_provenance") {
+    const bool withoutProvenance = name == "ptr.without_provenance" ||
+                                   name == "ptr.without_provenance_mut";
+    if (name == "ptr.null" || name == "ptr.null_mut" || withoutProvenance) {
       if (!argumentType)
-        return unsupported(node.span, "this constant null pointer type");
+        return unsupported(node.span, "this constant pointer type");
       Value value;
       value.kind = Value::Kind::Pointer;
       value.addressOnly = true;
-      value.exclusive = name == "ptr.null_mut";
+      value.exclusive =
+          name == "ptr.null_mut" || name == "ptr.without_provenance_mut";
       value.writable = true;
-      if (name == "ptr.without_provenance") {
+      if (withoutProvenance) {
         if (arguments.size() != 1 ||
             arguments.front().kind != Value::Kind::Integer)
           return fail("type", node.span, "pointer address requires usize");

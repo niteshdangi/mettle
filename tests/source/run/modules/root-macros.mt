@@ -4,9 +4,9 @@
 import core.text.Text
 
 const INVOCATION_LINE: u32 = line!()
-const CONTENT: read Text = include_str!("root-macros-text.txt")
-const BYTES: read [u8; 15] = include_bytes!("root-macros-text.txt")
-include!("../support/root-macros-included.mt")
+const CONTENT: read Text = include_str!("../macros/root-macros-text.txt")
+const BYTES: read [u8; 15] = include_bytes!("../macros/root-macros-text.txt")
+include!("../../support/root-macros-included.mt")
 
 fn macro_column(): u32 {
     column!()

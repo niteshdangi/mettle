@@ -568,14 +568,14 @@ def git_source():
                    capture_output=True)
     processes.run(["git", "-C", repository, "add", "package.mettle",
                     "src/main.mt", "helper"], check=True, capture_output=True)
-    processes.run(["git", "-C", repository, "commit", "-m", "first"],
+    processes.run(["git", "-C", repository, "commit", "--no-gpg-sign", "-m", "first"],
                    check=True, capture_output=True)
     first = processes.run(
         ["git", "-C", repository, "rev-parse", "HEAD"], check=True,
         capture_output=True, text=True).stdout.strip()
     processes.run(["git", "-C", repository, "branch", "other", first],
                    check=True, capture_output=True)
-    processes.run(["git", "-C", repository, "tag", "first", first],
+    processes.run(["git", "-C", repository, "tag", "--no-sign", "first", first],
                    check=True, capture_output=True)
     (app / "package.mettle").write_text(
         'name: "git-app"\nversion: "0.1.0"\n'
@@ -591,7 +591,7 @@ def git_source():
     edit(repository / "src/main.mt", "{ 7 }", "{ 8 }")
     processes.run(["git", "-C", repository, "add", "src/main.mt"],
                    check=True, capture_output=True)
-    processes.run(["git", "-C", repository, "commit", "-m", "second"],
+    processes.run(["git", "-C", repository, "commit", "--no-gpg-sign", "-m", "second"],
                    check=True, capture_output=True)
     invoke(["check", app, "--locked"], 1, "--locked forbids changing it")
     invoke(["check", app, "--offline", "--locked"])
@@ -658,7 +658,8 @@ def git_concurrent_output():
         processes.run([git, "init", repo], check=True, capture_output=True)
         processes.run([git, "-C", repo, "add", "."], check=True, capture_output=True)
         processes.run([git, "-C", repo, "-c", "user.name=Test", "-c",
-                       "user.email=test@example.invalid", "commit", "-m", name],
+                       "user.email=test@example.invalid", "commit", "--no-gpg-sign",
+                       "-m", name],
                       check=True, capture_output=True)
         (app / "src").mkdir(parents=True)
         (app / "src/main.mt").write_text("fn main(): i32 { 0 }\n")

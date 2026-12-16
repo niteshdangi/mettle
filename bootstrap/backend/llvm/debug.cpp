@@ -333,15 +333,16 @@ void DebugInfo::declare(llvm::IRBuilder<> &builder, std::size_t index,
   // Every variable is declared once on an entry slot that holds its address;
   // frame fields are not allocas, which a declaration needs to survive every
   // code generator. Locals start absent (null) until initialized, and a move,
-  // drop or scope exit nulls the slot again.
+  // drop or scope exit nulls the slot again. The debug expression needs those
+  // addresses to stay in memory instead of being promoted to SSA values.
   auto &entry = builder.GetInsertBlock()->getParent()->getEntryBlock();
   llvm::IRBuilder<> allocation(&entry, entry.begin());
   auto *slot = allocation.CreateAlloca(builder.getPtrTy());
   auto *absent = allocation.CreateStore(
-      llvm::ConstantPointerNull::get(builder.getPtrTy()), slot);
+      llvm::ConstantPointerNull::get(builder.getPtrTy()), slot, true);
   slots[index] = slot;
   if (argument || local.storage == StorageDuration::Static)
-    builder.CreateStore(storage, slot);
+    builder.CreateStore(storage, slot, true);
   static_cast<void>(dib.insertDeclare(slot, variable, dereference, place,
                                       std::next(absent->getIterator())));
 }
@@ -350,13 +351,13 @@ void DebugInfo::invalidate(llvm::IRBuilder<> &builder, std::size_t index, Span,
                            int) {
   if (auto found = slots.find(index); found != slots.end())
     builder.CreateStore(llvm::ConstantPointerNull::get(builder.getPtrTy()),
-                        found->second);
+                        found->second, true);
 }
 
 void DebugInfo::restore(llvm::IRBuilder<> &builder, std::size_t index, Span,
                         int, llvm::Value *storage) {
   if (auto found = slots.find(index); found != slots.end())
-    builder.CreateStore(storage, found->second);
+    builder.CreateStore(storage, found->second, true);
 }
 
 void DebugInfo::endScope(llvm::IRBuilder<> &builder, const ir::Function &source,
