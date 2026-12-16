@@ -4,7 +4,7 @@ import mettle_ir.VerifiedProgram
 import mettle_frontend as frontend
 import mettle_middle.{ BorrowSummaryCache, borrow_message, check_initialization, check_initialization_with_queries, lower }
 
-pub import mettle_frontend.{ CheckError, CheckPhase, ReportedError, LibraryRoot, ModuleLink, ModuleVisibility, QueryStats, SourceFile, SourceModule, TestFunction, source_file, active_items, expand_modules, imported_module_candidates, module_declarations, library_references, prepare_test_functions, refresh_inline_items, shadows_library }
+pub import mettle_frontend.{ CheckError, CheckPhase, LibraryRoot, ModuleLink, ModuleVisibility, QueryStats, SourceFile, SourceModule, TestFunction, source_file, active_items, expand_modules, imported_module_candidates, module_declarations, library_references, prepare_test_functions, refresh_inline_items, shadows_library }
 pub import mettle_middle.LoweringError
 
 pub type QueryCache {
@@ -49,15 +49,7 @@ pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<Lis
 
 pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: List<Map<List<u8>, usize>>,
     executable: bool, mut detail: alloc.string.String, read libraries: Map<List<u8>, usize>): Unit throws CompileError {
-    var extra = List<ReportedError>()
-    try check_modules_reporting(sources, mounts, executable, mut detail, mut extra, libraries)
-}
-
-// As check_modules_with_detail, leaving in `extra` the semantic errors found beside the thrown one.
-pub fn check_modules_reporting(read sources: List<SourceModule>, read mounts: List<Map<List<u8>, usize>>,
-    executable: bool, mut detail: alloc.string.String, mut extra: List<ReportedError>,
-    read libraries: Map<List<u8>, usize>): Unit throws CompileError {
-    var checked = match take capture frontend.check_modules_reporting(sources, mounts, executable, mut detail, mut extra, libraries) {
+    var checked = match take capture frontend.check_modules_with_detail(sources, mounts, executable, mut detail, libraries) {
         success(checked) => checked,
         failure(error) => throw CompileError.Check(error)
     }
@@ -146,15 +138,7 @@ pub fn compile_modules(read sources: List<SourceModule>, read mounts: List<Map<L
 
 pub fn compile_modules_with_detail(read sources: List<SourceModule>, read mounts: List<Map<List<u8>, usize>>,
     executable: bool, mut detail: alloc.string.String, read libraries: Map<List<u8>, usize>): VerifiedProgram throws CompileError {
-    var extra = List<ReportedError>()
-    try compile_modules_reporting(sources, mounts, executable, mut detail, mut extra, libraries)
-}
-
-// As compile_modules_with_detail, leaving in `extra` the semantic errors found beside the thrown one.
-pub fn compile_modules_reporting(read sources: List<SourceModule>, read mounts: List<Map<List<u8>, usize>>,
-    executable: bool, mut detail: alloc.string.String, mut extra: List<ReportedError>,
-    read libraries: Map<List<u8>, usize>): VerifiedProgram throws CompileError {
-    var checked = match take capture frontend.check_modules_reporting(sources, mounts, executable, mut detail, mut extra, libraries) {
+    var checked = match take capture frontend.check_modules_with_detail(sources, mounts, executable, mut detail, libraries) {
         success(checked) => checked,
         failure(error) => throw CompileError.Check(error)
     }

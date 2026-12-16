@@ -12,7 +12,7 @@ import mettle_syntax.macros.Origin
 import mettle_syntax.reference_kind
 import mettle_foundation.{ Phase, Diagnostics, SOURCE_BYTES, Span, invalid_utf8 }
 import mettle_packages.{ ClearError, PackageError, PackageGraph, PackagePhase, ResolveOptions, ResolvedPackage, cache_root, clear_store, resolve_with }
-import mettle_pipeline.{ CheckError, CheckPhase, CompileError, ReportedError, LibraryRoot, LoweringError, ModuleLink, ModuleVisibility, SourceFile, SourceModule, active_items, check_modules, check_modules_reporting, check_modules_with_detail, compile_modules, compile_modules_with_detail, expand_modules, imported_module_candidates, library_references, module_declarations, prepare_test_functions, refresh_inline_items, shadows_library, source_file }
+import mettle_pipeline.{ CheckError, CheckPhase, CompileError, LibraryRoot, LoweringError, ModuleLink, ModuleVisibility, SourceFile, SourceModule, active_items, check_modules, check_modules_with_detail, compile_modules, compile_modules_with_detail, expand_modules, imported_module_candidates, library_references, module_declarations, prepare_test_functions, refresh_inline_items, shadows_library, source_file }
 import mettle_syntax.inspect.{ InspectionError, project, project_recovered }
 
 module diagnostic_names;
@@ -357,9 +357,8 @@ fn report_module_error(read loaded: PackageSources, index: usize, error: CheckEr
 
 fn check_loaded(read loaded: PackageSources, executable: bool): i32 throws io.Error {
     var detail = from_text("")
-    var extra = List<ReportedError>()
-    match take capture check_modules_reporting(loaded.sources, loaded.mounts, executable, mut detail, mut extra, loaded.libraries) {
-        failure(error) => try report_compile_errors(loaded, error, detail.as_text(), extra),
+    match take capture check_modules_with_detail(loaded.sources, loaded.mounts, executable, mut detail, loaded.libraries) {
+        failure(error) => try report_compile_error(loaded, error, detail.as_text()),
         success(_) => 0
     }
 }
@@ -406,20 +405,6 @@ fn write_compile_error(mut out: List<u8>, read loaded: PackageSources, error: Co
 
 fn report_compile_error(read loaded: PackageSources, error: CompileError, read detail: Text = ""): i32 throws io.Error {
     let sink = try format_compile_error(loaded, error, detail)
-    var out = io.stderr()
-    try out.write_all(sink.as_slice())
-    try out.flush()
-    1
-}
-
-// Reports the error that stopped compilation, then the errors found beside it in other items.
-fn report_compile_errors(read loaded: PackageSources, error: CompileError, read detail: Text,
-    read extra: List<ReportedError>): i32 throws io.Error {
-    var sink = try format_compile_error(loaded, error, detail)
-    for index in 0usize..extra.len() {
-        let shown = extra[index].error
-        try write_module_error(mut sink, loaded, shown.span.source as usize, shown, extra[index].detail.as_text())
-    }
     var out = io.stderr()
     try out.write_all(sink.as_slice())
     try out.flush()

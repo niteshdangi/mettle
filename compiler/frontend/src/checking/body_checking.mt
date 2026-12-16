@@ -1416,7 +1416,7 @@ internal fn infer_body_result<region r>(read context: Context<region r>, root: N
         List<LoopScope>(), none, 0usize, false, unsafe_context, false,
         Map<(u32, usize), NodeId>(), none, Set<usize>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(),
         Set<usize>(), Set<usize>(), Set<(bool, usize)>(), Set<usize>(), Set<usize>(), Set<usize>(), Set<u32>(), Set<usize>(), Set<u32>(), none, false, none, false, true,
-        alloc.string.from_text(""), none, false, List<super.super.ReportedError>())
+        alloc.string.from_text(""), none)
     body.expressions.reserve_exact(count)
     for _ in 0usize..count { body.expressions.push(none) }
     let checked = match capture expression(context, mut body, root, true, false, false, none) {
@@ -1451,7 +1451,7 @@ internal fn infer_body_result<region r>(read context: Context<region r>, root: N
     }
 }
 
-internal fn export_body_detail<region r>(read context: Context<region r>, mut body: Body, error: CheckError, mut detail: alloc.string.String): Unit {
+fn export_body_detail<region r>(read context: Context<region r>, mut body: Body, error: CheckError, mut detail: alloc.string.String): Unit {
     if !body.detail.is_empty() {
         detail.push_str(body.detail.as_text())
     } else if let CheckPhase.Type = error.phase {
@@ -1492,32 +1492,6 @@ internal fn check_body<region r>(read context: Context<region r>, root: NodeId, 
 
 internal fn check_body_with_detail<region r>(read context: Context<region r>, root: NodeId, expected: ValueType,
     required_constant: bool, unsafe_context: bool, asynchronous: bool, mut detail: alloc.string.String): CheckedDefinition throws CheckError {
-    var more = List<super.super.ReportedError>()
-    try check_body_impl(context, root, expected, required_constant, unsafe_context, asynchronous, mut detail, mut more, false)
-}
-
-// Checks a function body as check_body_with_detail does, going on past an error in one statement of
-// the body block: the first error found is thrown and the others found beside it are left in `more`.
-internal fn check_body_reporting<region r>(read context: Context<region r>, root: NodeId, expected: ValueType,
-    required_constant: bool, unsafe_context: bool, asynchronous: bool, mut detail: alloc.string.String,
-    mut more: List<super.super.ReportedError>): CheckedDefinition throws CheckError {
-    try check_body_impl(context, root, expected, required_constant, unsafe_context, asynchronous, mut detail, mut more, true)
-}
-
-// The first recorded statement error, its detail appended to `detail`, the others moved to `more`.
-fn take_recovered(mut body: Body, mut detail: alloc.string.String, mut more: List<super.super.ReportedError>): CheckError {
-    detail.push_str(body.recovered[0usize].detail.as_text())
-    for index in 1usize..body.recovered.len() {
-        let shown = body.recovered[index].error
-        let text = core.mem.replace(mut body.recovered[index].detail, alloc.string.from_text(""))
-        more.push(super.super.ReportedError(shown, take text))
-    }
-    super.super.first_recorded(mut body.recovered)
-}
-
-fn check_body_impl<region r>(read context: Context<region r>, root: NodeId, expected: ValueType,
-    required_constant: bool, unsafe_context: bool, asynchronous: bool, mut detail: alloc.string.String,
-    mut more: List<super.super.ReportedError>, recovering: bool): CheckedDefinition throws CheckError {
     let parsed = read context.source.syntax
     let result_source = if required_constant || context.owner.index >= context.declarations[context.owner.module_index].functions.len() { none }
         else { context.declarations[context.owner.module_index].functions[context.owner.index].result_source }
@@ -1542,7 +1516,7 @@ fn check_body_impl<region r>(read context: Context<region r>, root: NodeId, expe
         List<LoopScope>(), none, 0usize, required_constant, unsafe_context, node(parsed, root).kind.is(NodeKind.DefaultValue),
         Map<(u32, usize), NodeId>(), none, Set<usize>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(),
         Set<usize>(), Set<usize>(), Set<(bool, usize)>(), Set<usize>(), Set<usize>(), Set<usize>(), Set<u32>(), Set<usize>(), Set<u32>(), none, false, none, asynchronous, false,
-        alloc.string.from_text(""), none, recovering, List<super.super.ReportedError>())
+        alloc.string.from_text(""), none)
     body.expressions.reserve_exact(count)
     for _ in 0usize..count { body.expressions.push(none) }
     if !required_constant, let present(cursor_name) = context.declarations[context.owner.module_index].variadic_cursors.get(context.owner.index) {
@@ -1571,26 +1545,10 @@ fn check_body_impl<region r>(read context: Context<region r>, root: NodeId, expe
                 present(request) => { return CheckedDefinition.Closure(take request) },
                 none => {}
             }
-            // After a recorded statement error the failure that ends the body is reported after it
-            // when it is of a kind a statement reports on its own; an ownership or unsupported
-            // failure may follow from the recorded statement, so it is left out.
-            if !body.recovered.is_empty() {
-                let independent = match error.phase {
-                    CheckPhase.Type | CheckPhase.Name | CheckPhase.Unsafe | CheckPhase.Region => true,
-                    _ => false
-                }
-                if independent {
-                    var text = alloc.string.from_text("")
-                    export_body_detail(context, mut body, error, mut text)
-                    body.recovered.push(super.super.ReportedError(error, take text))
-                }
-                throw take_recovered(mut body, mut detail, mut more)
-            }
             export_body_detail(context, mut body, error, mut detail)
             throw error
         }
     }
-    if !body.recovered.is_empty() { throw take_recovered(mut body, mut detail, mut more) }
     let span = node(parsed, root).span
     if let present(ValueType.VaList) = result,
         !required_constant && context.owner.index < context.declarations[context.owner.module_index].functions.len() {

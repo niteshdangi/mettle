@@ -3,13 +3,12 @@ import alloc.vec.List
 import mettle_foundation.Span
 import mettle_syntax.{ NodeId, NodeKind, SyntaxNode }
 import mettle_types.{ DataType, EffectPayload, OutcomeType, Pointee, PointerAccess, Scalar, SliceBacking, SliceElement }
-import super.super.{ Binding, Body, CheckError, CheckPhase, ConstantType, ReportedError, Context, Fact, FunctionId, GenericArgument, IndirectEffect, Local, NominalType, ProductDemand, SourceFile, SpecializedEffect, ValueType, annotation_nominal, cell_result_match, checked_fact, checked_place, child, constant_target, constructor_field, consuming_operand, declared_module, expression, finish_expression, function_target, has_generic_extension_member, module_target, name, node, operator_span, optional_cell_deref, place_key, receiver_loan_initializer, require_cell_result_source, require_type, scalar_array_annotation, signature_type, source_file, tagged_expression, ungroup, unsupported }
+import super.super.{ Binding, Body, CheckError, CheckPhase, ConstantType, Context, Fact, FunctionId, GenericArgument, IndirectEffect, Local, NominalType, ProductDemand, SourceFile, SpecializedEffect, ValueType, annotation_nominal, cell_result_match, checked_fact, checked_place, child, constant_target, constructor_field, consuming_operand, declared_module, expression, finish_expression, function_target, has_generic_extension_member, module_target, name, node, operator_span, optional_cell_deref, place_key, receiver_loan_initializer, require_cell_result_source, require_type, scalar_array_annotation, signature_type, source_file, tagged_expression, ungroup, unsupported }
 import super.super.interface_solving.interfaces
 import super.patterns.{ bind_copy_tuple_pattern, bind_variant_payload, coerce_placeholder_value, is_mut_borrow_expr, optional_pattern, pattern_variant }
 import super.loans.{ LoanMode, PlacePath, PlaceRoot }
 import super.places.{ loan_place, safe_view_operand }
 import super.value_checks.is_immutable_static_decl
-import super.body_checking.export_body_detail
 import super.super.assembly
 import super.erasure.{ erased_argument, store_erased_shape }
 import super.store_support.{ is_mutable_slice_value, require_value_type, store_deref_info, store_enum_id, store_index_info, store_is_bytes, store_product_id, store_scalar, store_to_data_type, store_tuple_components, store_unify, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar }
@@ -1532,50 +1531,10 @@ fn check_viewed_move<region r>(read context: Context<region r>, read body: Body,
     }
 }
 
-// Checks one statement of a function's own body block. An error that leaves nothing to retry (no
-// product or closure is demanded) and that a later statement cannot depend on is recorded with its
-// detail, and the statement is taken as Unit so the following statements are still checked.
-fn recovered_statement<region r>(read context: Context<region r>, mut body: Body, id: NodeId, reachable: bool,
-    byte_view: bool, expected_value: ValueType?): ValueType? throws CheckError {
-    let shadows = body.shadows.len()
-    let loops = body.loops.len()
-    let isolation = body.loop_isolation
-    let unsafe_context = body.unsafe_context
-    let propagating = body.propagating
-    let scoped_capture = body.scoped_slice_capture
-    let asynchronous = body.asynchronous
-    let error = match capture expression(context, mut body, id, reachable, byte_view, false, expected_value) {
-        success(found) => { return found },
-        failure(error) => error
-    }
-    let phase_recoverable = match error.phase {
-        CheckPhase.Type | CheckPhase.Name | CheckPhase.Unsafe | CheckPhase.Region => true,
-        _ => false
-    }
-    if !phase_recoverable || body.product_demand.is_present() || body.closure_demand.is_present() { throw error }
-    body.restore_scope(shadows)
-    body.loops.truncate(loops)
-    body.loop_isolation = isolation
-    body.unsafe_context = unsafe_context
-    body.propagating = propagating
-    body.scoped_slice_capture = scoped_capture
-    body.asynchronous = asynchronous
-    body.checking_closure = false
-    var text = alloc.string.from_text("")
-    export_body_detail(context, mut body, error, mut text)
-    body.detail = alloc.string.from_text("")
-    body.mismatch = none
-    body.recovered.push(ReportedError(error, take text))
-    present(ValueType.Concrete(Scalar.Unit))
-}
-
 internal fn check_block<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode, id: NodeId,
     reachable: bool, byte_view: bool, expected_value: ValueType?): ValueType? throws CheckError {
     let bytes = context.source.bytes.as_slice()
     let parsed = read context.source.syntax
-    // Only the function's own body block (the checked root) goes on past a failed statement.
-    let recovering = body.recovering && !body.required_constant && !body.checking_closure &&
-        id.index as usize + 1usize == body.first + body.expressions.len()
     let scalar = {
         let mark = body.shadows.len()
         let outer_initializer = body.receiver_loan_initializer
@@ -1586,16 +1545,8 @@ internal fn check_block<region r>(read context: Context<region r>, mut body: Bod
             body.receiver_loan_initializer = try receiver_loan_initializer(bytes, parsed, statement)
             let semicolon = statement.semicolon
             let tail = !semicolon && index + 1u32 == item.children.end
-            // A statement that binds a name is not skipped: later statements would miss the name. The
-            // tail gives the block's value, and an error there ends the body anyway.
-            let binds = statement.kind.is(NodeKind.Binding) &&
-                !node(parsed, child(parsed, statement, 0u32)).kind.is(NodeKind.PatternWildcard)
-            let scalar = if recovering && !binds && !tail {
-                try recovered_statement(context, mut body, id, reachable && result.is_present(), false, none)
-            } else {
-                try expression(context, mut body, id, reachable && result.is_present(),
-                    byte_view && tail, false, if tail { expected_value } else { none })
-            }
+            let scalar = try expression(context, mut body, id, reachable && result.is_present(),
+                byte_view && tail, false, if tail { expected_value } else { none })
             if result.is_present() {
                 result = if scalar.is_present() && semicolon { present(ValueType.Concrete(Scalar.Unit)) } else { scalar }
             }
