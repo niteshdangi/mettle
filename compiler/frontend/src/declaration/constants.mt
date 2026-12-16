@@ -2544,8 +2544,11 @@ fn eval_node(read sources: List<SourceModule>, read declarations: List<Constant>
     }
 }
 
+// Evaluates every constant. Without `recover` the first failure is thrown. With `recover` a constant
+// whose evaluation fails leaves its error in `errors` and no value; the others are still evaluated,
+// so each independent failure is reported.
 pub fn evaluate(read sources: List<SourceModule>, read declarations: List<Constant>,
-    read bodies: List<BodyFacts>): List<Value?> throws CheckError {
+    read bodies: List<BodyFacts>, recover: bool, mut errors: List<CheckError>): List<Value?> throws CheckError {
     var values = with_capacity<Value?>(declarations.len())
     var eval_cache = with_capacity<EvalValue?>(declarations.len())
     var visiting = List<bool>()
@@ -2561,14 +2564,33 @@ pub fn evaluate(read sources: List<SourceModule>, read declarations: List<Consta
         let declaration = declarations[index]
         if let ConstantType.StaticAtomic(_, _) | ConstantType.StaticOptionalCell(_, _) = declaration.ty { continue }
         let span = node(source_file(sources, declaration.module_index).syntax, declaration.initializer).span
-        if let ConstantType.StaticProduct(_, _) = declaration.ty {
-            if let failure(err) = capture eval_constant(sources, declarations, bodies, mut state, index, span, 0usize) {
-                for vi in 0usize..state.visiting.len() { state.visiting[vi] = false }
-                if let CheckPhase.Constant | CheckPhase.Limit = err.phase { throw err }
+        if !recover {
+            if let ConstantType.StaticProduct(_, _) = declaration.ty {
+                if let failure(err) = capture eval_constant(sources, declarations, bodies, mut state, index, span, 0usize) {
+                    for vi in 0usize..state.visiting.len() { state.visiting[vi] = false }
+                    if let CheckPhase.Constant | CheckPhase.Limit = err.phase { throw err }
+                }
+                continue
             }
+            let _ = try eval_constant(sources, declarations, bodies, mut state, index, span, 0usize)
             continue
         }
-        let _ = try eval_constant(sources, declarations, bodies, mut state, index, span, 0usize)
+        let static_product = if let ConstantType.StaticProduct(_, _) = declaration.ty { true } else { false }
+        if let failure(err) = capture eval_constant(sources, declarations, bodies, mut state, index, span, 0usize) {
+            // Leave no state of the failed evaluation behind for the next constant.
+            for vi in 0usize..state.visiting.len() { state.visiting[vi] = false }
+            state.panic_direct = false
+            state.type_env.clear()
+            let shown = !static_product || (if let CheckPhase.Constant | CheckPhase.Limit = err.phase { true } else { false })
+            // A constant that reaches an earlier failed one fails with that same error.
+            var repeated = false
+            for ei in 0usize..errors.len() {
+                let earlier = errors[ei]
+                if earlier.span.source == err.span.source && earlier.span.begin == err.span.begin &&
+                    earlier.span.end == err.span.end && earlier.message == err.message { repeated = true }
+            }
+            if shown && !repeated { errors.push(err) }
+        }
     }
     take state.values
 }
