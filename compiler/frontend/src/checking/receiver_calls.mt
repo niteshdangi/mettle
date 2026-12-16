@@ -1313,9 +1313,11 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
         let present(binding) = context.declarations[context.owner.module_index].interface_defaults.get(context.owner.index) {
         let definition = binding.0
         let witness = binding.1
+        let inherent_target = try inherent_instance_target(context, InherentOwner.Product(product), member)
+        let no_inherent = inherent_target.is_none()
         if context.declarations[definition.module_index].interfaces.abstract_methods(definition.index).contains_key(spelling.to_vec()) &&
             context.declarations[definition.module_index].interfaces.witness_method(witness, spelling.to_vec()).is_none() &&
-            try inherent_instance_target(context, InherentOwner.Product(product), member).is_none() &&
+            no_inherent &&
             has_generic_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
                 context.libraries, product, spelling.to_vec(), false) {
             body.product_demand = present(ProductDemand.GenericMethod(product, spelling.to_vec(), callee.span))

@@ -801,10 +801,13 @@ internal fn materialize_generic_enum_member(read sources: List<SourceModule>, mu
             for p in 0usize..sig.parameters.len() {
                 if let GenericType.DeferredParameter(pid, by_read) = sig.parameters[p] {
                     let ann = node(parsed, pid)
-                    if !(try contains_generic_parameter(bytes, parsed, ann, sig.names)),
+                    let read_access = b"read"
+                    let access_len = if by_read { 4usize } else { 0usize }
+                    let generic_parameter = try contains_generic_parameter(bytes, parsed, ann, sig.names)
+                    if !generic_parameter,
                         let success(dt) = capture resolve_substituted_target_type(sources, mut declarations, mut layouts, mounts, libraries,
                             mut registry, mut applications, ext_owner, InherentOwner.Enumeration(target), substitutions, ann,
-                            if by_read { b"read" } else { b"" }, false) {
+                            read_access[0usize..access_len], false) {
                         sig.parameters[p] = GenericType.Store(dt.id())
                     }
                 }
