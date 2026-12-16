@@ -834,13 +834,14 @@ pub fn to_ascii_lowercase(): List<u8> {
 extend<T, A: Allocator> List<T, A> {
     pub mut fn dedup_by<F: mut fn(mut T, mut T): bool>(take same: F): Unit {
         if self.len < 2usize { return () }
+        var predicate = take same
         let n = self.len
         self.len = 0usize
         var guard = RetainGuard(core.ptr.from_mut(self), n, 1usize, 0usize)
         while guard.processed < n {
             let current = unsafe { self.ptr.add(guard.processed) }
             let previous = unsafe { self.ptr.add(guard.processed - guard.deleted - 1usize) }
-            let duplicate = same(unsafe { mut *current }, unsafe { mut *previous })
+            let duplicate = predicate(unsafe { mut *current }, unsafe { mut *previous })
             if duplicate {
                 guard.processed += 1usize
                 guard.deleted += 1usize
