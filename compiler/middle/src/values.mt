@@ -27,6 +27,22 @@ pub parent fn lower_value_work<region r>(mut builder: Builder<region r>, task: W
             if operator_borrows(builder, parameters[0usize]) { drop_unbound_operand(mut builder, operand, span) }
             builder.values.push(result)
         },
+        Work.CompoundOperator(target, span) => {
+            let place = try builder.pop_value(span)
+            let operand = try builder.pop_value(span)
+            let parameters = read checked[target.module_index].functions[target.index].parameters
+            let ret = checked[target.module_index].functions[target.index].result
+            if parameters.len() != 2usize { throw LoweringError.Inconsistent(span) }
+            var temp_forget_roots = List<usize>()
+            let self_arg = if let present(coerced) = try coerce_call_arg(mut builder, checked, place, parameters[0usize], span.begin, span, mut temp_forget_roots) {
+                coerced
+            } else { place }
+            let arg = try comparison_operand(mut builder, operand, parameters[1usize], span)
+            builder.emit_value(Operation.Call(target, alloc.vec.from_array([self_arg.slot, arg.slot])), ret, span)
+            let result = try builder.pop_value(span)
+            if operator_borrows(builder, parameters[1usize]) { drop_unbound_operand(mut builder, operand, span) }
+            builder.values.push(result)
+        },
         Work.Negate(span) => {
             let operand = try builder.pop_value(span)
             let scalar = try operand.scalar(span)

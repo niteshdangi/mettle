@@ -1399,7 +1399,9 @@ fn reject_non_integer_operand(read body: Body, scalar: Scalar, bitwise: bool, sp
 // The result type a function without a declared result takes from its body, as the seed's
 // inferFunctionResult does: the body's value type, integer literals defaulting to i32. none
 // keeps the declared Unit (no value, or a value this native port cannot yet name).
-internal fn infer_body_result<region r>(read context: Context<region r>, root: NodeId, unsafe_context: bool): ValueType? throws CheckError {
+// A product the body needs before it can be checked (a tuple value's product) is left in `demands`.
+internal fn infer_body_result<region r>(read context: Context<region r>, root: NodeId, unsafe_context: bool,
+    mut demands: List<ProductDemand>): ValueType? throws CheckError {
     let parsed = read context.source.syntax
     var first = root
     while node(parsed, first).children.begin != node(parsed, first).children.end {
@@ -1417,7 +1419,15 @@ internal fn infer_body_result<region r>(read context: Context<region r>, root: N
         alloc.string.from_text(""), none)
     body.expressions.reserve_exact(count)
     for _ in 0usize..count { body.expressions.push(none) }
-    let present(value) = try expression(context, mut body, root, true, false, false, none) else {
+    let checked = match capture expression(context, mut body, root, true, false, false, none) {
+        success(found) => found,
+        failure(error) => {
+            let pending = core.mem.replace(mut body.product_demand, none)
+            if let present(demand) = take pending { demands.push(take demand) }
+            throw error
+        }
+    }
+    let present(value) = checked else {
         // A body that never yields its value (`loop {}`) has the result Never, unless an early
         // `return` decides the result instead.
         for index in begin..(begin + count) {

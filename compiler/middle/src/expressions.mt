@@ -1553,6 +1553,15 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
             }
         },
         NodeKind.Assign => {
+            if let present(Binding.EnumComparison(target)) = fact.binding {
+                // `a op= b` on a product: `b` first, then `mut a`, then the overload call.
+                let lhs = child(parsed, item, 0usize)
+                let present(borrowed) = expressions.mutable_argument(lhs) else { throw LoweringError.Inconsistent(span) }
+                builder.work.push(Work.CompoundOperator(FunctionId(target.module_index, target.index), span))
+                builder.work.push(Work.Borrow(borrowed, parsed.nodes[lhs.index as usize].span, true))
+                builder.work.push(Work.Evaluate(child(parsed, item, 1)))
+                return
+            }
             builder.work.push(Work.Assign(id))
             if let present(Binding.ArrayIndex(_) | Binding.MutableSliceIndex | Binding.ListIndex(_)) = fact.binding {
                 var target = child(parsed, item, 0usize)

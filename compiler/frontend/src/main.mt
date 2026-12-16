@@ -2141,9 +2141,9 @@ pub fn phase_time(read phase: Text, mut clock: std.time.Instant): Unit {
 // inferFunctionResult). Callees may be inferred too, so this repeats until no result changes,
 // which reaches the result the seed gets by inferring callees first. A body that cannot be
 // checked yet keeps Unit here; checking it for real reports its error.
-fn infer_results(read sources: List<SourceModule>, mut declarations: List<Declarations>, read product_states: List<List<ProductState>>,
+fn infer_results(read sources: List<SourceModule>, mut declarations: List<Declarations>, mut product_states: List<List<ProductState>>,
     read constant_items: List<Constant>, read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
-    read applications: ProductApplications, read library_packages: Set<usize>, mut registry: TypeRegistry): Set<(usize, usize)> throws CheckError {
+    mut applications: ProductApplications, read library_packages: Set<usize>, mut registry: TypeRegistry): Set<(usize, usize)> throws CheckError {
     var failed = Set<(usize, usize)>()
     var candidates = List<FunctionId>()
     for owner in 0usize..sources.len() {
@@ -2169,18 +2169,24 @@ fn infer_results(read sources: List<SourceModule>, mut declarations: List<Declar
         declarations[id.module_index].functions[id.index].result = DataType.from_scalar(Scalar.Never)
     }
     let max_rounds = candidates.len() * 2usize + 2usize
+    // A body whose value is a tuple with no product yet (`fn pair() { (1, 2) }`) is inferred again
+    // once the tuple is materialized, as checking it would; those rounds are bounded separately.
+    let materialize_limit = candidates.len() * 4usize + 8usize
+    var materialized = 0usize
     var round = 0usize
     while !candidates.is_empty() && round < max_rounds {
         round += 1usize
         var changed = false
+        var retry = false
         for id in candidates.as_slice() {
+            var demands = List<ProductDemand>()
             let inferred = {
                 let arguments = List<GenericArgument>()
                 let context = Context(source_file(sources, id.module_index), read sources, FunctionId(id.module_index, id.index), read declarations,
                     read product_states, read constant_items, read mounts[sources[id.module_index].package_index], read mounts, read libraries,
                     arguments.as_slice(), read applications.tuples, read registry)
                 let function = read declarations[id.module_index].functions[id.index]
-                match capture infer_body_result(context, function.body, function.unsafe_call) {
+                match capture infer_body_result(context, function.body, function.unsafe_call, mut demands) {
                     success(result) => {
                         let _ = failed.remove((id.module_index, id.index))
                         result
@@ -2189,6 +2195,18 @@ fn infer_results(read sources: List<SourceModule>, mut declarations: List<Declar
                         let _ = failed.insert((id.module_index, id.index))
                         none
                     }
+                }
+            }
+            if materialized < materialize_limit,
+                let present(ProductDemand.TupleExpr(t_owner, tuple_id, components, span)) = demands.pop() {
+                match capture materialize_tuple_expr(sources, mut declarations, mut product_states, mounts, libraries,
+                    mut registry, mut applications, t_owner, tuple_id, components.as_slice(), span) {
+                    success(_) => {
+                        link_all(sources, declarations, libraries, mut registry)
+                        materialized += 1usize
+                        retry = true
+                    },
+                    failure(_) => {}
                 }
             }
             let inferred_data: DataType? = match inferred {
@@ -2229,7 +2247,8 @@ fn infer_results(read sources: List<SourceModule>, mut declarations: List<Declar
                 changed = true
             }
         }
-        if !changed { break }
+        if !changed && !retry { break }
+        if retry { round -= 1usize }
         if round == max_rounds {
             let first = candidates[0usize]
             let span = node(source_file(sources, first.module_index).syntax, declarations[first.module_index].functions[first.index].declaration).span
@@ -2683,7 +2702,7 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
         let pkg = sources[*root].package_index
         if pkg != sources[0usize].package_index { let _ = library_packages.insert(pkg) }
     }
-    let uninferred = try infer_results(sources, mut declarations, product_states, constant_items, mounts, libraries, applications, library_packages, mut registry)
+    let uninferred = try infer_results(sources, mut declarations, mut product_states, constant_items, mounts, libraries, mut applications, library_packages, mut registry)
     fill_erased_shapes(sources, mut declarations)
     // Filling adds the parent shapes an upcast passes through; each needs its native type too.
     for shape in 0usize..declarations[0usize].erased_shapes.len() {

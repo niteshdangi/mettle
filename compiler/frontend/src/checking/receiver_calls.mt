@@ -122,6 +122,111 @@ fn applied_enum_owner<region r>(read context: Context<region r>, mut body: Body,
     }
 }
 
+// `Enum.Variant(payload)` of a generic enum with no expected application: the enum's type
+// arguments are inferred from the payloads whose declared types name a parameter (`T`, `*T`,
+// `T?`), and the application is materialized on demand like a multi-generic product's.
+fn inferred_enum_owner<region r>(read context: Context<region r>, mut body: Body, receiver_node: SyntaxNode,
+    member: SyntaxNode, arguments: SyntaxNode, reachable: bool, span: Span): EnumId? throws CheckError {
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    let present(origin) = try enum_owner(context, body, receiver_node, none, true) else { return none }
+    let template = read context.declarations[origin.module_index].enumerations[origin.index]
+    let param_count = template.parameters.len()
+    if param_count == 0usize || template.application.is_present() { return none }
+    let present(ordinal) = template.variant_indices.get(try name(bytes, parsed, member)) else { return none }
+    let range = template.variants[*ordinal].fields
+    let argc = (arguments.children.end - arguments.children.begin) as usize
+    if (range.end - range.begin) as usize != argc { return none }
+    let source = source_file(context.sources, origin.module_index)
+    var inferred = List<TypeIdentity?>()
+    for _ in 0usize..param_count { inferred.push(none) }
+    for position in 0usize..argc {
+        let ann = node(source.syntax, source.syntax.children[range.begin as usize + position])
+        var match_kind = 0u8
+        let ann_name = if ann.kind.is(NodeKind.TypeName) && ann.children.end - ann.children.begin == 1u32 {
+            match_kind = 1u8
+            present(node(source.syntax, child(source.syntax, ann, 0u32)).span)
+        } else if ann.kind.is(NodeKind.TypePointer) && ann.children.end - ann.children.begin == 1u32 {
+            let inner = node(source.syntax, child(source.syntax, ann, 0u32))
+            if inner.kind.is(NodeKind.TypeName) && inner.children.end - inner.children.begin == 1u32 {
+                match_kind = 2u8
+                present(node(source.syntax, child(source.syntax, inner, 0u32)).span)
+            } else { none }
+        } else if ann.kind.is(NodeKind.TypeOptional) && ann.children.end - ann.children.begin == 1u32 {
+            let inner = node(source.syntax, child(source.syntax, ann, 0u32))
+            if inner.kind.is(NodeKind.TypeName) && inner.children.end - inner.children.begin == 1u32 {
+                match_kind = 3u8
+                present(node(source.syntax, child(source.syntax, inner, 0u32)).span)
+            } else { none }
+        } else { none }
+        let present(nsp) = ann_name else { continue }
+        let nbytes = read source.bytes.as_slice()[nsp.begin as usize..nsp.end as usize]
+        var matched_slot: usize? = none
+        for slot in 0usize..param_count {
+            if template.parameters[slot].name.as_slice() == nbytes {
+                matched_slot = present(slot)
+                break
+            }
+        }
+        let present(slot) = matched_slot else { continue }
+        if inferred[slot].is_present() { continue }
+        let arg_id = child(parsed, arguments, position as u32)
+        if node(parsed, arg_id).kind.is(NodeKind.NamedArgument) { return none }
+        let av = try expression(context, mut body, arg_id, reachable, false, false, none, false, false, true)
+        let present(actual) = av else { return none }
+        let store = read context.types.store
+        let ti: TypeIdentity? = if match_kind == 2u8 {
+            match actual {
+                ValueType.Store(tid) => if let present((pt_tid, _)) = store.pointee_of(tid) {
+                    present(TypeIdentity.Store(pt_tid))
+                } else { none },
+                _ => none
+            }
+        } else if match_kind == 3u8 {
+            match actual {
+                ValueType.Optional(cp) => if let present(pt) = copy_payload_to_store_id(store, cp) {
+                    present(TypeIdentity.Store(pt))
+                } else { none },
+                ValueType.Store(tid) => if let present(pay_tid) = store.optional_payload(tid) {
+                    present(TypeIdentity.Store(pay_tid))
+                } else { none },
+                _ => none
+            }
+        } else {
+            match actual {
+                ValueType.Product(p) | ValueType.ReadProduct(p) => store.find_identity_named(Pointee.Product(p)),
+                ValueType.Enumeration(e) => store.find_identity_named(Pointee.Enumeration(e)),
+                ValueType.Concrete(_) | ValueType.Integer(_) =>
+                    store.find_identity_named(Pointee.Scalar(body.integers.known(actual).or(Scalar.I32))),
+                ValueType.Optional(cp) => store.find_identity_optional(cp),
+                ValueType.Store(tid) => present(TypeIdentity.Store(tid)),
+                _ => if actual.is_text() { store.find_identity_text() } else { none }
+            }
+        }
+        let present(identity) = ti else { return none }
+        if store.identity_is_erased(identity) { return none }
+        inferred[slot] = present(identity)
+    }
+    var wanted = List<TypeIdentity>()
+    for slot in 0usize..param_count {
+        let present(identity) = inferred[slot] else { return none }
+        wanted.push(identity)
+    }
+    let candidates = read context.declarations[origin.module_index].enumerations
+    for ci in 0usize..candidates.len() {
+        if let present(app) = candidates[ci].application.as_view(),
+            app.origin.is(origin) && app.arguments.len() == param_count {
+            var equal = true
+            for pi in 0usize..param_count {
+                if !app.arguments[pi].same(wanted[pi]) { equal = false; break }
+            }
+            if equal { return present(EnumId(origin.module_index, ci)) }
+        }
+    }
+    body.product_demand = present(ProductDemand.MultiGenericEnum(context.owner.module_index, origin, take wanted, span))
+    throw unsupported(span)
+}
+
 internal fn check_receiver_call<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode,
     id: NodeId, callee: SyntaxNode, path: SyntaxNode, arguments: SyntaxNode, reachable: bool, 
     capturing: bool, byte_view: bool, expected_value: ValueType?): ReceiverCall throws CheckError {
@@ -226,7 +331,18 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
     let receiver_enum = if is_value || body.required_constant { none }
         else if receiver_node.kind.is(NodeKind.GenericApply) {
             try applied_enum_owner(context, mut body, base, receiver_node, expected_enum)
-        } else { try enum_owner(context, body, receiver_node, expected_enum) }
+        } else {
+            match capture enum_owner(context, body, receiver_node, expected_enum) {
+                success(found) => found,
+                failure(error) => {
+                    let feature = if let CheckPhase.Feature = error.phase { true } else { false }
+                    if !feature { throw error }
+                    let inferred = try inferred_enum_owner(context, mut body, receiver_node, member, arguments, reachable, callee.span)
+                    let present(owner) = inferred else { throw error }
+                    present(owner)
+                }
+            }
+        }
     if let present(owner) = receiver_enum,
         context.declarations[owner.module_index].enumerations[owner.index].variant_indices.contains_key(try name(bytes, parsed, member)) {
         let enumeration = read context.declarations[owner.module_index].enumerations[owner.index]

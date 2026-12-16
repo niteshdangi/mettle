@@ -3187,6 +3187,28 @@ fn assign(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, r
     let item = node(source, id)
     if arity(item) != 2usize { throw Unsupported(item.span, 1989u32) }
     let target = child(source.syntax, item, 0usize)
+    // `a op= b` on a product calls its compound-assignment overload: `b` first, then `mut a`.
+    if let present(Binding.EnumComparison(op_target)) = binding_of(facts, id), op_target.module_index < context.offsets.len() {
+        let fn_idx = context.offsets[op_target.module_index] + op_target.index
+        if fn_idx < context.signatures.len() && context.signatures[fn_idx].parameters.len() == 2usize {
+            let present(out) = fact_type(mut types, facts, id) else { throw Unsupported(item.span, 1990u32) }
+            let p0_ty = context.signatures[fn_idx].parameters[0usize].ty
+            let p0_mode = context.signatures[fn_idx].parameters[0usize].mode
+            let p1_ty = context.signatures[fn_idx].parameters[1usize].ty
+            let p1_mode = context.signatures[fn_idx].parameters[1usize].mode
+            let v1 = try argument(mut state, source, facts, context, mut types, child(source.syntax, item, 1usize), p1_ty, p1_mode, false)
+            let v0 = try argument(mut state, source, facts, context, mut types, target, p0_ty, p0_mode, false)
+            var operands = List<BorrowValue>()
+            { let copied0 = v0; operands.push(copied0) }
+            { let copied0 = v1; operands.push(copied0) }
+            let call_val = state.emit(BorrowOp.Call, out, ValueAccess.Owned, take operands, none, item.span)
+            if state.live {
+                let at = state.last()
+                state.function.blocks[state.current].instructions[at].callee = present(fn_idx + 0usize)
+            }
+            return call_val
+        }
+    }
     var value = try expression(mut state, source, facts, context, mut types, child(source.syntax, item, 1usize))
     state.exclusive = true
     let place = if let present(Binding.StaticScalar(sid) | Binding.StaticAtomic(sid)) = binding_of(facts, target),

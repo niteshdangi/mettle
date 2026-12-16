@@ -19,7 +19,8 @@ fn lower_let_else<region r>(mut builder: Builder<region r>, read parsed: Parsed,
     let nested = if let present(fact) = pattern, let present(Binding.PayloadPattern(_, first)) = fact.binding {
         can_fail_nested(parsed, expressions, first, pattern_node.children.end)
     } else { false }
-    if pattern_node.kind.is(NodeKind.PatternOr) || nested {
+    // A refutable tuple pattern (`let (a, true) = pair else`) tests its components as a nested pattern.
+    if pattern_node.kind.is(NodeKind.PatternOr) || nested || pattern_node.kind.is(NodeKind.PatternTuple) {
         let else_target = builder.continuation(none, else_node.span)
         let mark = builder.locals.len()
         let input_root = value.root

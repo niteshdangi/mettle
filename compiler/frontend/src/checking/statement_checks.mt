@@ -739,6 +739,18 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                             }
                         } else { throw unsupported(pattern.span) }
                     },
+                    ValueType.Product(product) => {
+                        // A refutable tuple pattern over a copyable tuple: lowering tests the
+                        // components as a nested pattern whose miss runs the else block.
+                        if !pattern.kind.is(NodeKind.PatternTuple) || writable || value_is_owned(context, present(value)) {
+                            throw unsupported(pattern.span)
+                        }
+                        let header = read context.declarations[product.module_index].products[product.index]
+                        if !header.members.kind.is(NodeKind.TypeTuple) && !header.members.kind.is(NodeKind.Tuple) {
+                            throw CheckError(CheckPhase.Type, pattern.span, "tuple pattern requires a tuple value")
+                        }
+                        try bind_copy_tuple_pattern(context, mut body, pattern_id, product, true)
+                    },
                     _ => { throw unsupported(pattern.span) }
                 }
                 binding = present(Binding.LetElse)
@@ -1370,6 +1382,8 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
             }
             throw CheckError(CheckPhase.Ownership, target.span, "cannot write through a read parameter")
         }
+        // `a op= b` on a product selects its core.ops compound-assignment overload, called with `mut a`.
+        var assign_overload: FunctionId? = none
         if let present(expected) = found.scalar {
             var handled_nominal_assign = false
             if !simple && value_is_non_scalar(context, expected) {
@@ -1425,6 +1439,7 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                                 let rhs_expected = ValueType.from_data(context.types.store, sig.parameters[1usize])
                                 try require_value_type(context, mut body, actual, rhs_expected, item.span)
                                 handled_nominal_assign = true
+                                assign_overload = present(fn_id)
                             }
                         }
                     }
@@ -1459,7 +1474,12 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                 let _ = body.mut_slice_locals.remove(slot)
             }
         }
-        binding = present(found.binding)
+        if let present(fn_id) = assign_overload {
+            try loan_place(mut body, place, lhs, lhs, target.span, reachable, LoanMode.Exclusive)
+            binding = present(Binding.EnumComparison(fn_id))
+        } else {
+            binding = present(found.binding)
+        }
         if actual.is_present() && found.scalar.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
     }
     finish_expression(mut body, id, scalar, binding, byte_view)
