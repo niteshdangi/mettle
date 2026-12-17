@@ -1,8 +1,60 @@
 # Your first program
 
-[A complete program](../../tests/conformance/core/values.ny)
+Save the following code in a file named `hello.ny`. You don’t need a package manifest for a single file.
 
-Reference · [Functions, closures and return types](../reference/functions.md)
+```nylon
+import std.io
+
+fn main(): i32 {
+    io.print("Hello, world!\n")
+    0
+}
+```
+
+Run the program from the directory where you saved it.
+
+```sh
+nylon run hello.ny
+```
+
+You should see one line of output.
+
+```text
+Hello, world!
+```
+
+## Where did the zero go?
+
+The program sends two things to different places. It writes the greeting to standard output and returns a number to the shell.
+
+`import std.io` makes the standard library’s input and output module available as `io`. When the program starts, nylon calls `main`. Its first line calls `io.print`, which writes the text between the quotes. The `\n` at the end moves the cursor to the next line. Without it, your shell prompt may appear right after the greeting.
+
+The `: i32` in `fn main(): i32` says that `main` returns a signed 32-bit integer. The last expression in the function supplies that value. Here it’s `0`, the conventional exit status for success.
+
+In Bash, `$?` holds the exit status of the last command. Run these two commands together so nothing else changes it.
+
+```sh
+nylon run hello.ny
+echo "$?"
+```
+
+```text
+Hello, world!
+0
+```
+
+Change the last expression in `main` from `0` to `1` and run both commands again. The greeting stays the same, but the shell now reports `1`. A script can use that status to decide whether to continue, even if it never reads the greeting.
+
+## Keep the executable
+
+`nylon run` builds the program in a temporary directory. To keep a copy, use `build` and give the executable a name with `-o`.
+
+```sh
+nylon build hello.ny -o hello
+./hello
+```
+
+Now change the greeting in `hello.ny` and run `./hello` again. You’ll still see the old greeting. Run the build command again to update the executable.
 
 ---
 

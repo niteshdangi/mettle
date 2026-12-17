@@ -1,6 +1,37 @@
 # Reading and writing files
 
-[std.fs source](../../library/std/fs.ny)
+The desk needs a record of the last booking after the process exits. Start with a round trip. Write a short receipt, read it back and check that the newline survived.
+
+Run this example in a scratch directory. `std.fs.write` replaces the contents of `receipt.txt` if it already exists.
+
+```nylon
+import std.io.Error
+import std.path.path_from_text
+
+fn receipt(): i32 throws Error {
+    let file = path_from_text("receipt.txt")
+    try std.fs.write(file, "Studio 4\n".as_bytes())
+    let saved = try std.fs.read_to_string(file)
+    if saved.as_text() == "Studio 4\n" { 0 } else { 1 }
+}
+
+fn main(): i32 {
+    match take capture receipt() {
+        success(status) => status,
+        failure(_) => 2
+    }
+}
+```
+
+The relative path starts at the process’s working directory. The write takes a sequence of bytes. Reading as a string asks the library to interpret the contents as UTF-8. For a file that could contain arbitrary bytes, use ``try std.fs.`read`(file)`` instead.
+
+## Separating a mismatch from an I/O failure
+
+Change just the comparison to `"Studio 5\n"`. The program can still open and read the file. It returns 1 because the contents differ. If the write or read itself fails, `try` propagates the error and `main` returns 2.
+
+The example discards the error details to keep the three exit statuses visible. In a command used by other people, report the path, operation and underlying error so they know which step failed.
+
+[File operations](../../library/std/fs.ny)
 
 Reference · [Optionals, outcomes and propagation](../reference/errors.md)
 

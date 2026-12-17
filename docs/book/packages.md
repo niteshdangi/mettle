@@ -1,5 +1,57 @@
 # Packages and dependencies
 
+A module belongs to one program’s source tree. If a second program needs the same booking rule, give the rule a package of its own.
+
+```text
+workshop/
+├── booking/
+│   ├── nylon.pkg
+│   └── src/lib.ny
+└── desk/
+    ├── nylon.pkg
+    └── src/main.ny
+```
+
+Copy the public `admit` function from [Modules](modules.md) into `booking/src/lib.ny`. The library has no `main` function. Its manifest selects the library entry.
+
+**booking/nylon.pkg**
+
+```text
+name: "booking"
+version: "0.1.0"
+kind: "library"
+```
+
+**desk/nylon.pkg**
+
+```text
+name: "desk"
+version: "0.1.0"
+dependencies {
+    booking: "../booking"
+}
+```
+
+The dependency path starts at the directory containing the desk manifest. The two packages are siblings, so the path goes up one level before entering `booking`.
+
+**desk/src/main.ny**
+
+```nylon
+import booking
+
+fn main(): i32 {
+    if booking.admit(4, 4) == 4 { 0 } else { 1 }
+}
+```
+
+From `workshop/`, run `nylon check desk` and then `nylon run desk`. The call still reads `booking.admit`. The name now comes from the dependency instead of a local `module booking` declaration.
+
+## What belongs in the lockfile?
+
+Edit `nylon.pkg` to change the dependency. The resolver records its selection and source checksums in `nylon.lock`. Once the lock is current, `nylon check desk --locked` checks the project without allowing a lock update.
+
+For a longer chain, follow [app](../../tests/packages/path-dependency/app/nylon.pkg) to [mathlib](../../tests/packages/path-dependency/mathlib/nylon.pkg) and then to [units](../../tests/packages/path-dependency/units/src/lib.ny). The final library supplies 21. The middle library doubles it.
+
 Reference · [Packages, manifests and dependencies](../reference/packages.md)
 
 ---

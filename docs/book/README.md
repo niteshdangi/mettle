@@ -1,5 +1,13 @@
 # The nylon Book
 
+Start with [Installation](installation.md) if you need a compiler. If `nylon --version` already works, go straight to [Your first program](first-program.md).
+
+The early chapters follow a workshop booking desk from a few seat counts to a library with its own tests. Later chapters cover files, sockets, concurrent tasks and calls into C.
+
+## Running the examples
+
+For a complete program, save the code in a file such as `example.ny` and run `nylon run example.ny`. Unless a chapter asks you to edit an earlier program, use a fresh file. Many examples check their own results and print nothing. In Bash, run `echo "$?"` immediately afterwards. Zero means the check passed.
+
 ## Getting started
 
 1. [Installation](installation.md)
