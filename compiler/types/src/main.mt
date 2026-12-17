@@ -200,7 +200,8 @@ extend ThinPointer {
 
 pub type CallableSignature {
     pub parameters: alloc.vec.List<DataType>
-    pub result: Scalar
+    // Any sized owned result: a scalar, or a concrete product or enumeration.
+    pub result: DataType
     pub error: CopyPayload?
     pub outcome: OutcomeType?
     pub unsafe_call: bool

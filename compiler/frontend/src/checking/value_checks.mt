@@ -447,7 +447,7 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
                 return expected_value
             }
             let res_vt = if let present(contract) = inferred_callable(context, generic, actual_types.as_slice(),
-                context.declarations[declaration.module_index].function_headers[declaration.index].unsafe_call) {
+                context.declarations[declaration.module_index].function_headers[declaration.index].unsafe_call, true) {
                 ValueType.Callable(contract)
             } else if let present(ValueType.Callable(contract)) = expected_value {
                 ValueType.Callable(contract)
@@ -460,7 +460,7 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
             let (res_ty, spec_res_vt): (DataType?, ValueType?) = if let present(o) = c_sig.outcome {
                 (context.types.store.find_outcome_data(o), present(ValueType.Outcome(o)))
             } else if let present(rt) = substitute(context.types.store, generic.result, actual_types.as_slice(), context.layouts) { (present(rt), none) }
-            else { (present(DataType.from_scalar(c_sig.result)), none) }
+            else { (present(c_sig.result), none) }
             let err_ty = if let present(abstract_err) = generic.error {
                 substitute(context.types.store, abstract_err, actual_types.as_slice(), context.layouts)
             } else if let present(ep) = c_sig.error {
@@ -557,15 +557,16 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
     finish_expression(mut body, id, scalar, binding, byte_view)
 }
 
+// `aggregate` also admits contracts with a product or enumeration result.
 fn inferred_callable<region r>(read context: Context<region r>, read generic: super.super.GenericSignature,
-    read arguments: [GenericArgument], unsafe_call: bool): usize? {
+    read arguments: [GenericArgument], unsafe_call: bool, aggregate: bool = false): usize? {
     let present(res_dt) = substitute(context.types.store, generic.result, arguments, context.layouts) else { return none }
-    let present(result) = res_dt.scalar() else { return none }
+    if !aggregate && res_dt.scalar().is_none() { return none }
     if generic.error.is_present() || !generic.regions.is_empty() { return none }
     let callables = read context.declarations[0usize].callables
     for index in 0usize..callables.len() {
         let signature = read callables[index]
-        if signature.c_abi || signature.unsafe_call != unsafe_call || !signature.result.is(result) ||
+        if signature.c_abi || signature.unsafe_call != unsafe_call || !signature.result.is(res_dt) ||
             signature.error.is_present() || signature.outcome.is_present() ||
             signature.parameters.len() != generic.parameters.len() { continue }
         var matches = true
@@ -1999,7 +2000,7 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                 (present(actual), present(error)) => actual.is(context.types.store.copy_value_type(error)),
                 _ => false
             }
-            if !effect_matches || !signature.result.is_scalar(expected.result) ||
+            if !effect_matches || !signature.result.is(expected.result) ||
                 signature.parameters.len() != expected.parameters.len() {
                 throw CheckError(CheckPhase.Type, item.span, "function item does not match the callable contract")
             }
@@ -2152,7 +2153,7 @@ fn closure_expression<region r>(read context: Context<region r>, mut body: Body,
             context.libraries, owner, syntax, true, true, false, true)
         present(ValueType.from_result(context.types.store, data))
     } else if !is_async, let present(index) = contract {
-        present(ValueType.Concrete(context.declarations[0usize].callables[index].result))
+        present(ValueType.from_data(context.types.store, context.declarations[0usize].callables[index].result))
     } else if !is_async, let present(ctid) = store_callable {
         present(store_value_type(context, context.types.store.callable(ctid).result))
     } else { none }
@@ -2261,8 +2262,14 @@ fn closure_expression<region r>(read context: Context<region r>, mut body: Body,
             if signature.c_abi || signature.unsafe_call || signature.error.is_present() || signature.outcome.is_present() ||
                 signature.parameters.len() != arity as usize { continue }
             let present(actual) = result else { continue }
-            let present(scalar) = value_scalar(context, mut body, actual) else { continue }
-            if !scalar.is(signature.result) { continue }
+            // A product or enumeration result is matched only against the expected contract.
+            let result_data = if let present(scalar) = value_scalar(context, mut body, actual) {
+                if !signature.result.is_scalar(scalar) { continue }
+                DataType.from_scalar(scalar)
+            } else if contract.is_present() && signature.result.scalar().is_none() &&
+                store_unify(context, mut body, actual, ValueType.from_data(context.types.store, signature.result)) {
+                signature.result
+            } else { continue }
             var matches = true
             for pos in 0u32..arity {
                 let input = super.super.checked_fact(body, child(parsed, next_child, pos)).or_panic().scalar.or_panic()
@@ -2277,7 +2284,7 @@ fn closure_expression<region r>(read context: Context<region r>, mut body: Body,
             }
             if !matches { continue }
             let present(target) = context.declarations[owner].closure_bodies.get((context.owner.index, id.index)) else {
-                body.closure_demand = present(super.super.ClosureDemand(id, root, DataType.from_scalar(scalar), present(index),
+                body.closure_demand = present(super.super.ClosureDemand(id, root, result_data, present(index),
                     List<super.super.ClosureCaptureSpec>(), List<List<u8>>(), List<DataType>(), false, false))
                 throw unsupported(item.span)
             }

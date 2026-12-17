@@ -2109,13 +2109,17 @@ pub parent fn lower_tuple_pattern<region r>(mut builder: Builder<region r>, read
     let item = parsed.nodes[id.index as usize]
     let (product, is_place) = if let present((p, _)) = builder.types.product_place(input.value_type) { (p, true) }
         else if let present(p) = builder.types.product_of(input.value_type) { (p, false) }
+        // A tuple holding views (an iterator's `(read K from r, V)` item) is a region product value.
+        else if let present((p, _)) = builder.types.region_product_of(input.value_type) { (p, false) }
         else { throw LoweringError.Inconsistent(item.span) }
     if let present(pattern) = expressions.expression(id) {
         let present(Binding.TuplePattern) = pattern.binding else { throw LoweringError.Inconsistent(item.span) }
         if let present(ty) = value_type(mut builder.types, pattern) {
             let in_ty = input.value_type
             let actual_ty = if let present(st) = builder.types.stored_type(in_ty) { st } else { in_ty }
-            if !ty.is(actual_ty) && !ty.is(in_ty) { throw LoweringError.Inconsistent(item.span) }
+            let same_region_product = if let present((tp, _)) = builder.types.region_product_of(ty),
+                let present((ip, _)) = builder.types.region_product_of(in_ty) { tp.is(ip) } else { false }
+            if !ty.is(actual_ty) && !ty.is(in_ty) && !same_region_product { throw LoweringError.Inconsistent(item.span) }
         }
     }
     if let present(source_root) = input.root {

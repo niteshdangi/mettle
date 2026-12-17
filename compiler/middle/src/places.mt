@@ -3,7 +3,7 @@ import alloc.hash_map.{ Map, Set }
 import mettle_foundation.Span
 import mettle_frontend.{ Binding, BodyFacts, CheckedModule, SourceFile, SourceModule, source_file }
 import mettle_frontend as frontend
-import mettle_ir.{ Arithmetic, Assembly, Bitwise, Comparison, ExtOp, FunctionId, Instruction, Operation, Terminator }
+import mettle_ir.{ Arithmetic, Assembly, Bitwise, Comparison, ExtOp, FunctionId, Instruction, Operation, StaticId, Terminator }
 import mettle_syntax.{ NodeId, NodeKind, Parsed }
 import mettle_types.{ AssemblyRegister, DataType, FieldType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement }
 import super.{ Builder, LocalEvent, LoweringError, Value, Work, address_value, child, eval_simple_index, owns_value, parameter_value, value_type }
@@ -182,6 +182,13 @@ pub parent fn storage_place<region r>(mut builder: Builder<region r>, read sourc
                     break value
                 }
                 break try parameter_value(mut builder, expressions, signature, index, item.span)
+            },
+            // A scalar static (`static FLAG: AtomicBool`) addressed in place, as by an atomic method.
+            present(Binding.StaticScalar(index)) => {
+                let present(scalar) = fact.scalar else { throw LoweringError.Inconsistent(item.span) }
+                let access = if writable { PointerAccess.Mut } else { PointerAccess.Read }
+                builder.emit_value(Operation.StaticAddress(StaticId(index)), builder.types.place(Pointee.Scalar(scalar), access), item.span)
+                break try builder.pop_value(item.span)
             },
             present(Binding.Ext(15u8, 4u8, inner_id, _, _)) => {
                 let inner = try storage_place(mut builder, source, parsed, checked, expressions, signature, inner_id, writable)
@@ -701,6 +708,17 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
             if !writable, let present((array, access)) = builder.types.array_place(base.value_type) {
                 let place = builder.types.place(Pointee.Scalar(array.element), access)
                 builder.emit_value(Operation.IndexArray(array, base.slot, index.slot, try index.scalar(span)), place, span)
+                let address = try builder.pop_value(span)
+                let value = try builder.load(address, span)
+                builder.values.push(value)
+                return
+            }
+            // Reading such a binding by name loads the array value: spill it and index the copy.
+            if !writable, let present(array) = builder.types.array_of(base.value_type) {
+                try builder.address(base, span)
+                let spilled = try builder.pop_value(span)
+                let place = builder.types.place(Pointee.Scalar(array.element), PointerAccess.Mut)
+                builder.emit_value(Operation.IndexArray(array, spilled.slot, index.slot, try index.scalar(span)), place, span)
                 let address = try builder.pop_value(span)
                 let value = try builder.load(address, span)
                 builder.values.push(value)

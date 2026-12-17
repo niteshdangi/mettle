@@ -429,12 +429,15 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
                         try verify_owned_alias(aliases, state, generations, operand, span)
                     }
                 },
-                Operation.IndirectCall(_, _, arguments, _) => {
+                Operation.IndirectCall(_, contract, arguments, _) => {
                     for index in 0usize..arguments.len() {
                         let operand = arguments[index]
                         try verify_owned_alias(aliases, state, generations, operand, span)
                     }
                     try require_no_values(values, span)
+                    if contract < program.callables.len() && program.callables[contract].outcome.is_none() {
+                        owned = is_owned(program, program.callables[contract].result)
+                    }
                 },
                 Operation.StoreOptionalField(_, _, place, operand) => {
                     try verify_owned_alias(aliases, state, generations, place, span)

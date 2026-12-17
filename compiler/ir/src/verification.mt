@@ -475,7 +475,7 @@ pub parent fn verify_callable(read program: Program, contract: usize, span: Span
     if contract >= program.callables.len() { throw InvalidIr(Violation.CallTarget, span) }
     let signature = read program.callables[contract]
     if signature.c_abi && (signature.error.is_present() || signature.outcome.is_present() ||
-        !DataType.from_scalar(signature.result).is_c_value()) { throw InvalidIr(Violation.CallTarget, span) }
+        !signature.result.is_c_value()) { throw InvalidIr(Violation.CallTarget, span) }
     if let present(error) = signature.error { try verify_payload(program, error, span) }
     for parameter in signature.parameters.as_slice() {
         if signature.c_abi && (!program.types.is_c_value(parameter) || parameter.is_scalar(Scalar.Never)) {
@@ -508,7 +508,7 @@ pub parent fn verify_indirect(read program: Program, read values: List<DataType>
     let res = if let present(o) = signature.outcome {
         let present(ty) = program.types.find_outcome_data(o) else { throw InvalidIr(Violation.CallTarget, span) }
         ty
-    } else { DataType.from_scalar(signature.result) }
+    } else { signature.result }
     (res, signature.error)
 }
 
@@ -2165,7 +2165,7 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 }
                 let result_matches = if let present(o) = signature.outcome {
                     if let present(o_ty) = program.types.find_outcome_data(o) { callee.result.is(o_ty) } else { false }
-                } else { callee.result.is_scalar(signature.result) }
+                } else { callee.result.is(signature.result) }
                 if !effect_matches || !result_matches || callee.parameters.len() != signature.parameters.len() {
                     throw InvalidIr(Violation.CallTarget, span)
                 }
@@ -2904,7 +2904,7 @@ pub parent fn check_program(read program: Program, mut issues: List<InvalidIr>):
         }
     }
     for signature in program.callables.as_slice() {
-        if signature.result.is(Scalar.Never) ||
+        if signature.result.is_scalar(Scalar.Never) ||
             (if let present(CopyPayload.Scalar(Scalar.Never)) = signature.error { true } else { false }) { throw InvalidIr(Violation.CallTarget, Span(0, 0, 0)) }
         for parameter in signature.parameters.as_slice() {
             if let present((_, _)) = program.types.product_place(parameter) {} else if let present(_) = program.types.pointer_of(parameter) {} else if let present((_, _)) = program.types.scalar_place(parameter) {} else if program.types.product_of(parameter).is_present() || program.types.enumeration_of(parameter).is_present() {} else if program.types.byte_slice_pointer_of(parameter).is_present() {} else if program.types.read_byte_product_of(parameter).is_present() {} else if program.types.is_ordering(parameter) || program.types.read_atomic_of(parameter).is_present() || program.types.is_raw_byte_pointer(parameter) || program.types.optional_cell_of(parameter).is_present() || program.types.callable_of(parameter).is_present() || program.types.erased_of(parameter).is_present() || program.types.array_of(parameter).is_present() || program.types.outcome_of(parameter).is_present() { throw InvalidIr(Violation.CallTarget, Span(0, 0, 0)) } else if program.types.optional_payload_of(parameter).is_present() {} else if parameter.is_scalar(Scalar.Never) { throw InvalidIr(Violation.CallTarget, Span(0, 0, 0))             } else if let present(backing) = program.types.text_backing_of(parameter) {

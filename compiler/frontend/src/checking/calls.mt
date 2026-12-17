@@ -424,10 +424,12 @@ internal fn call_expression<region r>(read context: Context<region r>, mut body:
                 signature.parameters[position])) && completes
         }
         var mode = IndirectEffect.Plain
-        var value = if let present(o) = signature.outcome { ValueType.Outcome(o) } else { ValueType.Concrete(signature.result) }
+        var value = if let present(o) = signature.outcome { ValueType.Outcome(o) } else { ValueType.from_data(context.types.store, signature.result) }
         if let present(error) = signature.error {
+            // Contracts that throw have scalar results (see type_resolution callable_signature).
+            let present(ok_scalar) = signature.result.scalar() else { throw unsupported(item.span) }
             if capturing {
-                value = ValueType.Outcome(OutcomeType(EffectPayload.Value(mettle_types.CopyPayload.Scalar(signature.result)), error.as_effect()))
+                value = ValueType.Outcome(OutcomeType(EffectPayload.Value(mettle_types.CopyPayload.Scalar(ok_scalar)), error.as_effect()))
                 mode = IndirectEffect.Capture
             } else {
                 if !body.propagating {

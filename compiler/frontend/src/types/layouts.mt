@@ -565,10 +565,14 @@ internal fn layout_products(read sources: List<SourceModule>, mut declarations: 
                     } else { regional = false; break }
                 }
             }
+            // A destructor keeps a readonly view holder out of region products, but the holder stays
+            // readable owned storage; `finish_product_layouts` settles it once the field types are known
+            // (see `read_view_owner`).
+            let views = regional
             regional = regional && (exclusive || header.destructor.is_none())
             products.push(ProductState(take fields, none, false,
                 header.copyable && !header.c_layout && header.regions.len() <= 1usize && header.parameters.is_empty(),
-                header.parameters.is_empty() && (header.readable_storage() || regional),
+                header.parameters.is_empty() && (header.readable_storage() || regional || views),
                 none))
         }
         states.push(take products)
@@ -643,6 +647,47 @@ fn recursion_span(read sources: List<SourceModule>, span: Span): Span {
         }
     }
     best
+}
+
+// A product with a destructor whose only views are readonly product views (`read X from r`) holds
+// them as plain read places: it is an ordinary owned value (an error payload such as
+// `PoisonError<MutexGuard<T>>` can carry it), and IR has no readonly region product with a
+// destructor. Exclusive views, slices, text and nested region products keep the region field.
+fn read_view_owner(read store: TypeStore, read states: List<List<ProductState>>, id: ProductId): bool {
+    let state = read states[id.module_index][id.index]
+    var found = false
+    for field in state.fields.as_slice() {
+        let ft = field.field_type
+        let dt = DataType.Store(ft.id())
+        if let present((_, 0usize, PointerAccess.Read)) = store.field_region_product_of(ft) {
+            found = true
+        } else if store.field_region_product_of(ft).is_present() || store.field_erased_mut_write_of(ft).is_present() ||
+            store.is_byte_tail_field(ft) || store.is_mutable_region_bytes_field(ft) {
+            return false
+        } else if let present((_, SliceBacking.Parameter(_))) = store.field_slice_of(ft) {
+            return false
+        } else if let present(SliceBacking.Parameter(_)) = store.text_backing_of(dt) {
+            return false
+        } else if let present(target) = store.product_of(dt), states[target.module_index][target.index].region_field.is_present() {
+            return false
+        } else if let present(pointer) = store.field_pointer_of(ft), let Pointee.Scalar(_) = pointer.pointee {
+            // An atomic view (`read AtomicU32 from r`) is a scalar thin pointer, which a destructor
+            // body cannot use natively yet; such a holder keeps its earlier treatment.
+            return false
+        }
+    }
+    found
+}
+
+// An exclusive view (`mut X from r`, an erased writer) lets a product with a destructor stay a
+// region product: the source loan covers the holder's destruction.
+fn exclusive_view_holder(read store: TypeStore, read states: List<List<ProductState>>, id: ProductId): bool {
+    let state = read states[id.module_index][id.index]
+    for field in state.fields.as_slice() {
+        if let present((_, 0usize, PointerAccess.Mut)) = store.field_region_product_of(field.field_type) { return true }
+        if let present((_, 0usize)) = store.field_erased_mut_write_of(field.field_type) { return true }
+    }
+    false
 }
 
 internal fn finish_product_layouts(read sources: List<SourceModule>, mut declarations: List<Declarations>,
@@ -792,6 +837,15 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                         }
                     }
                     states[id.module_index][id.index].layout = present(frame.layout.finish())
+                    let view_owner = header.destructor.is_present() && !header.c_layout &&
+                        states[id.module_index][id.index].region_field.is_present() && read_view_owner(store, states, id)
+                    if view_owner {
+                        states[id.module_index][id.index].region_field = none
+                    } else if header.destructor.is_present() && !header.regions.is_empty() && !exclusive_view_holder(store, states, id) {
+                        // Any other view (a slice, text or nested region product) with a destructor stays
+                        // unsupported storage.
+                        states[id.module_index][id.index].read_eligible = false
+                    }
                     if !states[id.module_index][id.index].value_eligible &&
                         !states[id.module_index][id.index].read_eligible {
                         states[id.module_index][id.index].region_field = none
@@ -820,7 +874,7 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                     }
                     if !declarations[id.module_index].products[id.index].regions.is_empty() && !marker_only {
                         states[id.module_index][id.index].value_eligible = false
-                        if states[id.module_index][id.index].region_field.is_none() {
+                        if states[id.module_index][id.index].region_field.is_none() && !view_owner {
                             states[id.module_index][id.index].read_eligible = false
                         }
                     }

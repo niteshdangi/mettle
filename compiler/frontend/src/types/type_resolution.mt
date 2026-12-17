@@ -1051,6 +1051,35 @@ fn callable_scalar(read source: SourceFile, item: SyntaxNode): Scalar? {
     primitive_scalar(source.bytes.as_slice()[item.span.begin as usize..item.span.end as usize])
 }
 
+// An owned aggregate result of a function type: a concrete product or enumeration that is not
+// C-laid-out and carries no regions, directly or through the template it applies.
+fn callable_aggregate_result(read store: mettle_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>,
+    owner: usize, annotation: SyntaxNode): DataType? throws CheckError {
+    let success(pt) = capture product_pointee(sources, declarations, mounts, libraries, owner, none, annotation) else { return none }
+    let result = match pt {
+        Pointee.Product(id) => {
+            let header = read declarations[id.module_index].products[id.index]
+            if header.c_layout || !header.regions.is_empty() || !header.parameters.is_empty() { return none }
+            let origin = if let present(app) = header.application.as_view() { app.origin } else { id }
+            if !declarations[origin.module_index].products[origin.index].regions.is_empty() { return none }
+            let present(ty) = store.product_id_type(id) else { return none }
+            DataType.Store(ty)
+        },
+        Pointee.Enumeration(id) => {
+            let header = read declarations[id.module_index].enumerations[id.index]
+            if !header.regions.is_empty() || !header.parameters.is_empty() { return none }
+            let origin = if let present(app) = header.application.as_view() { app.origin } else { id }
+            if !declarations[origin.module_index].enumerations[origin.index].regions.is_empty() { return none }
+            let present(ty) = store.enumeration_id_type(id) else { return none }
+            DataType.Store(ty)
+        },
+        _ => { return none }
+    }
+    if !store.type_parameters(result.id()).is_empty() { return none }
+    present(result)
+}
+
 fn callable_signature(read store: mettle_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>,
     owner: usize, item: SyntaxNode): CallableSignature? throws CheckError {
@@ -1080,7 +1109,7 @@ fn callable_signature(read store: mettle_types.TypeStore, read sources: List<Sou
     let list = node(parsed, child(parsed, item, off))
     if !list.kind.is(NodeKind.TypeParameters) { return none }
     let res_node = node(parsed, child(parsed, item, off + 1u32))
-    let (result, outcome) = if let present(s) = callable_scalar(source, res_node) { (s, none) }
+    let (result, outcome) = if let present(s) = callable_scalar(source, res_node) { (DataType.from_scalar(s), none) }
         else if res_node.kind.is(NodeKind.TypeOutcome) {
             let args = node(parsed, child(parsed, res_node, 1u32))
             if args.children.end - args.children.begin != 2u32 { return none }
@@ -1088,7 +1117,9 @@ fn callable_signature(read store: mettle_types.TypeStore, read sources: List<Sou
             let err_node = try generic_type_argument(parsed, child(parsed, args, 1u32))
             let ok = try field_effect_payload(store, sources, declarations, mounts, libraries, owner, none, ok_node)
             let err = try field_effect_payload(store, sources, declarations, mounts, libraries, owner, none, err_node)
-            (Scalar.Unit, present(OutcomeType(ok, err)))
+            (DataType.from_scalar(Scalar.Unit), present(OutcomeType(ok, err)))
+        } else if let present(aggregate) = try callable_aggregate_result(store, sources, declarations, mounts, libraries, owner, res_node) {
+            (aggregate, none)
         } else { return none }
     let error = if count == off + 3u32 {
         let effect = node(parsed, child(parsed, item, off + 2u32))
@@ -1164,9 +1195,11 @@ fn callable_signature(read store: mettle_types.TypeStore, read sources: List<Sou
         }
         parameters.push(value)
     }
+    // An aggregate result is returned by value; a throwing one would need an owned invoke.
+    if result.scalar().is_none() && error.is_present() { return none }
     if c_abi {
-        if error.is_present() || outcome.is_present() || result.is(Scalar.Never) ||
-            !DataType.from_scalar(result).is_c_value() { return none }
+        if error.is_present() || outcome.is_present() || result.is_scalar(Scalar.Never) ||
+            !result.is_c_value() { return none }
         for parameter in parameters.as_slice() {
             if !store.is_c_value(parameter) || parameter.is_scalar(Scalar.Never) { return none }
         }
@@ -1199,7 +1232,7 @@ internal fn collect_callable_types(mut store: mettle_types.TypeStore, read sourc
             let success(present(signature)) = take capture callable_signature(store, sources, declarations,
                 mounts[package_index], libraries, owner, item) else { continue }
             var key = List<usize>()
-            key.push(signature.result as usize)
+            key.push(signature.result.id().index as usize)
             key.push(signature.unsafe_call as usize)
             key.push(signature.c_abi as usize)
             if let present(o) = signature.outcome {

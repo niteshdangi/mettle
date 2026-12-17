@@ -728,7 +728,7 @@ fn store_matches_legacy<region r>(read context: Context<region r>, mut body: Bod
             let sc = read store.callable(tid)
             let sig = read context.declarations[0usize].callables[cid]
             if sc.parameters.len() != sig.parameters.len() { return false }
-            let expected_res = if let present(out) = sig.outcome { ValueType.Outcome(out) } else { ValueType.Concrete(sig.result) }
+            let expected_res = if let present(out) = sig.outcome { ValueType.Outcome(out) } else { ValueType.from_data(context.types.store, sig.result) }
             if !store_unify(context, mut body, expected_res, ValueType.Store(sc.result)) { return false }
             for i in 0usize..sig.parameters.len() {
                 if !store_unify(context, mut body, ValueType.from_data(context.types.store, sig.parameters[i]), ValueType.Store(sc.parameters[i].ty)) {

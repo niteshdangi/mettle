@@ -287,7 +287,7 @@ pub parent fn append_indirect_call(mut out: String, mut allocas: String, read pr
     base: usize, target: usize, id: usize, read arguments: List<usize>, result_index: usize?, span: Span): Unit throws EmitError {
     if id >= program.callables.len() { throw EmitError.InvalidIr(span) }
     let contract = read program.callables[id]
-    let result = if let present(o) = contract.outcome { program.types.find_outcome_data(o).or_panic() } else { DataType.from_scalar(contract.result) }
+    let result = if let present(o) = contract.outcome { program.types.find_outcome_data(o).or_panic() } else { contract.result }
     let error = if let present(payload) = contract.error { present(program.types.copy_value_type(payload)) } else { none }
     let call_index = if let present(index) = result_index { index } else { base + block.instructions.len() }
     var deref_positions = List<u8>()

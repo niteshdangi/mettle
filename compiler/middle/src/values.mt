@@ -2428,6 +2428,11 @@ pub parent fn lower_call<region r>(mut builder: Builder<region r>, read sources:
                     let present(value) = result else { throw LoweringError.Inconsistent(item.span) }
                     let capturing = if let frontend.IndirectEffect.Capture = effect { true } else { false }
                     builder.emit_value(Operation.IndirectCall(target.slot, contract, take arguments, capturing), value, item.span)
+                    // An owned product or enumeration result is rooted, as for a direct call.
+                    if (builder.types.product_of(value).is_present() || builder.types.enumeration_of(value).is_present()) &&
+                        owns_value(checked, builder.types, value) {
+                        try builder.protect(value, item.span)
+                    }
                     if !returns_borrowed_view(builder.types, checked, value) {
                         for tr in temp_borrowed_roots.as_slice() {
                             builder.blocks[builder.current].instructions.push(Instruction(Operation.DropOwned(tr), item.span))

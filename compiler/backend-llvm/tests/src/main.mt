@@ -67,7 +67,7 @@ fn straight_line(take parameters: List<Scalar>, result: Scalar,
 fn foreign_callback(checks: OverflowChecks): i32 {
     let span = Span(1, 0, 1)
     let narrow = DataType.from_scalar(Scalar.I8)
-    let contract = mettle_types.CallableSignature(from_array([narrow]), Scalar.I8, none, none, false, true)
+    let contract = mettle_types.CallableSignature(from_array([narrow]), DataType.from_scalar(Scalar.I8), none, none, false, true)
     var store = mettle_types.TypeStore.new()
     let _ = store.define_native_callable(0usize, contract)
     let callback = store.callable_data(0usize)

@@ -327,7 +327,7 @@ extend TypeStore {
             let mode = if self.is_view(p.id()) { self.view(p.id()).mode } else { ParameterMode.Take }
             params.push(CallableParameter(p.id(), mode, List<u8>()))
         }
-        let res_tid = if let present(o) = sig.outcome { self.outcome_data(o).id() } else { DataType.from_scalar(sig.result).id() }
+        let res_tid = if let present(o) = sig.outcome { self.outcome_data(o).id() } else { sig.result.id() }
         let err_tid = if let present(err) = sig.error { self.copy_value_type(err).id() } else { TypeId.unknown() }
         var desc = CallableType.new()
         desc.parameters = take params

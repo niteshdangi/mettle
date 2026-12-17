@@ -1161,7 +1161,12 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                 throw LoweringError.Inconsistent(span)
             }
             let arguments = parsed.nodes[child(parsed, item, 1).index as usize]
-            let callee = parsed.nodes[child(parsed, item, 0).index as usize]
+            // A method call with explicit type arguments (`value.method<T>(...)`) wraps its member path.
+            let written_callee = parsed.nodes[child(parsed, item, 0).index as usize]
+            let callee = if written_callee.kind.is(NodeKind.GenericApply) && written_callee.children.end > written_callee.children.begin &&
+                parsed.nodes[child(parsed, written_callee, 0usize).index as usize].kind.is(NodeKind.Field) {
+                parsed.nodes[child(parsed, written_callee, 0usize).index as usize]
+            } else { written_callee }
             if callee.kind.is(NodeKind.Field), arguments.children.end - arguments.children.begin == 1u32,
                 let present(Binding.Function(target)) = fact.binding,
                 checked[target.module_index].functions[target.index].parameters.len() == 3usize {

@@ -901,7 +901,8 @@ pub parent fn format_native_ir(read verified: VerifiedProgram): String {
         }
         out.push_str("): ")
         if let present(outcome) = sig.outcome { append_outcome_type(mut out, outcome) }
-        else { out.push_str(sig.result.spelling()) }
+        else if let present(scalar) = sig.result.scalar() { out.push_str(scalar.spelling()) }
+        else { append_data_type(mut out, types, sig.result) }
         if let present(err) = sig.error {
             out.push_str(" throws ")
             append_copy_payload(mut out, err)

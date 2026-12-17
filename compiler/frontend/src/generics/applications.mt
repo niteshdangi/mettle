@@ -782,9 +782,9 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
         } else if let present((pointee, origin)) = try sourced_borrow(definition.bytes.as_slice(), definition.syntax, annotation, b"read") {
             let app = applications.pending[owner][slot].application.as_view().or_panic()
             let template = read declarations[owner].products[app.origin.index]
-            // A read view field makes the instance a region product, and the IR has no read region
-            // product with a destructor; such a field stays a plain read pointer.
-            let binder = if template.regions.len() == 1usize && !template.c_layout && template.destructor.is_none() {
+            // A read view field is a view of its region, as in a declared product; with a destructor,
+            // layout keeps the instance an owned value holding a read place (`read_view_owner`).
+            let binder = if template.regions.len() == 1usize && !template.c_layout {
                 let spelling = try name(definition.bytes.as_slice(), definition.syntax, origin)
                 if let present(index) = template.regions.get(spelling) { present(*index) } else { none }
             } else { none }

@@ -123,7 +123,7 @@ pub parent fn append_terminator<region r>(mut out: String, mut allocas: String, 
                     try append_indirect_call(mut out, mut allocas, program, signature, block, block_id, base, operand, contract, arguments, none, span)
                     if contract < program.callables.len(), let present(error) = program.callables[contract].error {
                         let sig = read program.callables[contract]
-                        let res = if let present(o) = sig.outcome { program.types.find_outcome_data(o).or_panic() } else { DataType.from_scalar(sig.result) }
+                        let res = if let present(o) = sig.outcome { program.types.find_outcome_data(o).or_panic() } else { sig.result }
                         present((res, program.types.copy_value_type(error)))
                     } else { none }
                 },

@@ -1171,7 +1171,7 @@ fn slot_data_type(read program: Program, read function: Function, read block: Bl
                     core.panic.panic("out-of-range callable contract in slot_data_type")
                 }
                 let sig = read program.callables[contract]
-                return if let present(o) = sig.outcome { program.types.find_outcome_data(o).or_panic() } else { DataType.from_scalar(sig.result) }
+                return if let present(o) = sig.outcome { program.types.find_outcome_data(o).or_panic() } else { sig.result }
             },
             Operation.AssemblyOutput(source, output) => {
                 if source < count || source - count >= block.instructions.len() {

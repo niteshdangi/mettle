@@ -738,6 +738,11 @@ fn match_extension_argument(read store: mettle_types.TypeStore, read sources: Li
         return match_extension_argument(store, sources, declarations, mounts, libraries, owner,
             node(parsed, child(parsed, actual, 0u32)), TypeIdentity.Store(store.slice(identity.id()).element), mut substitutions)
     }
+    // An erased argument (`extend<A: Allocator> Shared<any Any, A>`) matches the same erased contract.
+    if actual.kind.is(NodeKind.TypeErased) {
+        let present(shape) = super.super.types.nominal_types.erased_view(declarations, parsed, owner, actual) else { return false }
+        return if let present(found) = store.identity_erased_shape(identity) { found == shape } else { false }
+    }
     if actual.kind.is(NodeKind.TypeApply) {
         let head = node(parsed, child(parsed, actual, 0u32))
         let present(Pointee.Product(product)) = store.identity_pointee(identity) else { return false }
@@ -2173,7 +2178,7 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
                 var contract: usize? = none
                 for index in 0usize..declarations[0usize].callables.len() {
                     let signature = read declarations[0usize].callables[index]
-                    if signature.parameters.len() == cb_params.len() && signature.result.is(result) &&
+                    if signature.parameters.len() == cb_params.len() && signature.result.is_scalar(result) &&
                         signature.error.is_none() && signature.outcome.is_none() && !signature.unsafe_call && !signature.c_abi {
                         var eq = true
                         for pi in 0usize..cb_params.len() {
@@ -2187,7 +2192,7 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
                 }
                 let idx = if let present(index) = contract { index } else {
                     let next_idx = declarations[0usize].callables.len()
-                    declarations[0usize].callables.push(mettle_types.CallableSignature(take cb_params, result, none, none, false, false))
+                    declarations[0usize].callables.push(mettle_types.CallableSignature(take cb_params, DataType.from_scalar(result), none, none, false, false))
                     // A contract first seen here gets its native type, as collect_callable_types gives the others.
                     let _ = registry.store.define_native_callable(next_idx, read declarations[0usize].callables[next_idx])
                     next_idx
