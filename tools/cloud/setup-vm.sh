@@ -4,7 +4,7 @@
 # compiler and writes env.sh. Stores no credentials and touches nothing outside $HOME
 # except the apt packages. It does NOT build the native compiler (about 50 min; run it after).
 set -euo pipefail
-BRANCH=${BRANCH:-claude/gifted-pascal-delrai}
+BRANCH=${BRANCH:-main}
 REPO=${REPO:-https://github.com/niteshdangi/mettle.git}
 DIR=${DIR:-$HOME/mettle}
 
