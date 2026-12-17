@@ -302,7 +302,7 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
     let is_local_receiver = try field_value_base(context, body, receiver_node)
     let atomic_method = spelling == b"load" || spelling == b"store" || spelling == b"swap" ||
         spelling == b"fetch_add" || spelling == b"fetch_sub" || spelling == b"fetch_not" ||
-        spelling == b"compare_exchange" || spelling == b"compare_exchange_weak"
+        spelling == b"compare_exchange" || spelling == b"compare_exchange_weak" || scalar_atomic_mask_op(spelling).is_present()
     let static_receiver = if !is_local_receiver && (spelling == b"load" || spelling == b"compare_exchange") && receiver_node.kind.is(NodeKind.Name) {
         if let present(constant) = try constant_target(context, context.owner.module_index,
             try name(bytes, parsed, receiver_node), receiver_node.span),
@@ -743,6 +743,14 @@ fn generic_slice_target<region r>(read context: Context<region r>, mut body: Bod
     present(FunctionId(method.module_index, index))
 }
 
+// The `Ext` 55 flag of a bitwise or ordering atomic read-modify-write.
+fn scalar_atomic_mask_op(read spelling: [u8]): u8? {
+    if read spelling == b"fetch_and" { present(10u8) } else if read spelling == b"fetch_or" { present(11u8) }
+    else if read spelling == b"fetch_xor" { present(12u8) } else if read spelling == b"fetch_nand" { present(13u8) }
+    else if read spelling == b"fetch_max" { present(14u8) } else if read spelling == b"fetch_min" { present(15u8) }
+    else { none }
+}
+
 fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
     base: NodeId, operand: NodeId, read placed: CheckedPlace?, 
     receiver_id: NodeId, receiver_span: Span, member_span: Span, input: ValueType?,
@@ -869,7 +877,8 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
             body.record(id, Fact(result, present(Binding.Ext(55u8, 0u8, operand, order_id, NodeId(0u32))), none))
             return present(ReceiverCall.Checked(result))
         }
-        if spelling == b"store" || spelling == b"fetch_add" || spelling == b"fetch_sub" || spelling == b"swap" {
+        if spelling == b"store" || spelling == b"fetch_add" || spelling == b"fetch_sub" || spelling == b"swap" ||
+            scalar_atomic_mask_op(spelling).is_present() {
             if arg_count != 2u32 {
                 throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
             }
@@ -886,6 +895,7 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
             let op_flag: u8 = if spelling == b"store" { 1u8 }
                 else if spelling == b"fetch_add" { 2u8 }
                 else if spelling == b"fetch_sub" { 3u8 }
+                else if let present(op) = scalar_atomic_mask_op(spelling) { op }
                 else { 4u8 }
             let result = if val_actual.is_present() && order_val.is_present() {
                 present(ValueType.Concrete(if op_flag == 1u8 { Scalar.Unit } else { sc }))
@@ -2412,7 +2422,9 @@ fn bind_method_receiver<region r>(read context: Context<region r>, mut body: Bod
         }
         let mode = explicit.or(if reads { LoanMode.Shared } else { LoanMode.Reserved })
         if let present(place) = placed.as_view() {
-            try loan_place(mut body, place, base, operand, receiver_node.span, reachable, mode)
+            // A `mut xs: [T]` view is bound immutably but its elements may be written through it.
+            let mutable_view = if let present(actual) = input { is_mutable_slice_value(context, body, receiver_id, actual) } else { false }
+            try loan_place(mut body, place, base, operand, receiver_node.span, reachable, mode, true, mutable_view)
         } else {
             var indexed = ungroup(parsed, receiver_id)
             while node(parsed, indexed).kind.is(NodeKind.Field) {
@@ -3153,7 +3165,8 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             let measurable = match actual {
                 ValueType.Store(tid) => {
                     let (inner, _, _) = store_unwrap_view(context, tid)
-                    store_is_text(context, inner) || store_is_bytes(context, inner) || store_index_info(context, inner).is_present()
+                    store_is_text(context, inner) || store_is_bytes(context, inner) || store_index_info(context, inner).is_present() ||
+                        context.types.store.is_slice(inner) || context.types.store.tracked_slice_of(DataType.Store(inner)).is_present()
                 },
                 ValueType.ByteSlicePointer(_) => true,
                 _ => actual.is_text() || actual.slice_element(context.types.store).is_present()
@@ -3679,6 +3692,7 @@ fn scalar_method_opcode(read spelling: [u8]): (u8, u32)? {
     if spelling == b"wrapping_sub_signed" { return present((141u8, 1u32)) }
     if spelling == b"saturating_sub_signed" { return present((142u8, 1u32)) }
     if spelling == b"strict_sub_signed" { return present((143u8, 1u32)) }
+    if spelling == b"sub_signed" { return present((143u8, 1u32)) }
     if spelling == b"bit_width" { return present((144u8, 0u32)) }
     if spelling == b"unbounded_shl" { return present((145u8, 1u32)) }
     if spelling == b"unbounded_shr" { return present((146u8, 1u32)) }

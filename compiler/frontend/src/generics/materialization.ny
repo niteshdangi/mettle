@@ -1058,9 +1058,7 @@ fn find_generic_slice_extension_member(read store: nylon_types.TypeStore, read s
                         break
                     }
                 }
-                // A `mut` receiver would take a `mut [T]` view of a non-byte element, which the
-                // lowering cannot pass to a call yet (its argument type does not match).
-                if !instance || writes || generic { return none }
+                if !instance || generic { return none }
                 return present((owner, extension, mid, take substitutions))
             }
         }

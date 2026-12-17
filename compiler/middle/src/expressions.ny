@@ -856,6 +856,10 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
             }
         },
         NodeKind.Conditions => builder.work.push(Work.Chain(id, item.children.begin)),
+        NodeKind.Coalesce => {
+            builder.work.push(Work.SelectOptionalOr(child(parsed, item, 1), item.span))
+            builder.work.push(Work.Evaluate(child(parsed, item, 0)))
+        },
         NodeKind.Binary => {
             let spelling = try operator(source, item)
             let left = child(parsed, item, 0)

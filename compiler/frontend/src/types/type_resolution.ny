@@ -1333,6 +1333,20 @@ internal fn collect_callable_types(mut store: nylon_types.TypeStore, read source
         let _ = store.define_native_callable(id, read declarations[0usize].callables[id])
         if let present(err) = declarations[0usize].callables[id].error { let _ = store.optional_data(err) }
     }
+    // Annotation-only uses (`alias F = fn(i32): i32`, `for<region r> fn(..)`) look the type up by span.
+    for owner in 0usize..sources.len() {
+        let parsed = read source_file(sources, owner).syntax
+        for item in parsed.nodes.as_slice() {
+            var callable = item
+            if item.kind.is(NodeKind.TypeFor) && item.children.end > item.children.begin {
+                callable = node(parsed, child(parsed, item, item.children.end - item.children.begin - 1u32))
+            }
+            if !callable.kind.is(NodeKind.TypeCallable) { continue }
+            let present(id) = declarations[owner].callable_types.get(callable.span.begin) else { continue }
+            let tid = store.callable_data(*id).id()
+            let _ = declarations[owner].typed_annotations.insert(item.span.begin, tid)
+        }
+    }
 }
 
 // Port of the erased-type interning of bootstrap/types/erasure.cpp: every `any I` over a bare

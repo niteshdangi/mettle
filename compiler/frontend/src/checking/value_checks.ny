@@ -337,7 +337,10 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
                             ValueType.Text(_) =>
                                 present(ValueType.TrackedSlice(SliceElement.Text, SliceBacking.Static)),
                             ValueType.Store(tid) => present(ValueType.TrackedSlice(SliceElement.Store(tid), SliceBacking.Anonymous)),
-                            _ => { throw unsupported(item.span) }
+                            // Views (`[a.as_path(), b.as_path()]`) are elements by their stored type.
+                            _ => if let present(tid) = value_type_to_store_id(context.types.store, body.integers, ty) {
+                                present(ValueType.TrackedSlice(SliceElement.Store(tid), SliceBacking.Anonymous))
+                            } else { throw unsupported(item.span) }
                         }
                     }
                 } else {
@@ -642,6 +645,20 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
             try expression(context, mut body, child(parsed, item, 0), reachable, byte_view, false, expected_value,
                 capturing, false, projecting, scoped_argument && item.kind.is(NodeKind.Group),
                 if item.kind.is(NodeKind.Group) { array_operand } else { ArrayOperand.None }),
+        // `a ?? b` is the payload of `a`, or `b` evaluated only when `a` is `none`.
+        NodeKind.Coalesce => {
+            let left_id = child(parsed, item, 0)
+            let right_id = child(parsed, item, 1)
+            let left = try expression(context, mut body, left_id, reachable, false, false, none, false, false, true)
+            let present(ValueType.Optional(payload)) = left else { throw unsupported(item.span) }
+            let value = ValueType.from_data(context.types.store, context.types.store.copy_value_type(payload))
+            let fallback = try expression(context, mut body, right_id, reachable, false, false, present(value))
+            if fallback.is_present() {
+                try require_value_type(context, mut body, fallback, value, node(parsed, right_id).span)
+            }
+            body.record(id, Fact(present(value), present(Binding.OptionalOr(left_id, right_id)), none))
+            present(value)
+        },
         _ => { throw unsupported(item.span) }
     }
     finish_expression(mut body, id, scalar, binding, byte_view)

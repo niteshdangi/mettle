@@ -537,14 +537,14 @@ internal fn field_value_base<region r>(read context: Context<region r>, read bod
 }
 
 internal fn loan_place(mut body: Body, read found: CheckedPlace, id: NodeId, operand: NodeId,
-    span: Span, reachable: bool, mode: LoanMode, address: bool = true): Unit throws CheckError {
+    span: Span, reachable: bool, mode: LoanMode, address: bool = true, mutable_view: bool = false): Unit throws CheckError {
     let read_only = if let LoanMode.Shared = mode { true } else { false }
     // A mutable slice can be reborrowed through an immutable binding.
     let mutable_slice = match found.target.scalar {
         present(ValueType.MutableBytes(_) | ValueType.ByteSlicePointer(PointerAccess.Mut)) => true,
         _ => false
     }
-    if !read_only && !found.target.writable && !mutable_slice {
+    if !read_only && !found.target.writable && !mutable_slice && !mutable_view {
         if found.read_only { throw CheckError(CheckPhase.Ownership, span, "mutable place required for mutable borrow or receiver") }
         throw CheckError(CheckPhase.Ownership, span, "mut view requires a mutable place")
     }
