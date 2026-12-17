@@ -182,6 +182,7 @@ fn require_acyclic_static_count<region r>(read context: Context<region r>, owner
         }
     }
     if !named { return }
+    let extent_begin = extent.span.begin
     var pending = List<Span>()
     pending.push(extent.span)
     var visited = List<List<u8>>()
@@ -190,7 +191,7 @@ fn require_acyclic_static_count<region r>(read context: Context<region r>, owner
         for position in 0usize..parsed.nodes.len() {
             let candidate = parsed.nodes[position]
             if candidate.span.begin < area.begin || candidate.span.end > area.end { continue }
-            if candidate.kind.is(NodeKind.Name) && area.begin != extent.span.begin {
+            if candidate.kind.is(NodeKind.Name) && area.begin != extent_begin {
                 let spelling = try name(bytes, parsed, candidate)
                 if spelling.as_slice() == constant_name.as_slice() {
                     throw CheckError(CheckPhase.Constant, declaration.span, "cycle in required static type")

@@ -1317,6 +1317,8 @@ pub fn identity_type(read sources: List<SourceModule>, read declarations: List<D
 fn region_arguments(read declarations: List<Declarations>, read registry: TypeRegistry, read arguments: [TypeId]): bool {
     for index in 0usize..arguments.len() {
         let present(found) = registry.store.product_of(DataType.Store(arguments[index])) else { continue }
+        // Synthesized products (tuples, applications) have store identities but no declaration entry.
+        if found.module_index >= declarations.len() || found.index >= declarations[found.module_index].products.len() { continue }
         if !declarations[found.module_index].products[found.index].regions.is_empty() { return true }
         if let present(app) = declarations[found.module_index].products[found.index].application.as_view(),
             !declarations[app.origin.module_index].products[app.origin.index].regions.is_empty() { return true }

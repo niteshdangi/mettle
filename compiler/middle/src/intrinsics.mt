@@ -1613,6 +1613,23 @@ fn emit_u8_to_ascii_case<region r>(mut builder: Builder<region r>, v: Value, to_
 
 fn lower_scalar_method<region r>(mut builder: Builder<region r>, op: u8, recv: Value, arg0_opt: Value?, arg1_opt: Value?, result_ty: DataType?, at: Span): Unit throws LoweringError {
     let sc = try recv.scalar(at)
+    if op >= 130u8 && op <= 135u8 {
+        // Unsafe unchecked arithmetic: the caller guarantees the result fits, so the wrapping form is exact.
+        if op == 133u8 {
+            builder.emit(Operation.Integer(sc, 0u128), sc, at)
+            let zero = try builder.pop_value(at)
+            builder.emit(Operation.WrappingSub(sc, zero.slot, recv.slot), sc, at)
+            return
+        }
+        let present(operand) = arg0_opt else { throw LoweringError.Inconsistent(at) }
+        if op == 130u8 { builder.emit(Operation.WrappingAdd(sc, recv.slot, operand.slot), sc, at); return }
+        if op == 131u8 { builder.emit(Operation.WrappingSub(sc, recv.slot, operand.slot), sc, at); return }
+        if op == 132u8 { builder.emit(Operation.WrappingMul(sc, recv.slot, operand.slot), sc, at); return }
+        let amount_sc = try operand.scalar(at)
+        let direction = if op == 134u8 { Shift.Left } else { Shift.Right }
+        builder.emit(Operation.Shift(direction, sc, amount_sc, recv.slot, operand.slot), sc, at)
+        return
+    }
     if op == 112u8 || op == 113u8 {
         let int_sc: Scalar = if sc.is(Scalar.F32) { Scalar.U32 } else if sc.is(Scalar.F64) { Scalar.U64 } else { sc }
         let width = int_sc.integer_width()

@@ -3495,7 +3495,8 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             if let present(place) = placed.as_view() {
                 try loan_place(mut body, place, receiver_id, operand, receiver_node.span, reachable, LoanMode.Shared)
             } else {
-                let _ = body.mutable_arguments.insert(receiver_id.index, MutArgument.Temporary(receiver_id))
+                let receiver_index = receiver_id.index
+                let _ = body.mutable_arguments.insert(receiver_index, MutArgument.Temporary(receiver_id))
             }
             return ReceiverCall.Resolve(present(target), false)
         }
@@ -3652,6 +3653,12 @@ fn scalar_method_opcode(read spelling: [u8]): (u8, u32)? {
     if spelling == b"to_ascii_uppercase" { return present((92u8, 0u32)) }
     if spelling == b"to_ascii_lowercase" { return present((93u8, 0u32)) }
     if spelling == b"eq_ignore_ascii_case" { return present((94u8, 1u32)) }
+    if spelling == b"unchecked_add" { return present((130u8, 1u32)) }
+    if spelling == b"unchecked_sub" { return present((131u8, 1u32)) }
+    if spelling == b"unchecked_mul" { return present((132u8, 1u32)) }
+    if spelling == b"unchecked_neg" { return present((133u8, 0u32)) }
+    if spelling == b"unchecked_shl" { return present((134u8, 1u32)) }
+    if spelling == b"unchecked_shr" { return present((135u8, 1u32)) }
     none
 }
 
@@ -3874,10 +3881,17 @@ fn check_scalar_receiver<region r>(read context: Context<region r>, mut body: Bo
         if (op == 52u8 || op == 57u8 || op == 70u8 || (op >= 75u8 && op <= 78u8)) && sc.is_signed() {
             throw CheckError(CheckPhase.Type, member, "unresolved method for this receiver type")
         }
+        if op >= 130u8 && op <= 135u8 {
+            // Unsafe contract: the exact result fits (add/sub/mul/neg) or the count is below the width (shl/shr).
+            if sc.integer_width() == 0u32 {
+                throw CheckError(CheckPhase.Type, member, "unresolved method for this receiver type")
+            }
+            try require_call_safety(true, body.unsafe_context, member)
+        }
         if argc != expected_argc {
             throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
         }
-        let exp_arg_sc: Scalar = if op == 22u8 || op == 23u8 || op == 24u8 || op == 25u8 || op == 26u8 ||
+        let exp_arg_sc: Scalar = if op == 134u8 || op == 135u8 || op == 22u8 || op == 23u8 || op == 24u8 || op == 25u8 || op == 26u8 ||
             op == 43u8 || op == 44u8 || op == 45u8 || op == 67u8 || op == 68u8 || op == 69u8 { Scalar.U32 }
             else if op == 35u8 || op == 37u8 || op == 46u8 || op == 57u8 || op == 70u8 { signed_counterpart(sc) }
             else if op == 36u8 || op == 38u8 || op == 47u8 || op == 48u8 ||
