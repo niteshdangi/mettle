@@ -1880,11 +1880,14 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                     } else {
                         // `mut xs: [T]` of a non-byte element is the same tracked `[T]` slice as
                         // `read xs: [T]`; the checker reads the declared `mut` for its writability.
+                        // An element that does not resolve keeps the earlier `mut` byte slice pointer.
                         let element = node(parsed, child(parsed, annotation, 0u32))
-                        let resolved_elem = try signature_type(store, sources, declarations, layouts, module_mounts,
-                            libraries, module_index, element, true, false, false, true)
-                        let byte_element = if let present(Scalar.U8) = resolved_elem.scalar() { true } else { false }
-                        if !byte_element, let present(se) = store.slice_element_from_data(resolved_elem) {
+                        let mut_element: SliceElement? = if let success(resolved_elem) = capture signature_type(store, sources, declarations,
+                            layouts, module_mounts, libraries, module_index, element, true, false, false, true),
+                            !resolved_elem.is_scalar(Scalar.U8) {
+                            store.slice_element_from_data(resolved_elem)
+                        } else { none }
+                        if let present(se) = mut_element {
                             parameters.push(store.backing_view(SliceBacking.Anonymous, se))
                         } else { parameters.push(store.byte_slice_pointer(PointerAccess.Mut)) }
                     }

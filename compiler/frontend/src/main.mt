@@ -1573,8 +1573,11 @@ extend<region r> Context<region r> {
         }
         if position >= header.parameters.len() { return false }
         let parsed = read self.source.syntax
-        let parameter = node(parsed, header.parameters[position])
+        let parameter_id = header.parameters[position]
+        if (parameter_id.index as usize) >= parsed.nodes.len() { return false }
+        let parameter = node(parsed, parameter_id)
         let present(operation) = parameter.operation else { return false }
+        if (operation as usize) >= parsed.tokens.len() { return false }
         let word = parsed.tokens[operation as usize].span
         let bytes = self.source.bytes.as_slice()
         read bytes[word.begin as usize..word.end as usize] == b"mut"

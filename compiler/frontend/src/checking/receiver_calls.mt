@@ -2171,7 +2171,7 @@ internal fn require_index_deref_mut<region r>(read context: Context<region r>, p
 
 // Whether a function is declared `const`; none when its declaration is not a function node.
 fn declared_const<region r>(read context: Context<region r>, function: FunctionId): bool? {
-    if function.module_index >= context.declarations.len() { return none }
+    if function.module_index >= context.declarations.len() || function.module_index >= context.sources.len() { return none }
     let scope = read context.declarations[function.module_index]
     if function.index >= scope.parameter_owners.len() { return none }
     let origin = scope.parameter_owners[function.index]
