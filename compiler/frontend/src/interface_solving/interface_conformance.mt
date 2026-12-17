@@ -438,9 +438,15 @@ internal fn register_nominal_implementations(read store: mettle_types.TypeStore,
                     let expected_dt = if read def_bytes[decl_ann.span.begin as usize..decl_ann.span.end as usize] == b"Self" { subject_dt }
                         else { try signature_type(store, sources, declarations, layouts, def_mounts, libraries, definition.module_index, decl_ann, true, false, true, true) }
                     let impl_ann = node(parsed, child(parsed, mnode, c_offset + 1u32))
+                    // An unannotated `const VALUE = Other(1)` parses its value inside a DefaultValue node.
+                    var impl_value = impl_ann
+                    while impl_value.kind.is(NodeKind.DefaultValue) || impl_value.kind.is(NodeKind.Group) {
+                        if impl_value.children.end == impl_value.children.begin { break }
+                        impl_value = node(parsed, child(parsed, impl_value, 0u32))
+                    }
                     // `const VALUE = Other(1)` has no annotation: a constructor of a local product names its type.
-                    if c_offset + 2u32 >= c_children && impl_ann.kind.is(NodeKind.Call) && impl_ann.children.end > impl_ann.children.begin {
-                        let callee = node(parsed, child(parsed, impl_ann, 0u32))
+                    if c_offset + 2u32 >= c_children && impl_value.kind.is(NodeKind.Call) && impl_value.children.end > impl_value.children.begin {
+                        let callee = node(parsed, child(parsed, impl_value, 0u32))
                         if callee.kind.is(NodeKind.Name), let present(expected_product) = store.product_of(expected_dt),
                             let success(spelled) = take capture name(bytes, parsed, callee),
                             let present(found_type) = declarations[owner].type_names.get(spelled),

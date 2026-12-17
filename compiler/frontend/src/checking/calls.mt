@@ -4364,7 +4364,8 @@ fn peek_static_arg_value<region r>(read context: Context<region r>, mut body: Bo
 fn array_view_witness_call<region r>(read context: Context<region r>, mut body: Body, id: NodeId, arguments: SyntaxNode,
     inner: mettle_types.TypeId, read method: [u8], reachable: bool): (bool, ValueType?) throws CheckError {
     if arguments.children.end - arguments.children.begin != 1u32 { return (false, none) }
-    if method != b"as_ref" && method != b"borrow" { return (false, none) }
+    let spelled = read method[0usize..method.len()]
+    if spelled != b"as_ref" && spelled != b"borrow" { return (false, none) }
     if context.types.store.array_parts(inner).is_none() && !context.types.store.is_slice(inner) { return (false, none) }
     let parsed = read context.source.syntax
     let a0 = child(parsed, arguments, 0u32)

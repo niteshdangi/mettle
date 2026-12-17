@@ -830,8 +830,19 @@ fn find_generic_enum_extension_member(read sources: List<SourceModule>, read dec
                 let mid = parsed.children[pos as usize]
                 let method = node(parsed, mid)
                 if !method.kind.is(NodeKind.Function) { continue }
-                let success(shape) = capture interfaces.method_shape(bytes, parsed, method) else { continue }
-                if shape.name == member_name { return present((owner, extension, mid, take substitutions)) }
+                // Find the member by its name: method_shape rejects a visibility marker (`pub const fn`).
+                var attr_off = 0u32
+                let mc = method.children.end - method.children.begin
+                while attr_off < mc && node(parsed, child(parsed, method, attr_off)).kind.is(NodeKind.Attribute) { attr_off += 1u32 }
+                if attr_off < mc && node(parsed, child(parsed, method, attr_off)).kind.is(NodeKind.Visibility) { attr_off += 1u32 }
+                while attr_off < mc && node(parsed, child(parsed, method, attr_off)).kind.is(NodeKind.Modifier) { attr_off += 1u32 }
+                if attr_off < mc {
+                    let n = node(parsed, child(parsed, method, attr_off))
+                    if n.kind.is(NodeKind.Name), let success(sp) = take capture name(bytes, parsed, n),
+                        sp.as_slice() == member_name.as_slice() {
+                        return present((owner, extension, mid, take substitutions))
+                    }
+                }
             }
         }
     }

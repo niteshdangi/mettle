@@ -1014,6 +1014,17 @@ internal fn require_concrete_bounds<region r>(read context: Context<region r>, r
         }
         return
     }
+    // Text has no interface target of its own: its implementations are found by name.
+    if generic_arg_is_text(store, actual) {
+        for obligation in obligations {
+            if !obligation.read_equalities.is_empty() || !obligation.equalities.is_empty() {
+                throw unsupported(span)
+            }
+            try require_text_interface_proof(context.sources, context.declarations, context.package_mounts, context.libraries,
+                obligation.contract, span)
+        }
+        return
+    }
     if let present(cp) = generic_arg_optional_payload(store, actual) {
         let inner_target: interfaces.Target? = match cp {
             mettle_types.CopyPayload.Scalar(sc) => present(interfaces.Target.Scalar(sc)),
@@ -1385,6 +1396,210 @@ internal fn unpin_denied<region r>(read context: Context<region r>, actual: Gene
         return unpin_denied_product(context, pid)
     }
     if let present(product) = store_product_id(context, id) { unpin_denied_product(context, product) } else { false }
+}
+
+// Whether a positive manual `Unpin` declaration reached from `product` states a condition that its
+// concrete arguments do not meet. Unconditional denials are `unpin_denied_product`'s; this proves the
+// parameter bounds and `where` constraints of a conditional declaration. A condition that names the
+// declared product itself is circular and proves nothing.
+internal fn unpin_condition_unsatisfied<region r>(read context: Context<region r>, product: ProductId, depth: usize): bool {
+    if depth > 8usize { return false }
+    var pending = List<ProductId>()
+    pending.push(product)
+    var seen = Set<(usize, usize)>()
+    while let present(id) = pending.pop() {
+        if !seen.insert((id.module_index, id.index)) { continue }
+        let header = read context.declarations[id.module_index].products[id.index]
+        let origin = if let present(app) = header.application.as_view() { app.origin } else { id }
+        let scope = read context.declarations[origin.module_index]
+        let found = if let present(result) = unpin_declaration_fails(context, id, origin, scope.generic_extensions.as_slice(), depth) {
+            present(result)
+        } else { unpin_declaration_fails(context, id, origin, scope.nominal_implementations.as_slice(), depth) }
+        if let present(fails) = found {
+            if fails { return true }
+            continue
+        }
+        let layout = read context.layouts[id.module_index][id.index]
+        for field in layout.fields.as_slice() {
+            let dt = DataType.Store(field.field_type.id())
+            if let present(inner) = context.types.store.product_of(dt) {
+                pending.push(inner)
+            } else if let present(mettle_types.CopyPayload.Product(inner)) = context.types.store.optional_payload_of(dt) {
+                pending.push(inner)
+            }
+        }
+    }
+    false
+}
+
+fn unpin_declaration_fails<region r>(read context: Context<region r>, id: ProductId, origin: ProductId,
+    read extensions: [ActiveItem], depth: usize): bool? {
+    let owner = origin.module_index
+    let source = source_file(context.sources, owner)
+    let bytes = source.bytes.as_slice()
+    let parsed = read source.syntax
+    for ext in extensions {
+        let item = node(parsed, ext.id)
+        let unsafe_impl = interfaces.unsafe_extension(bytes, parsed, ext)
+        let binder_index = ext.offset + (unsafe_impl as u32)
+        let has_binder = item.children.end - item.children.begin > binder_index &&
+            node(parsed, child(parsed, item, binder_index)).kind.is(NodeKind.GenericParameters)
+        let offset = binder_index + (has_binder as u32)
+        if item.children.end - item.children.begin <= offset + 1u32 { continue }
+        let bound = node(parsed, child(parsed, item, offset + 1u32))
+        if read bytes[bound.span.begin as usize..bound.span.end as usize] != b"Unpin" { continue }
+        let target = node(parsed, child(parsed, item, offset))
+        let head = if target.kind.is(NodeKind.TypeApply) { node(parsed, child(parsed, target, 0u32)) } else { target }
+        if !head.kind.is(NodeKind.TypeName) { continue }
+        let success(present(NominalType.Product(declared))) = capture annotation_nominal(context.sources,
+            context.declarations, context.package_mounts[context.sources[owner].package_index], context.libraries, owner, head) else { continue }
+        if !declared.is(origin) { continue }
+        if item.kind.is(NodeKind.NegativeExtension) { return present(false) }
+        let present(app) = context.declarations[id.module_index].products[id.index].application.as_view() else { return present(false) }
+        var names = List<Span>()
+        var arguments = List<TypeIdentity>()
+        if has_binder {
+            let binder = node(parsed, child(parsed, item, binder_index))
+            var type_index = 0usize
+            for param_pos in binder.children.begin..binder.children.end {
+                let param = node(parsed, parsed.children[param_pos as usize])
+                if param.operation.is_present() { continue }
+                if type_index < app.arguments.len() {
+                    let argument = app.arguments[type_index]
+                    if param.children.end - param.children.begin >= 2u32 {
+                        let list = node(parsed, child(parsed, param, 1u32))
+                        if list.kind.is(NodeKind.Bounds) {
+                            for bound_pos in list.children.begin..list.children.end {
+                                let stated = node(parsed, parsed.children[bound_pos as usize])
+                                if unpin_bound_fails(context, owner, stated, argument, depth) { return present(true) }
+                            }
+                        }
+                    }
+                    names.push(node(parsed, child(parsed, param, 0u32)).span)
+                    arguments.push(argument)
+                }
+                type_index += 1usize
+            }
+        }
+        let first_clause = offset + 2u32
+        let arity = item.children.end - item.children.begin
+        for at in first_clause..arity {
+            let clause = node(parsed, child(parsed, item, at))
+            if !clause.kind.is(NodeKind.Constraints) { continue }
+            for entry_pos in clause.children.begin..clause.children.end {
+                let entry = node(parsed, parsed.children[entry_pos as usize])
+                if !entry.kind.is(NodeKind.Constraint) || entry.children.end - entry.children.begin != 2u32 { continue }
+                let subject = node(parsed, child(parsed, entry, 0u32))
+                let rule = node(parsed, child(parsed, entry, 1u32))
+                if rule.kind.is(NodeKind.Bounds) {
+                    let subject_word = bytes[subject.span.begin as usize..subject.span.end as usize].to_vec()
+                    var matched = false
+                    for k in 0usize..names.len() {
+                        let name_word = bytes[names[k].begin as usize..names[k].end as usize].to_vec()
+                        if name_word.as_slice() != subject_word.as_slice() { continue }
+                        matched = true
+                        let argument = arguments[k]
+                        for bound_pos in rule.children.begin..rule.children.end {
+                            let stated = node(parsed, parsed.children[bound_pos as usize])
+                            if unpin_bound_fails(context, owner, stated, argument, depth) { return present(true) }
+                        }
+                    }
+                    if matched { continue }
+                    let subject_head = if subject.kind.is(NodeKind.TypeApply) { node(parsed, child(parsed, subject, 0u32)) } else { subject }
+                    if !subject_head.kind.is(NodeKind.TypeName) { continue }
+                    let success(present(NominalType.Product(named))) = capture annotation_nominal(context.sources, context.declarations,
+                        context.package_mounts[context.sources[owner].package_index], context.libraries, owner, subject_head) else { continue }
+                    if named.is(origin) { return present(true) }
+                } else if subject.kind.is(NodeKind.TypeProjection) && subject.children.end - subject.children.begin >= 3u32 {
+                    let base = node(parsed, child(parsed, subject, 0u32))
+                    let base_word = bytes[base.span.begin as usize..base.span.end as usize].to_vec()
+                    var slot_argument: TypeIdentity? = none
+                    for k in 0usize..names.len() {
+                        let name_word = bytes[names[k].begin as usize..names[k].end as usize].to_vec()
+                        if name_word.as_slice() == base_word.as_slice() { slot_argument = present(arguments[k]) }
+                    }
+                    let present(argument) = slot_argument else { continue }
+                    let contract_node = node(parsed, child(parsed, subject, 1u32))
+                    if !contract_node.kind.is(NodeKind.TypeName) { continue }
+                    let success(present(NominalType.Interface(contract))) = capture annotation_nominal(context.sources, context.declarations,
+                        context.package_mounts[context.sources[owner].package_index], context.libraries, owner, contract_node) else { continue }
+                    let member = node(parsed, child(parsed, subject, 2u32))
+                    let present(expected) = unpin_condition_pointee(context, owner, rule) else { continue }
+                    let success(slot) = capture context.declarations[contract.module_index].interfaces.associated_index(contract.index,
+                        bytes[member.span.begin as usize..member.span.end as usize].to_vec(), member.span) else { continue }
+                    var equalities = Map<usize, Pointee>()
+                    let _ = equalities.insert(slot, expected)
+                    if unpin_instance_fails(context, contract, argument, equalities, subject.span) { return present(true) }
+                }
+            }
+        }
+        return present(false)
+    }
+    none
+}
+
+// One stated bound of a conditional `Unpin` declaration, applied to a concrete argument.
+// A bound this check cannot evaluate is not reported as failing.
+fn unpin_bound_fails<region r>(read context: Context<region r>, owner: usize, bound: SyntaxNode,
+    argument: TypeIdentity, depth: usize): bool {
+    let source = source_file(context.sources, owner)
+    let bytes = source.bytes.as_slice()
+    let parsed = read source.syntax
+    let spelling = read bytes[bound.span.begin as usize..bound.span.end as usize]
+    if spelling == b"Unpin" || spelling == b"core.marker.Unpin" {
+        if unpin_denied(context, GenericArgument.Store(argument.id())) { return true }
+        if let present(Pointee.Product(inner)) = context.types.store.identity_pointee(argument) {
+            return unpin_condition_unsatisfied(context, inner, depth + 1usize)
+        }
+        return false
+    }
+    let applied = bound.kind.is(NodeKind.TypeApply)
+    let head = if applied { node(parsed, child(parsed, bound, 0u32)) } else { bound }
+    if !head.kind.is(NodeKind.TypeName) { return false }
+    let success(present(NominalType.Interface(contract))) = capture annotation_nominal(context.sources, context.declarations,
+        context.package_mounts[context.sources[owner].package_index], context.libraries, owner, head) else { return false }
+    var equalities = Map<usize, Pointee>()
+    if applied && bound.children.end - bound.children.begin >= 2u32 {
+        let list = node(parsed, child(parsed, bound, 1u32))
+        for position in list.children.begin..list.children.end {
+            let stated = node(parsed, parsed.children[position as usize])
+            if !stated.kind.is(NodeKind.TypeArgument) { continue }
+            if stated.children.end - stated.children.begin != 2u32 { return false }
+            let member = node(parsed, child(parsed, stated, 0u32))
+            let present(expected) = unpin_condition_pointee(context, owner, node(parsed, child(parsed, stated, 1u32))) else { return false }
+            let success(slot) = capture context.declarations[contract.module_index].interfaces.associated_index(contract.index,
+                bytes[member.span.begin as usize..member.span.end as usize].to_vec(), member.span) else { return false }
+            let _ = equalities.insert(slot, expected)
+        }
+    }
+    unpin_instance_fails(context, contract, argument, equalities, head.span)
+}
+
+fn unpin_instance_fails<region r>(read context: Context<region r>, contract: interfaces.InterfaceId,
+    argument: TypeIdentity, read equalities: Map<usize, Pointee>, span: Span): bool {
+    let present(pointee) = context.types.store.identity_pointee(argument) else { return false }
+    let target = match pointee {
+        Pointee.Product(product) => interfaces.Target.Product(product),
+        Pointee.Scalar(scalar) => interfaces.Target.Scalar(scalar),
+        Pointee.Enumeration(enumeration) => interfaces.Target.Enumeration(enumeration),
+        _ => { return false }
+    }
+    if let failure(error) = capture context.declarations[contract.module_index].interfaces.require_instance(
+        contract.index, target, equalities, span) {
+        if let CheckPhase.Type = error.phase { return true }
+    }
+    false
+}
+
+fn unpin_condition_pointee<region r>(read context: Context<region r>, owner: usize, annotation: SyntaxNode): Pointee? {
+    let source = source_file(context.sources, owner)
+    let bytes = source.bytes.as_slice()
+    if let success(scalar) = capture scalar_type(bytes, annotation) { return present(Pointee.Scalar(scalar)) }
+    if let success(pointee) = capture product_pointee(context.sources, context.declarations,
+        context.package_mounts[context.sources[owner].package_index], context.libraries, owner, none, annotation) {
+        return present(pointee)
+    }
+    none
 }
 
 internal fn freeze_denied_product_raw(read store: mettle_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,

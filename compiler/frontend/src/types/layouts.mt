@@ -78,6 +78,20 @@ fn enum_borrow_payload(read bytes: [u8], read parsed: Parsed, read enumeration: 
     present(pointee)
 }
 
+// `Value(mut i32 from r)`: an exclusive view payload of a region-parameterized enum.
+fn enum_mut_payload(read bytes: [u8], read parsed: Parsed, read enumeration: Enumeration,
+    annotation: SyntaxNode): SyntaxNode? throws CheckError {
+    let present((pointee, origin)) = try sourced_borrow(bytes, parsed, annotation, b"mut") else { return none }
+    if read bytes[origin.span.begin as usize..origin.span.end as usize] == b"static" { return none }
+    if !enumeration.regions.contains_key(try name(bytes, parsed, origin)) {
+        throw CheckError(CheckPhase.Region, annotation.span, "unknown region or view source")
+    }
+    if enumeration.copyable {
+        throw CheckError(CheckPhase.Type, annotation.span, "a Copy enum cannot store an exclusive view")
+    }
+    present(pointee)
+}
+
 fn check_enum_template(read sources: List<SourceModule>, read declarations: List<Declarations>,
     read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>, owner: usize,
     read item: Enumeration, parameter: SyntaxNode): Unit throws CheckError {
@@ -242,6 +256,22 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                     throw CheckError(CheckPhase.Type, annotation.span, "enum size exceeds target address space")
                 }
                 types.push(if fat { store.read_byte_product(product) } else { store.place(Pointee.Product(product), PointerAccess.Read) })
+                continue
+            }
+            if let present(pointee) = try enum_mut_payload(source.bytes.as_slice(), source.syntax, item, annotation) {
+                // A mutably viewed scalar or product payload is a thin mut pointer.
+                let target = try product_pointee(sources, declarations, package_mounts, libraries, id.module_index, none, pointee)
+                let exclusive = if let Pointee.Scalar(scalar) = target {
+                    if !scalar.has_scalar_storage() { throw unsupported(pointee.span) }
+                    store.ensure_place(Pointee.Scalar(scalar), PointerAccess.Mut)
+                } else if let Pointee.Product(product) = target {
+                    if has_byte_tail(store, layouts[product.module_index][product.index]) { throw unsupported(pointee.span) }
+                    store.ensure_place(Pointee.Product(product), PointerAccess.Mut)
+                } else { throw unsupported(pointee.span) }
+                let present(_) = layout.append(ObjectLayout(8u64, 8u64)) else {
+                    throw CheckError(CheckPhase.Type, annotation.span, "enum size exceeds target address space")
+                }
+                types.push(exclusive)
                 continue
             }
             try ensure_field_type(mut store, sources, declarations, package_mounts, libraries, id.module_index, none, annotation)
@@ -680,6 +710,7 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                     }
                     for annotation in field_nodes.as_slice() {
                         if (try enum_borrow_payload(source.bytes.as_slice(), parsed, item, annotation)).is_present() { continue }
+                        if (try enum_mut_payload(source.bytes.as_slice(), parsed, item, annotation)).is_present() { continue }
                         try ensure_field_type(mut store, sources, declarations, package_mounts, libraries, id.module_index, none, annotation)
                         let ft = try product_field_type(store, sources, declarations, package_mounts, libraries,
                             id.module_index, none, annotation, !item.copyable)

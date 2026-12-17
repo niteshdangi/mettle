@@ -874,7 +874,8 @@ internal fn check_template_field(read sources: List<SourceModule>, read declarat
     let parsed = read source.syntax
     if annotation.kind.is(NodeKind.TypePointer) || annotation.kind.is(NodeKind.TypeOptional) ||
         annotation.kind.is(NodeKind.TypeSlice) || annotation.kind.is(NodeKind.TypeGroup) ||
-        annotation.kind.is(NodeKind.TypePinned) || annotation.kind.is(NodeKind.TypeBorrow) {
+        annotation.kind.is(NodeKind.TypePinned) || annotation.kind.is(NodeKind.TypeBorrow) ||
+        annotation.kind.is(NodeKind.TypeOwner) {
         try check_template_field(sources, declarations, mounts, libraries, owner, node(parsed, child(parsed, annotation, 0u32)))
     } else if annotation.kind.is(NodeKind.TypeSources) || annotation.kind.is(NodeKind.TypeArray) {
         try check_template_field(sources, declarations, mounts, libraries, owner, node(parsed, child(parsed, annotation, 0u32)))

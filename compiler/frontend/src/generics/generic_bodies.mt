@@ -351,8 +351,14 @@ internal fn generic_signature(mut store: mettle_types.TypeStore, read bytes: [u8
             if access == b"read" {
                 ty = match ty {
                     GenericType.Store(tid) => {
-                        let present(index) = store.generic_param_slot(tid) else { throw unsupported(span) }
-                        GenericType.Store(store.read_generic_param(index))
+                        if let present(index) = store.generic_param_slot(tid) {
+                            GenericType.Store(store.read_generic_param(index))
+                        } else {
+                            // `read value: i32` beside type parameters resolves like a read of a scalar alias.
+                            let present(scalar) = store_scalar(tid) else { throw unsupported(span) }
+                            if !scalar.has_scalar_storage() { throw unsupported(span) }
+                            GenericType.DeferredParameter(annotation_id, true)
+                        }
                     },
                     GenericType.ConstArray(element, slot, _) => GenericType.ConstArray(element, slot, 1u8),
                     GenericType.DeferredParameter(annotation, _) => GenericType.DeferredParameter(annotation, true),

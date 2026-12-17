@@ -94,6 +94,9 @@ internal fn tagged_expression<region r>(read context: Context<region r>, mut bod
         } else if let present(ValueType.Store(tid)) = expected,
             let present((ok_tid, err_tid)) = context.types.store.outcome_parts(tid) {
             store_to_data_type(context, if item.kind.is(NodeKind.Failure) { err_tid } else { ok_tid })
+        } else if body.required_constant {
+            // `success`/`failure` name no variant of a non-outcome sum such as an optional.
+            throw CheckError(CheckPhase.Constant, item.span, "required sum initialization requires a named variant")
         } else { throw unsupported(item.span) }
     } else {
         if item.kind.is(NodeKind.None) {

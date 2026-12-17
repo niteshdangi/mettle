@@ -593,7 +593,10 @@ internal fn family_method_error(read store: mettle_types.TypeStore, read sources
     let bytes = source.bytes.as_slice()
     let parsed = read source.syntax
     let annotation = node(parsed, shape.result)
-    if shape.unsafe_call || shape.receiver_mode as u32 != interfaces.Receiver.Read as u32 ||
+    // A family method borrows its receiver for the declared region, readonly (`iter`) or mutably (`iter_mut`).
+    let read_receiver = shape.receiver_mode as u32 == interfaces.Receiver.Read as u32
+    let mut_receiver = shape.receiver_mode as u32 == interfaces.Receiver.Mut as u32
+    if shape.unsafe_call || (!read_receiver && !mut_receiver) ||
         !shape.parameters.is_empty() || shape.constraints.is_present() {
         throw unsupported(annotation.span)
     }
@@ -607,6 +610,7 @@ internal fn family_method_error(read store: mettle_types.TypeStore, read sources
     let origin = node(parsed, child(parsed, subject, 1u32))
     if read bytes[inner.span.begin as usize..inner.span.end as usize] != b"Self" ||
         (try name(bytes, parsed, origin)) != (try name(bytes, parsed, node(parsed, binder))) {
+        if mut_receiver { throw CheckError(CheckPhase.Region, subject.span, "mutable receiver must name the declared region") }
         throw CheckError(CheckPhase.Region, subject.span, "readonly receiver must name the declared region")
     }
     if let present(error) = shape.error {

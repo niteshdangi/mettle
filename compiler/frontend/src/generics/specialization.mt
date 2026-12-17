@@ -3005,8 +3005,15 @@ internal fn specialize_read_call<region r>(read context: Context<region r>, mut 
                         let _ = try context.declarations[bound.module_index].interfaces.read_instance(bound.index, product, span)
                         read_types.push(if param_mut { context.types.store.place(Pointee.Product(product), PointerAccess.Mut) } else { read_product_type(context.types.store, product, context.layouts[product.module_index][product.index]) })
                     } else if value.is_text() || (if let ValueType.Store(tid) = value { context.types.store.is_text_data(DataType.Store(tid)) } else { false }) {
+                        if index < signature.takes.len() && signature.takes[index] {
+                            // A bare interface taken by value keeps its Sized requirement.
+                            throw CheckError(CheckPhase.Type, node(parsed, id).span, "unsatisfied interface obligation: a by-value interface argument must be sized")
+                        }
                         read_types.push(context.types.store.find_text_data(SliceBacking.Anonymous).or_panic())
                     } else if value.is_bytes() || (if let ValueType.Store(tid) = value { context.types.store.is_byte_view_data(DataType.Store(tid)) } else { false }) {
+                        if index < signature.takes.len() && signature.takes[index] {
+                            throw CheckError(CheckPhase.Type, node(parsed, id).span, "unsatisfied interface obligation: a by-value interface argument must be sized")
+                        }
                         read_types.push(context.types.store.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous).or_panic())
                     } else { throw unsupported(span) }
                 } else {
@@ -3028,8 +3035,15 @@ internal fn specialize_read_call<region r>(read context: Context<region r>, mut 
                         let _ = try context.declarations[bound.module_index].interfaces.read_instance(bound.index, product, span)
                         read_types.push(if param_mut { context.types.store.place(Pointee.Product(product), PointerAccess.Mut) } else { read_product_type(context.types.store, product, context.layouts[product.module_index][product.index]) })
                     } else if value.is_text() || (if let ValueType.Store(tid) = value { context.types.store.is_text_data(DataType.Store(tid)) } else { false }) {
+                        if index < signature.takes.len() && signature.takes[index] {
+                            // A bare interface taken by value keeps its Sized requirement.
+                            throw CheckError(CheckPhase.Type, node(parsed, id).span, "unsatisfied interface obligation: a by-value interface argument must be sized")
+                        }
                         read_types.push(context.types.store.find_text_data(SliceBacking.Anonymous).or_panic())
                     } else if value.is_bytes() || (if let ValueType.Store(tid) = value { context.types.store.is_byte_view_data(DataType.Store(tid)) } else { false }) {
+                        if index < signature.takes.len() && signature.takes[index] {
+                            throw CheckError(CheckPhase.Type, node(parsed, id).span, "unsatisfied interface obligation: a by-value interface argument must be sized")
+                        }
                         read_types.push(context.types.store.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous).or_panic())
                     } else { throw unsupported(span) }
                 }

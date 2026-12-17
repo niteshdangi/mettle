@@ -1731,6 +1731,28 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                 throw CheckError(CheckPhase.Ownership, callee.span, "mut view requires a mutable place")
             }
         }
+        // `RefCell.get_mut` reaches the payload through an exclusive loan of the cell itself, so
+        // it conflicts with every live guard; the lowering projects the payload like `RefMut.get_mut`.
+        if spelling == b"get_mut" && arguments.children.begin == arguments.children.end,
+            !has_generic_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
+                context.libraries, product, spelling.to_vec(), false),
+            let present(cell_pt) = ref_cell_payload(context.types.store, context.declarations, context.layouts, product) {
+            let cell_res = match cell_pt {
+                Pointee.Product(p) => present(ValueType.Product(p)),
+                Pointee.Scalar(s) => present(ValueType.ScalarView(s, true)),
+                Pointee.Enumeration(e) => present(ValueType.Enumeration(e)),
+                _ => none
+            }
+            if cell_res.is_present() {
+                if let present(place) = placed.as_view() {
+                    try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Exclusive)
+                } else {
+                    let _ = body.mutable_arguments.insert(base.index, MutArgument.Temporary(receiver_id))
+                }
+                body.record(id, Fact(cell_res, present(Binding.Ext(15u8, 4u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
+                return ReceiverCall.Checked(cell_res)
+            }
+        }
         if (spelling == b"borrow_mut" || spelling == b"borrow" || spelling == b"try_borrow_mut" || spelling == b"try_borrow") &&
             arguments.children.begin == arguments.children.end,
             let present(pt) = ref_cell_payload(context.types.store, context.declarations, context.layouts, product),
@@ -2012,6 +2034,29 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                 }
             }
             let res = present(ValueType.Product(product))
+            body.record(id, Fact(res, present(Binding.Ext(15u8, 4u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
+            return ReceiverCall.Checked(res)
+        }
+        // A pinned owner (`core.pin.pin`) is natively its payload: `get_ref` views the payload and
+        // `get_mut` lends it mutably, which only an Unpin payload permits.
+        if (spelling == b"get_mut" || spelling == b"get_ref") && arguments.children.begin == arguments.children.end &&
+            !has_generic_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
+                context.libraries, product, spelling.to_vec(), false) {
+            let is_mut = spelling == b"get_mut"
+            if is_mut && super.super.generics.obligations.unpin_denied_product(context, product) {
+                throw CheckError(CheckPhase.Type, callee.span, "invalid primitive operation or operand types")
+            }
+            if is_mut && super.super.generics.obligations.unpin_condition_unsatisfied(context, product, 0usize) {
+                throw CheckError(CheckPhase.Type, callee.span, "unsatisfied Unpin condition")
+            }
+            if let present(place) = placed.as_view() {
+                if is_mut && !place.target.writable {
+                    throw CheckError(CheckPhase.Ownership, receiver_node.span, "mut view requires a mutable place")
+                }
+                try loan_place(mut body, place, base, operand, receiver_node.span, reachable,
+                    if is_mut { LoanMode.Exclusive } else { LoanMode.Shared })
+            }
+            let res = present(if is_mut { ValueType.Product(product) } else { ValueType.ReadProduct(product) })
             body.record(id, Fact(res, present(Binding.Ext(15u8, 4u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
         }

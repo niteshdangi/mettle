@@ -1908,6 +1908,13 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                 if access == b"read" {
                     if let present(product) = store.product_of(resolved),
                         !layouts[product.module_index][product.index].read_eligible {
+                        // A read view of a Copy product that holds views (`read reader: R`) is passed
+                        // as its copy, like the unmoded parameter: it observes the same values and its
+                        // fields keep the same loans alive at the call.
+                        if declarations[product.module_index].products[product.index].copyable {
+                            parameters.push(resolved)
+                            continue
+                        }
                         throw unsupported(annotation.span)
                     }
                     let place = if let present(place) = store.as_read_place(resolved) { place }
