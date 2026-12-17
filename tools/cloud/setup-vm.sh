@@ -9,7 +9,7 @@ REPO=${REPO:-https://github.com/niteshdangi/mettle.git}
 DIR=${DIR:-$HOME/mettle}
 
 sudo apt-get update
-sudo apt-get install -y build-essential git curl tar python3 zlib1g-dev libzstd-dev libxml2-dev nodejs npm
+sudo apt-get install -y build-essential git curl tar python3 zlib1g-dev libzstd-dev libxml2-dev nodejs npm gdb
 
 [ -d "$DIR/.git" ] || git clone "$REPO" "$DIR"   # a private repo needs `gh auth login` first
 cd "$DIR"

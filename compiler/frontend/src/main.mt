@@ -676,6 +676,7 @@ pub copy enum Binding {
     Ext(u8, u8, NodeId, NodeId, NodeId), ListIndex(ProductId), ToVec(FunctionId, NodeId), ClonedToVec(FunctionId, FunctionId, NodeId),
     HashWrite(FunctionId, NodeId, NodeId), MapIndex(FunctionId, NodeId, NodeId),
     OptionalFieldCell(usize, NodeId, NodeId), ScalarMethod(u8, NodeId, NodeId, NodeId),
+    ScalarMulAdd(NodeId, NodeId, NodeId, NodeId), AsciiCase(bool, NodeId),
     TextSplit(u8, NodeId, NodeId), TextIterNext(NodeId), SizeOfVal(u8, NodeId)
 }
 

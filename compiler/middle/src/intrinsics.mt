@@ -92,6 +92,18 @@ pub parent fn schedule_ptr_intrinsic<region r>(mut builder: Builder<region r>, r
             builder.work.push(Work.Evaluate(recv))
             return true
         },
+        Binding.ScalarMulAdd(recv, factor, addend, carry) => {
+            builder.work.push(Work.PtrIntrinsic(id))
+            builder.work.push(Work.Evaluate(carry))
+            builder.work.push(Work.Evaluate(addend))
+            builder.work.push(Work.Evaluate(factor))
+            builder.work.push(Work.Evaluate(recv))
+            return true
+        },
+        Binding.AsciiCase(_, _) => {
+            builder.work.push(Work.PtrIntrinsic(id))
+            return true
+        },
         Binding.TextSplit(kind, recv, arg) => {
             builder.work.push(Work.PtrIntrinsic(id))
             if kind == 0u8 || kind == 3u8 { builder.work.push(Work.Evaluate(arg)) }
@@ -1706,6 +1718,87 @@ fn emit_u8_to_ascii_case<region r>(mut builder: Builder<region r>, v: Value, to_
     try builder.pop_value(at)
 }
 
+// recv * factor + addend + carry as a (low, high) digit pair; the sum always fits two digits.
+fn lower_carrying_mul_add<region r>(mut builder: Builder<region r>, recv: Value, factor: Value,
+    addend: Value, carry: Value, result_ty: DataType, at: Span): Unit throws LoweringError {
+    let present(sc) = recv.value_type.scalar() else { throw LoweringError.Inconsistent(at) }
+    let (wide_low, wide_high) = try emit_wide_multiply(mut builder, sc, recv, factor, at)
+    var low = wide_low
+    var high = wide_high
+    for digit in [addend, carry] {
+        builder.emit(Operation.WrappingAdd(sc, low.slot, digit.slot), sc, at)
+        let sum = try builder.pop_value(at)
+        builder.emit(Operation.Compare(Comparison.Less, sc, sum.slot, low.slot), Scalar.Bool, at)
+        let wrapped = try builder.pop_value(at)
+        builder.emit(Operation.Cast(Scalar.Bool, sc, wrapped.slot), sc, at)
+        let carried = try builder.pop_value(at)
+        builder.emit(Operation.WrappingAdd(sc, high.slot, carried.slot), sc, at)
+        high = try builder.pop_value(at)
+        low = sum
+    }
+    let present(tuple_id) = builder.types.product_of(result_ty) else { throw LoweringError.Inconsistent(at) }
+    builder.emit_value(Operation.Construct(tuple_id, alloc.vec.from_array([low.slot, high.slot])), result_ty, at)
+}
+
+// Branch-free so the receiver's local value stays in the current block.
+fn emit_u8_case_flip<region r>(mut builder: Builder<region r>, v: Value, to_upper: bool, at: Span): Value throws LoweringError {
+    let lo: u128 = if to_upper { 97u128 } else { 65u128 }
+    let hi: u128 = if to_upper { 122u128 } else { 90u128 }
+    let inside = try emit_u8_in_range(mut builder, v, lo, hi, at)
+    builder.emit(Operation.Cast(Scalar.Bool, Scalar.U8, inside.slot), Scalar.U8, at)
+    let flag = try builder.pop_value(at)
+    builder.emit(Operation.Integer(Scalar.U8, 32u128), Scalar.U8, at)
+    let width = try builder.pop_value(at)
+    builder.emit(Operation.WrappingMul(Scalar.U8, flag.slot, width.slot), Scalar.U8, at)
+    let delta = try builder.pop_value(at)
+    builder.emit(Operation.Bitwise(mettle_ir.Bitwise.Xor, Scalar.U8, v.slot, delta.slot), Scalar.U8, at)
+    try builder.pop_value(at)
+}
+
+fn lower_ascii_case_in_place<region r>(mut builder: Builder<region r>, read source: SourceFile, read parsed: Parsed,
+    read checked: List<CheckedModule>, read expressions: BodyFacts, read signature: frontend.Function,
+    target_id: NodeId, to_upper: bool, at: Span): Unit throws LoweringError {
+    var target = target_id
+    while parsed.nodes[target.index as usize].kind.is(NodeKind.Group) {
+        target = child(parsed, parsed.nodes[target.index as usize], 0usize)
+    }
+    var local_slot: usize? = none
+    if parsed.nodes[target.index as usize].kind.is(NodeKind.Name), let present(fact) = expressions.expression(target) {
+        match fact.binding {
+            present(Binding.Local(slot)) => { local_slot = present(slot) },
+            present(Binding.Parameter(index)) => {
+                if builder.local_indices[signature.local_count + index].is_present() {
+                    local_slot = present(signature.local_count + index)
+                }
+            },
+            _ => {}
+        }
+    }
+    if let present(slot) = local_slot {
+        let position = try builder.local_position(slot, at)
+        let current = builder.locals[position].value
+        builder.blocks[builder.current].locals.push(LocalEvent.Read(slot, at))
+        if builder.types.stored_type(current.value_type).is_present() {
+            let byte = try builder.load(current, at)
+            let converted = try emit_u8_case_flip(mut builder, byte, to_upper, at)
+            builder.emit(Operation.Ext(ExtOp.make(6u8, byte.value_type, current.slot, converted.slot)), Scalar.Unit, at)
+            let _ = try builder.pop_value(at)
+        } else {
+            builder.locals[position].value = try emit_u8_case_flip(mut builder, current, to_upper, at)
+        }
+        builder.blocks[builder.current].locals.push(LocalEvent.Initialize(slot))
+    } else {
+        let place = try storage_place(mut builder, source, parsed, checked, expressions, signature, target, true)
+        let byte_type = builder.types.stored_type(place.value_type).or(place.value_type)
+        builder.emit_value(Operation.Ext(ExtOp.make(5u8, byte_type, place.slot)), byte_type, at)
+        let byte = try builder.pop_value(at)
+        let converted = try emit_u8_case_flip(mut builder, byte, to_upper, at)
+        builder.emit(Operation.Ext(ExtOp.make(6u8, byte_type, place.slot, converted.slot)), Scalar.Unit, at)
+        let _ = try builder.pop_value(at)
+    }
+    builder.emit_value(Operation.Unit, DataType.from_scalar(Scalar.Unit), at)
+}
+
 fn lower_scalar_method<region r>(mut builder: Builder<region r>, op: u8, recv: Value, arg0_opt: Value?, arg1_opt: Value?, result_ty: DataType?, at: Span): Unit throws LoweringError {
     let sc = try recv.scalar(at)
     if op >= 130u8 && op <= 135u8 {
@@ -2918,7 +3011,7 @@ fn lower_scalar_method<region r>(mut builder: Builder<region r>, op: u8, recv: V
     if op >= 58u8 && op <= 60u8 {
         let ext_k: u8 = if op == 58u8 { 9u8 } else if op == 59u8 { 10u8 } else { 11u8 }
         let opt_ty = builder.types.optional_data(CopyPayload.Scalar(sc))
-        builder.emit_value(Operation.Ext(ExtOp.make(ext_k, opt_ty, recv.slot, arg0.slot, 0usize, 0u8)), opt_ty, at)
+        builder.emit_value(Operation.Ext(ExtOp.make(ext_k, DataType.from_scalar(sc), recv.slot, arg0.slot)), opt_ty, at)
         let opt = try builder.pop_value(at)
         try unwrap_scalar_or_panic(mut builder, sc, opt, at)
         return
@@ -4883,6 +4976,19 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
             let recv = try builder.pop_value(span)
             let res_ty = value_type(mut builder.types, fact)
             try lower_scalar_method(mut builder, op, recv, arg0, arg1, res_ty, span)
+            return
+        },
+        Binding.ScalarMulAdd(_, _, _, _) => {
+            let carry = try builder.pop_value(span)
+            let addend = try builder.pop_value(span)
+            let factor = try builder.pop_value(span)
+            let recv = try builder.pop_value(span)
+            let present(res_ty) = value_type(mut builder.types, fact) else { throw LoweringError.Inconsistent(span) }
+            try lower_carrying_mul_add(mut builder, recv, factor, addend, carry, res_ty, span)
+            return
+        },
+        Binding.AsciiCase(to_upper, subject) => {
+            try lower_ascii_case_in_place(mut builder, source, parsed, checked, expressions, signature, subject, to_upper, span)
             return
         },
         Binding.TextSplit(kind, _, _) => {

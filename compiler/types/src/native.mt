@@ -496,7 +496,8 @@ extend TypeStore {
                 continue
             }
             if self.native_product(ty).is_present() || self.native_enumeration(ty).is_present() || self.is_array(ty) ||
-                self.is_optional(ty) || self.is_product(ty) || self.is_pointer(ty) || self.is_slice(ty) || self.is_erased(ty) {
+                self.is_optional(ty) || self.is_product(ty) || self.is_pointer(ty) || self.is_slice(ty) || self.is_erased(ty) ||
+                self.is_function_pointer(ty) || self.is_callable_entry(ty) {
                 { let copied0 = ty; payloads.push(copied0) }
             }
             if self.is_array(ty) || self.is_erased(ty) {
@@ -656,6 +657,9 @@ extend TypeStore {
             let _ = self.view_type(payload, ParameterMode.Mut)
             let rp = self.pointer_type(payload, ParameterMode.Read)
             let mp = self.pointer_type(payload, ParameterMode.Mut)
+            // Storage places for pointer-typed locals whose address is taken.
+            let _ = self.view_type(rp, ParameterMode.Mut)
+            let _ = self.view_type(mp, ParameterMode.Mut)
             if !self.is_pointer(payload) {
                 let _ = self.pointer_type(rp, ParameterMode.Read)
                 let _ = self.pointer_type(rp, ParameterMode.Mut)
@@ -1424,6 +1428,12 @@ extend TypeStore {
         self.effect_payload(value).is_present() || value.is_scalar(Scalar.Never)
     }
 
+    // A thin pointer or function pointer: one word a local can keep in storage.
+    pub fn is_word_pointer(value: DataType): bool {
+        let DataType.Store(ty) = value else { return false }
+        self.is_pointer(ty) || self.is_callable_entry(ty) || self.is_raw_byte_pointer(value)
+    }
+
     pub fn as_place(value: DataType): DataType? {
         if let present(scalar) = value.scalar() {
             return if scalar.has_scalar_storage() { present(self.place(Pointee.Scalar(scalar), PointerAccess.Mut)) } else { none }
@@ -1433,6 +1443,10 @@ extend TypeStore {
         }
         if let present(array) = self.array_of(value) {
             return present(self.place(Pointee.Array(array), PointerAccess.Mut))
+        }
+        if let DataType.Store(ty) = value, self.is_word_pointer(value),
+            let present(place) = self.find_place(Pointee.Store(ty), PointerAccess.Mut) {
+            return present(DataType.Store(place))
         }
         none
     }
@@ -1461,6 +1475,7 @@ extend TypeStore {
             Pointee.Scalar(scalar) => present(DataType.from_scalar(scalar)),
             Pointee.Product(id) => present(self.product_data(id)),
             Pointee.Enumeration(id) => if let PointerAccess.Read = access { present(self.enumeration_data(id)) } else { none },
+            Pointee.Store(ty) => if self.is_word_pointer(DataType.Store(ty)) { present(DataType.Store(ty)) } else { none },
             _ => none
         }
     }

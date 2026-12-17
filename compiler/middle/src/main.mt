@@ -940,6 +940,10 @@ fn eval_simple_index<region r>(mut builder: Builder<region r>, read source: Sour
         }
         return inner
     }
+    if idx_node.kind.is(NodeKind.Unary), try operator(source, idx_node) == b"*" {
+        let inner = try eval_simple_index(mut builder, source, parsed, checked, expressions, signature, child(parsed, idx_node, 0usize))
+        return try builder.load(inner, span)
+    }
     if idx_node.kind.is(NodeKind.Binary) {
         let lhs = try eval_simple_index(mut builder, source, parsed, checked, expressions, signature, child(parsed, idx_node, 0usize))
         let rhs = try eval_simple_index(mut builder, source, parsed, checked, expressions, signature, child(parsed, idx_node, 1usize))

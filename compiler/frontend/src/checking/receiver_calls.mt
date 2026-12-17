@@ -3430,6 +3430,16 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
         body.record(id, Fact(res, present(Binding.NumericCast(receiver_id)), none))
         return ReceiverCall.Checked(res)
     }
+    if (spelling == b"make_ascii_lowercase" || spelling == b"make_ascii_uppercase") &&
+        arguments.children.begin == arguments.children.end && !body.required_constant,
+        let present(val) = input, !value_is_non_scalar(context, val),
+        value_scalar(context, mut body, val).or(Scalar.I32).is(Scalar.U8),
+        let present(place) = placed.as_view() {
+        try loan_place(mut body, place, receiver_id, operand, receiver_node.span, reachable, LoanMode.Exclusive)
+        let res = present(ValueType.Concrete(Scalar.Unit))
+        body.record(id, Fact(res, present(Binding.AsciiCase(spelling == b"make_ascii_uppercase", receiver_id)), none))
+        return ReceiverCall.Checked(res)
+    }
     if !body.required_constant, let present(val) = input, !value_is_non_scalar(context, val),
         let sc = value_scalar(context, mut body, val).or(Scalar.I32), sc.integer_width() != 0u32 && integer_method.is_none() {
         if let present(result) = try check_scalar_receiver(context, mut body, id, receiver_id, arguments, member.span, sc, reachable) {
@@ -3942,6 +3952,32 @@ fn check_scalar_receiver<region r>(read context: Context<region r>, mut body: Bo
         let arg0 = if expected_argc >= 1u32 { child(parsed, arguments, 0u32) } else { NodeId(0u32) }
         let arg1 = if expected_argc >= 2u32 { child(parsed, arguments, 1u32) } else { NodeId(0u32) }
         body.record(id, Fact(res, present(Binding.ScalarMethod(op, receiver_id, arg0, arg1)), none))
+        return present(ReceiverCall.Checked(res))
+    }
+    if spelling == b"carrying_mul_add" {
+        if sc.is_signed() { throw CheckError(CheckPhase.Type, member, "unresolved method for this receiver type") }
+        if argc != 3u32 {
+            throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
+        }
+        let digit = ValueType.Concrete(sc)
+        var completes = true
+        for ai in arguments.children.begin..arguments.children.end {
+            let arg_node = parsed.children[ai as usize]
+            let av = try expression(context, mut body, arg_node, reachable && completes, false, false, present(digit))
+            try require_value_type(context, mut body, av, digit, node(parsed, arg_node).span)
+            completes = completes && av.is_present()
+        }
+        let tuple_id = if let present(key) = tuple_key_from_values(context.types.store, [digit, digit]),
+            let present(tid) = context.tuples.get(key) {
+            *tid
+        } else {
+            body.product_demand = present(ProductDemand.TupleExpr(context.owner.module_index, id,
+                alloc.vec.from_array([digit, digit]), member))
+            throw unsupported(member)
+        }
+        let res = if completes { present(ValueType.Product(tuple_id)) } else { none }
+        body.record(id, Fact(res, present(Binding.ScalarMulAdd(receiver_id, child(parsed, arguments, 0u32),
+            child(parsed, arguments, 1u32), child(parsed, arguments, 2u32))), none))
         return present(ReceiverCall.Checked(res))
     }
     if let present((op, expected_argc)) = scalar_overflowing_opcode(spelling) {

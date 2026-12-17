@@ -1635,7 +1635,10 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                     builder.emit_whole_read(id, span)
                     let position = try builder.local_position(id, span)
                     let value = builder.locals[position].value
-                    let loaded = if fact.pointer.is_present() { value }
+                    // A pointer-typed local in storage is read by loading the pointer out of it.
+                    let loaded = if let present(st) = builder.types.stored_type(value.value_type),
+                            builder.types.is_word_pointer(st) { try builder.load(value, span) }
+                        else if fact.pointer.is_present() { value }
                         else if !expressions.local_is_addressed(id), let present((_, PointerAccess.Mut)) = builder.types.scalar_place(value.value_type) { value }
                         else if let present(view) = fact.view, builder.types.is_place(view) || builder.types.pointer_of(view).is_present() { value }
                         else if let present(st) = builder.types.stored_type(value.value_type), owns_value(checked, builder.types, st) { value }

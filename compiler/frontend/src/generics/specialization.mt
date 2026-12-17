@@ -1712,6 +1712,8 @@ internal fn specialize_call<region r>(read context: Context<region r>, mut body:
 copy enum DirectCallbackTarget {
     Direct(FunctionId)
     ClosureEnv(ProductId, FunctionId, bool)
+    // A function-pointer value: its callable type and result type.
+    Value(DataType, DataType)
 }
 
 fn capture_data_type<region r>(read context: Context<region r>, mut body: Body, value: ValueType): DataType? {
@@ -2135,6 +2137,18 @@ fn direct_callback_argument<region r>(read context: Context<region r>, mut body:
         }
         return DirectCallbackTarget.ClosureEnv(env_id, invoke_fn, false)
     }
+    if let present(ValueType.Callable(callable)) = actual {
+        let signature = read context.declarations[0usize].callables[callable]
+        if signature.parameters.len() != expected_arity {
+            throw CheckError(CheckPhase.Type, item.span, "callable parameter count does not match its bound")
+        }
+        // The bound is called from safe generic code, so the pointer's type must not require more.
+        if signature.unsafe_call || signature.c_abi || signature.error.is_present() || signature.outcome.is_present() {
+            throw unsupported(item.span)
+        }
+        let result = signature.result
+        return DirectCallbackTarget.Value(context.types.store.callable_data(callable), result)
+    }
     throw unsupported(item.span)
 }
 
@@ -2341,11 +2355,11 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
         }
         if let GenericType.DirectCallback(slot, bound) = parameter {
             let cb_target = try direct_callback_argument(context, mut body, argument, declaration, bound, inferred)
-            let target = match cb_target {
-                DirectCallbackTarget.Direct(t) => t,
-                DirectCallbackTarget.ClosureEnv(_, t, _) => t
+            let result = match cb_target {
+                DirectCallbackTarget.Direct(t) | DirectCallbackTarget.ClosureEnv(_, t, _) =>
+                    context.declarations[t.module_index].functions[t.index].result,
+                DirectCallbackTarget.Value(_, result) => result
             }
-            let result = context.declarations[target.module_index].functions[target.index].result
             let res_tid = result.id()
             if context.types.store.is_ordering(result) || context.types.store.read_atomic_of(result).is_present() || context.types.store.byte_slice_pointer_of(result).is_present() ||
                 context.types.store.tracked_slice_of(result).is_present() &&
@@ -2391,6 +2405,14 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
                 DirectCallbackTarget.ClosureEnv(env_id, _, _) => {
                     let env_tid = context.types.store.product_data(env_id).id()
                     let callback = GenericArgument.Store(env_tid)
+                    if let present(previous) = inferred[slot], previous.key() != callback.key() {
+                        throw CheckError(CheckPhase.Type, span, "conflicting inferred callback types")
+                    }
+                    try require_concrete_bounds(context, generic.bounds[slot], callback, span)
+                    inferred[slot] = present(callback)
+                },
+                DirectCallbackTarget.Value(callable, _) => {
+                    let callback = GenericArgument.Store(callable.id())
                     if let present(previous) = inferred[slot], previous.key() != callback.key() {
                         throw CheckError(CheckPhase.Type, span, "conflicting inferred callback types")
                     }
