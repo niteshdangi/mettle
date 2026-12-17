@@ -280,6 +280,8 @@ fn discover_modules(mut loaded: PackageSources, mut seen: Map<path.PathBuf, Unit
         }
         if mount_libraries {
             var references = library_references(source_file(loaded.sources, owner), loaded.sources[owner].items)
+            // `core`'s methods on built-in types (`slice.get`, `.iter()`) need no import.
+            if owner == 0usize { references.push((LibraryRoot.Core, Span(0u32, 0u32, 0u32))) }
             if owner == 0usize && harness_build {
                 references.push((LibraryRoot.Std, Span(0u32, 0u32, 0u32)))
                 references.push((LibraryRoot.Core, Span(0u32, 0u32, 0u32)))

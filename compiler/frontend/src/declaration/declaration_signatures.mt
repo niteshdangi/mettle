@@ -1929,6 +1929,8 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                 }
                 if access == b"take", let present(product) = store.product_of(resolved),
                     !layouts[product.module_index][product.index].value_eligible &&
+                    // A region wrapper moves as the views it holds.
+                    declarations[product.module_index].products[product.index].regions.is_empty() &&
                     !owned_product_value(store, declarations, layouts, product) {
                     throw unsupported(annotation.span)
                 }
