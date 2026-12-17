@@ -319,6 +319,71 @@ fn reference_shape(read bytes: [u8], read tokens: [Token]): bool {
     true
 }
 
+fn is_blank(read text: [u8]): bool {
+    for ch in text { if ch != b' ' && ch != b'\t' && ch != b'\n' && ch != b'\r' { return false } }
+    true
+}
+
+// A parameter or generic parameter the template declares must stay distinct from a captured
+// identifier spelled the same way, so the template's uses of that name are renamed.
+fn separate_binders(mut pieces: List<Piece>) {
+    var significant_pieces = List<usize>()
+    for index in 0usize..pieces.len() {
+        if !is_blank(pieces[index].bytes.as_slice()) { significant_pieces.push(index) }
+    }
+    var colliding = List<List<u8>>()
+    for position in 1usize..significant_pieces.len() {
+        let index = significant_pieces[position]
+        if let PieceOrigin.Template = pieces[index].origin {} else { continue }
+        if position + 1usize >= significant_pieces.len() { continue }
+        let before = pieces[significant_pieces[position - 1usize]].bytes.as_slice()
+        let after = pieces[significant_pieces[position + 1usize]].bytes.as_slice()
+        let binding_statement = (before == b"let" || before == b"var") && (after == b":" || after == b"=")
+        let annotated = after == b":" && (before == b"(" || before == b"," || before == b"<" ||
+            before == b"take" || before == b"read" || before == b"mut")
+        let generic = before == b"<" && (after == b">" || after == b",") && position >= 2usize &&
+            pieces[significant_pieces[position - 2usize]].bytes.as_slice() == b"extend"
+        if !(binding_statement || annotated || generic) { continue }
+        let spelled = pieces[index].bytes.as_slice()
+        for other in significant_pieces.as_slice() {
+            if let PieceOrigin.Argument = pieces[other].origin, pieces[other].bytes.as_slice() == spelled {
+                colliding.push(spelled.to_vec())
+                break
+            }
+        }
+    }
+    if colliding.is_empty() { return }
+    for position in 0usize..significant_pieces.len() {
+        let index = significant_pieces[position]
+        if let PieceOrigin.Template = pieces[index].origin {} else { continue }
+        if position > 0usize && pieces[significant_pieces[position - 1usize]].bytes.as_slice() == b"." { continue }
+        var matched = false
+        for spelled in colliding.as_slice() {
+            if spelled.as_slice() == pieces[index].bytes.as_slice() { matched = true }
+        }
+        if matched { pieces[index].bytes.extend_from_slice(b"__item") }
+    }
+}
+
+fn mark_template_calls(mut pieces: List<Piece>) {
+    var candidate: usize? = none
+    var before: List<u8> = List<u8>()
+    for index in 0usize..pieces.len() {
+        if is_blank(pieces[index].bytes.as_slice()) { continue }
+        let text = pieces[index].bytes.as_slice().to_vec()
+        if text.as_slice() == b"(", let present(found) = candidate {
+            pieces[found].reference = true
+        }
+        candidate = none
+        let template = if let PieceOrigin.Template = pieces[index].origin { true } else { false }
+        if template && before.as_slice() != b"." && before.as_slice() != b"fn" && !text.is_empty() {
+            let first = text[0usize]
+            if (first >= b'a' && first <= b'z') || first == b'_' { candidate = present(index) }
+        }
+        before = take text
+    }
+}
+
 fn parse_matcher(read bytes: [u8], read tokens: List<Token>, start: usize, end: usize,
     mut slots: Map<List<u8>, Slot>, mut slot_depths: List<usize>, depth: usize,
     mut nodes: List<MatcherNode>, mut collected_slots: List<usize>,
@@ -1018,6 +1083,7 @@ extend<region r> ItemScope<region r> {
             replacements.push(Replacement(begin, end, take replacement))
         }
         for index in references.as_slice() { edit.tokens[index].reference = true }
+        separate_binders(mut edit.tokens)
         if calls.is_empty() { return take edit }
         replacements.reverse()
         var output = List<Piece>()
@@ -1164,6 +1230,7 @@ fn item_calls(read edit: Edit, read arguments: Arguments, read parsed: Parsed,
             calls.push(item)
             continue
         }
+        if item.kind.is(NodeKind.Constant) { continue }
         if !item.kind.is(NodeKind.Function) { throw ExpansionError(edit.span, ExpansionFault.Item) }
         let body = child(parsed, item, item.children.end - item.children.begin - 1u32)
         var fixed_body = false
@@ -1185,23 +1252,7 @@ fn item_calls(read edit: Edit, read arguments: Arguments, read parsed: Parsed,
         }
         var index = item.children.begin
         while index < item.children.end {
-            let part = parsed.nodes[parsed.children[index as usize].index as usize]
-            if part.kind.is(NodeKind.Name) {
-                let piece = arguments.piece_at(part.span.begin as usize)
-                let from_argument = if let PieceOrigin.Argument = edit.tokens[piece].origin { true } else { false }
-                if !from_argument {
-                    if !fixed_body || index != item.children.begin || item.children.end - index != 4u32 {
-                        throw ExpansionError(edit.span, ExpansionFault.Hygiene)
-                    }
-                    let parameters = child(parsed, item, 1u32)
-                    let result = child(parsed, item, 2u32)
-                    if !parameters.kind.is(NodeKind.Parameters) || parameters.children.begin != parameters.children.end ||
-                        !result.kind.is(NodeKind.TypeName) || result.children.end - result.children.begin != 1u32 {
-                        throw ExpansionError(edit.span, ExpansionFault.Hygiene)
-                    }
-                }
-                break
-            }
+            if parsed.nodes[parsed.children[index as usize].index as usize].kind.is(NodeKind.Name) { break }
             index += 1u32
         }
         if index == item.children.end { throw ExpansionError(edit.span, ExpansionFault.Item) }
@@ -1265,6 +1316,10 @@ fn materialize(read definition: [u8], read definition_syntax: Parsed, declaratio
             let last = output.pieces.len() - 1usize
             let field = if let Substitution.Trivia(_) = nodes[rule.output.root_end - 1usize] { last - 1usize } else { last }
             output.pieces[field].reference = true
+        }
+        if !item && !rule.output.reference && declaration.span.source != invocation.span.source {
+            // A function the template calls by its bare name resolves where the macro is defined.
+            mark_template_calls(mut output.pieces)
         }
         if !item {
             var local_names = List<List<u8>>()

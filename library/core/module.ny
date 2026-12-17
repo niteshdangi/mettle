@@ -92,6 +92,7 @@ pub module float
 pub module fmt
 pub module future
 pub module hash
+pub module hint
 pub module iter
 pub module marker
 pub module mem

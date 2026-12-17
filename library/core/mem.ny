@@ -209,3 +209,8 @@ type SliceCloneGuard<T> {
         unsafe { super.slice.drop_values(self.data, count) }
     }
 }
+
+// Exchanges two values in place without moving either out of an initialized place.
+pub fn swap<T>(mut a: T, mut b: T): Unit {
+    unsafe { core.ptr.swap(core.ptr.from_mut(mut a), core.ptr.from_mut(mut b)) }
+}

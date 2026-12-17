@@ -1074,6 +1074,80 @@ extend<region r> Parser<region r> {
         self.advance()
         try self.finish(NodeKind.Interpolation, start, mark, none)
     }
+    // `panic_fmt("a {} b", x)` is the recipe of the f-string it spells: the literal's text becomes
+    // the pieces and each further argument a hole. Anything else is left for the checker.
+    mut fn format_panic_template(callee_mark: usize, argument_mark: usize): Unit throws Failure {
+        if self.pending.len() < argument_mark + 2usize { return }
+        let callee = self.result.nodes[self.pending[callee_mark].index as usize]
+        if callee.span.end - callee.span.begin < 9u32 { return }
+        if read self.bytes[(callee.span.end - 9u32) as usize..callee.span.end as usize] != b"panic_fmt" { return }
+        let literal = self.result.nodes[self.pending[argument_mark].index as usize]
+        if !literal.kind.is(NodeKind.Text) || literal.span.end - literal.span.begin < 2u32 { return }
+        let first = literal.span.begin as usize
+        let last = literal.span.end as usize - 1usize
+        if self.bytes[first] != b'"' || self.bytes[last] != b'"' { return }
+        for index in (argument_mark + 1usize)..self.pending.len() {
+            if self.result.nodes[self.pending[index].index as usize].kind.is(NodeKind.NamedArgument) { return }
+        }
+        var breaks = List<usize>()
+        var at = first + 1usize
+        while at < last {
+            let byte = self.bytes[at]
+            if byte == b'\\' {
+                // The braces of `\u{..}` belong to the escape.
+                if at + 2usize < last && self.bytes[at + 1usize] == b'u' && self.bytes[at + 2usize] == b'{' {
+                    while at < last && self.bytes[at] != b'}' { at += 1usize }
+                    at += 1usize
+                } else { at += 2usize }
+                continue
+            }
+            if byte != b'{' && byte != b'}' { at += 1usize; continue }
+            if at + 1usize < last && self.bytes[at + 1usize] == byte { at += 2usize; continue }
+            if byte != b'{' || at + 1usize >= last || self.bytes[at + 1usize] != b'}' { return }
+            let found = at
+            breaks.push(found)
+            at += 2usize
+        }
+        if breaks.len() != self.pending.len() - argument_mark - 1usize { return }
+        var holes = List<NodeId>()
+        for index in (argument_mark + 1usize)..self.pending.len() {
+            let held = self.pending[index]
+            holes.push(held)
+        }
+        self.pending.truncate(argument_mark)
+        let parts_mark = self.pending.len()
+        var piece_begin = first + 1usize
+        for index in 0usize..(breaks.len() + 1usize) {
+            let piece_end = if index < breaks.len() { breaks[index] } else { last }
+            if piece_end > piece_begin {
+                try self.append_node(NodeKind.FormatPiece, Span(self.source, piece_begin as u32, piece_end as u32), literal.tokens, none)
+            }
+            if index < breaks.len() {
+                let value = holes[index]
+                let hole = self.result.nodes[value.index as usize]
+                try self.append_node(NodeKind.FormatHole, hole.span, hole.tokens, present(value))
+                piece_begin = breaks[index] + 2usize
+            }
+        }
+        let children_begin = self.result.children.len() as u32
+        for index in parts_mark..self.pending.len() {
+            let part = self.pending[index]
+            self.result.children.push(part)
+        }
+        let children = IndexRange(children_begin, self.result.children.len() as u32)
+        self.pending.truncate(parts_mark)
+        let id = NodeId(self.result.nodes.len() as u32)
+        self.result.nodes.push(SyntaxNode(NodeKind.Interpolation, literal.span, literal.tokens, children, none, false))
+        self.pending.push(id)
+    }
+    mut fn append_node(kind: NodeKind, span: Span, tokens: IndexRange, child: NodeId?): Unit throws Failure {
+        if self.result.nodes.len() >= 67108864usize { try self.fail("syntax node limit exceeded", Phase.Limit) }
+        let begin = self.result.children.len() as u32
+        if let present(value) = child { self.result.children.push(value) }
+        let id = NodeId(self.result.nodes.len() as u32)
+        self.result.nodes.push(SyntaxNode(kind, span, tokens, IndexRange(begin, self.result.children.len() as u32), none, false))
+        self.pending.push(id)
+    }
     mut fn pointer_type_ahead(): bool {
         if !self.at("ptr") { return false }
         let position = self.position
@@ -1216,6 +1290,7 @@ extend<region r> Parser<region r> {
                 self.suppressed += 1
                 self.refresh()
                 try self.sequence(")", "expected ')'")
+                if self.pending.len() > mark { try self.format_panic_template(mark, argument_mark) }
                 try self.finish(NodeKind.Arguments, arguments, argument_mark, none)
                 try self.finish(NodeKind.Call, start, mark, none)
             } else if self.consume("[") {
