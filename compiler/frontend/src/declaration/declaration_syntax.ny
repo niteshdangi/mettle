@@ -1045,7 +1045,7 @@ internal fn signature_syntax(read bytes: [u8], read parsed: Parsed, item: Syntax
     (try name(bytes, parsed, identifier), child(parsed, item, offset + 2u32 + extra), take ids, take locals)
 }
 
-fn literal_array_count(read bytes: [u8], extent: SyntaxNode): usize throws CheckError {
+internal fn literal_array_count(read bytes: [u8], extent: SyntaxNode): usize throws CheckError {
     if !extent.kind.is(NodeKind.Integer) { throw unsupported(extent.span) }
     let (_, count) = try integer(read bytes[extent.span.begin as usize..extent.span.end as usize], extent.span)
     if count > usize.MAX as u128 { throw CheckError(CheckPhase.Type, extent.span, "array size exceeds target address space") }

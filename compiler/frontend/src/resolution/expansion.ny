@@ -413,15 +413,18 @@ fn module_at_offset(read boundaries: List<(u32, usize)>, offset: u32): usize {
 fn macro_reference_scopes(read sources: List<SourceModule>, file: usize, read origins: [Origin]): List<(u32, usize)> throws CheckError {
     var references = List<(u32, usize)>()
     var boundaries = List<(u32, usize)>()
+    var boundary_file: usize? = none
     for origin in origins {
         if !origin.reference { continue }
         let authored = origin.spelling
         let present(site) = origin.invocation else { throw unsupported(authored) }
-        if authored.source as usize != file || site.source as usize != file {
-            throw unsupported(site)
-        }
-        if boundaries.is_empty() {
-            boundaries = try file_module_boundaries(sources, file)
+        if site.source as usize != file { throw unsupported(site) }
+        // A macro from another file resolves its names in that file's modules.
+        let declared_in = authored.source as usize
+        let cached = if let present(found) = boundary_file { found == declared_in } else { false }
+        if !cached {
+            boundaries = try file_module_boundaries(sources, declared_in)
+            boundary_file = present(declared_in)
         }
         references.push((origin.start as u32, module_at_offset(boundaries, authored.begin)))
     }

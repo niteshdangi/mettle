@@ -7,6 +7,8 @@ import nylon_syntax.{ IndexRange, NodeId, NodeKind, Parsed, SyntaxNode }
 import nylon_types.{ CallableSignature, DataType, EffectPayload, EnumId, FieldType, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeId, TypeIdentity }
 import nylon_types.store.records.AggregateKind
 import super.type_registry.{ TypeRegistry, pointer_identity, register_tuple_product }
+import super.super.checking.store_support.scalar_to_store
+import super.super.declaration.declaration_syntax.literal_array_count
 import super.super.{ AliasId, AliasState, CheckError, CheckPhase, Declarations, FunctionId, Local, ModuleVisibility, NominalType, ProductApplications, ProductField, ProductHeader, ProductParameter, ProductState, SourceFile, SourceModule, ValueType, all_default_parameters, annotation_nominal, atomic_scalar_field, byte_slice_annotation, child, concrete_nominal, field_effect_payload, generic_type_argument, intern_enum_application, intern_product_application, intern_ref_cell, name, node, primitive_scalar, product_field_type, product_pointee, ref_cell_application, scalar_array_annotation, scalar_type, source_file, thin_pointer_access, unsupported }
 
 internal copy enum TypeBindings { Empty, Outer, Local(usize) }
@@ -1297,6 +1299,94 @@ fn append_callable_key(read store: nylon_types.TypeStore, mut key: List<usize>, 
         } else if let present((id, place_access)) = store.product_place(value), let PointerAccess.Mut = place_access { key.push(3usize); key.push(id.module_index); key.push(id.index)         } else if let present((scalar, place_access)) = store.scalar_place(value), let PointerAccess.Mut = place_access { key.push(11usize); key.push(scalar as usize) } else if let present((id, place_access)) = store.product_place(value), let PointerAccess.Read = place_access { key.push(9usize); key.push(id.module_index); key.push(id.index) } else if let present(scalar) = value.scalar() { key.push(0usize); key.push(scalar as usize) } else if let present(id) = store.product_of(value) { key.push(4usize); key.push(id.module_index); key.push(id.index) } else if let present(id) = store.enumeration_of(value) { key.push(5usize); key.push(id.module_index); key.push(id.index)         } else if let present(id) = store.read_byte_product_of(value) { key.push(10usize); key.push(id.module_index); key.push(id.index) } else if let present(SliceBacking.Anonymous) = store.text_backing_of(value) { key.push(2usize) } else { core.panic.panic("unsupported callable key") }
 }
 
+// The store type of a scalar, declared or already recorded annotation.
+fn annotation_data(read store: nylon_types.TypeStore, read bytes: [u8], read parsed: Parsed,
+    read declarations: List<Declarations>, owner: usize, annotation: SyntaxNode): DataType? {
+    var current = annotation
+    while current.kind.is(NodeKind.TypeGroup) && current.children.end - current.children.begin == 1u32 {
+        current = node(parsed, parsed.children[current.children.begin as usize])
+    }
+    if let present(found) = declarations[owner].typed_annotations.get(current.span.begin) { return present(DataType.Store(*found)) }
+    if !current.kind.is(NodeKind.TypeName) || current.children.end - current.children.begin != 1u32 { return none }
+    if let success(scalar) = capture scalar_type(bytes, current) { return present(DataType.from_scalar(scalar)) }
+    let spelling = read bytes[current.span.begin as usize..current.span.end as usize]
+    let nominal: NominalType? = if let present(found) = declarations[owner].type_names.get(spelling.to_vec()) {
+        present(*found)
+    } else if let present(imported) = declarations[owner].imports.get(spelling.to_vec()) {
+        imported.nominal
+    } else { none }
+    let id: TypeId? = match nominal {
+        present(NominalType.Product(product)) =>
+            if declarations[product.module_index].products[product.index].parameters.is_empty() {
+                store.product_id_type(product)
+            } else { none },
+        present(NominalType.Enumeration(enumeration)) =>
+            if declarations[enumeration.module_index].enumerations[enumeration.index].parameters.is_empty() {
+                store.enumeration_id_type(enumeration)
+            } else { none },
+        _ => none
+    }
+    let present(found) = id else { return none }
+    present(DataType.Store(found))
+}
+
+// Annotation-only uses (`alias F = fn(i32): i32`, `for<region r> fn(..)`, a `[i32]` type argument)
+// look the type up by span.
+internal fn record_callable_annotations(mut store: nylon_types.TypeStore, read sources: List<SourceModule>,
+    mut declarations: List<Declarations>): Unit {
+    for owner in 0usize..sources.len() {
+        let parsed = read source_file(sources, owner).syntax
+        let bytes = source_file(sources, owner).bytes.as_slice()
+        for item in parsed.nodes.as_slice() {
+            if item.kind.is(NodeKind.TypeSlice) && item.children.end - item.children.begin == 1u32,
+                !declarations[owner].typed_annotations.contains_key(item.span.begin) {
+                let element = node(parsed, child(parsed, item, 0u32))
+                if let success(scalar) = capture scalar_type(bytes, element) {
+                    let tid = store.slice_type(scalar_to_store(scalar))
+                    let _ = declarations[owner].typed_annotations.insert(item.span.begin, tid)
+                }
+                continue
+            }
+            // An array of a declared type, such as `[Key; 4]`.
+            if item.kind.is(NodeKind.TypeArray) && item.children.end - item.children.begin == 2u32,
+                !declarations[owner].typed_annotations.contains_key(item.span.begin) {
+                let element = node(parsed, child(parsed, item, 0u32))
+                if let success(_) = capture scalar_type(bytes, element) { continue }
+                if let success(count) = capture literal_array_count(bytes, node(parsed, child(parsed, item, 1u32))),
+                    let present(payload) = annotation_data(store, bytes, parsed, declarations, owner, element) {
+                    let extent = store.constant(TypeId.usize(), count as i64)
+                    let tid = store.array_type(payload.id(), extent)
+                    let _ = declarations[owner].typed_annotations.insert(item.span.begin, tid)
+                }
+                continue
+            }
+            // Outcomes of declared types are interned here, inner ones first, since signature
+            // resolution only reads the store.
+            if item.kind.is(NodeKind.TypeOutcome) && item.children.end - item.children.begin == 2u32 {
+                let arguments = node(parsed, child(parsed, item, 1u32))
+                if arguments.children.end - arguments.children.begin != 2u32 { continue }
+                let success(ok_syntax) = capture generic_type_argument(parsed, child(parsed, arguments, 0u32)) else { continue }
+                let success(err_syntax) = capture generic_type_argument(parsed, child(parsed, arguments, 1u32)) else { continue }
+                let present(ok) = annotation_data(store, bytes, parsed, declarations, owner, ok_syntax) else { continue }
+                let present(err) = annotation_data(store, bytes, parsed, declarations, owner, err_syntax) else { continue }
+                if let present(ok_payload) = store.effect_payload(ok), let present(err_payload) = store.effect_payload(err) {
+                    let interned = store.outcome_data(OutcomeType(ok_payload, err_payload))
+                    let _ = declarations[owner].typed_annotations.insert(item.span.begin, interned.id())
+                }
+                continue
+            }
+            var callable = item
+            if item.kind.is(NodeKind.TypeFor) && item.children.end > item.children.begin {
+                callable = node(parsed, child(parsed, item, item.children.end - item.children.begin - 1u32))
+            }
+            if !callable.kind.is(NodeKind.TypeCallable) { continue }
+            let present(id) = declarations[owner].callable_types.get(callable.span.begin) else { continue }
+            let tid = store.callable_data(*id).id()
+            let _ = declarations[owner].typed_annotations.insert(item.span.begin, tid)
+        }
+    }
+}
+
 internal fn collect_callable_types(mut store: nylon_types.TypeStore, read sources: List<SourceModule>, mut declarations: List<Declarations>,
     read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>): Unit {
     var interned = Map<List<usize>, usize>()
@@ -1332,20 +1422,6 @@ internal fn collect_callable_types(mut store: nylon_types.TypeStore, read source
     for id in 0usize..declarations[0usize].callables.len() {
         let _ = store.define_native_callable(id, read declarations[0usize].callables[id])
         if let present(err) = declarations[0usize].callables[id].error { let _ = store.optional_data(err) }
-    }
-    // Annotation-only uses (`alias F = fn(i32): i32`, `for<region r> fn(..)`) look the type up by span.
-    for owner in 0usize..sources.len() {
-        let parsed = read source_file(sources, owner).syntax
-        for item in parsed.nodes.as_slice() {
-            var callable = item
-            if item.kind.is(NodeKind.TypeFor) && item.children.end > item.children.begin {
-                callable = node(parsed, child(parsed, item, item.children.end - item.children.begin - 1u32))
-            }
-            if !callable.kind.is(NodeKind.TypeCallable) { continue }
-            let present(id) = declarations[owner].callable_types.get(callable.span.begin) else { continue }
-            let tid = store.callable_data(*id).id()
-            let _ = declarations[owner].typed_annotations.insert(item.span.begin, tid)
-        }
     }
 }
 

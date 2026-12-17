@@ -97,6 +97,12 @@ internal fn ref_cell_application(read sources: List<SourceModule>, read declarat
 internal fn product_pointee(read sources: List<SourceModule>, read declarations: List<Declarations>,
     read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>,
     from: usize, self_type: ProductId?, annotation: SyntaxNode): Pointee throws CheckError {
+    // `Poll<(Outcome<u16, u8>)>`: parentheses name the type inside them.
+    if annotation.kind.is(NodeKind.TypeGroup) && annotation.children.end - annotation.children.begin == 1u32 {
+        let parsed = read source_file(sources, from).syntax
+        return try product_pointee(sources, declarations, mounts, libraries, from, self_type,
+            node(parsed, child(parsed, annotation, 0u32)))
+    }
     if annotation.kind.is(NodeKind.TypeOwner) || annotation.kind.is(NodeKind.TypePinned) {
         // Owner types are allocation-library products (see type_resolution owner_origin).
         if let present(id) = declarations[from].product_applications.get(annotation.span.begin) {

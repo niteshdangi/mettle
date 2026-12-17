@@ -3,7 +3,7 @@ import nylon_foundation.Span
 import nylon_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode }
 import nylon_types.{ DataType, EffectPayload, FieldType, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeIdentity }
 import super.super.{ ArrayOperand, Binding, Body, CheckError, CheckPhase, Context, Fact, FunctionDeclaration, FunctionId, GenericArgument, GenericSignature, GenericType, InherentOwner, IndirectEffect, NominalType, ProductDemand, Specialization, SpecializationArguments, SpecializedEffect, ValueType }
-import super.super.{ byte_pointer_intrinsic, call_argument, caller_location, check_pointer_method, checked_fact, checked_place, checked_type_identity, child, constructor_target, consuming_operand, declared_module, dependent_product_instance, expression, finish_expression, format_argument, function_target, generated_constructor, generic_type_argument, has_generic_extension_member, inherent_method_declaration, inside_module, intrinsic_path, loan_place, macro_reference_scope, module_target, name, named_type_identity, node, object_layout, operator_span, owned_product_value, pointer_method, primitive_scalar, product_pointee, readonly_array, record_read_wrappers, ref_cell_new_root, ref_cell_payload, require_call_safety, require_type, signature_type, source_file, specialize_call, specialize_read_call, specialize_typed_call, static_method_path, substitute, take_owned_place, thin_pointee, thin_pointer_access, type_query, type_query_annotation, ungroup, unshadowed_core, unsupported, value_field_type, visible_at, visible_nominal }
+import super.super.{ byte_pointer_intrinsic, call_argument, caller_location, check_pointer_method, checked_fact, checked_place, checked_type_identity, child, constructor_target, consuming_operand, declared_module, dependent_product_instance, expression, finish_expression, format_argument, function_target, generated_constructor, generic_type_argument, has_generic_extension_member, inherent_method_declaration, inside_module, intrinsic_path, loan_place, macro_reference_scope, module_target, name, named_type_identity, node, object_layout, operator_span, owned_product_value, pointer_method, primitive_scalar, product_pointee, readonly_array, record_read_wrappers, ref_cell_new_root, ref_cell_payload, require_call_safety, require_type, scalar_witness_method, signature_type, source_file, specialize_call, specialize_read_call, specialize_typed_call, static_method_path, substitute, take_owned_place, thin_pointee, thin_pointer_access, type_query, type_query_annotation, ungroup, unshadowed_core, unsupported, value_field_type, visible_at, visible_nominal }
 import super.super.interface_solving.interface_conformance.interface_application
 import super.super.types.nominal_types.{ annotation_nominal, byte_slice_annotation, product_field_type, product_member, read_product_type }
 import super.super.types.type_resolution.copy_payload_from_pointee
@@ -449,11 +449,16 @@ internal fn call_expression<region r>(read context: Context<region r>, mut body:
     let intrinsic_scope = macro_reference_scope(context.source, path.span.begin)
     if arguments.children.end - arguments.children.begin == 1u32,
         try intrinsic_path(context, body, path, b"fn_addr", intrinsic_scope) {
-        let arg = node(parsed, child(parsed, arguments, 0u32))
-        if arg.kind.is(NodeKind.Name), let present(local_fn) = context.resolve(body, try name(bytes, parsed, arg)),
-            let present(ValueType.Closure(_)) = local_fn.scalar {
+        // The address of a function pointer lowers like `pointer.addr()`.
+        let argument = child(parsed, arguments, 0u32)
+        let value = try expression(context, mut body, argument, reachable)
+        if value.is_none() { return none }
+        let present(ValueType.Callable(_)) = value else {
             throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types")
         }
+        let result = present(ValueType.Concrete(Scalar.Usize))
+        body.record(id, Fact(result, present(Binding.Ext(1u8, 0u8, argument, NodeId(0u32), NodeId(0u32))), none))
+        return result
     }
     if try intrinsic_path(context, body, path, b"black_box", intrinsic_scope, b"hint") {
         if body.required_constant {
@@ -1505,7 +1510,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                     throw unsupported(callee.span)
                 }
             } else if let InherentOwner.Enumeration(enumeration) = method_owner {
-                if has_generic_enum_extension_member(context.sources, context.declarations, context.package_mounts,
+                if has_generic_enum_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
                     context.libraries, enumeration, method_name) {
                     body.product_demand = present(ProductDemand.GenericEnumMethod(enumeration, take method_name, callee.span))
                     throw unsupported(callee.span)
@@ -1563,6 +1568,14 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
     } else {
         var module_index = scope
         var identifier_node = callee
+        // `bool.default()`: a static method a primitive gets from an interface implementation.
+        if callee.kind.is(NodeKind.Field), node(parsed, child(parsed, callee, 0u32)).kind.is(NodeKind.Name) {
+            let owner = node(parsed, child(parsed, callee, 0u32))
+            if let present(scalar) = primitive_scalar(read bytes[owner.span.begin as usize..owner.span.end as usize]),
+                let present(witness) = try scalar_witness_method(context, scalar, none, node(parsed, child(parsed, callee, 1u32))) {
+                return DirectCallTarget.Resolved(witness)
+            }
+        }
         if callee.kind.is(NodeKind.Field) {
             try require_callable_type_member(context, body, scope, callee)
             module_index = try module_target(context, body, node(parsed, child(parsed, callee, 0)), callee.span)
@@ -2523,7 +2536,9 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                             ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.RegionProduct(p, _) | ValueType.MutReceiverResult(p) =>
                                 GenericArgument.Store(context.types.store.product_data(p).id()),
                             ValueType.Store(tid) => GenericArgument.Store(store_unwrap_view(context, tid).0),
-                            _ => { throw unsupported(span) }
+                            // `mut value: T` over a scalar, text or enumeration place infers `T` from its value.
+                            _ => if let present(identity) = generic_arg_from_value(context, mut body, value) { identity }
+                                else { throw unsupported(span) }
                         }
                         if let present(previous) = inferred[slot] {
                             if previous.key() != identity.key() {
@@ -3135,6 +3150,18 @@ fn generic_application_call<region r>(read context: Context<region r>, mut body:
         let target = try caller_location(context, callee, arguments, scope)
         let result = present(ValueType.Product(target))
         body.record(id, Fact(result, present(Binding.CallerLocation(target)), none))
+        return result
+    }
+    if try intrinsic_path(context, body, path, b"variant_ordinal", definition_scope) {
+        // The enum tag of a value widened to `usize`; 0 for a type that is not an enum.
+        if arguments.children.end - arguments.children.begin != 1u32 {
+            throw CheckError(CheckPhase.Type, arguments.span, "primitive operation requires exactly one operand")
+        }
+        let argument = child(parsed, arguments, 0u32)
+        let value = try expression(context, mut body, argument, reachable, false, false, none, false, false, true)
+        if value.is_none() { return none }
+        let result = present(ValueType.Concrete(Scalar.Usize))
+        body.record(id, Fact(result, present(Binding.Ext(90u8, 0u8, argument, NodeId(0u32), NodeId(0u32))), none))
         return result
     }
     if let present((root, identity)) = take try type_query(context, path), unshadowed_core(context, body, root, definition_scope) {

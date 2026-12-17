@@ -952,7 +952,8 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                 if node(parsed, argument).kind.is(NodeKind.NamedArgument) {
                     throw CheckError(CheckPhase.Type, node(parsed, argument).span, "intrinsic calls do not accept named arguments")
                 }
-                let value = try expression(context, mut body, argument, reachable, true, false, expected)
+                // `mut (*packet).future` pins the value where it is, so it is a place, not a move.
+                let value = try expression(context, mut body, argument, reachable, true, false, expected, false, false, true)
                 body.record(id, Fact(value, present(Binding.BlackBox(argument)), none))
                 return true
             }

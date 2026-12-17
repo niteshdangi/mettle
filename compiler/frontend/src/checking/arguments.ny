@@ -857,7 +857,18 @@ internal fn check_slice_range<region r>(read context: Context<region r>, mut bod
     }
     let view = if !completes { none }
         else if let present(ValueType.ByteArray(_)) = base { present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) }
-        else if let present(ValueType.Product(_) | ValueType.ReadProduct(_)) = base { present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) }
+        else if let present(ValueType.Product(product) | ValueType.ReadProduct(product)) = base {
+            // A `List<T>` slices into its elements; other products here are byte containers.
+            let header = read context.declarations[product.module_index].products[product.index]
+            var element = SliceElement.Byte
+            if let present(app) = header.application.as_view(), !app.arguments.is_empty(),
+                context.declarations[app.origin.module_index].products[app.origin.index].name.as_slice() == b"List",
+                let present(pointee) = context.types.store.identity_pointee(app.arguments[0usize]),
+                let present(found) = SliceElement.from_pointee(pointee) {
+                element = found
+            }
+            present(ValueType.TrackedSlice(element, SliceBacking.Anonymous))
+        }
         else if let present(ValueType.Store(tid)) = base {
             if let present((elem, _)) = context.types.store.array_parts(tid) {
                 if elem.same(nylon_types.TypeId.u8()) { present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) }

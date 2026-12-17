@@ -25,7 +25,7 @@ import declaration.declaration_signatures.resolve_signatures;
 import interface_solving.interfaces;
 import interface_solving.interface_conformance.materialize_regional_witness;
 import generics.specialization.specialize_consuming_method;
-import types.type_resolution.{ collect_callable_types, collect_erased_types, copy_payload_from_pointee, fill_erased_shapes, tuple_key, tuple_key_from_values };
+import types.type_resolution.{ collect_callable_types, collect_erased_types, record_callable_annotations, copy_payload_from_pointee, fill_erased_shapes, tuple_key, tuple_key_from_values };
 import types.layouts.layout_products;
 import resolution.imports.collect_scopes;
 import checking.loans.{ LoanMode, PlacePath, PlaceRoot };
@@ -121,8 +121,9 @@ fn move_reported(mut reported: List<ReportedError>, mut extra: List<ReportedErro
 
 // The report of a specialization nested past the limit, naming the generic function instantiated.
 fn specialization_limit_detail(read sources: List<SourceModule>, read declarations: List<Declarations>,
-    module_index: usize, index: usize): String {
-    var out = alloc.string.from_text("generic specialization nesting limit exceeded while instantiating '")
+    module_index: usize, index: usize, read reason: Text): String {
+    var out = alloc.string.from_text(reason)
+    out.push_str(" while instantiating '")
     let source = source_file(sources, module_index)
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
@@ -1341,6 +1342,8 @@ type Body {
     // and the next statement checked, so the body reports each independent error.
     recovering: bool
     recovered: List<ReportedError>
+    // The operand type of the first `return` seen while inferring an omitted result.
+    inferred_return: ValueType?
 }
 
 type CheckedPlace { path: PlacePath; target: Local; read_only: bool; borrowed_field: bool; view_field: bool }
@@ -2256,6 +2259,107 @@ pub fn phase_time(read phase: Text, mut clock: std.time.Instant): Unit {
     clock = std.time.now()
 }
 
+fn inferred_result_data(mut registry: TypeRegistry, inferred: ValueType?): DataType? {
+    match inferred {
+        present(ValueType.Concrete(scalar)) => present(DataType.from_scalar(scalar)),
+        present(ValueType.Product(pid)) => present(registry.store.product_data(pid)),
+        present(ValueType.Enumeration(eid)) => present(registry.store.enumeration_data(eid)),
+        present(ValueType.Optional(payload)) => present(registry.store.optional_data(payload)),
+        present(ValueType.Outcome(outcome)) => present(registry.store.outcome_data(outcome)),
+        present(ValueType.Array(array)) => present(registry.store.array_data(array)),
+        present(ValueType.Text(SliceBacking.Temporary(_))) => present(registry.store.text_data(SliceBacking.Anonymous)),
+        present(ValueType.Text(backing)) => present(registry.store.text_data(backing)),
+        present(ValueType.MutableBytes(backing)) => present(registry.store.mutable_bytes(backing)),
+        present(ValueType.TrackedSlice(element, backing)) => present(registry.store.tracked_slice(element, backing)),
+        present(ValueType.ByteArray(_)) => present(registry.store.tracked_slice(SliceElement.Byte, SliceBacking.Static)),
+        present(ValueType.RegionProduct(pid, backing)) => present(registry.store.region_product(pid, backing)),
+        present(ValueType.ExclusiveByteDescriptor(pid, backing)) => present(registry.store.exclusive_byte_descriptor(pid, backing)),
+        present(ValueType.Callable(cid)) => present(registry.store.callable_data(cid)),
+        present(ValueType.DoublePointer(access, inner)) => {
+            let inner_id = registry.store.thin_pointer(inner).id()
+            let mode = if let PointerAccess.Mut = access { nylon_types.store.records.ParameterMode.Mut } else { nylon_types.store.records.ParameterMode.Read }
+            present(DataType.Store(registry.store.pointer_type(inner_id, mode)))
+        },
+        present(ValueType.ByteSlicePointer(access)) => present(registry.store.byte_slice_pointer(access)),
+        present(ValueType.Erased(shape)) => present(registry.store.erased_data(shape)),
+        present(ValueType.AtomicOrdering) => present(registry.store.ordering_data()),
+        present(ValueType.AtomicPlace(sc)) => present(registry.store.read_atomic_pointer(sc)),
+        present(ValueType.ReadProduct(pid)) => present(registry.store.place(Pointee.Product(pid), PointerAccess.Read)),
+        present(ValueType.MutReceiverResult(pid)) => present(registry.store.place(Pointee.Product(pid), PointerAccess.Mut)),
+        present(ValueType.ReadByteProduct(pid)) => present(registry.store.read_byte_product(pid)),
+        present(ValueType.RawBytePointer(pid, _)) => present(registry.store.raw_byte_pointer(pid)),
+        present(ValueType.ScalarView(sc, m)) => present(registry.store.place(Pointee.Scalar(sc), if m { PointerAccess.Mut } else { PointerAccess.Read })),
+        present(ValueType.Store(tid)) => present(if let present(sc) = checking.store_support.store_scalar(tid) { DataType.from_scalar(sc) } else { DataType.Store(tid) }),
+        _ => none
+    }
+}
+
+// An `async fn` with no declared result has the type its body yields. Its `Poll` enum was built
+// with `Unit`, so the payload is filled in once the body has been inferred.
+fn infer_async_results(read sources: List<SourceModule>, mut declarations: List<Declarations>, mut product_states: List<List<ProductState>>,
+    read constant_items: List<Constant>, read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
+    mut applications: ProductApplications, read library_packages: Set<usize>, mut registry: TypeRegistry): Unit throws CheckError {
+    for owner in 0usize..sources.len() {
+        if library_packages.contains(sources[owner].package_index) { continue }
+        for index in 0usize..declarations[owner].functions.len() {
+            var coroutine: ProductId? = none
+            var poll: EnumId? = none
+            var parameters = List<DataType>()
+            if let present(kind) = declarations[owner].async_functions.get(index) {
+                match kind {
+                    AsyncKind.Poll(found, enumeration, error, params, result) => {
+                        if error.is_none() && result.is_scalar(Scalar.Unit) {
+                            coroutine = present(found)
+                            poll = present(enumeration)
+                            for parameter in params.as_slice() { let held = parameter; parameters.push(held) }
+                        }
+                    },
+                    _ => {}
+                }
+            }
+            let present(coroutine_id) = coroutine else { continue }
+            let present(poll_id) = poll else { continue }
+            let header_index = declarations[owner].parameter_owners[index]
+            if header_index >= declarations[owner].function_headers.len() { continue }
+            let header = read declarations[owner].function_headers[header_index]
+            if header.result.index != header.body.index { continue }
+            var demands = List<ProductDemand>()
+            let inferred = {
+                let arguments = List<GenericArgument>()
+                let context = Context(source_file(sources, owner), read sources, FunctionId(owner, index), read declarations,
+                    read product_states, read constant_items, read mounts[sources[owner].package_index], read mounts, read libraries,
+                    arguments.as_slice(), read applications.tuples, read registry)
+                let function = read declarations[owner].functions[index]
+                match capture infer_body_result(context, function.body, function.unsafe_call, mut demands, true) {
+                    success(found) => found,
+                    failure(_) => none
+                }
+            }
+            let present(output) = inferred_result_data(mut registry, inferred) else { continue }
+            if output.is_scalar(Scalar.Unit) { continue }
+            let owned = if let present(p) = registry.store.product_of(output) {
+                !declarations[p.module_index].products[p.index].copyable
+            } else if let present(e) = registry.store.enumeration_of(output) {
+                !declarations[e.module_index].enumerations[e.index].copyable
+            } else { false }
+            declarations[poll_id.module_index].enumerations[poll_id.index].variants[0usize].types[0usize] = output
+            declarations[poll_id.module_index].enumerations[poll_id.index].copyable = !owned
+            let coroutine_key = coroutine_id.index + 0usize
+            let _ = declarations[owner].coroutines.insert(coroutine_key, (FunctionId(owner, index), poll_id, output))
+            let _ = declarations[owner].async_functions.insert(index,
+                AsyncKind.Poll(coroutine_id, poll_id, none, take parameters, output))
+            if let present(poll_type) = registry.store.enumeration_id_type(poll_id) {
+                let fields = alloc.vec.from_array([nylon_types.store.records.TypeField.named(b"0", output.id())])
+                let variants = alloc.vec.from_array([
+                    nylon_types.store.records.VariantType.named(b"Ready", [0u32]),
+                    nylon_types.store.records.VariantType.named(b"Pending", List<u32>().as_slice())
+                ])
+                registry.store.define_enumeration(poll_type, take variants, take fields)
+            }
+        }
+    }
+}
+
 // Functions written without a result type take it from their body (the seed's
 // inferFunctionResult). Callees may be inferred too, so this repeats until no result changes,
 // which reaches the result the seed gets by inferring callees first. A body that cannot be
@@ -2328,38 +2432,7 @@ fn infer_results(read sources: List<SourceModule>, mut declarations: List<Declar
                     failure(_) => {}
                 }
             }
-            let inferred_data: DataType? = match inferred {
-                present(ValueType.Concrete(scalar)) => present(DataType.from_scalar(scalar)),
-                present(ValueType.Product(pid)) => present(registry.store.product_data(pid)),
-                present(ValueType.Enumeration(eid)) => present(registry.store.enumeration_data(eid)),
-                present(ValueType.Optional(payload)) => present(registry.store.optional_data(payload)),
-                present(ValueType.Outcome(outcome)) => present(registry.store.outcome_data(outcome)),
-                present(ValueType.Array(array)) => present(registry.store.array_data(array)),
-                present(ValueType.Text(SliceBacking.Temporary(_))) => present(registry.store.text_data(SliceBacking.Anonymous)),
-                present(ValueType.Text(backing)) => present(registry.store.text_data(backing)),
-                present(ValueType.MutableBytes(backing)) => present(registry.store.mutable_bytes(backing)),
-                present(ValueType.TrackedSlice(element, backing)) => present(registry.store.tracked_slice(element, backing)),
-                present(ValueType.ByteArray(_)) => present(registry.store.tracked_slice(SliceElement.Byte, SliceBacking.Static)),
-                present(ValueType.RegionProduct(pid, backing)) => present(registry.store.region_product(pid, backing)),
-                present(ValueType.ExclusiveByteDescriptor(pid, backing)) => present(registry.store.exclusive_byte_descriptor(pid, backing)),
-                present(ValueType.Callable(cid)) => present(registry.store.callable_data(cid)),
-                present(ValueType.DoublePointer(access, inner)) => {
-                    let inner_id = registry.store.thin_pointer(inner).id()
-                    let mode = if let PointerAccess.Mut = access { nylon_types.store.records.ParameterMode.Mut } else { nylon_types.store.records.ParameterMode.Read }
-                    present(DataType.Store(registry.store.pointer_type(inner_id, mode)))
-                },
-                present(ValueType.ByteSlicePointer(access)) => present(registry.store.byte_slice_pointer(access)),
-                present(ValueType.Erased(shape)) => present(registry.store.erased_data(shape)),
-                present(ValueType.AtomicOrdering) => present(registry.store.ordering_data()),
-                present(ValueType.AtomicPlace(sc)) => present(registry.store.read_atomic_pointer(sc)),
-                present(ValueType.ReadProduct(pid)) => present(registry.store.place(Pointee.Product(pid), PointerAccess.Read)),
-                present(ValueType.MutReceiverResult(pid)) => present(registry.store.place(Pointee.Product(pid), PointerAccess.Mut)),
-                present(ValueType.ReadByteProduct(pid)) => present(registry.store.read_byte_product(pid)),
-                present(ValueType.RawBytePointer(pid, _)) => present(registry.store.raw_byte_pointer(pid)),
-                present(ValueType.ScalarView(sc, m)) => present(registry.store.place(Pointee.Scalar(sc), if m { PointerAccess.Mut } else { PointerAccess.Read })),
-                present(ValueType.Store(tid)) => present(if let present(sc) = checking.store_support.store_scalar(tid) { DataType.from_scalar(sc) } else { DataType.Store(tid) }),
-                _ => none
-            }
+            let inferred_data = inferred_result_data(mut registry, inferred)
             let result = if let present(found) = inferred_data { found } else { DataType.from_scalar(Scalar.Unit) }
             if !declarations[id.module_index].functions[id.index].result.is(result) {
                 declarations[id.module_index].functions[id.index].result = result
@@ -2870,6 +2943,7 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
     for owner in 0usize..declarations.len() {
         declarations[owner].typed_annotations = core.mem.replace(mut registry.annotations[owner], Map<u32, TypeId>())
     }
+    record_callable_annotations(mut registry.store, sources, mut declarations)
     var product_states = try layout_products(sources, mut declarations, mounts, libraries, mut registry.store)
     phase_time("types and layouts", mut clock)
     try resolve_signatures(mut registry.store, sources, mut declarations, mut constant_items, mut product_states, mounts, libraries)
@@ -2890,6 +2964,7 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
         if pkg != sources[0usize].package_index { let _ = library_packages.insert(pkg) }
     }
     let uninferred = try infer_results(sources, mut declarations, mut product_states, constant_items, mounts, libraries, mut applications, library_packages, mut registry)
+    try infer_async_results(sources, mut declarations, mut product_states, constant_items, mounts, libraries, mut applications, library_packages, mut registry)
     fill_erased_shapes(sources, mut declarations)
     // Filling adds the parent shapes an upcast passes through; each needs its native type too.
     for shape in 0usize..declarations[0usize].erased_shapes.len() {
@@ -3714,9 +3789,19 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
             let target = try intern_specialization(mut registry.store, take request, sources, product_states,
                 mut declarations, mut instances, mut pending, record_queries, reusable_instances, mut reused_spec_keys, mut new_instance_keys)
             if target.module_index == generic_module && target.index >= known_functions {
+                // A specialization that pairs its own type argument doubles the type's name at every
+                // step, long before the nesting limit is reached.
+                let products = declarations[owner].products.len()
+                if products > 0usize && declarations[owner].products[products - 1usize].name.len() > (1usize << 20usize) {
+                    detail = specialization_limit_detail(sources, declarations, generic_module, generic_index,
+                        "generic specialization type grows beyond the compiler size limit")
+                    throw CheckError(CheckPhase.Limit, node(source_file(sources, owner).syntax, call).span,
+                        "generic specialization type grows beyond the compiler size limit")
+                }
                 let depth = caller_depth + 1usize
                 if depth > 128usize {
-                    detail = specialization_limit_detail(sources, declarations, generic_module, generic_index)
+                    detail = specialization_limit_detail(sources, declarations, generic_module, generic_index,
+                        "generic specialization nesting limit exceeded")
                     throw CheckError(CheckPhase.Limit, node(source_file(sources, owner).syntax, call).span,
                         "generic specialization nesting limit exceeded")
                 }

@@ -155,7 +155,10 @@ internal fn module_path_target<region r>(read context: Context<region r>, read c
 internal fn function_target<region r>(read context: Context<region r>, scope: usize,
     read spelling: List<u8>, span: Span): FunctionDeclaration throws CheckError {
     let declarations = read context.declarations[scope]
-    let from = context.owner.module_index
+    // Names a macro body spells resolve with the access of the module that defines the macro.
+    let from = if let present(ref_scope) = macro_reference_scope(context.source, span.begin), ref_scope == scope {
+        scope
+    } else { context.owner.module_index }
     if let present(index) = declarations.names.get(spelling) {
         if !visible_at(context.sources, scope, from, declarations.function_headers[*index].visibility) {
             throw CheckError(CheckPhase.Name, span, "function is private")
@@ -185,7 +188,10 @@ internal fn function_target<region r>(read context: Context<region r>, scope: us
 internal fn constant_target<region r>(read context: Context<region r>, scope: usize,
     read spelling: List<u8>, span: Span): usize? throws CheckError {
     let declarations = read context.declarations[scope]
-    let from = context.owner.module_index
+    // Names a macro body spells resolve with the access of the module that defines the macro.
+    let from = if let present(ref_scope) = macro_reference_scope(context.source, span.begin), ref_scope == scope {
+        scope
+    } else { context.owner.module_index }
     if let present(index) = declarations.constant_names.get(spelling) {
         if !visible_at(context.sources, scope, from, context.constants[*index].visibility) {
             throw CheckError(CheckPhase.Name, span, "constant is private")
@@ -366,7 +372,11 @@ internal fn generated_constructor<region r>(read context: Context<region r>, nom
             throw CheckError(CheckPhase.Type, span, "cannot construct an unsized product by value")
         }
         let state = read context.layouts[id.module_index][id.index]
-        if !state.value_eligible && state.region_field.is_none() && state.layout.is_none() &&
+        // A generic template has no layout of its own; `NonNull.new(..)` infers its arguments later.
+        let template = !context.declarations[id.module_index].products[id.index].parameters.is_empty() &&
+            context.declarations[id.module_index].products[id.index].application.is_none() &&
+            context.declarations[id.module_index].products[id.index].regions.is_empty() && !state.fields.is_empty()
+        if !template && !state.value_eligible && state.region_field.is_none() && state.layout.is_none() &&
             !owned_product_value(context.types.store, context.declarations, context.layouts, id) { throw unsupported(span) }
         present(id)
     } else { none }

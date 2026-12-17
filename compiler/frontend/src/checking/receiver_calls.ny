@@ -604,7 +604,7 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
             value_receiver = true
             instance = present(target)
         } else if let present(enumeration) = enum_input, !body.required_constant,
-            has_generic_enum_extension_member(context.sources, context.declarations, context.package_mounts,
+            has_generic_enum_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
                 context.libraries, enumeration, try name(bytes, parsed, member)) {
             let target = try inherent_method_declaration(context, InherentOwner.Enumeration(enumeration), member, true)
             if let present(declaration) = target,
@@ -625,7 +625,7 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
                 body.record(id, Fact(value, none, none))
                 return ReceiverCall.Checked(value)
             }
-            if target.is_none() && has_generic_enum_extension_member(context.sources, context.declarations,
+            if target.is_none() && has_generic_enum_extension_member(context.types.store, context.sources, context.declarations,
                 context.package_mounts, context.libraries, enumeration, try name(bytes, parsed, member)) {
                 body.product_demand = present(ProductDemand.GenericEnumMethod(enumeration, try name(bytes, parsed, member), callee.span))
                 throw unsupported(callee.span)
@@ -710,8 +710,10 @@ fn slice_receiver_element<region r>(read context: Context<region r>, actual: Val
             present(identity.id())
         },
         ValueType.Store(tid) => {
-            // An unsized slice place such as `list[..]` is no view the call could pass.
             let (inner, viewed, _) = store_unwrap_view(context, tid)
+            // An array unsizes to its slice, as each receiver step of the seed does.
+            if let present((element, _)) = context.types.store.array_parts(inner) { return present(element) }
+            // An unsized slice place such as `list[..]` is no view the call could pass.
             if !viewed { return none }
             context.types.store.slice_element(inner)
         },
@@ -736,7 +738,10 @@ fn generic_slice_target<region r>(read context: Context<region r>, mut body: Bod
     let header = read context.declarations[method.module_index].function_headers[method.index]
     let present(receiver_access) = header.method_receiver else { return none }
     let writes = if let interfaces.Receiver.Mut = receiver_access.access { true } else { false }
-    if writes && !is_mutable_slice_value(context, body, receiver_id, value) {
+    // A writable array binding lends a `mut [T]` view of itself.
+    let writable_array = writes && (if let ValueType.Array(_) = value { true } else { false }) &&
+        (if let present(place) = try checked_place(context, mut body, receiver_id) { place.target.writable } else { false })
+    if writes && !writable_array && !is_mutable_slice_value(context, body, receiver_id, value) {
         throw CheckError(CheckPhase.Ownership, receiver_node.span, "mut view requires a mutable place")
     }
     let present(index) = context.declarations[method.module_index].definition_ids[method.index] else { return none }
@@ -939,7 +944,13 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
                     let present(rf) = checked_fact(body, ungroup(parsed, receiver_id)),
                     let present(Binding.Project(_, member) | Binding.ProjectPlace(_, member) | Binding.LoadField(_, member)) = rf.binding {
                     present(Binding.Ext(28u8, (spelling == b"is_present") as u8, child(parsed, rnode, 0u32), receiver_id, NodeId(member as u32)))
-                } else { present(Binding.OptionalCheck(receiver_id, spelling == b"is_present")) }
+                } else {
+                    // Testing the tag of an owned optional field reads it in place, as `read x.field` does.
+                    if rnode.kind.is(NodeKind.Field) && value_is_owned(context, input) {
+                        let _ = try expression(context, mut body, receiver_id, reachable, false, false, none, false, false, true)
+                    }
+                    present(Binding.OptionalCheck(receiver_id, spelling == b"is_present"))
+                }
                 body.record(id, Fact(result, check_bind, none))
                 return present(ReceiverCall.Checked(result))
             }
@@ -2449,6 +2460,13 @@ fn bind_method_receiver<region r>(read context: Context<region r>, mut body: Bod
     value_receiver
 }
 
+// Whether a block opens right after the expression ending at `span`.
+fn opens_block(read bytes: [u8], span: Span): bool {
+    var at = span.end as usize
+    while at < bytes.len() && (bytes[at] == b' ' || bytes[at] == b'\n' || bytes[at] == b'\r' || bytes[at] == b'\t') { at += 1usize }
+    at < bytes.len() && bytes[at] == b'{'
+}
+
 fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode,
     id: NodeId, callee: SyntaxNode, path: SyntaxNode, arguments: SyntaxNode, member: SyntaxNode,
     receiver_node: SyntaxNode, receiver_id: NodeId, operand: NodeId, read placed: CheckedPlace?,
@@ -3083,7 +3101,9 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             body.record(id, Fact(res, present(Binding.TextSplit(3u8, receiver_id, arg0)), none))
             return ReceiverCall.Checked(res)
         }
-        if spelling == b"iter" {
+        // Only a direct `for x in xs.iter() {` walks the slice itself; a bound or chained iterator
+        // (`xs.iter().rev()`, `var it = xs.iter()`) is the library's `SliceIter`.
+        if spelling == b"iter" && opens_block(bytes, item.span) {
             if arguments.children.begin != arguments.children.end {
                 throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
             }

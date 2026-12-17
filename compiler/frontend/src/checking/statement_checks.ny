@@ -194,6 +194,12 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
                 try expression(context, mut body, operand, reachable, context.types.store.is_static_bytes_data(expected),
                     false, ret_hint)
             }
+            // While the result is being inferred the declared one is only a placeholder.
+            if body.inferring_result && !body.checking_closure {
+                if item.children.begin != item.children.end && body.inferred_return.is_none() { body.inferred_return = actual }
+                body.cell_return_match = outer_match
+                return none
+            }
             if reachable && body.loop_isolation.is_none() && !body.inferring_result {
                 if item.children.begin != item.children.end && !body.checking_closure {
                     try check_returned_borrows(context, body, child(parsed, item, 0u32), item.span)

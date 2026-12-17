@@ -238,6 +238,95 @@ fn meets_array_interface_bounds(read store: nylon_types.TypeStore, read sources:
 fn find_generic_extension_member(read store: nylon_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
     product: ProductId, read member_name: List<u8>, is_constructor: bool, check_bounds: bool = true): (usize, ActiveItem, NodeId, Map<List<u8>, TypeIdentity>)? {
+    let specific = find_specific_extension_member(store, sources, declarations, mounts, libraries, product, member_name,
+        is_constructor, check_bounds)
+    if specific.is_present() || is_constructor { return specific }
+    find_blanket_extension_member(store, sources, declarations, mounts, libraries, Pointee.Product(product),
+        declarations[product.module_index].products[product.index].copyable, member_name, check_bounds)
+}
+
+// A member of a blanket `extend<T: Bound> T`, which applies to every type meeting the bounds. It is
+// considered after the type's own members, as the seed orders its receiver candidates.
+fn find_blanket_extension_member(read store: nylon_types.TypeStore, read sources: List<SourceModule>,
+    read declarations: List<Declarations>, read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
+    subject: Pointee, copyable: bool, read member_name: List<u8>, check_bounds: bool): (usize, ActiveItem, NodeId, Map<List<u8>, TypeIdentity>)? {
+    let present(target_subject) = (match subject {
+        Pointee.Product(id) => present(interfaces.Target.Product(id)),
+        Pointee.Enumeration(id) => present(interfaces.Target.Enumeration(id)),
+        Pointee.Scalar(scalar) => present(interfaces.Target.Scalar(scalar)),
+        _ => none
+    }) else { return none }
+    for owner in 0usize..sources.len() {
+        let source = source_file(sources, owner)
+        let parsed = read source.syntax
+        let bytes = source.bytes.as_slice()
+        let module_mounts = read mounts[sources[owner].package_index]
+        for extension in declarations[owner].generic_extensions.as_slice() {
+            let item = node(parsed, extension.id)
+            if !item.kind.is(NodeKind.Extension) { continue }
+            let gp_offset = extension.offset + (interfaces.unsafe_extension(bytes, parsed, extension) as u32)
+            let total = item.children.end - item.children.begin
+            if total < gp_offset + 3u32 { continue }
+            let binder = node(parsed, child(parsed, item, gp_offset))
+            let target = node(parsed, child(parsed, item, gp_offset + 1u32))
+            let members = node(parsed, child(parsed, item, total - 1u32))
+            if !binder.kind.is(NodeKind.GenericParameters) || !target.kind.is(NodeKind.TypeName) ||
+                target.children.end - target.children.begin != 1u32 || !members.kind.is(NodeKind.Members) { continue }
+            // A second type parameter (`extend<T, U> T implements Into<U>`) cannot be inferred from the receiver.
+            if binder.children.end - binder.children.begin != 1u32 { continue }
+            let success(target_name) = capture name(bytes, parsed, node(parsed, child(parsed, target, 0u32))) else { continue }
+            var matched = false
+            for gp in binder.children.begin..binder.children.end {
+                let parameter = node(parsed, parsed.children[gp as usize])
+                if parameter.operation.is_present() || parameter.children.end == parameter.children.begin { continue }
+                let success(parameter_name) = capture name(bytes, parsed, node(parsed, child(parsed, parameter, 0u32))) else { continue }
+                if parameter_name != target_name { continue }
+                matched = true
+                if check_bounds {
+                    for bp in (parameter.children.begin + 1u32)..parameter.children.end {
+                        let list = node(parsed, parsed.children[bp as usize])
+                        if !list.kind.is(NodeKind.Bounds) { continue }
+                        for bpos in list.children.begin..list.children.end {
+                            let bound = node(parsed, parsed.children[bpos as usize])
+                            let head = if bound.kind.is(NodeKind.TypeApply) { node(parsed, child(parsed, bound, 0u32)) } else { bound }
+                            if !head.kind.is(NodeKind.TypeName) { continue }
+                            let success(bound_name) = capture name(bytes, parsed, node(parsed, child(parsed, head, head.children.end - head.children.begin - 1u32))) else { continue }
+                            if bound_name.as_slice() == b"Copy" {
+                                if !copyable { matched = false; break }
+                            } else if bound_name.as_slice() == b"unsized" || bound_name.as_slice() == b"Sized" { continue }
+                            else if let success(present(NominalType.Interface(contract))) = capture annotation_nominal(sources, declarations,
+                                module_mounts, libraries, owner, head) {
+                                if let failure(_) = capture declarations[contract.module_index].interfaces.erasure_instance(
+                                    contract.index, target_subject, target.span) {
+                                    matched = false; break
+                                }
+                            }
+                        }
+                        if !matched { break }
+                    }
+                }
+                break
+            }
+            if !matched { continue }
+            for pos in members.children.begin..members.children.end {
+                let mid = parsed.children[pos as usize]
+                let method = node(parsed, mid)
+                if !method.kind.is(NodeKind.Function) { continue }
+                let success(shape) = capture interfaces.method_shape(bytes, parsed, method) else { continue }
+                if shape.name != member_name { continue }
+                let present(identity) = store.find_identity_named(subject) else { continue }
+                var substitutions = Map<List<u8>, TypeIdentity>()
+                let _ = substitutions.insert(take target_name, identity)
+                return present((owner, extension, mid, take substitutions))
+            }
+        }
+    }
+    none
+}
+
+fn find_specific_extension_member(read store: nylon_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
+    product: ProductId, read member_name: List<u8>, is_constructor: bool, check_bounds: bool = true): (usize, ActiveItem, NodeId, Map<List<u8>, TypeIdentity>)? {
     let concrete = read declarations[product.module_index].products[product.index]
     let origin = if let present(application) = concrete.application.as_view() { application.origin } else { product }
     let header = read declarations[origin.module_index].products[origin.index]
@@ -259,71 +348,6 @@ fn find_generic_extension_member(read store: nylon_types.TypeStore, read sources
             }
             return present((origin.module_index, ActiveItem(header.declaration, 0u32, false),
                 definition.syntax.children[position as usize], take substitutions))
-        }
-    }
-    if !is_constructor && member_name.as_slice() == b"to_string" {
-        for owner in 0usize..sources.len() {
-            let source = source_file(sources, owner)
-            let parsed = read source.syntax
-            let bytes = source.bytes.as_slice()
-            let module_mounts = read mounts[sources[owner].package_index]
-            for extension in declarations[owner].generic_extensions.as_slice() {
-                let item = node(parsed, extension.id)
-                if !item.kind.is(NodeKind.Extension) { continue }
-                let gp_offset = extension.offset + (interfaces.unsafe_extension(bytes, parsed, extension) as u32)
-                let total = item.children.end - item.children.begin
-                if total < gp_offset + 4u32 { continue }
-                let binder = node(parsed, child(parsed, item, gp_offset))
-                let target = node(parsed, child(parsed, item, gp_offset + 1u32))
-                let members = node(parsed, child(parsed, item, total - 1u32))
-                if !binder.kind.is(NodeKind.GenericParameters) || !target.kind.is(NodeKind.TypeName) ||
-                    target.children.end - target.children.begin != 1u32 || !members.kind.is(NodeKind.Members) { continue }
-                let success(target_name) = capture name(bytes, parsed, node(parsed, child(parsed, target, 0u32))) else { continue }
-                var matched = false
-                for gp in binder.children.begin..binder.children.end {
-                    let parameter = node(parsed, parsed.children[gp as usize])
-                    if parameter.operation.is_present() || parameter.children.end == parameter.children.begin { continue }
-                    let success(parameter_name) = capture name(bytes, parsed, node(parsed, child(parsed, parameter, 0u32))) else { continue }
-                    if parameter_name != target_name { continue }
-                    matched = true
-                    if check_bounds {
-                        for bp in (parameter.children.begin + 1u32)..parameter.children.end {
-                            let list = node(parsed, parsed.children[bp as usize])
-                            if !list.kind.is(NodeKind.Bounds) { continue }
-                            for bpos in list.children.begin..list.children.end {
-                                let bound = node(parsed, parsed.children[bpos as usize])
-                                let head = if bound.kind.is(NodeKind.TypeApply) { node(parsed, child(parsed, bound, 0u32)) } else { bound }
-                                if !head.kind.is(NodeKind.TypeName) { continue }
-                                let success(bound_name) = capture name(bytes, parsed, node(parsed, child(parsed, head, head.children.end - head.children.begin - 1u32))) else { continue }
-                                if bound_name.as_slice() == b"Copy" {
-                                    if !concrete.copyable { matched = false; break }
-                                } else if bound_name.as_slice() == b"unsized" || bound_name.as_slice() == b"Sized" { continue }
-                                else if let success(present(NominalType.Interface(contract))) = capture annotation_nominal(sources, declarations,
-                                    module_mounts, libraries, owner, head) {
-                                    if let failure(_) = capture declarations[contract.module_index].interfaces.erasure_instance(
-                                        contract.index, interfaces.Target.Product(product), target.span) {
-                                        matched = false; break
-                                    }
-                                }
-                            }
-                            if !matched { break }
-                        }
-                    }
-                    break
-                }
-                if !matched { continue }
-                for pos in members.children.begin..members.children.end {
-                    let mid = parsed.children[pos as usize]
-                    let method = node(parsed, mid)
-                    if !method.kind.is(NodeKind.Function) { continue }
-                    let success(shape) = capture interfaces.method_shape(bytes, parsed, method) else { continue }
-                    if shape.name != member_name { continue }
-                    let present(identity) = store.find_identity_named(Pointee.Product(product)) else { continue }
-                    var substitutions = Map<List<u8>, TypeIdentity>()
-                    let _ = substitutions.insert(take target_name, identity)
-                    return present((owner, extension, mid, take substitutions))
-                }
-            }
         }
     }
     let present(app) = declarations[product.module_index].products[product.index].application.as_view() else {
@@ -427,7 +451,7 @@ fn find_generic_extension_member(read store: nylon_types.TypeStore, read sources
                 let marked_unsafe = interfaces.unsafe_extension(bytes, parsed, extension)
                 let offset = extension.offset + (marked_unsafe as u32) + 1u32
                 let total = item.children.end - item.children.begin
-                if total != offset + 2u32 && total != offset + 3u32 { continue }
+                if total < offset + 2u32 { continue }
                 let members = node(parsed, child(parsed, item, total - 1u32))
                 if !members.kind.is(NodeKind.Members) { continue }
                 let target_node = node(parsed, child(parsed, item, offset))
@@ -459,7 +483,7 @@ fn find_generic_extension_member(read store: nylon_types.TypeStore, read sources
                         }
                     }
                 }
-                if total == offset + 3u32 {
+                if total > offset + 2u32 {
                     let contract = node(parsed, child(parsed, item, offset + 1u32))
                     let c_head = if contract.kind.is(NodeKind.TypeApply) { node(parsed, child(parsed, contract, 0u32)) } else { contract }
                     if c_head.kind.is(NodeKind.TypeName),
@@ -521,9 +545,10 @@ fn find_generic_extension_member(read store: nylon_types.TypeStore, read sources
                 let gp_offset = extension.offset + (marked_unsafe as u32)
                 let offset = gp_offset + 1u32
                 let total = item.children.end - item.children.begin
-                let is_impl = total == offset + 3u32
-                if !want_impl && total != offset + 2u32 { continue }
-                if want_impl && !is_impl { continue }
+                if total < offset + 2u32 { continue }
+                // A `where` clause sits before the members and does not make the block an implementation.
+                let is_impl = total > offset + 2u32 && !node(parsed, child(parsed, item, offset + 1u32)).kind.is(NodeKind.Constraints)
+                if want_impl != is_impl { continue }
                 let members = node(parsed, child(parsed, item, total - 1u32))
                 if !members.kind.is(NodeKind.Members) { continue }
                 let target_node = node(parsed, child(parsed, item, offset))
@@ -781,7 +806,16 @@ fn match_extension_argument(read store: nylon_types.TypeStore, read sources: Lis
     true
 }
 
-fn find_generic_enum_extension_member(read sources: List<SourceModule>, read declarations: List<Declarations>,
+fn find_generic_enum_extension_member(read store: nylon_types.TypeStore, read sources: List<SourceModule>,
+    read declarations: List<Declarations>, read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
+    target: EnumId, read member_name: List<u8>): (usize, ActiveItem, NodeId, Map<List<u8>, TypeIdentity>)? {
+    let specific = find_specific_enum_extension_member(sources, declarations, mounts, libraries, target, member_name)
+    if specific.is_present() { return specific }
+    find_blanket_extension_member(store, sources, declarations, mounts, libraries, Pointee.Enumeration(target),
+        declarations[target.module_index].enumerations[target.index].copyable, member_name, true)
+}
+
+fn find_specific_enum_extension_member(read sources: List<SourceModule>, read declarations: List<Declarations>,
     read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
     target: EnumId, read member_name: List<u8>): (usize, ActiveItem, NodeId, Map<List<u8>, TypeIdentity>)? {
     let concrete = read declarations[target.module_index].enumerations[target.index]
@@ -795,10 +829,11 @@ fn find_generic_enum_extension_member(read sources: List<SourceModule>, read dec
             let item = node(parsed, extension.id)
             let offset = extension.offset + (interfaces.unsafe_extension(bytes, parsed, extension) as u32)
             let total = item.children.end - item.children.begin
-            if total != offset + 3u32 { continue }
+            if total != offset + 3u32 && !(total == offset + 4u32 &&
+                node(parsed, child(parsed, item, offset + 2u32)).kind.is(NodeKind.Constraints)) { continue }
             let binder = node(parsed, child(parsed, item, offset))
             let written = node(parsed, child(parsed, item, offset + 1u32))
-            let members = node(parsed, child(parsed, item, offset + 2u32))
+            let members = node(parsed, child(parsed, item, total - 1u32))
             if !binder.kind.is(NodeKind.GenericParameters) || !members.kind.is(NodeKind.Members) { continue }
             let head = if written.kind.is(NodeKind.TypeApply) { node(parsed, child(parsed, written, 0u32)) } else { written }
             let success(present(NominalType.Enumeration(found))) = capture annotation_nominal(sources, declarations,
@@ -854,16 +889,16 @@ fn find_generic_enum_extension_member(read sources: List<SourceModule>, read dec
     none
 }
 
-internal fn has_generic_enum_extension_member(read sources: List<SourceModule>, read declarations: List<Declarations>,
+internal fn has_generic_enum_extension_member(read store: nylon_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>, target: EnumId, read member_name: List<u8>): bool {
-    find_generic_enum_extension_member(sources, declarations, mounts, libraries, target, member_name).is_present()
+    find_generic_enum_extension_member(store, sources, declarations, mounts, libraries, target, member_name).is_present()
 }
 
 internal fn materialize_generic_enum_member(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
     mut registry: TypeRegistry, mut applications: ProductApplications, mut pending: Deque<DefinitionWork>,
     target: EnumId, read member_name: List<u8>, span: Span): Unit throws CheckError {
-    let present((ext_owner, extension, member_id, raw_subs)) = take find_generic_enum_extension_member(sources, declarations, mounts, libraries, target, member_name) else {
+    let present((ext_owner, extension, member_id, raw_subs)) = take find_generic_enum_extension_member(registry.store, sources, declarations, mounts, libraries, target, member_name) else {
         throw CheckError(CheckPhase.Name, span, "unresolved or inaccessible function")
     }
     var substitutions = take raw_subs
@@ -1016,10 +1051,11 @@ fn find_generic_slice_extension_member(read store: nylon_types.TypeStore, read s
             if !item.kind.is(NodeKind.Extension) { continue }
             let offset = extension.offset + (interfaces.unsafe_extension(bytes, parsed, extension) as u32)
             let total = item.children.end - item.children.begin
-            if total != offset + 3u32 { continue }
+            if total != offset + 3u32 && !(total == offset + 4u32 &&
+                node(parsed, child(parsed, item, offset + 2u32)).kind.is(NodeKind.Constraints)) { continue }
             let binder = node(parsed, child(parsed, item, offset))
             let written = node(parsed, child(parsed, item, offset + 1u32))
-            let members = node(parsed, child(parsed, item, offset + 2u32))
+            let members = node(parsed, child(parsed, item, total - 1u32))
             if !binder.kind.is(NodeKind.GenericParameters) || !members.kind.is(NodeKind.Members) { continue }
             if !written.kind.is(NodeKind.TypeSlice) || written.children.end - written.children.begin != 1u32 { continue }
             let written_element = node(parsed, child(parsed, written, 0u32))

@@ -1208,6 +1208,14 @@ fn binary_rhs<region r>(read context: Context<region r>, mut body: Body, id: Nod
         let ok = if l_bytes && r_bytes { true }
             else if l_text && r_text { true }
             else if eq_only && l_slice && r_slice { true }
+            else if eq_only && ((is_list(context, left) && (r_slice || (if let ValueType.Array(_) = right { true } else { false }))) ||
+                (is_list(context, right) && (l_slice || (if let ValueType.Array(_) = left { true } else { false })))) { true }
+            // Arrays, slices and optionals order structurally.
+            else if !eq_only && (l_slice || (if let ValueType.Array(_) = left { true } else { false })) &&
+                (r_slice || (if let ValueType.Array(_) = right { true } else { false })) { true }
+            else if !eq_only, let ValueType.Optional(a) = left, let ValueType.Optional(b) = right {
+                context.types.store.copy_value_type(a).is(context.types.store.copy_value_type(b))
+            }
             else if eq_only, let ValueType.Optional(lp) = left, let ValueType.Optional(rp) = right {
                 match (lp, rp) {
                     (nylon_types.CopyPayload.Product(a) | nylon_types.CopyPayload.ReadProduct(a),
@@ -1239,7 +1247,7 @@ fn binary_rhs<region r>(read context: Context<region r>, mut body: Body, id: Nod
             }
         if ok {
             // A nominal product compares only through its declared comparison interface.
-            if !(l_bytes && r_bytes) && !(l_text && r_text), let present(product) = match left {
+            if !(l_bytes && r_bytes) && !(l_text && r_text) && !is_list(context, left), let present(product) = match left {
                 ValueType.Product(p) | ValueType.ReadProduct(p) => present(p),
                 ValueType.Store(tid) => store_product_id(context, tid),
                 _ => none
@@ -1429,7 +1437,7 @@ fn reject_non_integer_operand(read body: Body, scalar: Scalar, bitwise: bool, sp
 // keeps the declared Unit (no value, or a value this native port cannot yet name).
 // A product the body needs before it can be checked (a tuple value's product) is left in `demands`.
 internal fn infer_body_result<region r>(read context: Context<region r>, root: NodeId, unsafe_context: bool,
-    mut demands: List<ProductDemand>): ValueType? throws CheckError {
+    mut demands: List<ProductDemand>, asynchronous: bool = false): ValueType? throws CheckError {
     let parsed = read context.source.syntax
     var first = root
     while node(parsed, first).children.begin != node(parsed, first).children.end {
@@ -1443,8 +1451,8 @@ internal fn infer_body_result<region r>(read context: Context<region r>, root: N
         Map<List<u8>, usize>(), List<usize>(), List<Local>(), List<Shadow>(), List<NodeId>(),
         List<LoopScope>(), none, 0usize, false, unsafe_context, false,
         Map<(u32, usize), NodeId>(), none, Set<usize>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(),
-        Set<usize>(), Set<usize>(), Set<(bool, usize)>(), Set<usize>(), Set<usize>(), Set<usize>(), Set<u32>(), Set<usize>(), Set<u32>(), none, false, none, false, true,
-        alloc.string.from_text(""), none, false, List<super.super.ReportedError>())
+        Set<usize>(), Set<usize>(), Set<(bool, usize)>(), Set<usize>(), Set<usize>(), Set<usize>(), Set<u32>(), Set<usize>(), Set<u32>(), none, false, none, asynchronous, true,
+        alloc.string.from_text(""), none, false, List<super.super.ReportedError>(), none)
     body.expressions.reserve_exact(count)
     for _ in 0usize..count { body.expressions.push(none) }
     let checked = match capture expression(context, mut body, root, true, false, false, none) {
@@ -1457,7 +1465,9 @@ internal fn infer_body_result<region r>(read context: Context<region r>, root: N
             throw error
         }
     }
-    let present(value) = checked else {
+    var yielded = checked
+    if yielded.is_none() { yielded = body.inferred_return }
+    let present(value) = yielded else {
         // A body that never yields its value (`loop {}`) has the result Never, unless an early
         // `return` decides the result instead.
         for index in begin..(begin + count) {
@@ -1567,7 +1577,7 @@ fn check_body_impl<region r>(read context: Context<region r>, root: NodeId, expe
         List<LoopScope>(), none, 0usize, required_constant, unsafe_context, node(parsed, root).kind.is(NodeKind.DefaultValue),
         Map<(u32, usize), NodeId>(), none, Set<usize>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(),
         Set<usize>(), Set<usize>(), Set<(bool, usize)>(), Set<usize>(), Set<usize>(), Set<usize>(), Set<u32>(), Set<usize>(), Set<u32>(), none, false, none, asynchronous, false,
-        alloc.string.from_text(""), none, recovering, List<super.super.ReportedError>())
+        alloc.string.from_text(""), none, recovering, List<super.super.ReportedError>(), none)
     body.expressions.reserve_exact(count)
     for _ in 0usize..count { body.expressions.push(none) }
     if !required_constant, let present(cursor_name) = context.declarations[context.owner.module_index].variadic_cursors.get(context.owner.index) {
@@ -1995,6 +2005,18 @@ fn view_operand(read parsed: Parsed, read bytes: [u8], id: NodeId): bool {
     let span = parsed.tokens[operation as usize].span
     let word = read bytes[span.begin as usize..span.end as usize]
     word == b"read" || word == b"mut"
+}
+
+fn is_list<region r>(read context: Context<region r>, value: ValueType): bool {
+    let product = match value {
+        ValueType.Product(p) | ValueType.ReadProduct(p) => present(p),
+        ValueType.Store(tid) => store_product_id(context, tid),
+        _ => none
+    }
+    let present(id) = product else { return false }
+    let header = read context.declarations[id.module_index].products[id.index]
+    let present(app) = header.application.as_view() else { return false }
+    context.declarations[app.origin.module_index].products[app.origin.index].name.as_slice() == b"List"
 }
 
 // Whether the product implements core.cmp.PartialEq (equality) or PartialOrd (ordering).

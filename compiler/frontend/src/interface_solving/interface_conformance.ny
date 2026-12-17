@@ -2326,7 +2326,8 @@ enum CoherenceTerm {
 copy enum CoherenceBound {
     FunctionPointer,
     Copy,
-    Interface(usize, usize)
+    // The contract and the term of its first type argument (`U: From<T>`).
+    Interface(usize, usize, usize?)
 }
 
 type CoherenceImpl {
@@ -2340,7 +2341,8 @@ type CoherenceImpl {
 
 fn coherence_add_bound_node(read sources: List<SourceModule>, read declarations: List<Declarations>,
     read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>,
-    owner: usize, bound: SyntaxNode, mut out: List<CoherenceBound>): Unit {
+    owner: usize, read params: Map<List<u8>, usize>, mut arena: List<CoherenceTerm>,
+    bound: SyntaxNode, mut out: List<CoherenceBound>): Unit {
     let source = source_file(sources, owner)
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
@@ -2364,22 +2366,36 @@ fn coherence_add_bound_node(read sources: List<SourceModule>, read declarations:
     }
     if let success(present(NominalType.Interface(iface_id))) = capture annotation_nominal(
         sources, declarations, mounts, libraries, owner, head) {
-        out.push(CoherenceBound.Interface(iface_id.module_index, iface_id.index))
+        var argument: usize? = none
+        if bound.kind.is(NodeKind.TypeApply) && bound.children.end - bound.children.begin >= 2u32 {
+            let applied = node(parsed, child(parsed, bound, 1u32))
+            for pos in applied.children.begin..applied.children.end {
+                let raw = node(parsed, parsed.children[pos as usize])
+                if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
+                if raw.kind.is(NodeKind.TypeArgument) && raw.children.end - raw.children.begin == 2u32 { continue }
+                if let success(actual) = capture generic_type_argument(parsed, parsed.children[pos as usize]) {
+                    argument = present(coherence_lower(sources, declarations, mounts, libraries, owner, params, mut arena, actual))
+                }
+                break
+            }
+        }
+        out.push(CoherenceBound.Interface(iface_id.module_index, iface_id.index, argument))
     }
 }
 
 fn coherence_add_bounds(read sources: List<SourceModule>, read declarations: List<Declarations>,
     read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>,
-    owner: usize, item: SyntaxNode, mut out: List<CoherenceBound>): Unit {
+    owner: usize, read params: Map<List<u8>, usize>, mut arena: List<CoherenceTerm>,
+    item: SyntaxNode, mut out: List<CoherenceBound>): Unit {
     let parsed = read source_file(sources, owner).syntax
     if item.kind.is(NodeKind.Bounds) {
         for pos in item.children.begin..item.children.end {
-            coherence_add_bound_node(sources, declarations, mounts, libraries, owner,
+            coherence_add_bound_node(sources, declarations, mounts, libraries, owner, params, mut arena,
                 node(parsed, parsed.children[pos as usize]), mut out)
         }
         return
     }
-    coherence_add_bound_node(sources, declarations, mounts, libraries, owner, item, mut out)
+    coherence_add_bound_node(sources, declarations, mounts, libraries, owner, params, mut arena, item, mut out)
 }
 
 copy enum CoherenceMatch { Proven, Disproven, Recursive, DepthLimit }
@@ -2418,10 +2434,10 @@ fn coherence_var_bounds_ok(read declarations: List<Declarations>, read arena: Li
                     _ => {}
                 }
             },
-            CoherenceBound.Interface(bm, bi) => {
+            CoherenceBound.Interface(bm, bi, argument) => {
                 match read arena[tid] {
                     CoherenceTerm.Product(_, _, _) | CoherenceTerm.Enum(_, _, _) => {
-                        match coherence_term_implements(declarations, arena, subst, var_bounds, by_contract, bm, bi, tid, mut visited) {
+                        match coherence_term_implements(declarations, arena, subst, var_bounds, by_contract, bm, bi, tid, argument, mut visited) {
                             CoherenceMatch.Proven => {},
                             CoherenceMatch.Recursive => {
                                 if let CoherenceMatch.Proven = outcome { outcome = CoherenceMatch.Recursive }
@@ -2441,7 +2457,7 @@ fn coherence_var_bounds_ok(read declarations: List<Declarations>, read arena: Li
 fn coherence_term_implements(read declarations: List<Declarations>, read arena: List<CoherenceTerm>,
     read subst: List<usize?>, read var_bounds: List<List<CoherenceBound>>,
     read by_contract: Map<(usize, usize), List<CoherenceImpl>>,
-    bm: usize, bi: usize, target_tid: usize, mut visited: List<(usize, usize, usize)>): CoherenceMatch {
+    bm: usize, bi: usize, target_tid: usize, argument: usize?, mut visited: List<(usize, usize, usize)>): CoherenceMatch {
     for seen in visited.as_slice() {
         if seen.0 == bm && seen.1 == bi && seen.2 == target_tid { return CoherenceMatch.Recursive }
     }
@@ -2469,6 +2485,8 @@ fn coherence_term_implements(read declarations: List<Declarations>, read arena: 
             return CoherenceMatch.Recursive
         }
         if !coherence_unify(arena, mut check_subst, imp.terms[0], target_tid) { continue }
+        if let present(wanted) = argument, imp.terms.len() >= 2usize,
+            !coherence_unify(arena, mut check_subst, imp.terms[1], wanted) { continue }
         var imp_status = CoherenceMatch.Proven
         for v in imp.var_begin..imp.var_end {
             match coherence_var_bounds_ok(declarations, arena, check_subst, var_bounds, by_contract, v, mut visited) {
@@ -2588,6 +2606,10 @@ fn coherence_lower(read sources: List<SourceModule>, read declarations: List<Dec
             if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
             if let success(actual) = capture generic_type_argument(parsed, parsed.children[pos as usize]) {
                 args.push(coherence_lower(sources, declarations, mounts, libraries, owner, params, mut arena, actual))
+            } else {
+                // A constant argument (`Key<18446744073709551616>`) distinguishes implementations by its value.
+                args.push(arena.len())
+                arena.push(CoherenceTerm.Opaque(bytes[raw.span.begin as usize..raw.span.end as usize].to_vec()))
             }
         }
         if let success(present(nom)) = capture annotation_nominal(sources, declarations, mounts, libraries, owner, head) {
@@ -2881,15 +2903,15 @@ fn collect_coherence_impl(read sources: List<SourceModule>, read declarations: L
                 if let success(pname) = take capture name(bytes, parsed, node(parsed, child(parsed, param, 0u32))) {
                     let vid = next_var
                     next_var += 1usize
-                    var bounds = List<CoherenceBound>()
-                    for bpos in 1u32..pcount {
-                        coherence_add_bounds(sources, declarations, mounts, libraries, owner,
-                            node(parsed, child(parsed, param, bpos)), mut bounds)
-                    }
-                    var_bounds.push(take bounds)
                     let tid = arena.len()
                     arena.push(CoherenceTerm.Var(vid))
                     let _ = params.insert(pname.as_slice().to_vec(), tid)
+                    var bounds = List<CoherenceBound>()
+                    for bpos in 1u32..pcount {
+                        coherence_add_bounds(sources, declarations, mounts, libraries, owner, params, mut arena,
+                            node(parsed, child(parsed, param, bpos)), mut bounds)
+                    }
+                    var_bounds.push(take bounds)
                 }
             }
             mut_off + 1u32
@@ -2926,11 +2948,14 @@ fn collect_coherence_impl(read sources: List<SourceModule>, read declarations: L
                         let lname = bytes[lhs.span.begin as usize..lhs.span.end as usize].to_vec()
                         if let present(tid) = params.get(lname) {
                             let target_tid = *tid
+                            var variable: usize? = none
                             match read arena[target_tid] {
-                                CoherenceTerm.Var(vid) => {
-                                    coherence_add_bounds(sources, declarations, mounts, libraries, owner, rhs, mut var_bounds[vid])
-                                },
+                                CoherenceTerm.Var(vid) => { variable = present(vid) },
                                 _ => {}
+                            }
+                            if let present(vid) = variable {
+                                coherence_add_bounds(sources, declarations, mounts, libraries, owner, params, mut arena, rhs,
+                                    mut var_bounds[vid])
                             }
                         }
                     }

@@ -1151,6 +1151,18 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
                         }
                     }
                 }
+                if components.len() == 3usize,
+                    (member_sp.as_slice() == b"new" || member_sp.as_slice() == b"new_unchecked"),
+                    let success(c0) = capture name(bytes, parsed, components[0usize]),
+                    let success(c1) = capture name(bytes, parsed, components[1usize]),
+                    let success(c2) = capture name(bytes, parsed, components[2usize]),
+                    c0.as_slice() == b"core" && c1.as_slice() == b"pin" && c2.as_slice() == b"Pin",
+                    unshadowed_core_module(context, context.owner.module_index, c0),
+                    arguments.children.end - arguments.children.begin == 1u32 {
+                    // Pinning leaves the value where it is, as `core.pin.pin` does above.
+                    return try check_generic_value(context, signature, parameters, mut moved,
+                        child(parsed, arguments, 0u32), true, false)
+                }
                 if let success(scope) = capture module_path_target(context, components.as_slice(), application.span) {
                     let target = try function_target(context, scope, member_sp, member.span)
                     if let present(at) = capturing {
@@ -1692,6 +1704,17 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
     }
     if !application.kind.is(NodeKind.GenericApply) { throw unsupported(application.span) }
     let callee = node(parsed, child(parsed, application, 0u32))
+    if let present(root) = take try intrinsic_root(context, callee, b"variant_ordinal", b"intrinsics"),
+        moved.find_local(root.as_slice()).is_none(),
+        !parameters.contains_key(root),
+        unshadowed_core_module(context, context.owner.module_index, root) {
+        let args = node(parsed, child(parsed, item, 1u32))
+        if args.children.end - args.children.begin != 1u32 {
+            throw CheckError(CheckPhase.Type, args.span, "primitive operation requires exactly one operand")
+        }
+        let _ = try check_generic_value(context, signature, parameters, mut moved, child(parsed, args, 0u32), false, false)
+        return GenericType.Store(scalar_to_store(Scalar.Usize))
+    }
     if let present((root, identity)) = take try type_query(context, callee),
         moved.find_local(root.as_slice()).is_none(),
         !parameters.contains_key(root),
@@ -1730,10 +1753,8 @@ fn check_generic_call<region r>(read context: Context<region r>, read signature:
             context.libraries, context.owner.module_index, none, ty)
         return GenericType.Store(context.types.store.thin_pointer_id(nylon_types.ThinPointer(acc, pt)))
     }
-    if macro_reference_scope(source, callee.span.begin).is_present() {
-        throw unsupported(callee.span)
-    }
-    let scope = context.owner.module_index
+    let caller_module = context.owner.module_index
+    let scope = macro_reference_scope(source, callee.span.begin).or(caller_module)
     let target = if callee.kind.is(NodeKind.Field) {
         let owner = node(parsed, child(parsed, callee, 0u32))
         if !owner.kind.is(NodeKind.Name) { throw unsupported(owner.span) }
@@ -3313,14 +3334,16 @@ fn check_generic_effect_expression<region r>(read context: Context<region r>, re
             none, false, present(item.span))
         return try finish_generic_effect(context.types.store, signature, mut moved, item, outcome)
     }
-    if !callee.kind.is(NodeKind.Name) || macro_reference_scope(source, callee.span.begin).is_present() {
+    if !callee.kind.is(NodeKind.Name) {
         throw unsupported(callee.span)
     }
     let spelling = try name(bytes, parsed, callee)
     if moved.find_local(spelling.as_slice()).is_present() || parameters.contains_key(spelling) {
         throw unsupported(callee.span)
     }
-    let target = try function_target(context, context.owner.module_index, spelling, callee.span)
+    let caller_module = context.owner.module_index
+    let scope = macro_reference_scope(source, callee.span.begin).or(caller_module)
+    let target = try function_target(context, scope, spelling, callee.span)
     let arguments = node(parsed, child(parsed, call, 1u32))
     let outcome = try check_effect_target(context, signature, parameters, mut moved, target, arguments, item.span)
     try finish_generic_effect(context.types.store, signature, mut moved, item, outcome)

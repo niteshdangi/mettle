@@ -96,6 +96,8 @@ fn repeat_element_is_copy<region r>(read context: Context<region r>, ty: ValueTy
         ValueType.Optional(cp) => repeat_copy_payload_is_copy(context, cp),
         ValueType.Store(tid) => context.types.store.is_copy(tid),
         ValueType.Text(_) => true,
+        // Scalar arrays are copied element by element: `[[0u8; 300]; 300]`.
+        ValueType.Array(_) | ValueType.ByteArray(_) => true,
         _ => false
     }
 }
@@ -1107,6 +1109,15 @@ fn check_mut_operand<region r>(read context: Context<region r>, mut body: Body, 
         present(ValueType.ReadProduct(p))
     } else if deref_mut_chain, let present(ValueType.Concrete(sc)) = val, sc.has_scalar_storage() {
         present(ValueType.ScalarView(sc, true))
+    } else if let present(ValueType.Array(array)) = val,
+        let present(ValueType.TrackedSlice(element, backing)) = expected_value,
+        (match element {
+            SliceElement.Scalar(el) => el.is(array.element),
+            SliceElement.Byte => array.element.is(Scalar.U8),
+            _ => false
+        }) {
+        // `let s: mut [i32] = mut values` lends the array as a slice, as `read values` does.
+        present(ValueType.TrackedSlice(element, backing))
     } else { val }
     body.record(id, Fact(mut_viewed, none, none))
     return mut_viewed
@@ -1651,7 +1662,8 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
     let scalar = {
         if item.kind.is(NodeKind.Name) && !context.type_arguments.is_empty() &&
             resolve_local_binding(body, try name(bytes, parsed, item)).is_none(),
-            !body.required_constant && context.owner.index < context.declarations[context.owner.module_index].parameter_owners.len() {
+            context.owner.index < context.declarations[context.owner.module_index].parameter_owners.len() {
+            // Also inside a required constant such as `{N + 1}`, where the specialization binds `N`.
             let spelling = try name(bytes, parsed, item)
             let owner = read context.declarations[context.owner.module_index]
             let header = read owner.function_headers[owner.parameter_owners[context.owner.index]]
