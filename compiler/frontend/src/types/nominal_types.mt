@@ -1192,7 +1192,11 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
                 return optional
             }
             let inner = try signature_type(store, sources, declarations, layouts, mounts, libraries, module_index, syntax, true, false, true, true)
-            let payload = if let present((id, _)) = store.product_place(inner) { mettle_types.CopyPayload.ReadProduct(id) } else if let present((id, place_access)) = store.enumeration_place(inner), let PointerAccess.Read = place_access { if declarations[id.module_index].enumerations[id.index].copyable { mettle_types.CopyPayload.Enumeration(id) }
+            let payload = if let present((id, product_access)) = store.product_place(inner) {
+                    // `(mut V from a)?` keeps the exclusive place.
+                    if let PointerAccess.Mut = product_access { mettle_types.CopyPayload.Store(inner.id()) }
+                    else { mettle_types.CopyPayload.ReadProduct(id) }
+                } else if let present((id, place_access)) = store.enumeration_place(inner), let PointerAccess.Read = place_access { if declarations[id.module_index].enumerations[id.index].copyable { mettle_types.CopyPayload.Enumeration(id) }
                     else { mettle_types.CopyPayload.ReadEnumeration(id) } } else if let present(s) = inner.scalar() { mettle_types.CopyPayload.Scalar(s) } else if let present(id) = store.product_of(inner) { mettle_types.CopyPayload.Product(id) } else if let present(id) = store.enumeration_of(inner) { mettle_types.CopyPayload.Enumeration(id) } else if let present(id) = store.read_byte_product_of(inner) { mettle_types.CopyPayload.Product(id) } else if let present(shape) = store.erased_of(inner) { mettle_types.CopyPayload.Erased(shape) } else if store.is_text_data(inner) { mettle_types.CopyPayload.Text } else { return store.byte_slice_pointer(PointerAccess.Read) }
             return try read_optional_data(store, declarations, module_index, annotation.span, payload)
         }
