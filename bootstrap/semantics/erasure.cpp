@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <functional>
 
-namespace mettle {
+namespace nylon {
 bool Checker::eraseCoercion(Node &expression, Type source, Type target,
                             Span span) {
   auto self = source, interface = target;
@@ -250,4 +250,4 @@ void Checker::finalizeErasure() {
     }
   }
 }
-} // namespace mettle
+} // namespace nylon

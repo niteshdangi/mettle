@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <tuple>
 
-namespace mettle {
+namespace nylon {
 bool TargetFacts::initialProfile() const {
   return pointerBits == 64 && littleEndian &&
          ((arch == TargetArch::X86_64 && system == TargetSystem::Linux) ||
@@ -240,4 +240,4 @@ std::optional<TargetOperation> targetOperation(std::string_view name) {
   }
   return std::nullopt;
 }
-} // namespace mettle
+} // namespace nylon

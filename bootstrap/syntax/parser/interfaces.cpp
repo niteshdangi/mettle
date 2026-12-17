@@ -3,7 +3,7 @@
 #include <string_view>
 #include <utility>
 
-namespace mettle::parsing {
+namespace nylon::parsing {
 namespace {
 TypeSyntax namedType(std::string name, SyntaxContextPtr context = {}) {
   TypeSyntax result;
@@ -410,4 +410,4 @@ Module::Implementation Parser::implementationDeclaration() {
   result.span.end = expect("}").span.end;
   return result;
 }
-} // namespace mettle::parsing
+} // namespace nylon::parsing

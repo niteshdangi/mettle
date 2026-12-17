@@ -18,7 +18,7 @@
 #include <utility>
 #include <vector>
 
-extern "C" void mettleRtTlsThreadDestructor(void *raw);
+extern "C" void NylonRtTlsThreadDestructor(void *raw);
 
 namespace {
 struct ParkingState {
@@ -131,7 +131,7 @@ ParkingState *currentParkingState() {
 }
 
 struct Start {
-  MettleThreadEntry entry;
+  NylonThreadEntry entry;
   void *argument;
   ParkingState *parking;
 };
@@ -255,7 +255,7 @@ int acquireRwLock(RwLockState &lock, bool exclusive, bool nonblocking) {
 struct TlsKeyInfo {
   std::uintptr_t handle;
   pthread_key_t key;
-  MettleTlsDestructor destructor;
+  NylonTlsDestructor destructor;
   const void *staticIdentity;
   std::size_t activeThreads;
   bool retired;
@@ -283,7 +283,7 @@ void tlsThreadExit(void *raw);
 
 void initializeTlsStateKey() {
   tlsStateStatus =
-      pthread_key_create(&tlsStateKey, mettleRtTlsThreadDestructor);
+      pthread_key_create(&tlsStateKey, NylonRtTlsThreadDestructor);
 }
 
 TlsThreadState *tlsThreadState(bool create) {
@@ -360,7 +360,7 @@ void tlsThreadExitBody(void *raw) {
       if (!value)
         continue;
       state->destroyingKeys.push_back(handle);
-      if (mettle_rt_tls_set(handle, nullptr) == 0 && info.destructor) {
+      if (nylon_rt_tls_set(handle, nullptr) == 0 && info.destructor) {
         try {
           info.destructor(value);
         } catch (...) {
@@ -386,7 +386,7 @@ void tlsThreadExitBody(void *raw) {
       state->activeKeys.pop_back();
       continue;
     }
-    if (mettle_rt_tls_set(handle, nullptr) != 0)
+    if (nylon_rt_tls_set(handle, nullptr) != 0)
       state->activeKeys.pop_back();
   }
   (void)pthread_setspecific(tlsStateKey, nullptr);
@@ -402,22 +402,22 @@ void tlsThreadExit(void *raw) {
   }
 }
 
-void tlsThreadExitAction(void *) { mettle_rt_tls_thread_exit(); }
+void tlsThreadExitAction(void *) { nylon_rt_tls_thread_exit(); }
 } // namespace
 
-extern "C" void mettleRtTlsThreadDestructor(void *raw) { tlsThreadExit(raw); }
+extern "C" void NylonRtTlsThreadDestructor(void *raw) { tlsThreadExit(raw); }
 
 extern "C" {
-std::int32_t mettle_rt_thread_spawn_configured(
-    MettleThreadEntry entry, void *argument, std::uintptr_t *handle,
+std::int32_t nylon_rt_thread_spawn_configured(
+    NylonThreadEntry entry, void *argument, std::uintptr_t *handle,
     const char *name, std::size_t nameLength, std::size_t stackSize);
-std::int32_t mettle_rt_thread_spawn(MettleThreadEntry entry, void *argument,
+std::int32_t nylon_rt_thread_spawn(NylonThreadEntry entry, void *argument,
                                     std::uintptr_t *handle) {
-  return mettle_rt_thread_spawn_configured(entry, argument, handle, nullptr, 0,
+  return nylon_rt_thread_spawn_configured(entry, argument, handle, nullptr, 0,
                                            0);
 }
-std::int32_t mettle_rt_thread_spawn_configured(
-    MettleThreadEntry entry, void *argument, std::uintptr_t *handle,
+std::int32_t nylon_rt_thread_spawn_configured(
+    NylonThreadEntry entry, void *argument, std::uintptr_t *handle,
     const char *name, std::size_t nameLength, std::size_t stackSize) {
   if (!entry || !handle || (!name && nameLength != 0))
     return EINVAL;
@@ -508,7 +508,7 @@ std::int32_t mettle_rt_thread_spawn_configured(
   *handle = token;
   return 0;
 }
-std::int32_t mettle_rt_thread_join(std::uintptr_t handle) {
+std::int32_t nylon_rt_thread_join(std::uintptr_t handle) {
   pthread_t native{};
   if (pthread_mutex_lock(&parkingRegistryMutex) != 0)
     return EINVAL;
@@ -528,7 +528,7 @@ std::int32_t mettle_rt_thread_join(std::uintptr_t handle) {
   pthread_mutex_unlock(&parkingRegistryMutex);
   return found ? pthread_join(native, nullptr) : ESRCH;
 }
-std::int32_t mettle_rt_thread_detach(std::uintptr_t handle) {
+std::int32_t nylon_rt_thread_detach(std::uintptr_t handle) {
   if (pthread_mutex_lock(&parkingRegistryMutex) != 0)
     return EINVAL;
   int status = ESRCH;
@@ -543,20 +543,20 @@ std::int32_t mettle_rt_thread_detach(std::uintptr_t handle) {
   pthread_mutex_unlock(&parkingRegistryMutex);
   return status;
 }
-std::int32_t mettle_rt_thread_catch(void *context, MettleThreadBody body) {
-  const auto status = mettle_rt_catch(context, body);
-  const auto tlsStatus = mettle_rt_catch(nullptr, tlsThreadExitAction);
+std::int32_t nylon_rt_thread_catch(void *context, NylonThreadBody body) {
+  const auto status = nylon_rt_catch(context, body);
+  const auto tlsStatus = nylon_rt_catch(nullptr, tlsThreadExitAction);
   if (status != 0 && tlsStatus != 0)
     std::abort();
   return status == 0 ? tlsStatus : status;
 }
-std::uintptr_t mettle_rt_thread_current() {
+std::uintptr_t nylon_rt_thread_current() {
   auto *state = currentParkingState();
   if (!state)
     std::abort();
   return state->identity;
 }
-void mettle_rt_thread_park() {
+void nylon_rt_thread_park() {
   auto *state = currentParkingState();
   if (!state || pthread_mutex_lock(&state->mutex) != 0)
     return;
@@ -565,7 +565,7 @@ void mettle_rt_thread_park() {
   state->token = false;
   pthread_mutex_unlock(&state->mutex);
 }
-void mettle_rt_thread_park_timeout(std::uint64_t nanoseconds) {
+void nylon_rt_thread_park_timeout(std::uint64_t nanoseconds) {
   auto *state = currentParkingState();
   if (!state || pthread_mutex_lock(&state->mutex) != 0)
     return;
@@ -580,7 +580,7 @@ void mettle_rt_thread_park_timeout(std::uint64_t nanoseconds) {
   state->token = false;
   pthread_mutex_unlock(&state->mutex);
 }
-void mettle_rt_thread_unpark(std::uintptr_t handle) {
+void nylon_rt_thread_unpark(std::uintptr_t handle) {
   if (pthread_mutex_lock(&parkingRegistryMutex) != 0)
     return;
   for (const auto &entry : parkingRegistry) {
@@ -596,7 +596,7 @@ void mettle_rt_thread_unpark(std::uintptr_t handle) {
   }
   pthread_mutex_unlock(&parkingRegistryMutex);
 }
-std::intptr_t mettle_rt_thread_name(std::uintptr_t handle, char *buffer,
+std::intptr_t nylon_rt_thread_name(std::uintptr_t handle, char *buffer,
                                     std::size_t capacity) {
   if (!buffer && capacity != 0)
     return -EINVAL;
@@ -648,19 +648,19 @@ std::intptr_t mettle_rt_thread_name(std::uintptr_t handle, char *buffer,
   pthread_mutex_unlock(&parkingRegistryMutex);
   return result;
 }
-void mettle_rt_thread_yield() { sched_yield(); }
-void mettle_rt_thread_sleep(std::uint64_t nanoseconds) {
+void nylon_rt_thread_yield() { sched_yield(); }
+void nylon_rt_thread_sleep(std::uint64_t nanoseconds) {
   timespec request{static_cast<time_t>(nanoseconds / 1000000000u),
                    static_cast<long>(nanoseconds % 1000000000u)};
   while (nanosleep(&request, &request) != 0 && errno == EINTR) {
   }
 }
-std::uint64_t mettle_rt_thread_parallelism() {
+std::uint64_t nylon_rt_thread_parallelism() {
   long count = sysconf(_SC_NPROCESSORS_ONLN);
   return count > 0 ? static_cast<std::uint64_t>(count) : 1;
 }
 
-void *mettle_rt_mutex_new() {
+void *nylon_rt_mutex_new() {
   return create<pthread_mutex_t>([](pthread_mutex_t *mutex) {
     pthread_mutexattr_t attributes;
     if (pthread_mutexattr_init(&attributes) != 0)
@@ -671,7 +671,7 @@ void *mettle_rt_mutex_new() {
     return status;
   });
 }
-void *mettle_rt_reentrant_mutex_new() {
+void *nylon_rt_reentrant_mutex_new() {
   return create<pthread_mutex_t>([](pthread_mutex_t *mutex) {
     pthread_mutexattr_t attributes;
     int status = pthread_mutexattr_init(&attributes);
@@ -684,38 +684,38 @@ void *mettle_rt_reentrant_mutex_new() {
     return status;
   });
 }
-void mettle_rt_mutex_free(void *mutex) {
+void nylon_rt_mutex_free(void *mutex) {
   auto *object = static_cast<pthread_mutex_t *>(mutex);
   pthread_mutex_destroy(object);
   delete object;
 }
-std::int32_t mettle_rt_mutex_lock(void *mutex) {
+std::int32_t nylon_rt_mutex_lock(void *mutex) {
   return pthread_mutex_lock(static_cast<pthread_mutex_t *>(mutex));
 }
-std::int32_t mettle_rt_mutex_try_lock(void *mutex) {
+std::int32_t nylon_rt_mutex_try_lock(void *mutex) {
   const int status =
       pthread_mutex_trylock(static_cast<pthread_mutex_t *>(mutex));
   if (status == EBUSY || status == EAGAIN)
     return 1;
   return status == 0 ? 0 : -1;
 }
-std::int32_t mettle_rt_mutex_unlock(void *mutex) {
+std::int32_t nylon_rt_mutex_unlock(void *mutex) {
   return pthread_mutex_unlock(static_cast<pthread_mutex_t *>(mutex));
 }
 
-void *mettle_rt_cond_new() {
+void *nylon_rt_cond_new() {
   return create<pthread_cond_t>(initializeCondition);
 }
-void mettle_rt_cond_free(void *cond) {
+void nylon_rt_cond_free(void *cond) {
   auto *object = static_cast<pthread_cond_t *>(cond);
   pthread_cond_destroy(object);
   delete object;
 }
-std::int32_t mettle_rt_cond_wait(void *cond, void *mutex) {
+std::int32_t nylon_rt_cond_wait(void *cond, void *mutex) {
   return pthread_cond_wait(static_cast<pthread_cond_t *>(cond),
                            static_cast<pthread_mutex_t *>(mutex));
 }
-std::int32_t mettle_rt_cond_wait_timeout(void *cond, void *mutex,
+std::int32_t nylon_rt_cond_wait_timeout(void *cond, void *mutex,
                                          std::uint64_t nanoseconds) {
   auto limit = deadline(nanoseconds);
   int status = waitUntil(static_cast<pthread_cond_t *>(cond),
@@ -724,14 +724,14 @@ std::int32_t mettle_rt_cond_wait_timeout(void *cond, void *mutex,
     return 1;
   return status == 0 ? 0 : -1;
 }
-std::int32_t mettle_rt_cond_notify_one(void *cond) {
+std::int32_t nylon_rt_cond_notify_one(void *cond) {
   return pthread_cond_signal(static_cast<pthread_cond_t *>(cond));
 }
-std::int32_t mettle_rt_cond_notify_all(void *cond) {
+std::int32_t nylon_rt_cond_notify_all(void *cond) {
   return pthread_cond_broadcast(static_cast<pthread_cond_t *>(cond));
 }
 
-void *mettle_rt_rwlock_new() {
+void *nylon_rt_rwlock_new() {
   std::unique_ptr<RwLockState> lock(new (std::nothrow) RwLockState);
   if (!lock || pthread_mutex_init(&lock->mutex, nullptr) != 0)
     return nullptr;
@@ -741,30 +741,30 @@ void *mettle_rt_rwlock_new() {
   lock->conditionInitialized = true;
   return lock.release();
 }
-void mettle_rt_rwlock_free(void *lock) {
+void nylon_rt_rwlock_free(void *lock) {
   delete static_cast<RwLockState *>(lock);
 }
-std::int32_t mettle_rt_rwlock_read(void *lock) {
+std::int32_t nylon_rt_rwlock_read(void *lock) {
   return acquireRwLock(*static_cast<RwLockState *>(lock), false, false);
 }
-std::int32_t mettle_rt_rwlock_try_read(void *lock) {
+std::int32_t nylon_rt_rwlock_try_read(void *lock) {
   const int status =
       acquireRwLock(*static_cast<RwLockState *>(lock), false, true);
   if (status == EBUSY || status == EAGAIN || status == EDEADLK)
     return 1;
   return status == 0 ? 0 : -1;
 }
-std::int32_t mettle_rt_rwlock_write(void *lock) {
+std::int32_t nylon_rt_rwlock_write(void *lock) {
   return acquireRwLock(*static_cast<RwLockState *>(lock), true, false);
 }
-std::int32_t mettle_rt_rwlock_try_write(void *lock) {
+std::int32_t nylon_rt_rwlock_try_write(void *lock) {
   const int status =
       acquireRwLock(*static_cast<RwLockState *>(lock), true, true);
   if (status == EBUSY || status == EAGAIN || status == EDEADLK)
     return 1;
   return status == 0 ? 0 : -1;
 }
-std::int32_t mettle_rt_rwlock_unlock(void *lock) {
+std::int32_t nylon_rt_rwlock_unlock(void *lock) {
   auto &state = *static_cast<RwLockState *>(lock);
   int status = pthread_mutex_lock(&state.mutex);
   if (status != 0)
@@ -792,7 +792,7 @@ std::int32_t mettle_rt_rwlock_unlock(void *lock) {
     std::abort();
   return status;
 }
-std::int32_t mettle_rt_rwlock_downgrade(void *lock) {
+std::int32_t nylon_rt_rwlock_downgrade(void *lock) {
   if (!lock)
     return -EINVAL;
   auto &state = *static_cast<RwLockState *>(lock);
@@ -816,7 +816,7 @@ std::int32_t mettle_rt_rwlock_downgrade(void *lock) {
   return -status;
 }
 
-std::uintptr_t mettle_rt_tls_key_new(MettleTlsDestructor destructor) {
+std::uintptr_t nylon_rt_tls_key_new(NylonTlsDestructor destructor) {
   if (pthread_once(&tlsStateOnce, initializeTlsStateKey) != 0 ||
       tlsStateStatus != 0)
     return 0;
@@ -844,8 +844,8 @@ std::uintptr_t mettle_rt_tls_key_new(MettleTlsDestructor destructor) {
   pthread_mutex_unlock(&tlsKeyMutex);
   return handle;
 }
-std::uintptr_t mettle_rt_tls_static_key_new(const void *identity,
-                                            MettleTlsDestructor destructor) {
+std::uintptr_t nylon_rt_tls_static_key_new(const void *identity,
+                                            NylonTlsDestructor destructor) {
   if (!identity || pthread_once(&tlsStateOnce, initializeTlsStateKey) != 0 ||
       tlsStateStatus != 0)
     return 0;
@@ -880,7 +880,7 @@ std::uintptr_t mettle_rt_tls_static_key_new(const void *identity,
   pthread_mutex_unlock(&tlsKeyMutex);
   return handle;
 }
-void mettle_rt_tls_key_free(std::uintptr_t key) {
+void nylon_rt_tls_key_free(std::uintptr_t key) {
   if (pthread_mutex_lock(&tlsKeyMutex) != 0)
     return;
   std::size_t index = 0;
@@ -899,7 +899,7 @@ void mettle_rt_tls_key_free(std::uintptr_t key) {
   pthread_mutex_unlock(&tlsKeyMutex);
   pthread_key_delete(nativeKey);
 }
-void *mettle_rt_tls_get(std::uintptr_t key) {
+void *nylon_rt_tls_get(std::uintptr_t key) {
   TlsKeyInfo info{};
   bool found = false;
   if (pthread_mutex_lock(&tlsKeyMutex) != 0)
@@ -912,11 +912,11 @@ void *mettle_rt_tls_get(std::uintptr_t key) {
   pthread_mutex_unlock(&tlsKeyMutex);
   return found ? pthread_getspecific(info.key) : nullptr;
 }
-std::int32_t mettle_rt_tls_is_destroying(std::uintptr_t key) {
+std::int32_t nylon_rt_tls_is_destroying(std::uintptr_t key) {
   const auto *state = tlsThreadState(false);
   return state && tlsKeyDestroying(*state, key) ? 1 : 0;
 }
-std::int32_t mettle_rt_tls_set(std::uintptr_t key, void *value) {
+std::int32_t nylon_rt_tls_set(std::uintptr_t key, void *value) {
   if (pthread_mutex_lock(&tlsKeyMutex) != 0)
     return EINVAL;
   std::size_t index = 0;
@@ -974,20 +974,20 @@ std::int32_t mettle_rt_tls_set(std::uintptr_t key, void *value) {
   return 0;
 }
 
-void mettle_rt_tls_thread_exit() {
+void nylon_rt_tls_thread_exit() {
   auto *state = tlsThreadState(false);
   if (state)
     tlsThreadExitBody(state);
 }
 
-std::uint64_t mettle_rt_select_epoch() {
+std::uint64_t nylon_rt_select_epoch() {
   if (pthread_mutex_lock(&selectMutex) != 0)
     return 0;
   const auto epoch = selectGeneration;
   pthread_mutex_unlock(&selectMutex);
   return epoch;
 }
-void mettle_rt_select_wait(std::uint64_t epoch) {
+void nylon_rt_select_wait(std::uint64_t epoch) {
   if (pthread_mutex_lock(&selectMutex) != 0)
     return;
   pthread_cleanup_push(
@@ -1001,7 +1001,7 @@ void mettle_rt_select_wait(std::uint64_t epoch) {
   }
   pthread_cleanup_pop(1);
 }
-void mettle_rt_select_notify() {
+void nylon_rt_select_notify() {
   if (pthread_mutex_lock(&selectMutex) != 0)
     return;
   ++selectGeneration;

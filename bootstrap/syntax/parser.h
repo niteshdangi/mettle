@@ -3,7 +3,7 @@
 #include "diagnostics/diagnostics.h"
 #include "syntax/ast.h"
 
-namespace mettle {
+namespace nylon {
 struct ParseDepth {
   unsigned nesting = 0, syntax = 0;
 };
@@ -26,4 +26,4 @@ private:
   struct Impl;
   std::unique_ptr<Impl> impl;
 };
-} // namespace mettle
+} // namespace nylon

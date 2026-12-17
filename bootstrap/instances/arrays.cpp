@@ -5,7 +5,7 @@
 #include <set>
 #include <stdexcept>
 
-namespace mettle::instances {
+namespace nylon::instances {
 namespace {
 bool unrollLoops(ir::Function &function, const TypeStore &types) {
   bool expanded = false;
@@ -306,4 +306,4 @@ void expandArrays(ir::Function &function, const TypeStore &types) {
       }
     }
 }
-} // namespace mettle::instances
+} // namespace nylon::instances

@@ -4,7 +4,7 @@
 #include <immintrin.h>
 #endif
 
-namespace mettle::packages {
+namespace nylon::packages {
 namespace {
 constexpr std::array<std::uint32_t, 64> k{
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
@@ -174,4 +174,4 @@ std::string Sha256::finish() {
       digest[position++] = hex[(word >> shift) & 0xf];
   return digest;
 }
-} // namespace mettle::packages
+} // namespace nylon::packages

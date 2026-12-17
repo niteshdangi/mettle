@@ -16,7 +16,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace mettle::metadata {
+namespace nylon::metadata {
 namespace {
 constexpr std::array primitiveTypes{
     Type::Unknown, Type::I32,   Type::Bool, Type::Unit, Type::Never,
@@ -4592,4 +4592,4 @@ importTypeGraph(TypeStore &types, std::span<const std::uint8_t> bytes,
                                   std::move(backing));
   return importTypeGraphEager(types, bytes, symbols);
 }
-} // namespace mettle::metadata
+} // namespace nylon::metadata

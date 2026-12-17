@@ -14,7 +14,7 @@
 // expressions and `const fn` bodies as a pure function of the program text and
 // the target's integer widths: no host integer, clock, environment or address
 // is observable, and every fault is a spanned diagnostic.
-namespace mettle::evaluation {
+namespace nylon::evaluation {
 struct Shape {
   struct Aggregate;
   enum class Kind {
@@ -275,4 +275,4 @@ Result evaluate(Host &host, const Options &options, const Node &node,
 // Applies the target-width cast rules of the language to an integer.
 NumericLiteral castInteger(const NumericLiteral &value, Type target,
                            unsigned pointerBits);
-} // namespace mettle::evaluation
+} // namespace nylon::evaluation

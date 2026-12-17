@@ -8,7 +8,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace mettle {
+namespace nylon {
 void Checker::error(std::string phase, Span span, std::string message,
                     std::vector<DiagnosticMessage> related) {
   if (phase == "type" && std::any_of(staticStates.begin(), staticStates.end(),
@@ -1232,4 +1232,4 @@ check(Module module, Diagnostics &diagnostics,
   }
 }
 
-} // namespace mettle
+} // namespace nylon

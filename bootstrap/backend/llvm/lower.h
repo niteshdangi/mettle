@@ -5,7 +5,7 @@
 #include "llvm/IR/Module.h"
 #include <string>
 
-namespace mettle::backend {
+namespace nylon::backend {
 struct CodegenPartition {
   bool split = false;
   // Empty selects the root unit; other identities select a dependency unit.
@@ -25,4 +25,4 @@ lower(const ir::VerifiedProgram &program, llvm::LLVMContext &context,
       const DebugInfoRequest *debug = nullptr, bool sanitizeAddress = false,
       bool sanitizeThread = false, CodegenPartition partition = {},
       const DebugInfoRequest *sourceInfo = nullptr);
-} // namespace mettle::backend
+} // namespace nylon::backend

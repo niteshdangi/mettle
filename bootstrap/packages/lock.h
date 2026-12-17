@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-namespace mettle::packages {
+namespace nylon::packages {
 // One resolved package: exact version, source identity, content checksum,
 // the selected features and the active dependency edges (by package identity).
 struct LockedPackage {
@@ -29,11 +29,11 @@ struct Lock {
   const LockedPackage *find(const std::string &id) const;
 };
 
-// Deterministic lock.mettle text.
+// Deterministic nylon.lock text.
 std::string serialize(const Lock &lock);
-// Validates a parsed lock.mettle; every fault is a `lock` diagnostic.
+// Validates a parsed nylon.lock; every fault is a `lock` diagnostic.
 std::optional<Lock> parseLock(const data::Value &root, const Source &source,
                               Diagnostics &diagnostics);
 // What differs between a recorded lock and a freshly resolved one.
 std::vector<std::string> differences(const Lock &recorded, const Lock &fresh);
-} // namespace mettle::packages
+} // namespace nylon::packages

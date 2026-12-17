@@ -1,6 +1,6 @@
 #pragma once
 #include "syntax/ast.h"
 
-namespace mettle::driver {
+namespace nylon::driver {
 void inspect(const Module &module);
 }

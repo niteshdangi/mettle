@@ -1,6 +1,6 @@
 #include "lowering/builder.h"
 
-namespace mettle::lowering {
+namespace nylon::lowering {
 using ir::Access;
 using ir::Op;
 Place Builder::capturePlace(Place source) const {
@@ -131,4 +131,4 @@ Builder::Value Builder::convertedView(const Node &node) {
                         module.typeStore()->view(facts.conversionView).mode,
                         false, facts.conversionView);
 }
-} // namespace mettle::lowering
+} // namespace nylon::lowering

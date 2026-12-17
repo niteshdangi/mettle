@@ -2,14 +2,14 @@
 #include <algorithm>
 #include <bit>
 
-namespace mettle {
+namespace nylon {
 Type Checker::literal(const Node &node, bool negative) {
   auto spelling = node.text;
   auto suffix = Type::Unknown;
   for (auto type : {Type::I128, Type::U128, Type::Isize, Type::Usize, Type::I64,
                     Type::U64, Type::I32, Type::U32, Type::I16, Type::U16,
                     Type::I8, Type::U8, Type::F32, Type::F64}) {
-    auto name = mettle::typeName(type);
+    auto name = nylon::typeName(type);
     if (isFloating(type) &&
         (spelling.starts_with("0x") || spelling.starts_with("0o") ||
          spelling.starts_with("0b")))
@@ -87,4 +87,4 @@ Type Checker::literal(const Node &node, bool negative) {
   facts(node).numeric = std::move(value);
   return suffix;
 }
-} // namespace mettle
+} // namespace nylon

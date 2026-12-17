@@ -1,22 +1,22 @@
-# Mettle
+# nylon
 
 An independent systems language implemented in C++20 with LLVM. V1 targets the
 selected native language and library capabilities with simpler source structure, runtime parity,
 faster compilation and less build-cache storage. These are acceptance goals;
 runtime parity and release-platform qualification are not established.
 
-The compiler builds Mettle programs with ownership checking, generics,
+The compiler builds nylon programs with ownership checking, generics,
 interfaces, machine/FFI facilities, native `core`/`alloc`/`std` libraries,
 packages, macros, async and developer tools.
 The gated compiler host and target are Linux x86-64
 (native or WSL2); historical macOS evidence does not qualify that host.
 
 `bootstrap/` contains the C++ seed/reference compiler; `compiler/` contains the
-Mettle implementation in progress. Packages use optional `package.mettle`
-configuration and generated `lock.mettle`, with `src/main.mt` as the default
-entry. Library packages declare `kind: "library"` and expose their public APIs
-from that entry. See the
-[package format](docs/spec/tooling-and-packages.md#1-manifest-and-identity).
+nylon implementation in progress. Packages use optional `nylon.pkg`
+configuration and a generated `nylon.lock`. Executables start in `src/main.ny`.
+Library packages declare `kind: "library"` and expose their API from `src/lib.ny`.
+Build outputs default to `build/nylon/bin/`. See the
+[package format](spec/tooling-and-packages.md#1-manifest-and-identity).
 
 ## Building the compiler
 
@@ -53,7 +53,7 @@ The pinned Linux LLVM archives use ThinLTO; subsequent links reuse
 `build/linux-x86_64/llvm-thinlto-cache/`. macOS builds additionally require
 the Command Line Tools SDK and zstd development library.
 
-### Building the Mettle compiler with Mettle
+### Building the nylon compiler with nylon
 
 On Linux x86-64, build the C++ seed first, then select a stage or parity suite:
 
@@ -78,10 +78,10 @@ not release qualification.
 ## Using the compiler
 
 ```sh
-build/linux-x86_64/Release/mettle check examples/core/control-flow.mt
-build/linux-x86_64/Release/mettle build examples/core/control-flow.mt -o build/count
+build/linux-x86_64/Release/nylon check tests/conformance/core/control-flow.ny
+build/linux-x86_64/Release/nylon build tests/conformance/core/control-flow.ny -o build/count
 ./build/count
-build/linux-x86_64/Release/mettle build tests/packages/path-dependency/app \
+build/linux-x86_64/Release/nylon build tests/packages/path-dependency/app \
   -o build/app --locked
 ```
 
@@ -91,42 +91,42 @@ optimizes output. Division/remainder failure checks stay enabled in both.
 `--overflow-checks on|off` overrides ordinary overflow policy.
 `--emit object|llvm|ir` selects non-executable output; executables require the
 compiler's runtime target. `--library-dir DIR` selects native library sources.
-See [commands and packages](docs/spec/tooling-and-packages.md) for other operations.
+See [commands and packages](spec/tooling-and-packages.md) for other operations.
 
 ## Contributor checks
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md), the
-[quality standard](docs/process/code-quality.md) and
-[compiler architecture](docs/process/compiler-architecture.md).
+[quality standard](docs/contributing/code-quality.md) and
+[compiler architecture](docs/contributing/compiler-architecture.md).
 Use focused fixtures for the affected behavior. Source cases use the existing runner:
 
 ```sh
-python3 tests/source.py run BUILD/mettle OUTDIR -j 2 --filter REGEX
-python3 tests/source.py fail BUILD/mettle OUTDIR -j 2 --filter REGEX
+python3 tests/harness/source.py run BUILD/nylon OUTDIR -j 2 --filter REGEX
+python3 tests/harness/source.py fail BUILD/nylon OUTDIR -j 2 --filter REGEX
 ```
 
 Library runners also accept `-j N` and `--filter REGEX` (source stems):
 
 ```sh
-python3 tests/alloc.py BUILD/mettle OUTDIR tests/alloc -j 4 --filter REGEX
-python3 tests/std.py BUILD/mettle OUTDIR tests/std debug -j 4 --filter REGEX
-python3 tests/modules.py BUILD/mettle OUTDIR library -j 4 --filter REGEX
+python3 tests/harness/alloc.py BUILD/nylon OUTDIR tests/library/alloc -j 4 --filter REGEX
+python3 tests/harness/std.py BUILD/nylon OUTDIR tests/library/std debug -j 4 --filter REGEX
+python3 tests/harness/modules.py BUILD/nylon OUTDIR library -j 4 --filter REGEX
 ```
 
 Alloc/std run both profiles unless selected explicitly. Machine/ABI cases and
-profiles also run independently (`tests/backend/machine.py -j N`). Package cases
+profiles also run independently (`tests/compiler/backend/machine.py -j N`). Package cases
 use separate worker processes, fixture copies and private caches
-(`tests/packages.py COMPILER OUTDIR tests/packages [REGEX] -j N`); cold-cache and
+(`tests/harness/packages.py COMPILER OUTDIR tests/packages [REGEX] -j N`); cold-cache and
 eviction checks still run unchanged within each case. Without a filter, core
 also runs its supplemental module/panic cases once.
 
 CTest splits these suites into single-worker shards, rather than reserving all
-cores for an entire suite. `METTLE_TEST_SHARDS` (default twice the logical CPU
+cores for an entire suite. `NYLON_TEST_SHARDS` (default twice the logical CPU
 count) controls granularity, not concurrency; it replaces the previous
-`METTLE_LIBRARY_TEST_JOBS` and `METTLE_SOURCE_TEST_JOBS` settings. Use `ctest -j N`
+`NYLON_LIBRARY_TEST_JOBS` and `NYLON_SOURCE_TEST_JOBS` settings. Use `ctest -j N`
 for the global CPU/memory budget. `tools/build.py --test-jobs N` passes the same
 budget (default at most four); lower it for memory-heavy or sanitized compilers.
-`METTLE_TEST_CACHE_LIMIT_KIB` sets the shared suite cache budget (default 8388608,
+`NYLON_TEST_CACHE_LIMIT_KIB` sets the shared suite cache budget (default 8388608,
 8 GiB). Package workers do not receive this
 override, so cold-cache and eviction tests retain their existing budgets.
 Standalone runners retain `-j N` and accept zero-based `--shard-index I
@@ -136,11 +136,11 @@ Running the suite quickly: checked-library interfaces and library objects are ca
 entries keyed by every flag the harnesses pass (profile, overflow checks,
 sanitizers, target, library path), and a cold build of `core` alone takes ~26 s,
 more for `alloc` and `std`. Concurrent cold shards each rebuild them, so the
-`cache.prime.*` fixture tests build `tests/cache_prime/{core,alloc,std}.mt` once per
+`cache.prime.*` fixture tests build `tests/harness/cache_prime/{core,alloc,std}.ny` once per
 configuration the source and library shards use before those shards start. CTest adds
 them for any selected dependent test (`ctest -j 3 -R '^library\.std\.'` primes only
-`std`); `-FA mettle-cache` skips them. A source case whose `flags` change the
-checked-library key needs a matching `mettle_add_cache_prime` line in
+`std`); `-FA nylon-cache` skips them. A source case whose `flags` change the
+checked-library key needs a matching `nylon_add_cache_prime` line in
 `tests/CMakeLists.txt`. Package shards assert cold caches and keep private ones. Keep the
 build directory between runs: `test-cache`, `durations.json` and CTest's cost data
 all make later runs faster. For one case or file, run the standalone runner with
@@ -158,10 +158,10 @@ Lima, QEMU and Lima's x86-64 guest agents:
 ```sh
 python3 tools/bootstrap.py --platform linux-x86_64
 export LIMA_HOME="$PWD/.tools/lima"
-limactl --tty=false start --name=mettle-linux-x64 --mount-only="$PWD:w" \
-  --timeout=10m tools/linux-vm.yaml
+limactl --tty=false start --name=nylon-linux-x64 --mount-only="$PWD:w" \
+  --timeout=10m infra/environments/linux-vm.yaml
 python3 tools/test_linux_target.py --source --libraries
-limactl --tty=false stop mettle-linux-x64
+limactl --tty=false stop nylon-linux-x64
 ```
 
 This checks target execution under emulation, not Linux-host qualification or
@@ -181,18 +181,18 @@ values. Use `let _ = expression` for intentional discards.
 
 ## Documentation
 
-- [Architecture](docs/process/compiler-architecture.md) and [decisions](docs/spec/decisions.md)
-- [Semantic rules](docs/spec/semantic-rules.md)
-- [Grammar](docs/spec/language-grammar.md)
-- [Advanced contracts](docs/spec/advanced-contracts.md), [annex](docs/spec/specification-annex.md)
-  and [memory model](docs/spec/memory-and-concurrency.md)
-- [Library/ABI](docs/library/library-and-abi.md) and [native surface](docs/library/library-surface.md)
-- [Packages/tools](docs/spec/tooling-and-packages.md) and [VS Code support](tools/vscode/README.md)
-- [Platforms and profiles](docs/spec/platform-contracts.md)
-  and [toolchain pins](docs/toolchain-pins.json)
-- [Core example expectations](examples/core/expectations.json)
-  and [extended expectations](examples/spec/expectations.json). Rejection cases
-  not yet covered by the executable source suite live in `tests/specification/`.
+- [Architecture](docs/contributing/compiler-architecture.md) and [decisions](spec/decisions.md)
+- [Semantic rules](spec/semantic-rules.md)
+- [Grammar](spec/language-grammar.md)
+- [Advanced contracts](spec/advanced-contracts.md), [annex](spec/specification-annex.md)
+  and [memory model](spec/memory-and-concurrency.md)
+- [Library/ABI](spec/library/library-and-abi.md) and [native surface](spec/library/library-surface.md)
+- [Packages/tools](spec/tooling-and-packages.md) and [VS Code support](editors/vscode/README.md)
+- [Platforms and profiles](spec/platform-contracts.md)
+  and [toolchain pins](infra/toolchain/pins.json)
+- [Core example expectations](tests/conformance/core/expectations.json)
+  and [extended expectations](tests/conformance/language/expectations.json). Rejection cases
+  not yet covered by the executable source suite live in `tests/conformance/`.
 
 V1 uses C++/LLVM; V1.1 is substantively self-hosted with LLVM; V1.2 uses an
 independent production backend. Development subsets are not reduced V1 releases.

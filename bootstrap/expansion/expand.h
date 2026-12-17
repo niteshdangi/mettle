@@ -6,7 +6,7 @@
 #include <set>
 #include <string>
 
-namespace mettle::expansion {
+namespace nylon::expansion {
 // Facts that `@cfg` predicates test. The driver derives target and profile
 // facts and supplies the enabled package features; an empty value matches no
 // predicate on that key.
@@ -33,4 +33,4 @@ using SourceAllocator = std::function<SourceId()>;
 void expand(Module &module, Diagnostics &diagnostics,
             const Configuration &configuration,
             const SourceAllocator &allocate);
-} // namespace mettle::expansion
+} // namespace nylon::expansion

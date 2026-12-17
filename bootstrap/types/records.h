@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-namespace mettle {
+namespace nylon {
 // Copies share immutable pages; a write detaches its page before exposing it.
 template <class T, bool ExplicitWrite = false> class TypeRecords {
 public:
@@ -301,4 +301,4 @@ private:
     return *page;
   }
 };
-} // namespace mettle
+} // namespace nylon

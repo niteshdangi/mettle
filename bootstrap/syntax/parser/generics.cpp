@@ -1,6 +1,6 @@
 #include "syntax/parser/detail.h"
 
-namespace mettle::parsing {
+namespace nylon::parsing {
 std::shared_ptr<const Node> Parser::genericValue() {
   struct Restore {
     unsigned &level;
@@ -287,4 +287,4 @@ std::vector<GenericConstraint> Parser::genericConstraints() {
   } while (take(","));
   return result;
 }
-} // namespace mettle::parsing
+} // namespace nylon::parsing

@@ -21,7 +21,7 @@
 #include <unistd.h>
 #include <utility>
 
-namespace mettle::driver {
+namespace nylon::driver {
 namespace {
 namespace fs = std::filesystem;
 
@@ -30,8 +30,8 @@ struct Input {
   std::string name;
 };
 
-// A page is named by its path below the given directory: `net/http.mt` is
-// `net.http` and a directory's `module.mt` names the directory itself.
+// A page is named by its path below the given directory: `net/http.ny` is
+// `net.http` and a directory's `module.ny` names the directory itself.
 std::string pageName(const fs::path &relative) {
   auto stem = relative;
   stem.replace_extension();
@@ -52,16 +52,16 @@ bool gather(const std::string &argument, std::vector<Input> &inputs) {
          !error && walk != end; walk.increment(error)) {
       auto name = walk->path().filename().string();
       if (walk->is_directory(error) &&
-          (name == "target" || name.starts_with("."))) {
+          (name == "build" || name.starts_with("."))) {
         walk.disable_recursion_pending();
         continue;
       }
-      if (walk->is_regular_file(error) && walk->path().extension() == ".mt")
+      if (walk->is_regular_file(error) && walk->path().extension() == ".ny")
         found.push_back(
             {walk->path(), pageName(fs::relative(walk->path(), path))});
     }
     if (error) {
-      std::cerr << "mettle: error[io]: cannot read " << argument << ": "
+      std::cerr << "nylon: error[io]: cannot read " << argument << ": "
                 << error.message() << '\n';
       return false;
     }
@@ -69,7 +69,7 @@ bool gather(const std::string &argument, std::vector<Input> &inputs) {
     return true;
   }
   if (!fs::is_regular_file(path, error)) {
-    std::cerr << "mettle: error[io]: cannot read " << argument << '\n';
+    std::cerr << "nylon: error[io]: cannot read " << argument << '\n';
     return false;
   }
   inputs.push_back({path, pageName(path.filename())});
@@ -106,10 +106,10 @@ bool packageInput(const std::string &argument) {
   std::error_code error;
   auto path = fs::path(argument);
   if (fs::is_regular_file(path, error))
-    return path.filename() == "package.mettle";
+    return path.filename() == "nylon.pkg";
   error.clear();
   return fs::is_directory(path, error) &&
-         fs::is_regular_file(path / "package.mettle", error);
+         fs::is_regular_file(path / "nylon.pkg", error);
 }
 
 std::string joined(const std::vector<std::string> &path, std::string_view sep) {
@@ -223,7 +223,7 @@ int document(const Options &options) {
     };
     auto root = read(outcome.plan->root);
     if (!root) {
-      std::cerr << "mettle: error[io]: cannot read " << outcome.plan->root
+      std::cerr << "nylon: error[io]: cannot read " << outcome.plan->root
                 << '\n';
       return 1;
     }
@@ -326,7 +326,7 @@ int document(const Options &options) {
         continue;
       auto source = read(identity);
       if (!source) {
-        std::cerr << "mettle: error[io]: cannot read " << identity << '\n';
+        std::cerr << "nylon: error[io]: cannot read " << identity << '\n';
         status = 1;
         continue;
       }
@@ -346,8 +346,8 @@ int document(const Options &options) {
     }
   } else {
     if (options.packageOptions) {
-      std::cerr << "mettle: error[package]: package options need a package "
-                   "directory or package.mettle\n";
+      std::cerr << "nylon: error[package]: package options need a package "
+                   "directory or nylon.pkg\n";
       return 2;
     }
     std::vector<std::string> arguments{options.input};
@@ -372,7 +372,7 @@ int document(const Options &options) {
       std::string text((std::istreambuf_iterator<char>(in)),
                        std::istreambuf_iterator<char>());
       if (!in && !in.eof()) {
-        std::cerr << "mettle: error[io]: cannot read " << display << '\n';
+        std::cerr << "nylon: error[io]: cannot read " << display << '\n';
         status = 1;
         continue;
       }
@@ -453,7 +453,7 @@ int document(const Options &options) {
         fs::is_directory(options.input, error) && options.moreInputs.empty()
             ? fs::path(options.input)
             : fs::path();
-    directory = base / "target" / "mettle" / "doc";
+    directory = base / "build" / "nylon" / "doc";
   }
   std::error_code error;
   directory = fs::absolute(directory, error).lexically_normal();
@@ -464,7 +464,7 @@ int document(const Options &options) {
     prefix /= part;
     if (fs::is_symlink(fs::symlink_status(prefix, error))) {
       std::cerr
-          << "mettle: error[io]: documentation output contains a symlink: "
+          << "nylon: error[io]: documentation output contains a symlink: "
           << prefix.string() << '\n';
       return 1;
     }
@@ -472,13 +472,13 @@ int document(const Options &options) {
   }
   fs::create_directories(directory, error);
   if (error) {
-    std::cerr << "mettle: error[io]: cannot create " << directory.string()
+    std::cerr << "nylon: error[io]: cannot create " << directory.string()
               << ": " << error.message() << '\n';
     return 1;
   }
   for (const auto &file : documentation::render(pages, resolver))
     if (!write(directory / file.name, file.content)) {
-      std::cerr << "mettle: error[io]: cannot write "
+      std::cerr << "nylon: error[io]: cannot write "
                 << (directory / file.name).string() << '\n';
       return 1;
     }
@@ -486,9 +486,9 @@ int document(const Options &options) {
     auto source = sources.empty() ? Source{} : sources.begin()->second;
     diagnostics.print(source, std::cerr);
   }
-  std::cout << "mettle: documented " << pages.size()
+  std::cout << "nylon: documented " << pages.size()
             << (pages.size() == 1 ? " module" : " modules") << " into "
             << (directory / "index.html").generic_string() << '\n';
   return status;
 }
-} // namespace mettle::driver
+} // namespace nylon::driver

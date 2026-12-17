@@ -2,7 +2,7 @@
 #include "support/path.h"
 #include <algorithm>
 
-namespace mettle {
+namespace nylon {
 std::optional<int> Checker::genericUnitVariant(Node &n) {
   auto spelling = n.text;
   auto delimiter = spelling.rfind("::");
@@ -363,4 +363,4 @@ std::optional<int> Checker::genericConstruction(Node &n, bool reachable,
   }
   return inference.fresh(result);
 }
-} // namespace mettle
+} // namespace nylon

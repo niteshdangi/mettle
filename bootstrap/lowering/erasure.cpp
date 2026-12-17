@@ -1,7 +1,7 @@
 #include "lowering/builder.h"
 #include <algorithm>
 
-namespace mettle::lowering {
+namespace nylon::lowering {
 bool witnessSlots(ir::Instruction &instruction, const TypeStore &types,
                   Diagnostics &diagnostics) {
   auto fail = [&] {
@@ -272,4 +272,4 @@ Builder::Value Builder::erasedArgument(const Node &node, ParameterMode mode) {
       facts.type,
       mode == ParameterMode::Mut ? ir::Access::Mut : ir::Access::Read);
 }
-} // namespace mettle::lowering
+} // namespace nylon::lowering

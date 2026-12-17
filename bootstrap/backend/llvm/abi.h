@@ -3,7 +3,7 @@
 #include "backend/llvm/cleanup.h"
 #include <optional>
 
-namespace mettle::backend {
+namespace nylon::backend {
 struct CAbiValue {
   Type type;
   bool scalar = true, indirect = false, byValue = false;
@@ -48,4 +48,4 @@ private:
                       llvm::ArrayRef<llvm::Value *> pieces);
   void callAttributes(llvm::CallBase &call, const CAbiSignature &signature);
 };
-} // namespace mettle::backend
+} // namespace nylon::backend

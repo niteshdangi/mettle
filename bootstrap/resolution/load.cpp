@@ -15,7 +15,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace mettle::resolution {
+namespace nylon::resolution {
 namespace {
 namespace fs = std::filesystem;
 
@@ -379,7 +379,7 @@ public:
       if (!libraryRoot(compiled.root) && !mountCompiled(compiled))
         return std::nullopt;
     auto harnessPath =
-        (directory / "mettle-test-harness.mt").lexically_normal();
+        (directory / "nylon-test-harness.ny").lexically_normal();
     for (const auto &package : library.packages) {
       if (std::any_of(library.compiled.begin(), library.compiled.end(),
                       [&](const auto &compiled) {
@@ -865,7 +865,7 @@ private:
       if (!library.directory.empty() &&
           !macroModules.contains({path.front()})) {
         auto sourcePath =
-            (fs::path(library.directory) / path.front() / "module.mt")
+            (fs::path(library.directory) / path.front() / "module.ny")
                 .lexically_normal()
                 .generic_string();
         if (auto source = provider(sourcePath)) {
@@ -909,9 +909,9 @@ private:
         directory /= path[i];
       auto name = path[length - 1];
       auto firstPath =
-          (directory / (name + ".mt")).lexically_normal().generic_string();
+          (directory / (name + ".ny")).lexically_normal().generic_string();
       auto secondPath =
-          (directory / name / "module.mt").lexically_normal().generic_string();
+          (directory / name / "module.ny").lexically_normal().generic_string();
       auto first = provider(firstPath);
       auto second = provider(secondPath);
       if (first && second)
@@ -982,7 +982,7 @@ private:
     if (found != declared.end())
       return found->second;
     Names names;
-    auto path = (fs::path(library.directory) / root / "module.mt")
+    auto path = (fs::path(library.directory) / root / "module.ny")
                     .lexically_normal()
                     .generic_string();
     auto source = provider(path);
@@ -1055,7 +1055,7 @@ private:
     auto [entry, inserted] = availability.try_emplace(root, false);
     if (inserted)
       entry->second =
-          provider((fs::path(library.directory) / root / "module.mt")
+          provider((fs::path(library.directory) / root / "module.ny")
                        .lexically_normal()
                        .generic_string())
               .has_value();
@@ -1466,7 +1466,7 @@ private:
       return;
     }
     auto path =
-        (fs::path(library.directory) / root / "module.mt").lexically_normal();
+        (fs::path(library.directory) / root / "module.ny").lexically_normal();
     auto source = provider(path.generic_string());
     if (!source) {
       if (diagnostics.empty())
@@ -1577,11 +1577,11 @@ private:
         return;
       }
       if (!knownModules.contains(candidate)) {
-        auto first = provider((directory / (path[i] + ".mt"))
+        auto first = provider((directory / (path[i] + ".ny"))
                                   .lexically_normal()
                                   .generic_string());
         auto second = provider(
-            (childDirectory / "module.mt").lexically_normal().generic_string());
+            (childDirectory / "module.ny").lexically_normal().generic_string());
         if (first && second) {
           diagnostics.error("name", span,
                             "imported module '" + path[i] +
@@ -1641,7 +1641,7 @@ private:
       fs::path directory(library.unitTestDirectory);
       for (const auto &part : scope)
         directory /= part;
-      auto input = provider((directory / "tests.mt").generic_string());
+      auto input = provider((directory / "tests.ny").generic_string());
       if (!diagnostics.empty())
         break;
       if (!input)
@@ -1803,8 +1803,8 @@ private:
       auto childDirectory = directory;
       for (const auto &part : declaration.item.scope)
         childDirectory /= part;
-      auto firstPath = childDirectory / (declaration.name + ".mt");
-      auto secondPath = childDirectory / declaration.name / "module.mt";
+      auto firstPath = childDirectory / (declaration.name + ".ny");
+      auto secondPath = childDirectory / declaration.name / "module.ny";
       auto first = provider(firstPath.lexically_normal().generic_string());
       auto second = provider(secondPath.lexically_normal().generic_string());
       if (first.has_value() == second.has_value()) {
@@ -1875,7 +1875,7 @@ BuiltinMethodIndex discoverBuiltinMethods(const std::string &directory,
   BuiltinMethodIndex result;
   for (const char *module : {"option", "outcome", "slice", "iter"}) {
     auto source =
-        provider((fs::path(directory) / "core" / (std::string(module) + ".mt"))
+        provider((fs::path(directory) / "core" / (std::string(module) + ".ny"))
                      .lexically_normal()
                      .generic_string());
     if (!source)
@@ -1934,4 +1934,4 @@ std::optional<Module> load(const std::vector<Source> &sources,
   return load(sources.front(), provider, diagnostics, library, nullptr, nullptr,
               sourcePackages);
 }
-} // namespace mettle::resolution
+} // namespace nylon::resolution

@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-namespace mettle::resolution {
+namespace nylon::resolution {
 // Providers own I/O and return a canonical path as Source::path. In-memory
 // callers supply a source catalog; this component never opens a file.
 using SourceProvider =
@@ -23,7 +23,7 @@ using SourceProvider =
 using BuiltinMethodIndex = std::map<std::string, std::vector<std::string>>;
 BuiltinMethodIndex discoverBuiltinMethods(const std::string &directory,
                                           const SourceProvider &provider);
-// Native libraries (`core`, `alloc`, `std`) live at DIRECTORY/NAME/module.mt
+// Native libraries (`core`, `alloc`, `std`) live at DIRECTORY/NAME/module.ny
 // and are read through the same provider as program sources. A library root is
 // mounted as a root module only when the loaded sources reference it and the
 // program does not declare a root module of that name (user roots shadow the
@@ -99,4 +99,4 @@ std::optional<Module> load(const std::vector<Source> &sources,
                            Diagnostics &diagnostics,
                            const Library &library = {},
                            SourcePackages *sourcePackages = nullptr);
-} // namespace mettle::resolution
+} // namespace nylon::resolution

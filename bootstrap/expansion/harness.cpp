@@ -1,6 +1,6 @@
 #include "expansion/harness.h"
 
-namespace mettle::expansion {
+namespace nylon::expansion {
 namespace {
 std::string call(const Module::TestFunction &entry) {
   std::string path;
@@ -9,7 +9,7 @@ std::string call(const Module::TestFunction &entry) {
   return path + "()";
 }
 
-const char *digits = R"(fn mettle_harness_digit(value: u64): Unit {
+const char *digits = R"(fn nylon_harness_digit(value: u64): Unit {
     if value == 0u64 { std.io.print("0") }
     if value == 1u64 { std.io.print("1") }
     if value == 2u64 { std.io.print("2") }
@@ -21,9 +21,9 @@ const char *digits = R"(fn mettle_harness_digit(value: u64): Unit {
     if value == 8u64 { std.io.print("8") }
     if value == 9u64 { std.io.print("9") }
 }
-fn mettle_harness_number(value: u64): Unit {
-    if value >= 10u64 { mettle_harness_number(value / 10u64) }
-    mettle_harness_digit(value % 10u64)
+fn nylon_harness_number(value: u64): Unit {
+    if value >= 10u64 { nylon_harness_number(value / 10u64) }
+    nylon_harness_digit(value % 10u64)
 }
 )";
 } // namespace
@@ -39,7 +39,7 @@ std::string harnessSource(const std::vector<Module::TestFunction> &tests,
       continue;
     auto index = std::to_string(i);
     if (!bench) {
-      text += "fn mettle_harness_run_" + index + "(): i32 {\n";
+      text += "fn nylon_harness_run_" + index + "(): i32 {\n";
       if (entry.fallible)
         text += "    let outcome = capture " + call(entry) +
                 "\n    if outcome.is_success() { 0 } else { " +
@@ -48,7 +48,7 @@ std::string harnessSource(const std::vector<Module::TestFunction> &tests,
         text += "    " + call(entry) + "\n    0\n}\n";
       continue;
     }
-    text += "fn mettle_harness_sample_" + index +
+    text += "fn nylon_harness_sample_" + index +
             "(iterations: u64): u64 {\n"
             "    let start = std.time.now()\n"
             "    var count = 0u64\n"
@@ -64,26 +64,26 @@ std::string harnessSource(const std::vector<Module::TestFunction> &tests,
             "    }\n"
             "    start.elapsed().as_nanos() as u64\n"
             "}\n"
-            "fn mettle_harness_run_" +
+            "fn nylon_harness_run_" +
             index +
             "(): i32 {\n"
             "    var iterations = 1u64\n"
-            "    var total = mettle_harness_sample_" +
+            "    var total = nylon_harness_sample_" +
             index +
             "(iterations)\n"
             "    while total < 10000000u64 && iterations < 1000000000000u64 {\n"
             "        iterations *= 2u64\n"
-            "        total = mettle_harness_sample_" +
+            "        total = nylon_harness_sample_" +
             index +
             "(iterations)\n"
             "    }\n"
-            "    mettle_harness_number(iterations)\n"
+            "    nylon_harness_number(iterations)\n"
             "    var sample = 0u32\n"
             "    while sample < " +
             std::to_string(harnessBenchSamples) +
             "u32 {\n"
             "        std.io.print(\" \")\n"
-            "        mettle_harness_number(mettle_harness_sample_" +
+            "        nylon_harness_number(nylon_harness_sample_" +
             index +
             "(iterations))\n"
             "        sample += 1u32\n"
@@ -107,9 +107,9 @@ std::string harnessSource(const std::vector<Module::TestFunction> &tests,
       auto index = std::to_string(i);
       text += "    if args[2usize].as_os_str().same("
               "std.ffi.os_str_from_text(\"" +
-              index + "\")) { return mettle_harness_run_" + index + "() }\n";
+              index + "\")) { return nylon_harness_run_" + index + "() }\n";
     }
   text += "    " + usage + "\n}\n";
   return text;
 }
-} // namespace mettle::expansion
+} // namespace nylon::expansion

@@ -52,22 +52,22 @@ void destroy(void *raw, std::int32_t unwinding) {
   if (context.oldLive) {
     context.oldLive = false;
     context.events.push_back(1);
-    mettle_rt_panic(7);
+    nylon_rt_panic(7);
   }
   if (context.fieldLive) {
     context.fieldLive = false;
     context.events.push_back(2);
-    require(unwinding != 0 && mettle_rt_panicking() != 0,
+    require(unwinding != 0 && nylon_rt_panicking() != 0,
             "missing unwind state");
     if (context.panicField)
-      mettle_rt_panic(8);
+      nylon_rt_panic(8);
   }
 }
 void install(void *raw) {
   auto &context = *static_cast<Context *>(raw);
   require(!context.oldLive && !context.fieldLive,
           "replacement installed before old cleanup");
-  require(mettle_rt_panicking() == 0,
+  require(nylon_rt_panicking() == 0,
           "replacement inherited the completed cleanup's unwind state");
   context.pending = false;
   context.value = 42;
@@ -75,18 +75,18 @@ void install(void *raw) {
   if (context.installed)
     *context.installed = 1;
 }
-void replace(void *raw) { mettle_rt_replace(raw, destroy, install); }
+void replace(void *raw) { nylon_rt_replace(raw, destroy, install); }
 void bodyPanic(void *raw) {
   static_cast<Context *>(raw)->events.push_back(4);
-  mettle_rt_panic(9);
+  nylon_rt_panic(9);
 }
 void cleanup(void *raw, std::int32_t unwinding) {
   auto &context = *static_cast<Context *>(raw);
-  require(unwinding != 0 && mettle_rt_panicking() != 0,
+  require(unwinding != 0 && nylon_rt_panicking() != 0,
           "frame cleanup not unwinding");
   context.events.push_back(5);
 }
-void run(void *raw) { mettle_rt_run(raw, bodyPanic, cleanup); }
+void run(void *raw) { nylon_rt_run(raw, bodyPanic, cleanup); }
 constexpr std::string_view formattedMessage =
     "left=1 right={2}; this payload must outgrow the owned string object";
 static_assert(formattedMessage.size() > sizeof(std::string));
@@ -95,7 +95,7 @@ struct FormattedContext {
   std::string hookMessage;
 };
 FormattedContext *hookContext = nullptr;
-void render(void *raw, MettlePanicWrite write, void *sink) {
+void render(void *raw, NylonPanicWrite write, void *sink) {
   ++static_cast<FormattedContext *>(raw)->renders;
   constexpr std::string_view parts[]{
       "left=1 ",
@@ -105,17 +105,17 @@ void render(void *raw, MettlePanicWrite write, void *sink) {
           part.size());
 }
 void formattedPanic(void *raw) {
-  constexpr std::string_view file = "format.mt";
-  mettle_rt_panic_fmt(raw, render,
+  constexpr std::string_view file = "format.ny";
+  nylon_rt_panic_fmt(raw, render,
                       reinterpret_cast<const std::uint8_t *>(file.data()),
                       file.size(), 7, 9);
 }
-void observeHook(const MettlePanicHookInfo *info) {
+void observeHook(const NylonPanicHookInfo *info) {
   require(hookContext && hookContext->renders == 1,
           "hook ran before rendering or message rendered repeatedly");
-  require(mettle_rt_panicking() == 0, "hook ran after unwinding started");
+  require(nylon_rt_panicking() == 0, "hook ran after unwinding started");
   require(std::string_view(reinterpret_cast<const char *>(info->file),
-                           info->fileLength) == "format.mt" &&
+                           info->fileLength) == "format.ny" &&
               info->line == 7 && info->column == 9,
           "formatted panic lost source location");
   hookContext->hookMessage.assign(reinterpret_cast<const char *>(info->payload),
@@ -124,24 +124,24 @@ void observeHook(const MettlePanicHookInfo *info) {
 void caughtFormattedPanic(void *raw) {
   auto &context = *static_cast<FormattedContext *>(raw);
   void *payload = nullptr;
-  require(mettle_rt_catch_payload(raw, formattedPanic, &payload) == 101,
+  require(nylon_rt_catch_payload(raw, formattedPanic, &payload) == 101,
           "formatted panic did not retain status 101");
   std::uint64_t length = 0;
-  auto *message = mettle_rt_panic_payload_message(payload, &length);
+  auto *message = nylon_rt_panic_payload_message(payload, &length);
   require(context.renders == 1 && context.hookMessage == formattedMessage &&
               std::string_view(reinterpret_cast<const char *>(message),
                                length) == context.hookMessage,
           "hook and catch did not receive the same rendered message");
-  mettle_rt_panic_payload_free(payload);
+  nylon_rt_panic_payload_free(payload);
 }
 void formattedPanics() {
   FormattedContext context;
   hookContext = &context;
-  mettle_rt_set_panic_hook(observeHook);
+  nylon_rt_set_panic_hook(observeHook);
   caughtFormattedPanic(&context);
   context.renders = 0;
-  mettle_rt_run_c(&context, caughtFormattedPanic, [](void *, std::int32_t) {});
-  mettle_rt_clear_panic_hook();
+  nylon_rt_run_c(&context, caughtFormattedPanic, [](void *, std::int32_t) {});
+  nylon_rt_clear_panic_hook();
   hookContext = nullptr;
   for (auto policy :
        {Allocation::Allow, Allocation::Forbid, Allocation::Fail}) {
@@ -157,10 +157,10 @@ void formattedPanics() {
       FormattedContext childContext;
       allocationPolicy = policy;
       if (policy == Allocation::Forbid) {
-        mettle_rt_run_c(&childContext, formattedPanic,
+        nylon_rt_run_c(&childContext, formattedPanic,
                         [](void *, std::int32_t) {});
       }
-      _exit(mettle_rt_main(&childContext, formattedPanic));
+      _exit(nylon_rt_main(&childContext, formattedPanic));
     }
     close(output[1]);
     std::string report;
@@ -189,15 +189,15 @@ void formattedPanics() {
 int main() {
   formattedPanics();
   Context replacement;
-  require(mettle_rt_catch(&replacement, replace) == 7,
+  require(nylon_rt_catch(&replacement, replace) == 7,
           "lost original replacement panic");
   require(replacement.events == std::vector<int>({1, 2, 3}),
           "wrong replacement cleanup order");
   require(replacement.value == 42 && !replacement.pending,
           "catch observed invalid replacement");
-  require(mettle_rt_panicking() == 0, "unwind state leaked beyond catch");
+  require(nylon_rt_panicking() == 0, "unwind state leaked beyond catch");
   Context frame;
-  require(mettle_rt_catch(&frame, run) == 9, "lost frame panic");
+  require(nylon_rt_catch(&frame, run) == 9, "lost frame panic");
   require(frame.events == std::vector<int>({4, 5}),
           "frame cleanup not run exactly once");
   auto *installed = static_cast<volatile int *>(
@@ -211,7 +211,7 @@ int main() {
     Context second;
     second.panicField = true;
     second.installed = installed;
-    mettle_rt_catch(&second, replace);
+    nylon_rt_catch(&second, replace);
     _exit(99);
   }
   int status = 0;

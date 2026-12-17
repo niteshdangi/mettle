@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace mettle::lsp {
+namespace nylon::lsp {
 enum class SymbolKind {
   Function,
   Type,
@@ -95,4 +95,4 @@ private:
   std::vector<int> byToken;
   friend class Builder;
 };
-} // namespace mettle::lsp
+} // namespace nylon::lsp

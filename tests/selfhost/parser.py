@@ -14,7 +14,7 @@ def run_parser(evidence, executable, seed, directory, run, source, selected, dig
     evidence["scope"] = "Self-hosted selected grammar: structural syntax, lossless tokens, recovery and limits; no semantic or expansion qualification"
     evidence["seed_sha256"] = digest(native)
     if selected("source-limit"):
-        path = directory / "source-limit.mt"
+        path = directory / "source-limit.ny"
         with path.open("wb") as file:
             file.truncate(1 << 32)
         try:

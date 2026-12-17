@@ -1,6 +1,6 @@
 #include "lowering/builder.h"
 
-namespace mettle::lowering {
+namespace nylon::lowering {
 Builder::Value Builder::ownerCoercion(const Node &node) {
   if (!live())
     return {};
@@ -151,4 +151,4 @@ Builder::Value Builder::unsizedArgument(const Node &node, ParameterMode mode) {
       facts.type,
       mode == ParameterMode::Read ? ir::Access::Read : ir::Access::Mut);
 }
-} // namespace mettle::lowering
+} // namespace nylon::lowering

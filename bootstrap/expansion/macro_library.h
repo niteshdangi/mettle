@@ -8,7 +8,7 @@
 #include <string_view>
 #include <vector>
 
-namespace mettle::expansion {
+namespace nylon::expansion {
 struct MacroSource {
   std::string identity, path;
   std::uint32_t bytes = 0;
@@ -75,4 +75,4 @@ std::optional<std::string> encodeMacros(const MacroLibrary &library,
                                         Diagnostics &diagnostics);
 std::optional<MacroLibrary> decodeMacros(std::string_view bytes,
                                          Diagnostics &diagnostics);
-} // namespace mettle::expansion
+} // namespace nylon::expansion

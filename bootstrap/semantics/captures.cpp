@@ -5,7 +5,7 @@
 #include <set>
 #include <tuple>
 
-namespace mettle {
+namespace nylon {
 namespace {
 ParameterMode stronger(ParameterMode a, ParameterMode b) {
   if (a == ParameterMode::Take || b == ParameterMode::Take)
@@ -719,4 +719,4 @@ void Checker::inferCaptures(ClosureFacts &closure) {
       closure.captures.begin(), closure.captures.end(),
       [](const auto &a, const auto &b) { return a.span.begin < b.span.begin; });
 }
-} // namespace mettle
+} // namespace nylon

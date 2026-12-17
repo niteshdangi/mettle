@@ -14,10 +14,10 @@
 #include <sstream>
 #include <unistd.h>
 
-namespace mettle::packages {
+namespace nylon::packages {
 namespace {
 namespace fs = std::filesystem;
-constexpr auto lockStagingDirectory = ".mettle-lock-stage";
+constexpr auto lockStagingDirectory = ".nylon-lock-stage";
 
 std::optional<std::string> readFile(const fs::path &path) {
   std::ifstream stream(path, std::ios::binary);
@@ -64,14 +64,15 @@ std::optional<std::string> checksum(const fs::path &directory,
       if (it->is_directory()) {
         if ((legacy && name.starts_with('.')) || name == ".git" ||
             (legacy && (name == "target" || name == "build")) ||
-            (!legacy && name == "target" && it.depth() == 0) ||
+            (!legacy && name == "nylon" && it.depth() == 1 && it->path().parent_path().filename() == "build") ||
             (!legacy && !visited.insert(fs::canonical(it->path())).second))
           it.disable_recursion_pending();
         continue;
       }
-      if (it->is_regular_file() && name != "lock.mettle" &&
-          (legacy ? it->path().extension() == ".mt" ||
-                        it->path().extension() == ".mettle"
+      if (it->is_regular_file() && name != "nylon.lock" &&
+          it->path().lexically_relative(directory) != "build/nylon-package-work.lock" &&
+          (legacy ? it->path().extension() == ".ny" ||
+                        name == "nylon.pkg"
                   : name != "YANKED" || it.depth() != 0)) {
         files.emplace_back(
             it->path().lexically_relative(directory).generic_string(),
@@ -118,7 +119,7 @@ std::string moduleRoot(const ResolvedPackage &package) {
                  (c >= '0' && c <= '9') || c == '_');
       },
       '_');
-  return "mettle_pkg_" + moduleName(package.candidate.manifest->name) + "_" +
+  return "nylon_pkg_" + moduleName(package.candidate.manifest->name) + "_" +
          version + "_" + hash.finish();
 }
 
@@ -133,7 +134,7 @@ public:
     fs::path input(request.input);
     if (fs::is_directory(input, error))
       rootDirectory = fs::canonical(input, error);
-    else if (input.filename() == "package.mettle")
+    else if (input.filename() == "nylon.pkg")
       rootDirectory = fs::canonical(
           input.parent_path().empty() ? fs::path(".") : input.parent_path(),
           error);
@@ -142,10 +143,10 @@ public:
       diagnostics.error(
           "io", {},
           "'" + request.input +
-              "' is neither a package directory nor a package.mettle");
+              "' is neither a package directory nor a nylon.pkg");
       return outcome;
     }
-    outcome.fallback = {(rootDirectory / "package.mettle").generic_string(), "",
+    outcome.fallback = {(rootDirectory / "nylon.pkg").generic_string(), "",
                         0};
     if (error) {
       diagnostics.error("io", {}, "cannot open package: " + error.message());
@@ -182,7 +183,7 @@ private:
     if (auto found = loaded.find(key); found != loaded.end())
       return found->second;
     auto &slot = loaded[key];
-    auto path = directory / "package.mettle";
+    auto path = directory / "nylon.pkg";
     auto text = readFile(path);
     if (!text) {
       diagnostics.error("io", at.value_or(Span{}),
@@ -340,7 +341,7 @@ private:
     std::string text;
     if (registries.empty())
       text = "no registry is configured (use registry { path: ... } in "
-             "package.mettle "
+             "nylon.pkg "
              "or --registry DIR)";
     else {
       text = "not present in the local registries";
@@ -404,7 +405,7 @@ private:
   }
 
   bool validate(const Resolution &resolution) {
-    const auto compilerVersion = parseVersion(METTLE_VERSION);
+    const auto compilerVersion = parseVersion(NYLON_VERSION);
     if (!compilerVersion) {
       diagnostics.error("internal", {},
                         "compiler build has an invalid version");
@@ -412,12 +413,12 @@ private:
     }
     for (const auto &package : resolution.packages) {
       const auto &manifest = *package.candidate.manifest;
-      if (manifest.mettleVersion &&
-          compare(*compilerVersion, *manifest.mettleVersion) < 0)
-        diagnostics.error("feature", manifest.mettleVersionSpan,
-                          "package '" + manifest.name + "' requires Mettle " +
-                              toString(*manifest.mettleVersion) +
-                              " or newer; running compiler is " METTLE_VERSION);
+      if (manifest.NylonVersion &&
+          compare(*compilerVersion, *manifest.NylonVersion) < 0)
+        diagnostics.error("feature", manifest.NylonVersionSpan,
+                          "package '" + manifest.name + "' requires nylon " +
+                              toString(*manifest.NylonVersion) +
+                              " or newer; running compiler is " NYLON_VERSION);
       if (package.candidate.kind == SourceKind::Root)
         continue;
       const auto *library = manifest.library();
@@ -475,7 +476,7 @@ private:
       registries.push_back(
           fs::weakly_canonical(rootDirectory / *root->registry));
 
-    auto lockPath = rootDirectory / "lock.mettle";
+    auto lockPath = rootDirectory / "nylon.lock";
     std::optional<Lock> recorded;
     SourceId lockSource = 0;
     if (auto text = readFile(lockPath)) {
@@ -490,7 +491,7 @@ private:
         return std::nullopt;
     } else if (request.locked) {
       diagnostics.error("lock", {},
-                        "lock.mettle is missing and --locked forbids "
+                        "nylon.lock is missing and --locked forbids "
                         "creating it");
       return std::nullopt;
     }
@@ -559,7 +560,7 @@ private:
               "checksum mismatch for immutable package '" + now.name + "' " +
                   now.version + ": the lock records " + then->checksum +
                   " but its sources hash to " + now.checksum +
-                  "; either the package or lock.mettle was altered");
+                  "; either the package or nylon.lock was altered");
           return std::nullopt;
         }
       }
@@ -578,7 +579,7 @@ private:
           }
         }
         diagnostics.error("lock", span,
-                          "lock.mettle needs updating but --locked forbids "
+                          "nylon.lock needs updating but --locked forbids "
                           "changing it" +
                               why);
         return std::nullopt;
@@ -788,7 +789,7 @@ private:
           fs::remove(path, ignored);
         }
       }
-    } temporary{(staging / "lock.mettle.tmp.XXXXXX").string()};
+    } temporary{(staging / "nylon.lock.tmp.XXXXXX").string()};
     temporary.descriptor = mkstemp(temporary.path.data());
     if (temporary.descriptor < 0) {
       auto error = std::error_code(errno, std::generic_category());
@@ -823,4 +824,4 @@ private:
 Outcome plan(const Request &request, Diagnostics &diagnostics) {
   return Planner(request, diagnostics).run();
 }
-} // namespace mettle::packages
+} // namespace nylon::packages

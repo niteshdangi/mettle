@@ -3,7 +3,7 @@
 #include "ir/ir.h"
 #include <map>
 
-namespace mettle::cleanup {
+namespace nylon::cleanup {
 struct DropPlace {
   Place place;
   Type type;
@@ -19,4 +19,4 @@ struct Plan {
   std::vector<int> unwind;
 };
 Plan plan(const ir::Function &function, const TypeStore &types);
-} // namespace mettle::cleanup
+} // namespace nylon::cleanup

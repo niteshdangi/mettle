@@ -16,7 +16,7 @@
 #include <tuple>
 #include <vector>
 
-namespace mettle::expansion {
+namespace nylon::expansion {
 namespace {
 constexpr std::size_t none = static_cast<std::size_t>(-1);
 // Nesting of expansions (a macro whose output invokes macros). Reaching it is
@@ -1648,7 +1648,7 @@ private:
     if (!visibility.publicItem || visibility.restriction.empty())
       return true;
     auto package = scope;
-    if (!package.empty() && package.front().starts_with("mettle_pkg_"))
+    if (!package.empty() && package.front().starts_with("nylon_pkg_"))
       package.resize(1);
     else
       package.clear();
@@ -3320,4 +3320,4 @@ expandMacros(const Source &source, Diagnostics &diagnostics,
     return std::nullopt;
   return result;
 }
-} // namespace mettle::expansion
+} // namespace nylon::expansion

@@ -2,7 +2,7 @@
 
 #include "types/target.h"
 
-namespace mettle {
+namespace nylon {
 enum class AssemblyVariant { Inline, Global, Naked };
 enum class AssemblyMode { In, Out, LateOut, InOut, InLateOut, Const, Sym };
 bool assemblyInput(AssemblyMode mode);
@@ -37,4 +37,4 @@ validateAssembly(const TypeStore &types, const TargetFacts &target,
 std::string canonicalRegister(TargetArch arch, std::string_view reg);
 std::set<std::string> assemblyFeatures(const TargetFacts &target,
                                        const Assembly &assembly);
-} // namespace mettle
+} // namespace nylon

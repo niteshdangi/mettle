@@ -1,7 +1,7 @@
 #include "analysis/place_tree.h"
 #include <algorithm>
 
-namespace mettle::analysis {
+namespace nylon::analysis {
 int PlaceTree::index(const Place &place) const {
   if (auto found = indices.find(place); found != indices.end())
     return found->second;
@@ -151,4 +151,4 @@ std::string PlaceTree::name(int index) const {
   }
   return result;
 }
-} // namespace mettle::analysis
+} // namespace nylon::analysis

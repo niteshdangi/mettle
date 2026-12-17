@@ -5,7 +5,7 @@
 #include <functional>
 #include <set>
 
-namespace mettle {
+namespace nylon {
 std::optional<int> Checker::operatorCall(Node &node, int left, int right,
                                          bool mutableIndex) {
   fields(false);
@@ -377,4 +377,4 @@ void Checker::requireMutablePlace(Node &node) {
       !node.children.empty())
     requireMutablePlace(*node.children[0]);
 }
-} // namespace mettle
+} // namespace nylon

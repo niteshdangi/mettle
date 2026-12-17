@@ -13,7 +13,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace mettle::backend {
+namespace nylon::backend {
 // What the backend needs to describe source positions: every source a span
 // may name and the directory recorded as the compilation directory.
 struct DebugInfoRequest {
@@ -93,4 +93,4 @@ private:
   const ObjectLayout *layoutFor(Type type);
   llvm::DIType *build(Type type);
 };
-} // namespace mettle::backend
+} // namespace nylon::backend

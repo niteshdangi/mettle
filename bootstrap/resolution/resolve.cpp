@@ -5,7 +5,7 @@
 #include <limits>
 #include <unordered_set>
 
-namespace mettle::resolution {
+namespace nylon::resolution {
 namespace {
 constexpr ModuleId publicBoundary = std::numeric_limits<ModuleId>::max();
 
@@ -433,7 +433,7 @@ Resolution::archiveAliases() const {
 ModuleId Resolution::packageRoot(ModuleId module) const {
   while (module != 0 && moduleInfos[module].parent != 0)
     module = moduleInfos[module].parent;
-  return module != 0 && moduleInfos[module].name.starts_with("mettle_pkg_")
+  return module != 0 && moduleInfos[module].name.starts_with("nylon_pkg_")
              ? module
              : 0;
 }
@@ -459,7 +459,7 @@ std::optional<std::string> Resolution::lookup(ModuleId from,
                     own->second + "` instead");
     return std::nullopt;
   }
-  if (path[0].starts_with("mettle_pkg_")) {
+  if (path[0].starts_with("nylon_pkg_")) {
     scope = 0;
   } else if (path[0] == "self") {
     ++position;
@@ -475,7 +475,7 @@ std::optional<std::string> Resolution::lookup(ModuleId from,
   }
   // A package name heads a multi-component path whatever the scope binds.
   if (position == 0 && path[0] != "super" &&
-      !path[0].starts_with("mettle_pkg_") &&
+      !path[0].starts_with("nylon_pkg_") &&
       (path.size() > 1 || find(scope, path[0], space, from).empty())) {
     auto aliases = find(root, path[0], Namespace::Module, from);
     if (!aliases.empty() &&
@@ -483,7 +483,7 @@ std::optional<std::string> Resolution::lookup(ModuleId from,
           const auto &definition = definitions[index];
           return definition.target &&
                  moduleInfos[*definition.target].parent == 0 &&
-                 definition.canonical.starts_with("mettle_pkg_");
+                 definition.canonical.starts_with("nylon_pkg_");
         }))
       scope = root;
   }
@@ -1258,4 +1258,4 @@ std::shared_ptr<const Resolution> resolve(const Module &module,
     return {};
   return Resolver(module, diagnostics, packages).run();
 }
-} // namespace mettle::resolution
+} // namespace nylon::resolution

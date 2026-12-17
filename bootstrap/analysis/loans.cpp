@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-namespace mettle::analysis {
+namespace nylon::analysis {
 namespace {
 void join(Origins &a, const Origins &b) { a.insert(b.begin(), b.end()); }
 void check(const ir::Function &function, const ir::Program &program,
@@ -884,4 +884,4 @@ loans(const ir::Program &program, Diagnostics &diagnostics,
   }
   return result;
 }
-} // namespace mettle::analysis
+} // namespace nylon::analysis

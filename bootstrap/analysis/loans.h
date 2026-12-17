@@ -6,7 +6,7 @@
 #include <functional>
 #include <optional>
 
-namespace mettle::analysis {
+namespace nylon::analysis {
 struct LoanResults {
   // An analyzed function with no effects can have a null summary.
   std::vector<EffectSummaries::Shared> effects;
@@ -28,4 +28,4 @@ LoanResults loans(const ir::Program &program, Diagnostics &diagnostics,
                   const std::vector<std::size_t> *seeds = nullptr,
                   // Final summaries persisted for trusted functions.
                   const EffectSummaries::Loader &loadEffects = {});
-} // namespace mettle::analysis
+} // namespace nylon::analysis

@@ -7,7 +7,7 @@
 #include <memory>
 #include <optional>
 
-namespace mettle::instances {
+namespace nylon::instances {
 class Queries {
 public:
   Queries(std::shared_ptr<const TypeStore> types, std::size_t functions,
@@ -101,4 +101,4 @@ std::optional<SpecializedProgram>
 specialize(const ir::Program &declarations, Diagnostics &diagnostics,
            const Hooks &hooks = {}, Scope scope = Scope::Program,
            Queries *queries = nullptr, std::span<const std::size_t> roots = {});
-} // namespace mettle::instances
+} // namespace nylon::instances

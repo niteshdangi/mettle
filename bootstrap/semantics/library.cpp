@@ -12,7 +12,7 @@
 #include <unordered_set>
 #include <utility>
 
-namespace mettle {
+namespace nylon {
 namespace {
 std::string validateNativeOverrides(const Module &module);
 }
@@ -4844,7 +4844,7 @@ exportLibraryDeclarations(const CheckedModule &module,
     return result;
   }
   Archive framed(references, *module.types, header.hygieneState());
-  framed.tag("mettle.checked-header.7");
+  framed.tag("nylon.checked-header.7");
   framed(header.headerSources->revisions);
   std::vector<std::uint8_t> sourceRows;
   sourceRows.reserve(header.headerSources->references.size() *
@@ -4869,7 +4869,7 @@ exportLibraryDeclarations(const CheckedModule &module,
   decltype(header.output){}.swap(header.output);
   header.headerSources.reset();
   Archive contracts(references, *module.types, header.hygieneState());
-  contracts.tag("mettle.checked-contracts.23");
+  contracts.tag("nylon.checked-contracts.23");
   auto &value = *module.declarationContracts;
   std::uint64_t count = value.functions.size() +
                         (module.importedDeclarations
@@ -4984,7 +4984,7 @@ decodeLibraryHeader(std::span<const std::uint8_t> bytes,
   auto storage =
       std::shared_ptr<const std::uint8_t>(std::move(backing), bytes.data());
   Archive envelope(bytes, references, nullptr);
-  envelope.tag("mettle.checked-header.7");
+  envelope.tag("nylon.checked-header.7");
   auto sources = std::make_shared<HeaderSources>();
   envelope(sources->revisions);
   auto rows = envelope.readBlock();
@@ -5413,7 +5413,7 @@ declarationPayloadLayout(std::span<const std::uint8_t> bytes) {
     return std::optional<std::uint32_t>{0};
   };
   Archive archive(bytes, references, nullptr);
-  archive.tag("mettle.checked-contracts.23");
+  archive.tag("nylon.checked-contracts.23");
   std::uint64_t count = 0;
   archive(count);
   if (count > bytes.size())
@@ -5579,7 +5579,7 @@ LibraryDeclarationImport importLibraryDeclarations(
     target.facts = std::move(decoded->facts);
     target.constants = std::move(decoded->constants);
   };
-  archive.tag("mettle.checked-contracts.23");
+  archive.tag("nylon.checked-contracts.23");
   auto value = std::make_shared<ImportedDeclarations>();
   value->catalog = std::move(catalog);
   archive.declarationIndex = value->catalog;
@@ -6087,4 +6087,4 @@ LibraryDeclarationImport importLibraryDeclarations(
   result.declarations = std::move(value);
   return result;
 }
-} // namespace mettle
+} // namespace nylon

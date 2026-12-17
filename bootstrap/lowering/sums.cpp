@@ -1,6 +1,6 @@
 #include "lowering/builder.h"
 
-namespace mettle::lowering {
+namespace nylon::lowering {
 using ir::Op;
 void Builder::fail(Value error, Span span) {
   if (effectHandlers.empty()) {
@@ -251,4 +251,4 @@ Builder::Value Builder::sumExpression(const Node &node) {
   current = done;
   return track(merge(produced, values, predecessors), node.span);
 }
-} // namespace mettle::lowering
+} // namespace nylon::lowering

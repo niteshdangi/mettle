@@ -6,14 +6,14 @@
 #include <string_view>
 #include <vector>
 
-namespace mettle::expansion {
+namespace nylon::expansion {
 // The procedural macro protocol. A macro is a host program: the compiler
 // writes one request to its standard input and reads one response from its
 // standard output. Both are line based and versioned independently of the
 // compiler internals; a reader rejects another major version.
 //
 // Request (API 1.0):
-//   mettle-macro 1.0
+//   nylon-macro 1.0
 //   name NAME
 //   tok KIND SPACED TEXT      one line per argument token, in order
 // KIND is the token kind (`word`, `integer`, `symbol`, `newline`, ...);
@@ -21,7 +21,7 @@ namespace mettle::expansion {
 // is its identity. TEXT is escaped (see `escapeField`) and runs to the end of
 // the line.
 //
-// Response lines, each starting with `mettle:` (other lines are ignored):
+// Response lines, each starting with `nylon:` (other lines are ignored):
 //   text=ESCAPED               append source text to the output
 //   error=ESCAPED              fail the invocation with a message
 //   rerun-if-changed=PATH      declared input: file or directory (relative to
@@ -63,4 +63,4 @@ struct Procedures {
                                   const std::string &request)>
       run;
 };
-} // namespace mettle::expansion
+} // namespace nylon::expansion

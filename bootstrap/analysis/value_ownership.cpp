@@ -5,7 +5,7 @@
 #include <optional>
 #include <set>
 
-namespace mettle::analysis {
+namespace nylon::analysis {
 namespace {
 constexpr unsigned char live = 1, consumed = 2;
 using State = std::map<int, unsigned char>;
@@ -198,4 +198,4 @@ void valueOwnership(const ir::Function &function, const TypeStore &types,
       edge(state, static_cast<int>(block), exit.second, true);
   }
 }
-} // namespace mettle::analysis
+} // namespace nylon::analysis

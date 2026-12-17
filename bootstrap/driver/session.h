@@ -4,14 +4,14 @@
 #include <memory>
 #include <optional>
 
-namespace mettle::lsp {
+namespace nylon::lsp {
 class Json;
 }
-namespace mettle::pipeline {
+namespace nylon::pipeline {
 class FunctionQueries;
 }
 
-namespace mettle::driver {
+namespace nylon::driver {
 class LibraryQueries;
 struct Options;
 class CompilationSession {

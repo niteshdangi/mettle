@@ -6,7 +6,7 @@
 #include <iosfwd>
 #include <string>
 
-namespace mettle::lsp {
+namespace nylon::lsp {
 // What the server needs from its host: the library layout and target facts the
 // front end analyzes with, and a reader for source files that are not open in
 // the editor (the host owns file I/O).
@@ -23,4 +23,4 @@ struct Configuration {
 // otherwise 1.
 int serve(std::istream &in, std::ostream &out,
           const Configuration &configuration);
-} // namespace mettle::lsp
+} // namespace nylon::lsp

@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-namespace mettle::documentation {
+namespace nylon::documentation {
 // Documentation comment text (`///` and `//!` lines without the marker and
 // one following space) with the source line of each line.
 struct Doc {
@@ -65,4 +65,4 @@ struct Page {
 // `@bench` functions are omitted. The caller has already established that the
 // source parses.
 Page extract(const Source &source, std::string name, bool includePrivate);
-} // namespace mettle::documentation
+} // namespace nylon::documentation

@@ -3,7 +3,7 @@
 #include <filesystem>
 #include <set>
 
-namespace mettle::packages {
+namespace nylon::packages {
 std::string gitSelector(const DependencySpec &dependency) {
   if (dependency.rev)
     return "rev=" + *dependency.rev;
@@ -250,11 +250,11 @@ std::optional<Manifest> parseManifest(const data::Value &root,
   manifest.directory = directory;
   manifest.source = source.id;
   if (root.kind != Kind::Object) {
-    reader.error(root.span, "package.mettle must contain an object");
+    reader.error(root.span, "nylon.pkg must contain an object");
     return std::nullopt;
   }
-  reader.known(root, "package.mettle",
-               {"name", "version", "mettle-version", "description", "kind",
+  reader.known(root, "nylon.pkg",
+               {"name", "version", "nylon-version", "description", "kind",
                 "emit", "entry", "dependencies", "dev-dependencies",
                 "build-dependencies", "features", "registry", "build",
                 "macros"});
@@ -263,7 +263,7 @@ std::optional<Manifest> parseManifest(const data::Value &root,
     const auto *value = package->find(key);
     if (!value)
       reader.error(package->span,
-                   std::string("package.mettle needs '") + key + "'");
+                   std::string("nylon.pkg needs '") + key + "'");
     return value;
   };
   if (const auto *name = require("name")) {
@@ -288,13 +288,13 @@ std::optional<Manifest> parseManifest(const data::Value &root,
         reader.error(version->span, "invalid SemVer version '" + *text + "'");
     }
   }
-  if (const auto *required = root.find("mettle-version")) {
-    manifest.mettleVersionSpan = required->span;
-    if (const auto *text = reader.string(*required, "'mettle-version'")) {
-      manifest.mettleVersion = parseVersion(*text);
-      if (!manifest.mettleVersion)
+  if (const auto *required = root.find("nylon-version")) {
+    manifest.NylonVersionSpan = required->span;
+    if (const auto *text = reader.string(*required, "'nylon-version'")) {
+      manifest.NylonVersion = parseVersion(*text);
+      if (!manifest.NylonVersion)
         reader.error(required->span,
-                     "'mettle-version' must be a minimum compiler version in "
+                     "'nylon-version' must be a minimum compiler version in "
                      "MAJOR.MINOR.PATCH form");
     }
   }
@@ -311,7 +311,7 @@ std::optional<Manifest> parseManifest(const data::Value &root,
     if (fields != &root && !primary && !fields->find("path"))
       reader.error(fields->span, "a named entry requires 'path'");
     Span span = value ? value->span : root.span;
-    std::string kind = "executable", path = "src/main.mt";
+    std::string kind = "executable", path;
     if (const auto *item = fields->find("kind"))
       if (const auto *text = reader.string(*item, "'kind'"))
         kind = *text;
@@ -319,6 +319,7 @@ std::optional<Manifest> parseManifest(const data::Value &root,
       reader.error(span, "entry kind must be 'library' or 'executable'");
       return;
     }
+    path = kind == "library" ? "src/lib.ny" : "src/main.ny";
     const auto *file = fields != &root ? fields->find("path") : value;
     if (file)
       if (const auto *text = reader.string(*file, "an entry path"))
@@ -371,7 +372,7 @@ std::optional<Manifest> parseManifest(const data::Value &root,
     addEntry("main", entry, true);
   } else if (root.find("kind") || root.find("emit") ||
              std::filesystem::exists(std::filesystem::path(directory) /
-                                     "src/main.mt"))
+                                     "src/main.ny"))
     addEntry("main", nullptr, true);
   if (std::count_if(
           manifest.targets.begin(), manifest.targets.end(),
@@ -511,4 +512,4 @@ std::optional<Manifest> parseManifest(const data::Value &root,
     return std::nullopt;
   return manifest;
 }
-} // namespace mettle::packages
+} // namespace nylon::packages

@@ -1,6 +1,6 @@
 # Native formatter
 
-`mettle_editor.format_source(read bytes: [u8], source: u32)` returns an owned
+`nylon_editor.format_source(read bytes: [u8], source: u32)` returns an owned
 `List<u8>` or throws `FormatError`. It reads source bytes without retaining
 them or performing I/O. Invalid input returns native syntax diagnostics
 with the supplied source ID; a candidate that changes tokens or syntax or

@@ -4,7 +4,7 @@
 #include <functional>
 #include <map>
 
-namespace mettle {
+namespace nylon {
 bool assemblyInput(AssemblyMode mode) {
   return mode == AssemblyMode::In || mode == AssemblyMode::InOut ||
          mode == AssemblyMode::InLateOut;
@@ -451,4 +451,4 @@ std::set<std::string> assemblyFeatures(const TargetFacts &target,
   }
   return result;
 }
-} // namespace mettle
+} // namespace nylon

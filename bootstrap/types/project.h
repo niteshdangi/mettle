@@ -4,7 +4,7 @@
 #include <map>
 #include <memory>
 
-namespace mettle {
+namespace nylon {
 class TypeProjection {
 public:
   TypeProjection(const TypeStore &source, const TypeStore *prefix = nullptr);
@@ -25,4 +25,4 @@ private:
   void callable(CallableType &value);
   void requirements(std::vector<RegionRequirement> &values);
 };
-} // namespace mettle
+} // namespace nylon

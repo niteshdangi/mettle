@@ -15,7 +15,7 @@ def main(argv=None):
                                          "selfhost-unicode"))
     parser.add_argument("executable")
     parser.add_argument("directory")
-    parser.add_argument("--seed", help="compiled Mettle seed")
+    parser.add_argument("--seed", help="compiled nylon seed")
     parser.add_argument("--filter", help="only selected lexer/parser cases")
     parser.add_argument("--ucd-dir", help="pinned Unicode 16.0.0 UCD directory")
     parser.add_argument("--keep-artifacts", action="store_true")
@@ -26,7 +26,7 @@ def main(argv=None):
         parser.error("--filter requires selfhost-parser or selfhost-lexer")
     if args.mode == "selfhost-unicode" and not args.ucd_dir:
         parser.error("selfhost-unicode requires --ucd-dir")
-    sys.path.insert(0, str(TESTS))
+    sys.path.insert(0, str(TESTS / "harness"))
     importlib.import_module("probes").run_suite(
         args.mode, args.executable, args.directory, args.seed, args.filter,
         args.ucd_dir, args.keep_artifacts)

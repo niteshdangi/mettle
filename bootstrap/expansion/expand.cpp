@@ -1,7 +1,7 @@
 #include "expansion/detail.h"
 #include <algorithm>
 
-namespace mettle::expansion {
+namespace nylon::expansion {
 namespace {
 enum class Site { Item, Declaration, Field, Variant, VariantField, Import };
 
@@ -306,4 +306,4 @@ void expand(Module &module, Diagnostics &diagnostics,
             const SourceAllocator &allocate) {
   Expander(module, diagnostics, configuration, allocate).run();
 }
-} // namespace mettle::expansion
+} // namespace nylon::expansion

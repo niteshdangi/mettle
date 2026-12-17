@@ -7,7 +7,7 @@
 #include <memory>
 #include <set>
 
-namespace mettle::driver {
+namespace nylon::driver {
 struct LibraryCacheConfiguration {
   std::string compiler, identity, target, profile, cc, sysroot;
   bool checks = true, freestanding = false, debugInfo = false;
@@ -53,4 +53,4 @@ private:
   struct Entry;
   std::map<std::string, std::unique_ptr<Entry>> entries;
 };
-} // namespace mettle::driver
+} // namespace nylon::driver

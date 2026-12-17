@@ -3,7 +3,7 @@
 #include <functional>
 #include <set>
 
-namespace mettle {
+namespace nylon {
 void Checker::declarations() {
   for (const auto &product : module.products.localHeaders()) {
     if (imported(product.span))
@@ -124,4 +124,4 @@ Type Checker::resolveAlias(std::size_t index, unsigned depth) {
   typeNames.emplace(name, type);
   return type;
 }
-} // namespace mettle
+} // namespace nylon

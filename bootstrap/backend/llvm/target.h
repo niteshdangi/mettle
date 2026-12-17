@@ -4,7 +4,7 @@
 #include "types/assembly.h"
 #include <functional>
 
-namespace mettle::backend {
+namespace nylon::backend {
 using AssemblySymbolResolver =
     std::function<llvm::GlobalValue *(AssemblyOperand::SymbolKind, int)>;
 void targetAttributes(llvm::Function &function, const TargetFacts &target,
@@ -18,4 +18,4 @@ llvm::Value *emitAssembly(LoweringContext &context, const Assembly &assembly,
                           const AssemblySymbolResolver &symbols);
 std::string globalAssembly(LoweringContext &context, const Assembly &assembly,
                            const AssemblySymbolResolver &symbols);
-} // namespace mettle::backend
+} // namespace nylon::backend

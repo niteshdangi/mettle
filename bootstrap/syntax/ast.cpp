@@ -1,7 +1,7 @@
 #include "syntax/ast.h"
 #include <algorithm>
 
-namespace mettle {
+namespace nylon {
 std::optional<bool> booleanLiteral(const Node &node) {
   if (node.kind == Kind::Condition && node.patterns.empty())
     return booleanLiteral(*node.children[0]);
@@ -85,4 +85,4 @@ bool isStatement(Kind kind) {
   return kind == Kind::Binding || kind == Kind::Assign ||
          kind == Kind::Return || kind == Kind::Break || kind == Kind::Continue;
 }
-} // namespace mettle
+} // namespace nylon

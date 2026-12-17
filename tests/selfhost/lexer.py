@@ -52,13 +52,13 @@ def run_lexer(evidence, executable, seed, directory, run, source, selected, dige
     rng = random.Random(0)
     for i in range(64):
         cases.append((f"mixed-{i}", b"\x00" + bytes(rng.randrange(128) for _ in range(128)), 1))
-    for path in sorted((ROOT.parent / "compiler").rglob("*.mt")):
+    for path in sorted((ROOT.parent / "compiler").rglob("*.ny")):
         cases.append(("compiler-" + "-".join(path.relative_to(ROOT.parent / "compiler").parts),
                       path.read_bytes(), 0))
     for name, data, expected in cases:
         if not selected(name):
             continue
-        path = directory / (name + ".mt")
+        path = directory / (name + ".ny")
         path.write_bytes(data)
         reference = run([executable, "tokens", str(path)], expected)
         actual = run([native, "tokens", str(path)], expected)
@@ -79,8 +79,8 @@ def run_lexer(evidence, executable, seed, directory, run, source, selected, dige
                                   "tokens": len(found), "diagnostics": len(reference_diagnostics)})
 
     for name, path, expected in (("package-directory", directory, 2),
-                                 ("package-manifest", directory / "package.mettle", 2),
-                                 ("missing-source", directory / "missing.mt", 1)):
+                                 ("package-manifest", directory / "nylon.pkg", 2),
+                                 ("missing-source", directory / "missing.ny", 1)):
         if not selected(name):
             continue
         reference = run([executable, "tokens", str(path)], expected)
@@ -106,7 +106,7 @@ def run_lexer(evidence, executable, seed, directory, run, source, selected, dige
                 wanted.append((3, at, at + 1))
                 at += 1
         wanted.append((6, at, at))
-        path = directory / (name + ".mt")
+        path = directory / (name + ".ny")
         path.write_bytes(data)
         actual = run([native, str(path)])
         assert [tuple(map(int, line.split())) for line in actual.stdout.splitlines()] == wanted, actual.stdout

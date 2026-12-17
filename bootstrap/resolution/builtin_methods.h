@@ -3,7 +3,7 @@
 #include "syntax/ast.h"
 #include <string_view>
 
-namespace mettle::resolution {
+namespace nylon::resolution {
 inline bool isImplicitBuiltinMethod(std::string_view module,
                                     const Function &function) {
   return (module == "option" || module == "outcome" || module == "slice") &&
@@ -12,4 +12,4 @@ inline bool isImplicitBuiltinMethod(std::string_view module,
          function.item.visibility.restriction.empty() &&
          !function.receiver.empty() && function.receiver != "static";
 }
-} // namespace mettle::resolution
+} // namespace nylon::resolution

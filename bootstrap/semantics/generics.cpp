@@ -7,7 +7,7 @@
 #include <set>
 #include <stdexcept>
 
-namespace mettle {
+namespace nylon {
 Checker::GenericEnvironment Checker::makeGenericEnvironment(
     const std::vector<GenericParameter> &parameters,
     const std::vector<GenericConstraint> &constraints,
@@ -1318,4 +1318,4 @@ bool Checker::inferGeneric(Type pattern, Type actual,
   }
   return valid;
 }
-} // namespace mettle
+} // namespace nylon

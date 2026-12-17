@@ -18,7 +18,7 @@
 #include <unistd.h>
 #endif
 
-namespace mettle::driver {
+namespace nylon::driver {
 namespace {
 #ifdef _WIN32
 constexpr auto descriptor = &_fileno;
@@ -97,21 +97,21 @@ int compile(const lsp::Json &request,
       values->size() >=
           static_cast<std::size_t>(std::numeric_limits<int>::max())) {
     std::cerr
-        << "mettle: error[request]: expected a nonempty arguments array\n";
+        << "nylon: error[request]: expected a nonempty arguments array\n";
     return 2;
   }
-  std::vector<std::string> strings{"mettle"};
+  std::vector<std::string> strings{"nylon"};
   for (const auto &value : *values) {
     auto text = value.asString();
     if (!text || text->find('\0') != std::string::npos) {
       std::cerr
-          << "mettle: error[request]: arguments must be strings without NUL\n";
+          << "nylon: error[request]: arguments must be strings without NUL\n";
       return 2;
     }
     strings.push_back(*text);
   }
   if (strings[1] != "check" && strings[1] != "build") {
-    std::cerr << "mettle: error[request]: resident requests support check and "
+    std::cerr << "nylon: error[request]: resident requests support check and "
                  "build\n";
     return 2;
   }
@@ -121,7 +121,7 @@ int compile(const lsp::Json &request,
   argv.push_back(nullptr);
   auto selected = options(static_cast<int>(strings.size()), argv.data());
   if (!selected) {
-    std::cerr << "mettle: invalid arguments; use --help\n";
+    std::cerr << "nylon: invalid arguments; use --help\n";
     return 2;
   }
   selected->libraryQueries = queries;
@@ -150,12 +150,12 @@ lsp::Json CompilationSession::request(const lsp::Json &request) {
     CapturedStream outputCapture(stdout), errorCapture(stderr);
     if (request.type() != lsp::Json::Type::Object) {
       std::cerr
-          << "mettle: error[request]: expected one JSON object per line\n";
+          << "nylon: error[request]: expected one JSON object per line\n";
     } else {
       try {
         status = compile(request, queries, functions);
       } catch (const std::exception &error) {
-        std::cerr << "mettle: error[internal]: " << error.what() << '\n';
+        std::cerr << "nylon: error[internal]: " << error.what() << '\n';
         status = 1;
       }
     }
@@ -191,4 +191,4 @@ int compilationServer(std::istream &input, std::ostream &output) {
   }
   return input.bad() ? 1 : 0;
 }
-} // namespace mettle::driver
+} // namespace nylon::driver

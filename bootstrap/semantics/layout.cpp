@@ -1,7 +1,7 @@
 #include "semantics/checker.h"
 #include <functional>
 
-namespace mettle {
+namespace nylon {
 void Checker::checkBorrowAlignment() {
   auto function = [&](const Function &declaration, const FunctionFacts &owner) {
     auto aligned = [&](const Node &expression, bool throughView = false) {
@@ -108,4 +108,4 @@ void Checker::checkBorrowAlignment() {
     if (!closure->imported)
       function(closure->declaration, closure->function);
 }
-} // namespace mettle
+} // namespace nylon

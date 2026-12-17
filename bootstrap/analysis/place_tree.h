@@ -4,7 +4,7 @@
 #include <map>
 #include <span>
 
-namespace mettle::analysis {
+namespace nylon::analysis {
 class PlaceTree {
 public:
   PlaceTree(const ir::Function &function, const TypeStore &types);
@@ -32,4 +32,4 @@ private:
   void linearize(int index);
   int writeRoot(int index) const;
 };
-} // namespace mettle::analysis
+} // namespace nylon::analysis

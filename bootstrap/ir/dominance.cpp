@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <utility>
 
-namespace mettle::ir {
+namespace nylon::ir {
 Dominance::Dominance(const Function &function)
     : predecessors(function.blocks.size()), rank(function.blocks.size(), -1),
       immediate(function.blocks.size(), -1), entry(function.blocks.size()),
@@ -96,4 +96,4 @@ bool Dominance::dominates(int definition, int use) const {
     return false;
   return entry[definition] <= entry[use] && entry[use] < end[definition];
 }
-} // namespace mettle::ir
+} // namespace nylon::ir

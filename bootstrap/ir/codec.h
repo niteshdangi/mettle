@@ -7,7 +7,7 @@
 #include <optional>
 #include <span>
 
-namespace mettle::ir {
+namespace nylon::ir {
 class LazyFunctionBodies;
 using FunctionBodyVerifier =
     std::function<bool(std::size_t, std::span<const std::uint8_t>)>;
@@ -86,4 +86,4 @@ DecodeResult decodeProgramLazy(
     std::shared_ptr<const void> backing = nullptr,
     FunctionBodyVerifier verifyBody = {},
     metadata::ValidationMode validation = metadata::ValidationMode::Eager);
-} // namespace mettle::ir
+} // namespace nylon::ir

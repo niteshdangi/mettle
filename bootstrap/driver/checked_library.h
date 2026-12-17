@@ -12,7 +12,7 @@
 #include <map>
 #include <memory>
 
-namespace mettle::driver {
+namespace nylon::driver {
 class BuildInputs;
 class LibraryQueries {
 public:
@@ -150,4 +150,4 @@ private:
   std::vector<std::unique_ptr<CheckedLibrary>> units;
   CheckedLibrary *selected = nullptr;
 };
-} // namespace mettle::driver
+} // namespace nylon::driver

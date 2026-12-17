@@ -1,6 +1,6 @@
 #include "lowering/builder.h"
 
-namespace mettle::lowering {
+namespace nylon::lowering {
 using ir::Exit;
 using ir::Op;
 int Builder::scope() {
@@ -229,4 +229,4 @@ Builder::Value Builder::borrow(const Node &node, ParameterMode mode,
               : mode == ParameterMode::Read ? ir::Access::Read
                                             : ir::Access::Mut);
 }
-} // namespace mettle::lowering
+} // namespace nylon::lowering

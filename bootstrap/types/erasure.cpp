@@ -1,7 +1,7 @@
 #include "types/type.h"
 #include <algorithm>
 
-namespace mettle {
+namespace nylon {
 TypeStore::ErasedKey TypeStore::erasedKey(const ErasedType &descriptor) {
   std::uint64_t hash = 14695981039346656037ull;
   auto add = [&](std::uint64_t value) {
@@ -132,4 +132,4 @@ void TypeStore::setOpaqueBounds(Type type, std::vector<Type> bounds) {
   products.at(entries.at(type.index() - builtinTypeCount).index).opaqueBounds =
       std::move(bounds);
 }
-} // namespace mettle
+} // namespace nylon

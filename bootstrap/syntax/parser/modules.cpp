@@ -1,6 +1,6 @@
 #include "syntax/parser/detail.h"
 
-namespace mettle::parsing {
+namespace nylon::parsing {
 // `a::b` and `a.b` qualify the same way; `.{` and `.*` end an import path and
 // `.(` selects an interface item, so none of them extend the path.
 std::vector<std::string> Parser::path() {
@@ -98,4 +98,4 @@ void Parser::importDeclaration(Module &module, ItemSyntax item) {
   endItem("an import");
   module.imports.push_back(std::move(declaration));
 }
-} // namespace mettle::parsing
+} // namespace nylon::parsing

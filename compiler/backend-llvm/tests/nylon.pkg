@@ -1,0 +1,9 @@
+name: "nylon-backend-llvm-tests"
+version: "0.1.0"
+kind: "executable"
+dependencies {
+    "nylon-backend-llvm" { path: ".." }
+    "nylon-foundation": "../../foundation"
+    "nylon-ir": "../../ir"
+    "nylon-types": "../../types"
+}

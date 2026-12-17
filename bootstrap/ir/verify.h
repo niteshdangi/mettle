@@ -4,7 +4,7 @@
 #include "ir/ir.h"
 #include <functional>
 
-namespace mettle::ir {
+namespace nylon::ir {
 using TypeNormalizer =
     std::function<Type(Type, std::span<const TypeBinding>, const Function &)>;
 using UnpinProof = std::function<bool(Type, Type, const Function &, Span)>;
@@ -58,4 +58,4 @@ bool verify(const Program &program, Diagnostics &diagnostics,
             // Functions already verified when their library was built.
             const std::vector<bool> *trusted = nullptr,
             TypeVerificationCache *typeCache = nullptr);
-} // namespace mettle::ir
+} // namespace nylon::ir

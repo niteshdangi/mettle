@@ -12,7 +12,7 @@
 #include <utility>
 #include <vector>
 
-namespace mettle::resolution {
+namespace nylon::resolution {
 using ModuleId = std::uint32_t;
 using SourcePackages = std::unordered_map<SourceId, std::string>;
 using Namespace = DeclarationNamespace;
@@ -133,4 +133,4 @@ private:
 std::shared_ptr<const Resolution> resolve(const Module &module,
                                           Diagnostics &diagnostics,
                                           const SourcePackages &packages = {});
-} // namespace mettle::resolution
+} // namespace nylon::resolution

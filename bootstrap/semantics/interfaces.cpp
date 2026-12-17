@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <functional>
 
-namespace mettle {
+namespace nylon {
 void Checker::interfaceHeaders() {
   if (module.interfaces.size() > limits::interfaces) {
     error("limit", {}, "interface declaration limit exceeded");
@@ -1060,4 +1060,4 @@ std::optional<Type> Checker::interfaceAnnotation(const TypeSyntax &syntax,
   }
   return std::nullopt;
 }
-} // namespace mettle
+} // namespace nylon

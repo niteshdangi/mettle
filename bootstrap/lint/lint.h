@@ -8,7 +8,7 @@
 #include <string_view>
 #include <vector>
 
-namespace mettle::lint {
+namespace nylon::lint {
 enum class Level { Allow, Warn, Deny };
 
 // Rule names are stable kebab-case identifiers.
@@ -43,4 +43,4 @@ struct Finding {
 // at `Level::Allow` are not returned. They are ordered by source position.
 std::vector<Finding> run(const CheckedModule &module,
                          const Configuration &configuration);
-} // namespace mettle::lint
+} // namespace nylon::lint

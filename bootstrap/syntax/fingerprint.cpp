@@ -1,7 +1,7 @@
 #include "syntax/fingerprint.h"
 #include <map>
 
-namespace mettle {
+namespace nylon {
 namespace {
 struct Fingerprint {
   std::string text;
@@ -219,4 +219,4 @@ std::string fingerprint(const Module &module) {
   }
   return out;
 }
-} // namespace mettle
+} // namespace nylon

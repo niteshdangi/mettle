@@ -5,7 +5,7 @@
 #include <unordered_map>
 #include <utility>
 
-namespace mettle::lsp {
+namespace nylon::lsp {
 namespace {
 bool symbol(const Token &token, std::string_view text) {
   return token.kind == TokenKind::Symbol && token.text == text;
@@ -642,4 +642,4 @@ SymbolIndex::argumentLabels(const Occurrence &callee,
   }
   return labels;
 }
-} // namespace mettle::lsp
+} // namespace nylon::lsp

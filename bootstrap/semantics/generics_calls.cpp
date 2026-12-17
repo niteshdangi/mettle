@@ -2,7 +2,7 @@
 #include "support/path.h"
 #include <algorithm>
 
-namespace mettle {
+namespace nylon {
 std::optional<int> Checker::genericCall(
     Node &n, bool reachable, std::size_t callee, std::size_t receiverOffset,
     std::span<const TypeBinding> ownerBindings, bool aliasConstructor) {
@@ -657,4 +657,4 @@ void Checker::joinDeferred(std::span<Node *const> tails,
   for (auto *tail : tails)
     refineDeferred(*tail, merged);
 }
-} // namespace mettle
+} // namespace nylon

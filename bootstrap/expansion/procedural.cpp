@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <sstream>
 
-namespace mettle::expansion {
+namespace nylon::expansion {
 namespace {
 bool variableName(const std::string &name) {
   return !name.empty() && !(name[0] >= '0' && name[0] <= '9') &&
@@ -43,7 +43,7 @@ std::string unescapeField(std::string_view text) {
 
 std::string encodeRequest(const std::string &name,
                           const std::vector<ProcedureToken> &tokens) {
-  std::string text = "mettle-macro " + std::to_string(procedureApiMajor) + "." +
+  std::string text = "nylon-macro " + std::to_string(procedureApiMajor) + "." +
                      std::to_string(procedureApiMinor) + "\nname " + name +
                      "\n";
   for (const auto &token : tokens)
@@ -58,7 +58,7 @@ ProcedureResponse parseResponse(const std::string &output) {
   for (std::string line; std::getline(lines, line);) {
     if (!line.empty() && line.back() == '\r')
       line.pop_back();
-    if (line.rfind("mettle:", 0) != 0)
+    if (line.rfind("nylon:", 0) != 0)
       continue;
     auto body = line.substr(7);
     auto split = body.find('=');
@@ -82,4 +82,4 @@ ProcedureResponse parseResponse(const std::string &output) {
   }
   return response;
 }
-} // namespace mettle::expansion
+} // namespace nylon::expansion

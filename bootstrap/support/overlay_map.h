@@ -8,7 +8,7 @@
 #include <memory>
 #include <utility>
 
-namespace mettle {
+namespace nylon {
 template <class K, class V> class OverlayMap {
   using Storage = std::map<K, V>;
 
@@ -151,4 +151,4 @@ private:
   Storage local;
   std::size_t count = 0;
 };
-} // namespace mettle
+} // namespace nylon

@@ -1,7 +1,7 @@
 #include "types/type.h"
 #include <bit>
 
-namespace mettle {
+namespace nylon {
 bool isInteger(Type type) {
   return type == Type::I8 || type == Type::I16 || type == Type::I32 ||
          type == Type::I64 || type == Type::I128 || type == Type::Isize ||
@@ -118,4 +118,4 @@ bool validFloatingConstant(const NumericLiteral &literal, Type type) {
            (type == Type::F64 || *literal.floatingBits <= 0xffffffffu);
   return validFloatingLiteral(literal.floating);
 }
-} // namespace mettle
+} // namespace nylon

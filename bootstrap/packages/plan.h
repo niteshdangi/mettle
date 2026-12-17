@@ -7,13 +7,13 @@
 #include <utility>
 #include <vector>
 
-namespace mettle::packages {
+namespace nylon::packages {
 struct GitCheckout {
   std::string directory, commit;
 };
 
 struct Request {
-  // A package directory or its package.mettle.
+  // A package directory or its nylon.pkg.
   std::string input;
   // Executable target to build; empty selects the package's only one.
   std::string target;
@@ -102,8 +102,8 @@ struct Outcome {
   Source fallback;
 };
 
-// Resolves the manifest, verifies or writes lock.mettle and returns the
+// Resolves the manifest, verifies or writes nylon.lock and returns the
 // source graph of the selected target. Reports `package`, `lock`, `io` and
 // `feature` diagnostics, each located in the manifest or lock when possible.
 Outcome plan(const Request &request, Diagnostics &diagnostics);
-} // namespace mettle::packages
+} // namespace nylon::packages

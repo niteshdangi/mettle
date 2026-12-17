@@ -1,6 +1,6 @@
 #include "syntax/parser/detail.h"
 
-namespace mettle::parsing {
+namespace nylon::parsing {
 TypeSyntax Parser::callableType(unsigned *depth) {
   auto callable = std::make_shared<CallableTypeSyntax>();
   unsigned maximumDepth = 1;
@@ -143,4 +143,4 @@ std::unique_ptr<Node> Parser::closure() {
   finish(*result);
   return result;
 }
-} // namespace mettle::parsing
+} // namespace nylon::parsing

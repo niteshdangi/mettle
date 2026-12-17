@@ -5,7 +5,7 @@
 #include <map>
 #include <set>
 
-namespace mettle {
+namespace nylon {
 std::optional<std::uint64_t> textConstantCount(const TypeStore &types,
                                                const StaticConstant &value) {
   if (value.kind != StaticConstant::Kind::Text || !types.contains(value.type) ||
@@ -364,4 +364,4 @@ bool fieldlessEnumeration(const TypeStore &types, Type type) {
              types.product(type).variants.end(),
              [](const auto &variant) { return variant.fields.empty(); });
 }
-} // namespace mettle
+} // namespace nylon

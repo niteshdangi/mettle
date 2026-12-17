@@ -6,7 +6,7 @@
 #include <unordered_map>
 #include <utility>
 
-namespace mettle {
+namespace nylon {
 bool Checker::constructorShapeMatches(const Function &function,
                                       const Node &call) {
   std::vector<bool> used(function.parameters.size());
@@ -680,4 +680,4 @@ void Checker::constructor(Function &function) {
       local("self", inference.fresh(type), true, function.span,
             function.lexicalContext);
 }
-} // namespace mettle
+} // namespace nylon

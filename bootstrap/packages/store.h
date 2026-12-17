@@ -12,7 +12,7 @@
 #include <string_view>
 #include <vector>
 
-namespace mettle::packages {
+namespace nylon::packages {
 // The user-level build cache: a content-addressed, deduplicated, bounded
 // store. Artifacts are blobs named by their SHA-256, shared by every entry
 // (and every project) that produced the same bytes. An entry maps a build key
@@ -195,4 +195,4 @@ private:
 // Lowercase hexadecimal SHA-256 of a file's bytes; `size` receives its length.
 std::optional<std::string> hashFile(const std::filesystem::path &file,
                                     std::uint64_t &size);
-} // namespace mettle::packages
+} // namespace nylon::packages

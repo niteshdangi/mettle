@@ -8,7 +8,7 @@
 #include <algorithm>
 #include <limits>
 
-namespace mettle::backend {
+namespace nylon::backend {
 const ObjectLayout &LoweringContext::layout(Type type) {
   if (auto found = layouts.find(type.index()); found != layouts.end())
     return found->second;
@@ -315,7 +315,7 @@ llvm::Type *LoweringContext::layoutType(Type typeId) {
     return coroutine(typeId).structure();
   const auto &product = program.types->product(typeId);
   auto *result =
-      llvm::StructType::create(context, "mettle.type." + product.name);
+      llvm::StructType::create(context, "nylon.type." + product.name);
   products[typeId.index()] = result;
   std::vector<llvm::Type *> members;
   for (std::size_t field = 0; field < product.fields.size(); ++field) {
@@ -448,9 +448,9 @@ CleanupFrame::CleanupFrame(LoweringContext &lowering,
       frameType(llvm::StructType::create(lowering.context, name + ".frame")),
       name(name), plan(plan) {
   if (wrapper)
-    if (auto *family = wrapper->getMetadata("mettle.codegen.family")) {
-      bodyFunction->setMetadata("mettle.codegen.family", family);
-      cleanupFunction->setMetadata("mettle.codegen.family", family);
+    if (auto *family = wrapper->getMetadata("nylon.codegen.family")) {
+      bodyFunction->setMetadata("nylon.codegen.family", family);
+      cleanupFunction->setMetadata("nylon.codegen.family", family);
     }
   std::vector<bool> bodyOnly(source.locals.size(), false);
   if (!source.coroutine) {
@@ -572,8 +572,8 @@ CleanupFrame::CleanupFrame(LoweringContext &lowering,
               callback = lowering.callback(name + ".scope");
               callback->addFnAttr(llvm::Attribute::NoInline);
               if (auto *family =
-                      bodyFunction->getMetadata("mettle.codegen.family"))
-                callback->setMetadata("mettle.codegen.family", family);
+                      bodyFunction->getMetadata("nylon.codegen.family"))
+                callback->setMetadata("nylon.codegen.family", family);
             }
           }
           seen[scope] = true;
@@ -1037,7 +1037,7 @@ llvm::Function *LoweringContext::dropGlue(Type valueType) {
   // Type indices can differ between cold and cached library imports.
   const auto ordinal = std::to_string(dropGlues.size());
   auto *fn = llvm::Function::Create(fnType, llvm::GlobalValue::InternalLinkage,
-                                    "mettle.drop." + ordinal, &module);
+                                    "nylon.drop." + ordinal, &module);
   dropGlues.emplace(valueType.index(), fn);
   auto *entry = llvm::BasicBlock::Create(context, "entry", fn);
   builder.SetInsertPoint(entry);
@@ -1169,7 +1169,7 @@ llvm::Function *LoweringContext::dropGlue(Type valueType) {
         builder.SetInsertPoint(beginUnw);
         builder.CreateStore(exc, excSlot);
         builder.CreateCall(
-            runtime("mettle_rt_unwind_begin", builder.getVoidTy(), {}));
+            runtime("nylon_rt_unwind_begin", builder.getVoidTy(), {}));
         builder.CreateBr(unw[i + 1]);
       }
     }
@@ -1181,18 +1181,18 @@ llvm::Function *LoweringContext::dropGlue(Type valueType) {
       }
       builder.SetInsertPoint(unwDone);
       builder.CreateCall(
-          runtime("mettle_rt_unwind_end", builder.getVoidTy(), {}));
+          runtime("nylon_rt_unwind_end", builder.getVoidTy(), {}));
       builder.CreateResume(builder.CreateLoad(excType, excSlot));
       builder.SetInsertPoint(abortLpad);
       builder.CreateLandingPad(excType, 1)
           ->addClause(llvm::ConstantPointerNull::get(pointer));
       builder.CreateCall(
-          runtime("mettle_rt_unwind_failed", builder.getVoidTy(), {}));
+          runtime("nylon_rt_unwind_failed", builder.getVoidTy(), {}));
       builder.CreateUnreachable();
     }
     builder.SetInsertPoint(abortDirect);
     builder.CreateCall(
-        runtime("mettle_rt_unwind_failed", builder.getVoidTy(), {}));
+        runtime("nylon_rt_unwind_failed", builder.getVoidTy(), {}));
     builder.CreateUnreachable();
     builder.SetInsertPoint(normal[m]);
     builder.CreateRetVoid();
@@ -1279,7 +1279,7 @@ llvm::Function *LoweringContext::dropGlue(Type valueType) {
     if (!prefixSteps.empty()) {
       payloadFn =
           llvm::Function::Create(fnType, llvm::GlobalValue::InternalLinkage,
-                                 "mettle.drop.payload." + ordinal, &module);
+                                 "nylon.drop.payload." + ordinal, &module);
       prefixSteps.push_back(Step{
           true, [=](llvm::Value *unw, llvm::BasicBlock *normalDest,
                     llvm::BasicBlock *unwindDest) {
@@ -1475,8 +1475,8 @@ llvm::Function *CleanupFrame::dropCallback(unsigned node) {
   auto saved = lowering.builder.saveIP();
   auto *savedFrame = frame;
   auto *callback = lowering.callback(name + ".drop", true);
-  if (auto *family = bodyFunction->getMetadata("mettle.codegen.family"))
-    callback->setMetadata("mettle.codegen.family", family);
+  if (auto *family = bodyFunction->getMetadata("nylon.codegen.family"))
+    callback->setMetadata("nylon.codegen.family", family);
   drops[node] = callback;
   frame = callback->getArg(0);
   lowering.builder.SetInsertPoint(
@@ -1515,7 +1515,7 @@ void CleanupFrame::callDrop(unsigned node, llvm::Value *unwinding) {
     builder.CreateCall(dropCallback(node), {frame, unwinding});
     return;
   }
-  builder.CreateCall(lowering.runtime("mettle_rt_cleanup", builder.getVoidTy(),
+  builder.CreateCall(lowering.runtime("nylon_rt_cleanup", builder.getVoidTy(),
                                       {builder.getPtrTy(), builder.getPtrTy(),
                                        builder.getInt32Ty()}),
                      {frame, dropCallback(node), unwinding});
@@ -1623,7 +1623,7 @@ llvm::Value *CleanupFrame::createWrapper() {
   if (lowering.freestanding || !cleanupFunction)
     builder.CreateCall(bodyFunction, {frame});
   else if (source.abi == "C" || source.abi == "system")
-    builder.CreateCall(lowering.runtime("mettle_rt_run_c", builder.getVoidTy(),
+    builder.CreateCall(lowering.runtime("nylon_rt_run_c", builder.getVoidTy(),
                                         {builder.getPtrTy(), builder.getPtrTy(),
                                          builder.getPtrTy()}),
                        {frame, bodyFunction, cleanupFunction});
@@ -1657,7 +1657,7 @@ void CleanupFrame::runWithCleanup() {
   auto *pad = builder.CreateLandingPad(exception, 0);
   pad->setCleanup(true);
   builder.CreateCall(
-      lowering.runtime("mettle_rt_unwind_begin", builder.getVoidTy(), {}));
+      lowering.runtime("nylon_rt_unwind_begin", builder.getVoidTy(), {}));
   auto *resume = llvm::BasicBlock::Create(context, "run.resume", function);
   builder.CreateInvoke(cleanupFunction, resume, failed,
                        {frame, builder.getInt32(1)});
@@ -1665,11 +1665,11 @@ void CleanupFrame::runWithCleanup() {
   builder.CreateLandingPad(exception, 1)
       ->addClause(llvm::Constant::getNullValue(pointer));
   builder.CreateCall(
-      lowering.runtime("mettle_rt_unwind_failed", builder.getVoidTy(), {}));
+      lowering.runtime("nylon_rt_unwind_failed", builder.getVoidTy(), {}));
   builder.CreateUnreachable();
   builder.SetInsertPoint(resume);
   builder.CreateCall(
-      lowering.runtime("mettle_rt_unwind_end", builder.getVoidTy(), {}));
+      lowering.runtime("nylon_rt_unwind_end", builder.getVoidTy(), {}));
   builder.CreateResume(pad);
   builder.SetInsertPoint(done);
 }
@@ -1718,7 +1718,7 @@ llvm::Value *CleanupFrame::resumeCoroutine(llvm::Value *state,
   if (lowering.freestanding || nodes.empty())
     builder.CreateCall(bodyFunction, {frame});
   else
-    builder.CreateCall(lowering.runtime("mettle_rt_run", builder.getVoidTy(),
+    builder.CreateCall(lowering.runtime("nylon_rt_run", builder.getVoidTy(),
                                         {builder.getPtrTy(), builder.getPtrTy(),
                                          builder.getPtrTy()}),
                        {frame, bodyFunction, cleanupFunction});
@@ -1791,7 +1791,7 @@ void CleanupFrame::store(const ir::Instruction &instruction,
     } else
       builder.CreateCall(
           lowering.runtime(
-              "mettle_rt_replace", builder.getVoidTy(),
+              "nylon_rt_replace", builder.getVoidTy(),
               {builder.getPtrTy(), builder.getPtrTy(), builder.getPtrTy()}),
           {frame, replacement.destroy, replacement.install});
   } else {
@@ -1844,7 +1844,7 @@ void CleanupFrame::emitScopeExit(int scope) {
     builder.CreateCondBr(hasLiveDrop(place), active, next);
     builder.SetInsertPoint(active);
     auto *unwinding = builder.CreateCall(
-        lowering.runtime("mettle_rt_panicking", builder.getInt32Ty(), {}));
+        lowering.runtime("nylon_rt_panicking", builder.getInt32Ty(), {}));
     callDrop(place, unwinding);
     builder.CreateBr(next);
     builder.SetInsertPoint(next);
@@ -1861,7 +1861,7 @@ void CleanupFrame::dropPlace(const Place &place) {
   llvm::Value *unwinding = lowering.builder.getInt32(0);
   if (!lowering.freestanding)
     unwinding = lowering.builder.CreateCall(lowering.runtime(
-        "mettle_rt_panicking", lowering.builder.getInt32Ty(), {}));
+        "nylon_rt_panicking", lowering.builder.getInt32Ty(), {}));
   callDrop(node, unwinding);
 }
 
@@ -1873,4 +1873,4 @@ void CleanupFrame::returnValue(ir::Value value, llvm::Value *result) {
   }
   lowering.builder.CreateRetVoid();
 }
-} // namespace mettle::backend
+} // namespace nylon::backend

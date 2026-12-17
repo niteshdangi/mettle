@@ -2,7 +2,7 @@
 
 #include "types/type.h"
 
-namespace mettle {
+namespace nylon {
 struct ObjectLayout {
   std::uint64_t size = 0, alignment = 1;
   std::vector<std::uint64_t> fields{};
@@ -17,4 +17,4 @@ bool coroutineDependent(const TypeStore &types, Type type);
 bool customRepresentation(const TypeStore &types, Type type);
 bool cCompatible(const TypeStore &types, Type type);
 bool fieldlessEnumeration(const TypeStore &types, Type type);
-} // namespace mettle
+} // namespace nylon

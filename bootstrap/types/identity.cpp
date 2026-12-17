@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-namespace mettle {
+namespace nylon {
 Type TypeStore::nominalOrigin(Type type) const {
   while (isProduct(type)) {
     AggregateKind kind;
@@ -319,4 +319,4 @@ bool containsFunctionPointer(const TypeStore &types, Type type) {
   };
   return visit(visit, type);
 }
-} // namespace mettle
+} // namespace nylon

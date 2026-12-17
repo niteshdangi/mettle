@@ -8,7 +8,7 @@
 #include <unordered_set>
 #include <utility>
 
-namespace mettle {
+namespace nylon {
 std::optional<std::vector<std::pair<std::uint32_t, Type>>>
 staticConstantFields(const TypeStore &types, const StaticConstant &constant) {
   if (!types.isProduct(constant.type))
@@ -1081,4 +1081,4 @@ void TypeStore::constrainUnpin(Type type) {
 bool TypeStore::isThin(Type type) const {
   return contains(type) && pointerMetadata(type) == PointerMetadata::None;
 }
-} // namespace mettle
+} // namespace nylon

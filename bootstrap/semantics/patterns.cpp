@@ -7,7 +7,7 @@
 #include <map>
 #include <set>
 
-namespace mettle {
+namespace nylon {
 void Checker::pattern(Pattern &p, int variable, ParameterMode mode,
                       std::optional<std::size_t> bindingScope) {
   const auto firstScope = bindingScope.value_or(scopes.size() - 1);
@@ -548,4 +548,4 @@ int Checker::conditionalPattern(Node &n, bool reachable) {
              ? join(*n.children[1], yes, *n.children[2], no, n.span)
              : inference.joined(yes, no, n.span);
 }
-} // namespace mettle
+} // namespace nylon

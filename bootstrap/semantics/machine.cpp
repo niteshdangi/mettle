@@ -2,7 +2,7 @@
 #include "semantics/checker.h"
 #include <algorithm>
 
-namespace mettle {
+namespace nylon {
 std::optional<int> Checker::machineCall(Node &call, bool reachable,
                                         int receiver) {
   auto &callee = *call.children[0];
@@ -1067,4 +1067,4 @@ std::optional<int> Checker::machineCall(Node &call, bool reachable,
   facts(call).method = receiver >= 0;
   return inference.fresh(result);
 }
-} // namespace mettle
+} // namespace nylon

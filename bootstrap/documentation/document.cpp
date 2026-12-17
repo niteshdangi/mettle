@@ -4,7 +4,7 @@
 #include <initializer_list>
 #include <string_view>
 
-namespace mettle::documentation {
+namespace nylon::documentation {
 namespace {
 bool oneOf(std::string_view text, std::initializer_list<std::string_view> set) {
   return std::find(set.begin(), set.end(), text) != set.end();
@@ -337,4 +337,4 @@ Page extract(const Source &source, std::string name, bool includePrivate) {
   Extractor(source, includePrivate).run(page);
   return page;
 }
-} // namespace mettle::documentation
+} // namespace nylon::documentation

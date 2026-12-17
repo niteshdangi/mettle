@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-namespace mettle::packages {
+namespace nylon::packages {
 struct DependencySpec {
   // The dependency's package name; it also names the mounted module root
   // (with '-' spelled '_').
@@ -31,7 +31,7 @@ struct Target {
   std::vector<std::string> emits;
 };
 
-// A procedural macro: a Mettle host program, relative to the package
+// A procedural macro: a nylon host program, relative to the package
 // directory, that `name!(...)` invocations run. `api` is the extension API
 // major version it requires.
 struct MacroDecl {
@@ -50,15 +50,15 @@ struct Feature {
 struct Manifest {
   std::string name;
   Version version;
-  std::optional<Version> mettleVersion;
-  Span mettleVersionSpan;
+  std::optional<Version> NylonVersion;
+  Span NylonVersionSpan;
   std::vector<Target> targets;
   // Development dependencies participate only in root test/benchmark builds.
   std::vector<DependencySpec> dependencies, buildDependencies, devDependencies;
   std::vector<Feature> features;
   // Local registry directory declared by the root package, if any.
   std::optional<std::string> registry;
-  // `[build] script`: a Mettle program, relative to the package directory,
+  // `[build] script`: a nylon program, relative to the package directory,
   // that runs on the host before this package's consumers compile.
   std::optional<std::string> buildScript;
   Span buildScriptSpan;
@@ -78,9 +78,9 @@ bool validPackageName(const std::string &name);
 // The module root a dependency package is mounted as.
 std::string moduleName(const std::string &package);
 
-// Validates a parsed package.mettle; every fault is a `package` diagnostic.
+// Validates a parsed nylon.pkg; every fault is a `package` diagnostic.
 std::optional<Manifest> parseManifest(const data::Value &root,
                                       const Source &source,
                                       const std::string &directory,
                                       Diagnostics &diagnostics);
-} // namespace mettle::packages
+} // namespace nylon::packages

@@ -7,7 +7,7 @@
 #include <tuple>
 #include <vector>
 
-namespace mettle::lsp {
+namespace nylon::lsp {
 // One analyzed document of the workspace.
 struct File {
   std::string uri;
@@ -61,4 +61,4 @@ struct RenamePlan {
 };
 RenamePlan planRename(const Files &files, std::size_t file, std::size_t offset,
                       const std::string &replacement);
-} // namespace mettle::lsp
+} // namespace nylon::lsp

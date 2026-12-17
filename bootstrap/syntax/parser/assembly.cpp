@@ -1,6 +1,6 @@
 #include "syntax/parser/detail.h"
 
-namespace mettle::parsing {
+namespace nylon::parsing {
 std::unique_ptr<Node> Parser::assemblyExpression(std::string variant,
                                                  Span span) {
   StateGuard guard(*this);
@@ -85,4 +85,4 @@ std::unique_ptr<Node> Parser::assemblyExpression(std::string variant,
   finish(*result);
   return result;
 }
-} // namespace mettle::parsing
+} // namespace nylon::parsing

@@ -5,7 +5,7 @@
 #include <string_view>
 #include <vector>
 
-namespace mettle {
+namespace nylon {
 enum class TokenKind {
   Word,
   Integer,
@@ -39,4 +39,4 @@ bool isUnsupportedExpressionWord(std::string_view word);
 int binaryPrecedence(std::string_view operation);
 bool isAssignmentOperator(std::string_view operation);
 std::string_view compoundSymbol(std::string_view input);
-} // namespace mettle
+} // namespace nylon

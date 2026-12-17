@@ -4,7 +4,7 @@
 #include "semantics/checked.h"
 #include <optional>
 
-namespace mettle {
+namespace nylon {
 std::optional<CheckedModule> check(Module module, Diagnostics &diagnostics,
                                    bool requireEntry = true,
                                    TargetFacts target = {},
@@ -15,4 +15,4 @@ check(Module module, Diagnostics &diagnostics,
       bool requireEntry = true, TargetFacts target = {},
       NumericEvaluator numericEvaluator = nullptr,
       std::shared_ptr<const ImportedDeclarations> imported = nullptr);
-} // namespace mettle
+} // namespace nylon

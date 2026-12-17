@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <set>
 
-namespace mettle {
+namespace nylon {
 bool requiresRegionProof(Type type, const TypeStore &types) {
   std::vector<Type> active;
   auto visit = [&](auto &&self, Type nested) -> bool {
@@ -687,4 +687,4 @@ Variance RegionTypeSolver::varianceFor(Type type, RegionId region,
   }
   return values.at(type);
 }
-} // namespace mettle
+} // namespace nylon

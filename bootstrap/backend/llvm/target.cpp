@@ -7,7 +7,7 @@
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 #include <charconv>
 
-namespace mettle::backend {
+namespace nylon::backend {
 void targetAttributes(llvm::Function &function, const TargetFacts &target,
                       const std::set<std::string> &features) {
   auto enabled = features;
@@ -30,7 +30,7 @@ static llvm::Value *
 emitTargetOperation(LoweringContext &context,
                     const ir::Instruction &instruction,
                     llvm::ArrayRef<llvm::Value *> operands) {
-  const auto operation = *mettle::targetOperation(instruction.text);
+  const auto operation = *nylon::targetOperation(instruction.text);
   auto &builder = context.builder;
   auto *shape = llvm::FixedVectorType::get(context.type(operation.element),
                                            operation.lanes);
@@ -93,9 +93,9 @@ emitTargetOperation(LoweringContext &context,
 llvm::Value *targetOperation(LoweringContext &context,
                              const ir::Instruction &instruction,
                              llvm::ArrayRef<llvm::Value *> operands) {
-  const auto operation = *mettle::targetOperation(instruction.text);
+  const auto operation = *nylon::targetOperation(instruction.text);
   auto &builder = context.builder;
-  auto name = "mettle.target." + instruction.text;
+  auto name = "nylon.target." + instruction.text;
   auto *helper = context.module.getFunction(name);
   if (!helper) {
     std::vector<llvm::Type *> parameters(operands.size() + 1,
@@ -376,7 +376,7 @@ llvm::Value *emitAssembly(LoweringContext &context, const Assembly &assembly,
     std::vector<llvm::Type *> parameters(inputs.size() + 1, builder.getPtrTy());
     auto *helper = llvm::Function::Create(
         llvm::FunctionType::get(builder.getVoidTy(), parameters, false),
-        llvm::GlobalValue::InternalLinkage, "mettle.target.asm",
+        llvm::GlobalValue::InternalLinkage, "nylon.target.asm",
         context.module);
     targetAttributes(*helper, context.program.target, required);
     helper->addFnAttr(llvm::Attribute::NoInline);
@@ -636,4 +636,4 @@ std::string globalAssembly(LoweringContext &context, const Assembly &assembly,
     return ".intel_syntax noprefix\n" + text + "\n.att_syntax\n";
   return text;
 }
-} // namespace mettle::backend
+} // namespace nylon::backend

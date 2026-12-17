@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <cctype>
 
-namespace mettle::packages {
+namespace nylon::packages {
 namespace {
 bool numeric(std::string_view text) {
   return !text.empty() &&
@@ -325,4 +325,4 @@ Requirement unite(std::vector<Requirement> parts) {
   }
   return united;
 }
-} // namespace mettle::packages
+} // namespace nylon::packages

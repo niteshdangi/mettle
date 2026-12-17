@@ -1,6 +1,6 @@
 #include "semantics/checker.h"
 
-namespace mettle {
+namespace nylon {
 std::optional<int> Checker::variantCall(Node &n, std::string_view spelling,
                                         bool reachable) {
   auto canonical = checked.symbols->lookup(
@@ -126,4 +126,4 @@ int Checker::sumExpression(Node &n, bool reachable) {
     facts(n).effect = effect;
   return operand;
 }
-} // namespace mettle
+} // namespace nylon

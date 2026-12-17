@@ -11,7 +11,7 @@
 #include <pthread.h>
 #include <stdexcept>
 
-namespace mettle::evaluation {
+namespace nylon::evaluation {
 namespace {
 Shape scalarShape(Type type) {
   Shape shape;
@@ -4450,4 +4450,4 @@ Result evaluate(Host &host, const Options &options, const Node &node,
     std::rethrow_exception(job.failure);
   return std::move(job.result);
 }
-} // namespace mettle::evaluation
+} // namespace nylon::evaluation

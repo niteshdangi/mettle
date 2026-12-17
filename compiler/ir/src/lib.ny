@@ -1,0 +1,286 @@
+import alloc.hash_map.Set
+import alloc.vec.List
+import nylon_foundation.Span
+import nylon_types.{ AssemblyOptions, AssemblyPiece, AssemblyRegister, CallableSignature, CSymbol, DataType, Pointee, PointerAccess,
+    CopyPayload, EnumId, EnumRepresentation, InlineHint, OutcomeType, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement, TypeIdentity }
+
+module verification;
+module layout;
+module ownership;
+module control_flow;
+pub module borrow_ir;
+pub module borrow_flow;
+pub module borrow_check;
+pub module borrow_views;
+pub module borrow_effects;
+pub module borrow_origins;
+pub module borrow_loans;
+pub module specialize;
+
+pub import ownership.verify_result_initialization;
+
+pub copy type FunctionId { pub module_index: usize; pub index: usize }
+pub copy type StaticId { pub index: usize }
+
+pub copy enum Arithmetic { Add, Subtract, Multiply, Divide, Remainder }
+pub copy enum Comparison { Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual }
+pub copy enum Bitwise { And, Or, Xor }
+pub copy enum Shift { Left, Right }
+
+pub copy type ExtOp {
+    pub kind: u8
+    pub flags: u8
+    pub type_kind: u8
+    pub scalar: Scalar
+    pub mod_idx: usize
+    pub type_idx: usize
+    pub a: usize
+    pub b: usize
+    pub c: usize
+}
+
+extend ExtOp {
+    pub static fn encode_type(ty: DataType): (u8, Scalar, usize, usize) {
+        let id = ty.id()
+        (82u8, ty.scalar().or(Scalar.Unit), 0usize, id.index as usize)
+    }
+
+    pub fn decode_type(): DataType {
+        match self.type_kind {
+            0u8 => DataType.from_scalar(self.scalar),
+            82u8 => DataType.Store(nylon_types.TypeId(self.type_idx as u32)),
+            _ => DataType.from_scalar(Scalar.Unit)
+        }
+    }
+
+    pub static fn make(kind: u8, ty: DataType, a: usize, b: usize = 0usize, c: usize = 0usize, flags: u8 = 0u8): ExtOp {
+        let (tk, sc, mi, ti) = ExtOp.encode_type(ty)
+        ExtOp(kind, flags, tk, sc, mi, ti, a, b, c)
+    }
+}
+
+pub enum Operation {
+    Integer(Scalar, u128), TypeIdentity(TypeIdentity), Boolean(bool), Unit, BlackBox(DataType, usize), EnumVariant(EnumId, u128), EnumTest(EnumId, u128, usize),
+    ConstructVariant(EnumId, usize, List<usize>),
+    Parameter(usize),
+    LocalStorage(DataType, usize), StaticAddress(StaticId), LoadStorage(usize), StoreStorage(usize, usize),
+    ProjectOptionalCell(usize), ReplaceOptionalCell(ProductId, usize, usize),
+    AtomicOrder(nylon_types.AtomicOrdering), AtomicLoad(usize, usize),
+    AtomicCompareExchange(usize, usize, usize, usize, usize),
+    ConstructArray(ScalarArray, List<usize>), RepeatArray(ScalarArray, usize), IndexArray(ScalarArray, usize, usize, Scalar),
+    IntegerBigEndianBytes(Scalar, usize),
+    InitOwned(usize, usize), MoveOwned(usize), BorrowOwned(usize, bool), DropOwned(usize),
+    SplitOwned(ProductId, usize, List<usize?>),
+    OwnedOptionalPresent(usize),
+    StoreOptionalField(ProductId, usize, usize, usize?), BorrowOptionalField(ProductId, usize, usize),
+    DropOptionalField(ProductId, usize, usize),
+    ProjectStorage(ProductId, usize, usize), LoadField(ProductId, usize, usize), ProjectByteTail(ProductId, usize),
+    ProjectOptionalField(ProductId, ProductId, usize, usize),
+    ByteFromRef(usize), ByteTransmute(ProductId, usize), ByteReborrow(ProductId, usize),
+    Arithmetic(Arithmetic, Scalar, usize, usize),
+    Float(Scalar, u64), Negate(Scalar, usize),
+    TrailingZeros(Scalar, usize), WrappingSub(Scalar, usize, usize), WrappingAdd(Scalar, usize, usize),
+    WrappingMul(Scalar, usize, usize), RotateRight(Scalar, usize, usize),
+    Bitwise(Bitwise, Scalar, usize, usize),
+    Shift(Shift, Scalar, Scalar, usize, usize),
+    Compare(Comparison, Scalar, usize, usize),
+    Cast(Scalar, Scalar, usize),
+    NullPointer(nylon_types.ThinPointer), PointerEqual(bool, usize, usize),
+    PointerAdd(Scalar, usize, usize), PointerCast(Scalar, usize), PointerReadUnaligned(Scalar, usize),
+    Ext(ExtOp),
+    ByteSliceToRaw(nylon_types.PointerAccess, usize), RawToByteSlice(usize),
+    FunctionAddress(FunctionId, usize), IndirectCall(usize, usize, List<usize>, bool),
+    // Erased dispatch (port of bootstrap/lowering/erasure.cpp): erase a place to `any I` with a
+    // constant method table, call table method `index` with the data pointer as receiver, and read a
+    // direct parent's table for a superinterface upcast.
+    ErasedData(usize, nylon_types.ThinPointer), ErasedSize(usize), ErasedAlign(usize), ErasedDrop(usize),
+    EraseView(nylon_types.ErasedTable, usize), ErasedCall(usize, usize, List<usize>), ErasedUpcast(usize, usize),
+    Call(FunctionId, List<usize>), RawWitnessCall(FunctionId, usize, List<usize>), CaptureCall(FunctionId, List<usize>),
+    CallVariadic(FunctionId, List<usize>, List<DataType>),
+    CallWithArrays(FunctionId, List<usize>, List<ArrayArgument>),
+    ConstructOutcome(OutcomeType, bool, usize),
+    ConstructOptional(CopyPayload, usize?),
+    Construct(ProductId, List<usize>), ConstructStorage(ProductId, List<usize>),
+    InitializeResultField(ProductId, usize, usize), ReadResultField(ProductId, usize), FinishResult,
+    Project(ProductId, usize, usize),
+    StaticView(List<u8>, bool), StaticArrayIndex(usize, usize, Scalar), StaticArrayView(usize),
+    SliceLength(usize), SliceIndex(usize, usize, Scalar, DataType, bool),
+    SliceRange(usize, usize, usize?, bool, DataType), StackSlice(u32, ProductId, List<usize>), SliceLiteral(SliceElement, List<usize>), CallerLocation(ProductId),
+    ByteArrayView(u32, usize, usize, bool, ProductId?), ByteSliceReborrow(u32, usize, bool, ProductId?),
+    TextBytes(usize), ByteParts(ProductId, usize),
+    InlineAssembly(Assembly), AssemblyOutput(usize, usize)
+}
+
+pub type ArrayArgument {
+    pub position: usize
+    pub element: ProductId
+    pub values: List<usize>
+}
+
+pub type Assembly {
+    pub template: List<AssemblyPiece>
+    pub inputs: List<(usize, Scalar, AssemblyRegister, usize?)>
+    pub outputs: List<(Scalar, AssemblyRegister)>
+    pub options: AssemblyOptions
+}
+
+pub type Instruction { pub operation: Operation; pub span: Span }
+pub type Edge { pub block: usize; pub arguments: List<usize> }
+pub copy enum InvokeTarget { Direct(FunctionId), DirectOwned(FunctionId, usize?, usize?), Indirect(usize, usize), Erased(usize, usize) }
+pub enum Terminator {
+    Return(usize), Raise(usize), Jump(Edge), Branch(usize, Edge, Edge), Abort, Panic(usize),
+    CallNever(FunctionId, List<usize>, List<DataType>, Span), Invoke(InvokeTarget, List<usize>, Edge?, Edge, Span),
+    SwitchOutcome(OutcomeType, usize, Edge, Edge), SwitchOptional(CopyPayload, usize, Edge, Edge),
+    SwitchOwnedOutcome(OutcomeType, usize, usize?, usize?, Edge, Edge),
+    SwitchOwnedOptional(CopyPayload, usize, usize, Edge, Edge),
+    BranchVariant(EnumId, usize, usize, Edge, Edge),
+    BranchOwnedVariant(EnumId, usize, usize, List<usize?>, Edge, Edge),
+    BranchReadVariant(EnumId, usize, usize, Edge, Edge),
+    BranchOptionalCell(ProductId, usize, Edge, Edge)
+}
+pub type Block {
+    pub parameters: List<DataType>
+    pub instructions: List<Instruction>
+    pub terminator: Terminator
+    pub span: Span
+}
+pub copy type OwnedRoot { pub value_type: DataType; pub parameter: usize? }
+pub type Function {
+    pub parameters: List<DataType>
+    pub result: DataType
+    pub blocks: List<Block>
+    pub span: Span
+    pub inline_hint: InlineHint
+    pub track_caller: bool
+    pub unsafe_call: bool
+    pub c_symbol: CSymbol?
+    pub error: DataType?
+    pub result_source: usize?
+    pub owned: List<OwnedRoot>
+}
+
+extend Function {
+    pub fn constructed_result(read types: nylon_types.TypeStore): ProductId? {
+        if self.result_source.is_none(), let present(id) = types.mut_product_place(self.result) {
+            for block in self.blocks.as_slice() {
+                for instruction in block.instructions.as_slice() {
+                    match read instruction.operation {
+                        Operation.FinishResult | Operation.InitializeResultField(_, _, _) | Operation.ConstructStorage(_, _) => { return present(id) },
+                        _ => {}
+                    }
+                }
+            }
+        }
+        none
+    }
+}
+pub type Product { pub fields: List<DataType>; pub span: Span; pub byte_tail: bool; pub region_field: usize?; pub copyable: bool; pub destructor: FunctionId? }
+
+extend Product {
+    internal fn regional_text(read types: nylon_types.TypeStore, index: usize): bool {
+        if self.region_field.is_none() { return false }
+        if let present(SliceBacking.Anonymous) = types.text_backing_of(self.fields[index]) { true } else { false }
+    }
+
+    internal fn regional_slice(read types: nylon_types.TypeStore, index: usize): SliceElement? {
+        if self.region_field.is_none() { return none }
+        if let present((element, backing)) = types.slice_of(self.fields[index]), let SliceBacking.Anonymous = backing {
+            return present(element)
+        }
+        none
+    }
+}
+pub type VariantFields { pub first: usize; pub types: List<DataType> }
+pub type Enumeration {
+    pub representation: EnumRepresentation
+    pub tags: Set<u128>
+    pub variants: List<VariantFields>
+    pub copyable: bool
+    pub span: Span
+}
+pub type Module {
+    pub functions: List<Function>
+    pub products: List<Product?>
+    pub enumerations: List<Enumeration?>
+}
+pub type StaticArray { pub element: Scalar; pub values: List<u128>; pub span: Span; pub static_storage: bool }
+pub copy type StaticStorage { pub initializer: nylon_types.StaticInitializer; pub span: Span }
+pub type Program {
+    pub modules: List<Module>
+    pub entry: FunctionId?
+    pub callables: List<CallableSignature>
+    pub static_arrays: List<StaticArray>
+    pub statics: List<StaticStorage>
+    pub erased: List<nylon_types.ErasedShape>
+    pub types: nylon_types.TypeStore
+}
+pub type VerifiedProgram { program: Program }
+
+extend VerifiedProgram {
+    pub fn program(): read Program from self { read self.program }
+}
+
+pub copy enum Violation {
+    Entry, Parameter, Operand, CallTarget, ArgumentCount, ArgumentType,
+    Return, BranchCondition, BranchTarget, EdgeArguments, UnreachableBlock, Product, Enumeration, CImport, Effect, Ownership,
+    Uninitialized, UninitializedResult
+}
+pub copy type InvalidIr { pub violation: Violation; pub span: Span }
+
+pub fn nominal_product(read program: Program, id: ProductId): (read Product from program)? {
+    if id.module_index >= program.modules.len() { return none }
+    let products = read program.modules[id.module_index].products
+    if id.index >= products.len() { return none }
+    products[id.index].as_view()
+}
+
+pub fn product(read program: Program, id: ProductId): (read Product from program)? {
+    if let present(item) = nominal_product(program, id), !item.byte_tail && item.region_field.is_none() {
+        present(item)
+    } else { none }
+}
+
+pub fn enumeration(read program: Program, id: EnumId): (read Enumeration from program)? {
+    if id.module_index >= program.modules.len() { return none }
+    let enumerations = read program.modules[id.module_index].enumerations
+    if id.index >= enumerations.len() { return none }
+    enumerations[id.index].as_view()
+}
+
+pub fn read_variant_field(read program: Program, field: DataType): DataType {
+    if is_owned(program, field) { program.types.borrowed_field(field) } else { field }
+}
+
+pub fn is_owned(read program: Program, value: DataType): bool {
+    if let present(id) = program.types.product_of(value) {
+        return if let present(item) = nominal_product(program, id) { !item.copyable && !item.byte_tail } else { false }
+    }
+    if let present((id, _)) = program.types.region_product_of(value) {
+        return if let present(item) = nominal_product(program, id) { !item.copyable && !item.byte_tail } else { false }
+    }
+    if let present(id) = program.types.enumeration_of(value) {
+        return if let present(item) = enumeration(program, id) { !item.copyable } else { false }
+    }
+    if let present(payload) = program.types.optional_payload_of(value) { return is_owned(program, program.types.copy_value_type(payload)) }
+    if let present(outcome) = program.types.outcome_of(value) {
+        return is_owned(program, program.types.effect_value_type(outcome.ok)) || is_owned(program, program.types.effect_value_type(outcome.err))
+    }
+    if let DataType.Store(id) = value { return program.types.contains(id) && program.types.needs_drop(id) }
+    false
+}
+
+pub fn verify(take program: Program): VerifiedProgram throws InvalidIr {
+    var issues = List<InvalidIr>()
+    try verification.check_program(program, mut issues)
+    VerifiedProgram(take program)
+}
+
+// Like `verify`, but every invalid function is listed in `issues`.
+pub fn verify_collecting(take program: Program, mut issues: List<InvalidIr>): VerifiedProgram throws InvalidIr {
+    let failed = capture verification.check_program(program, mut issues)
+    if let failure(issue) = failed {
+        if issues.is_empty() { issues.push(issue) }
+        throw issues[0usize]
+    }
+    VerifiedProgram(take program)
+}

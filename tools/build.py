@@ -41,17 +41,17 @@ def main():
     build = ROOT / "build" / selected / directory
     build.mkdir(parents=True, exist_ok=True)
     executable_names = (
-        "mettle", "mettle-object-smoke", "mettle-ir-tests", "mettle-module-tests",
-        "mettle-runtime-tests", "mettle-thread-tests", "mettle-consteval-tests",
-        "mettle-cleanup-frame-tests",
-        "mettle-cleanup-program-tests", "mettle-cleanup-source-tests")
+        "nylon", "nylon-object-smoke", "nylon-ir-tests", "nylon-module-tests",
+        "nylon-runtime-tests", "nylon-thread-tests", "nylon-consteval-tests",
+        "nylon-cleanup-frame-tests",
+        "nylon-cleanup-program-tests", "nylon-cleanup-source-tests")
     commands = [
         [str(cmake), "-S", str(ROOT), "-B", str(build), "-G", "Ninja",
          f"-DCMAKE_BUILD_TYPE={arguments.configuration}", f"-DCMAKE_C_COMPILER={clang}",
          f"-DCMAKE_CXX_COMPILER={cxx}", f"-DCMAKE_MAKE_PROGRAM={ninja}",
          f"-DLLVM_DIR={prefix / 'llvm/lib/cmake/llvm'}", "-DBUILD_TESTING=ON",
          "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
-         f"-DMETTLE_ENABLE_SANITIZERS={'ON' if arguments.sanitizers else 'OFF'}"],
+         f"-DNYLON_ENABLE_SANITIZERS={'ON' if arguments.sanitizers else 'OFF'}"],
         [str(cmake), "--build", str(build), "--target", "clean"],
         [str(cmake), "--build", str(build), "--parallel", str(min(os.cpu_count() or 1, 4))],
         [str(ctest), "--test-dir", str(build), "--output-on-failure", "--verbose",
@@ -65,19 +65,19 @@ def main():
         "configuration": arguments.configuration, "commands": commands,
         "sanitizers": ["address", "undefined"] if arguments.sanitizers else [],
         "sanitizer_scope": ("Project C++ code, including the native runtime; prebuilt LLVM and "
-                            "emitted Mettle code are not instrumented"),
+                            "emitted nylon code are not instrumented"),
         "artifact_archives": {name: item["sha256"] for name, item in items.items()},
         "executables": {},
         "source_inputs": {
             str(path.relative_to(ROOT)): sha256(path)
             for path in sorted(
-                [ROOT / "CMakeLists.txt", ROOT / "docs/toolchain-pins.json",
+                [ROOT / "CMakeLists.txt", ROOT / "infra/toolchain/pins.json",
                  ROOT / ".clang-format", ROOT / ".clang-tidy", ROOT / ".editorconfig"] +
-                [path for directory in ("bootstrap", "compiler", "runtime", "library", "tests", "tools", "examples")
+                [path for directory in ("bootstrap", "compiler", "runtime", "library", "tests", "tools", "infra", "editors")
                  for path in (ROOT / directory).rglob("*")
-                 if path.is_file() and (path.name == "CMakeLists.txt" or
+                 if path.is_file() and (path.name in {"CMakeLists.txt", "nylon.pkg", "nylon.lock"} or
                                         path.suffix in CPP_SUFFIXES | {
-                                            ".py", ".json", ".yaml", ".mt", ".mettle"})])
+                                            ".py", ".json", ".yaml", ".ny", ".patch"})])
         },
         "steps": [],
         "first_build_mode": "clean build, compared byte-for-byte with a second clean build",
@@ -102,8 +102,8 @@ def main():
         return (result.stdout + result.stderr).strip()
 
     def binary_hashes():
-        archives = sorted(path.name for path in build.glob("libmettle_*.a"))
-        if "libmettle_runtime.a" not in archives or "libmettle_machine_callbacks.a" not in archives:
+        archives = sorted(path.name for path in build.glob("libnylon_*.a"))
+        if "libnylon_runtime.a" not in archives or "libnylon_machine_callbacks.a" not in archives:
             raise RuntimeError("Build did not produce the required runtime archives")
         names = [*executable_names, *archives]
         return {name: sha256(build / name) for name in names}
@@ -197,7 +197,7 @@ def main():
             if first_build:
                 evidence["first_build"] = binary_hashes()
                 if arguments.sanitizers:
-                    command = [str(build / "mettle"), "--version"]
+                    command = [str(build / "nylon"), "--version"]
                     evidence["sanitizer_startup"] = {
                         "command": command, "status": "in_progress"}
                     try:
@@ -206,7 +206,7 @@ def main():
                         evidence["sanitizer_startup"]["status"] = "failed"
                         raise
                     evidence["sanitizer_startup"]["status"] = "passed"
-                executable = str(build / "mettle-object-smoke")
+                executable = str(build / "nylon-object-smoke")
                 report = probe(["ldd", executable] if selected == "linux-x86_64"
                                else ["otool", "-L", executable])
                 evidence["runtime_dependency_report"] = report
@@ -218,7 +218,7 @@ def main():
                 if arguments.configuration == "Debug":
                     evidence["debug_information_verification"] = probe(
                         [str(binaries["llvm"] / "llvm-dwarfdump"), "--verify",
-                         str(build / "mettle")])
+                         str(build / "nylon")])
         evidence["rebuilt_artifacts"] = binary_hashes()
         if evidence["rebuilt_artifacts"] != evidence["first_build"]:
             raise RuntimeError("Clean rebuild changed compiler artifacts in the same environment")

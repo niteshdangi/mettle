@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace mettle::expansion {
+namespace nylon::expansion {
 struct MacroModuleSource {
   Source source;
   // Canonical module path named by the invocation.
@@ -83,4 +83,4 @@ std::optional<Source> expandMacros(
     const Configuration *configuration = nullptr,
     MacroLibrary *exports = nullptr, const MacroSourceIdentity &identify = {},
     MacroFileProvider files = {}, MacroEnvironmentProvider environment = {});
-} // namespace mettle::expansion
+} // namespace nylon::expansion

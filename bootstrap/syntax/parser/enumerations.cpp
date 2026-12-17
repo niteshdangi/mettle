@@ -1,6 +1,6 @@
 #include "syntax/parser/detail.h"
 
-namespace mettle::parsing {
+namespace nylon::parsing {
 Module::Product Parser::enumeration() {
   Module::Product result;
   result.span = peek().span;
@@ -61,4 +61,4 @@ Module::Product Parser::enumeration() {
   result.span.end = expect("}").span.end;
   return result;
 }
-} // namespace mettle::parsing
+} // namespace nylon::parsing

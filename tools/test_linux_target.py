@@ -133,7 +133,7 @@ print(json.dumps(results))
 
 def stage_source_inputs(case, directory):
     from source import source_receipt
-    shutil.copyfile(case.path, directory / "source.mt")
+    shutil.copyfile(case.path, directory / "source.ny")
     dependencies = {}
     for name in source_receipt(case.path)["helper_sha256"]:
         helper = Path(name)
@@ -147,10 +147,10 @@ def stage_source_inputs(case, directory):
 
 def library_cases(output):
     """(group, name, source text, expectations) for the core, alloc and std programs."""
-    sys.path.insert(0, str(ROOT / "tests"))
+    sys.path.insert(0, str(ROOT / "tests/harness"))
     from std import directives, split_file
     cases = []
-    for program in sorted((ROOT / "tests/library").glob("*.mt")):
+    for program in sorted((ROOT / "tests/library/core").glob("*.ny")):
         cases.append(("core", program.stem, program.read_text(), {"expected": 0}))
     cases.append(("core", "unwrap-none-aborts",
                   "import core.option;\nfn nothing(): i32? { none }\n"
@@ -165,14 +165,14 @@ def library_cases(output):
                   "fn check(ok: bool) { if !ok { panic(\"check failed\") } }\n"
                   "fn main(): i32 { check(false)\n 0 }\n",
                   {"expected": 101, "stderr_contains": ["panicked: check failed"]}))
-    for program in sorted((ROOT / "tests/alloc").glob("*.mt")):
+    for program in sorted((ROOT / "tests/library/alloc").glob("*.ny")):
         text = program.read_text()
         header = text.splitlines()[0] if text else ""
         if header.startswith("// expect-error:"):
             continue
         cases.append(("alloc", program.stem, text, {
             "expected": -6 if header.startswith("// expect-exit: trap") else 0}))
-    for program in sorted((ROOT / "tests/std").glob("*.mt")):
+    for program in sorted((ROOT / "tests/library/std").glob("*.ny")):
         text = program.read_text()
         options = directives(text)
         if "expect-error" in options:
@@ -193,7 +193,7 @@ def library_cases(output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--instance", default="mettle-linux-x64")
+    parser.add_argument("--instance", default="nylon-linux-x64")
     parser.add_argument("--source", action="store_true",
                         help="also execute current source run-pass/arithmetic and I03 cleanup cases")
     parser.add_argument("--libraries", action="store_true",
@@ -253,7 +253,7 @@ def main():
             "lld_sha256": sha256(llvm / "bin/ld.lld"),
             "lld_version": run([*remote, str(llvm / "bin/ld.lld"), "--version"]),
         }
-        runtime_archive = directory / "runtime/libmettle_runtime.a"
+        runtime_archive = directory / "runtime/libnylon_runtime.a"
         host_llvm = ROOT / ".tools/macos-arm64/llvm/bin"
         host_cxx, readobj = host_llvm / "clang++", host_llvm / "llvm-readobj"
         if arguments.source or arguments.libraries:
@@ -286,11 +286,11 @@ def main():
                 str(path): {"sha256": sha256(path), "version": run([str(path), "--version"])}
                 for path in (host_cxx, readobj)}
         if arguments.source:
-            callbacks_archive = runtime_archive.parent / "libmettle_machine_callbacks.a"
-            callbacks_sources = ("tests/backend/machine_callbacks.c",
-                                 "tests/backend/machine_unwind.cpp",
-                                 "tests/backend/machine_vectors.c",
-                                 "tests/backend/foreign_storage.c")
+            callbacks_archive = runtime_archive.parent / "libnylon_machine_callbacks.a"
+            callbacks_sources = ("tests/compiler/backend/machine_callbacks.c",
+                                 "tests/compiler/backend/machine_unwind.cpp",
+                                 "tests/compiler/backend/machine_vectors.c",
+                                 "tests/compiler/backend/foreign_storage.c")
             callbacks_objects = []
             for name in callbacks_sources:
                 obj = runtime_archive.parent / (ROOT / name).with_suffix(".o").name
@@ -318,7 +318,7 @@ def main():
                 if sha256(ROOT / name) != digest:
                     raise RuntimeError(f"Native evidence is stale: {name}")
             native_manifests.append((manifest, sha256(manifest), previous["source_inputs"]))
-            emitter = host / "mettle-object-smoke"
+            emitter = host / "nylon-object-smoke"
             if sha256(emitter) != previous["rebuilt_artifacts"][emitter.name]:
                 raise RuntimeError("Native object emitter differs from its passing build evidence")
             output = directory / configuration
@@ -338,7 +338,7 @@ def main():
             print(f"{configuration}: x86-64 ELF emitted, linked and executed on Linux; exit 37",
                   flush=True)
             if arguments.source:
-                sys.path.insert(0, str(ROOT / "tests"))
+                sys.path.insert(0, str(ROOT / "tests/harness"))
                 from modules import TARGET_FILES
                 def target_cases(name, path):
                     spec = importlib.util.spec_from_file_location(name, path)
@@ -350,18 +350,18 @@ def main():
                 # Programs run under both profiles with no extra build flags.
                 run_cases = [case for case in source_cases.load_cases("run", arch="x86_64")
                              if not case.flags and case.profiles == source_cases.PROFILES]
-                machine = target_cases("machine_cases", ROOT / "tests/backend/machine.py")
+                machine = target_cases("machine_cases", ROOT / "tests/compiler/backend/machine.py")
                 machine_sources = {"machine-" + name: text
                                    for name, text in machine.SOURCES.items()}
-                compiler = host / "mettle"
-                if sha256(compiler) != previous["rebuilt_artifacts"]["mettle"]:
+                compiler = host / "nylon"
+                if sha256(compiler) != previous["rebuilt_artifacts"]["nylon"]:
                     raise RuntimeError("Source compiler differs from passing build evidence")
                 cases = []
                 selected_sources = {case.name: (case.path.read_text(), case.exits["debug"],
                                                 case.exits["release"], case)
                                     for case in run_cases}
                 selected_sources.update({
-                    "modules-" + name: (files["main.mt"], 0, 0, None)
+                    "modules-" + name: (files["main.ny"], 0, 0, None)
                     for name, files in TARGET_FILES.items()})
                 selected_sources.update({name: (text, 0, 0, None)
                                          for name, text in machine_sources.items()})
@@ -373,7 +373,7 @@ def main():
                     for name, (text, debug, release, native_case) in selected_sources.items():
                         case_directory = output / "source" / profile / name
                         case_directory.mkdir(parents=True, exist_ok=True)
-                        source = case_directory / "source.mt"
+                        source = case_directory / "source.ny"
                         inputs = {"source_dependencies": {}, "output": {}}
                         if native_case:
                             inputs = stage_source_inputs(native_case, case_directory)
@@ -382,7 +382,7 @@ def main():
                         dependencies = inputs["source_dependencies"]
                         if name.startswith("modules-"):
                             for relative, content in TARGET_FILES[name[len("modules-"):]].items():
-                                if relative == "main.mt":
+                                if relative == "main.ny":
                                     continue
                                 dependency = case_directory / relative
                                 dependency.parent.mkdir(parents=True, exist_ok=True)
@@ -404,7 +404,7 @@ def main():
                             ("freestanding-assembly-simd-no-services", machine.MACHINE_FREESTANDING_SOURCE)):
                         standalone = output / "source" / profile / name
                         standalone.mkdir(parents=True, exist_ok=True)
-                        source = standalone / "source.mt"
+                        source = standalone / "source.ny"
                         source.write_text(text)
                         driver = standalone / "driver.c"
                         driver.write_text(machine.FREESTANDING_DRIVER)
@@ -429,14 +429,14 @@ def main():
                      cxx, str(runtime_archive), str(cases_file)]))
                 print(f"{configuration}: {len(cases)} source cases linked/executed on Linux",
                       flush=True)
-                cleanup_runner = ROOT / "tests/backend/cleanup_frame.py"
+                cleanup_runner = ROOT / "tests/compiler/backend/cleanup_frame.py"
                 cleanup_tests = evidence["cases"][configuration]["cleanup_tests"] = {}
                 for fixture, mode in (("frame", []), ("program", ["--state-file"]),
                                       ("source", ["--source-trace"])):
-                    generator = host / f"mettle-cleanup-{fixture}-tests"
+                    generator = host / f"nylon-cleanup-{fixture}-tests"
                     if sha256(generator) != previous["rebuilt_artifacts"].get(generator.name):
                         raise RuntimeError(f"Cleanup generator lacks current native evidence: {generator}")
-                    callbacks = ROOT / f"tests/backend/cleanup_{fixture}_callbacks.cpp"
+                    callbacks = ROOT / f"tests/compiler/backend/cleanup_{fixture}_callbacks.cpp"
                     suite_directory = output / "cleanup" / fixture
                     emission = json.loads(run(
                         [sys.executable, str(cleanup_runner), "--emit-objects", *mode,
@@ -456,15 +456,15 @@ def main():
                 print(f"{configuration}: six backend cleanup cases linked/executed on Linux",
                       flush=True)
             if arguments.libraries:
-                compiler = host / "mettle"
-                if sha256(compiler) != previous["rebuilt_artifacts"]["mettle"]:
+                compiler = host / "nylon"
+                if sha256(compiler) != previous["rebuilt_artifacts"]["nylon"]:
                     raise RuntimeError("Source compiler differs from passing build evidence")
                 library_directory = output / "libraries"
                 cases = []
                 for group, name, text, expectations in library_cases(output):
                     case_directory = library_directory / group / name
                     case_directory.mkdir(parents=True, exist_ok=True)
-                    source = case_directory / "main.mt"
+                    source = case_directory / "main.ny"
                     source.write_text(text)
                     obj = case_directory / "source.o"
                     cases.append({"name": f"{group}-{name}", "object": str(obj),

@@ -12,7 +12,7 @@
 #include <stdexcept>
 #include <unordered_map>
 
-namespace mettle::instances {
+namespace nylon::instances {
 namespace {
 // A generic body instantiated with the empty type (`Outcome<T, Never>`) keeps
 // code that handles a value which cannot exist. Nothing reaches it, so it is
@@ -1057,7 +1057,7 @@ private:
       auto id = static_cast<int>(result.functions.size());
       instances.emplace(std::move(key), id);
       auto symbol = header.externalName.empty()
-                        ? "mettle." + displayPath(header.name)
+                        ? "nylon." + displayPath(header.name)
                         : header.externalName;
       result.functions.push_back(header.externalDeclaration(std::move(symbol)));
       result.functionPackages.push_back(source.functionPackages[index]);
@@ -1522,4 +1522,4 @@ specialize(const ir::Program &declarations, Diagnostics &diagnostics,
     return std::nullopt;
   return Planner(declarations, diagnostics, hooks, scope, queries, roots).run();
 }
-} // namespace mettle::instances
+} // namespace nylon::instances

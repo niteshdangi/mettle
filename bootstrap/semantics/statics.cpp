@@ -7,7 +7,7 @@
 #include <functional>
 #include <set>
 
-namespace mettle {
+namespace nylon {
 std::optional<std::size_t>
 Checker::staticName(std::string_view name, Span span,
                     std::optional<SyntaxContextPtr> context) {
@@ -940,4 +940,4 @@ std::optional<StaticConstant> Checker::staticInitializer(const Node &node,
   }
   return fail("static initializer requires a validated constant expression");
 }
-} // namespace mettle
+} // namespace nylon

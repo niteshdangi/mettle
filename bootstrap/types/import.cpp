@@ -4,7 +4,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace mettle {
+namespace nylon {
 Type TypeStore::typeAt(std::size_t index) const {
   if (index >= builtinTypeCount + entries.size())
     throw std::out_of_range("type identity index");
@@ -753,4 +753,4 @@ void TypeStore::remapImportedSymbols(std::span<const Type> types,
   if (indexed)
     lookup = {};
 }
-} // namespace mettle
+} // namespace nylon

@@ -4,11 +4,11 @@
 #include <string>
 #include <vector>
 
-namespace mettle::expansion {
+namespace nylon::expansion {
 // Command-line selectors of a harness executable: the program name, one of
 // these and the decimal index of a `Module::tests` entry.
-inline constexpr const char *harnessTestSelector = "--mettle-test-run";
-inline constexpr const char *harnessBenchSelector = "--mettle-bench-run";
+inline constexpr const char *harnessTestSelector = "--nylon-test-run";
+inline constexpr const char *harnessBenchSelector = "--nylon-bench-run";
 // Exit status of a test that returned its typed failure.
 inline constexpr int harnessFailureStatus = 70;
 // Exit status of a harness invoked with an unknown selector or entry.
@@ -17,7 +17,7 @@ inline constexpr int harnessUsageStatus = 64;
 // total nanoseconds of each sample.
 inline constexpr int harnessBenchSamples = 11;
 
-// Mettle source of the harness entry for the selected entries: an
+// nylon source of the harness entry for the selected entries: an
 // `fn main(): i32` that runs the entry named on the command line, so one
 // executable serves every test with each run isolated in its own process.
 // A test exits 0 on success and `harnessFailureStatus` when it returns its
@@ -27,4 +27,4 @@ inline constexpr int harnessBenchSamples = 11;
 // functions use their qualified module paths.
 std::string harnessSource(const std::vector<Module::TestFunction> &tests,
                           bool bench);
-} // namespace mettle::expansion
+} // namespace nylon::expansion

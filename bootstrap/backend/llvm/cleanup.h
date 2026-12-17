@@ -7,7 +7,7 @@
 #include <functional>
 #include <unordered_map>
 
-namespace mettle::backend {
+namespace nylon::backend {
 class CleanupFrame;
 struct LoweringContext {
   const ir::Program &program;
@@ -193,4 +193,4 @@ private:
   void callDrop(unsigned node, llvm::Value *unwinding);
   std::vector<unsigned> cleanupOrder() const;
 };
-} // namespace mettle::backend
+} // namespace nylon::backend

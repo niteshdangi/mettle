@@ -2,7 +2,7 @@
 #include "types/target.h"
 #include <array>
 
-namespace mettle::lowering {
+namespace nylon::lowering {
 Builder::Value Builder::machineExpression(const Node &node) {
   const auto &facts = module.facts(node);
   if (facts.machineOperation == "intrinsics.offset_of") {
@@ -406,4 +406,4 @@ Builder::Value Builder::machineExpression(const Node &node) {
     terminate({ir::Exit::Unreachable});
   return track(result, node.span);
 }
-} // namespace mettle::lowering
+} // namespace nylon::lowering

@@ -8,7 +8,7 @@
 #include <tuple>
 #include <vector>
 
-namespace mettle {
+namespace nylon {
 struct Projection {
   enum class Kind { Field, Dereference, Slice, Opaque };
   Kind kind = Kind::Field;
@@ -53,4 +53,4 @@ bool imprecise(const Place &place);
 bool analysisOnly(const Place &place);
 bool alignedPlace(const TypeStore &types, Type root,
                   std::span<const Projection> fields);
-} // namespace mettle
+} // namespace nylon

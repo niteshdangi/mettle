@@ -44,26 +44,26 @@
 #include <unistd.h>
 #include <vector>
 
-namespace mettle::driver {
+namespace nylon::driver {
 namespace {
 bool packageInput(const Options &options) {
   std::error_code error;
   return std::filesystem::is_directory(options.input, error) ||
-         std::filesystem::path(options.input).filename() == "package.mettle";
+         std::filesystem::path(options.input).filename() == "nylon.pkg";
 }
 
 std::filesystem::path packageSourceStore(const Options &options) {
   namespace fs = std::filesystem;
   fs::path root;
-  const char *environment = std::getenv("METTLE_CACHE_DIR");
+  const char *environment = std::getenv("NYLON_CACHE_DIR");
   if (!options.cacheDir.empty())
     root = options.cacheDir;
   else if (environment && *environment)
     root = environment;
   else if (const char *xdg = std::getenv("XDG_CACHE_HOME"); xdg && *xdg)
-    root = fs::path(xdg) / "mettle";
+    root = fs::path(xdg) / "nylon";
   else if (const char *home = std::getenv("HOME"); home && *home)
-    root = fs::path(home) / ".cache" / "mettle";
+    root = fs::path(home) / ".cache" / "nylon";
   return root / "sources" / "git";
 }
 
@@ -105,7 +105,7 @@ std::optional<std::string> gitOutput(const std::vector<std::string> &arguments,
         llvm::sys::fs::remove(path);
     }
   } output;
-  auto model = (store / "mettle-git-output-%%%%%%.txt").generic_string();
+  auto model = (store / "nylon-git-output-%%%%%%.txt").generic_string();
   if (auto error = llvm::sys::fs::createUniqueFile(model, output.path)) {
     problem = "cannot create git output file: " + error.message();
     return std::nullopt;
@@ -231,14 +231,14 @@ class PackageWorkCopies {
 public:
   bool lock(const fs::path &root, std::string &problem) {
     std::error_code error;
-    auto directory = root / "target";
+    auto directory = root / "build";
     fs::create_directories(directory, error);
     if (error) {
       problem =
           "cannot create package build-lock directory: " + error.message();
       return false;
     }
-    auto path = directory / "mettle-package-work.lock";
+    auto path = directory / "nylon-package-work.lock";
     guard.descriptor = open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (guard.descriptor < 0 || flock(guard.descriptor, LOCK_EX) != 0) {
       problem = "cannot lock package build work: " +
@@ -274,13 +274,13 @@ public:
     }
     try {
       auto directory =
-          fs::path(root->directory) / "target" / "mettle" / "package-work";
+          fs::path(root->directory) / "build" / "nylon" / "package-work";
       for (bool host : {false, true}) {
         std::map<fs::path, std::string> roots;
         std::set<fs::path> outputs;
         packages::Sha256 hash;
         for (const auto &field :
-             {std::string("mettle-package-work-1"), plan.fingerprint,
+             {std::string("nylon-package-work-1"), plan.fingerprint,
               options.target, options.profile,
               std::string(host ? "host" : "target")}) {
           hash.update(field);
@@ -289,7 +289,7 @@ public:
         for (const auto &package : origins) {
           if (package.host != host)
             continue;
-          auto work = fs::path(package.directory) / "target" / "mettle";
+          auto work = fs::path(package.directory) / "build" / "nylon";
           bool tool = false;
           for (const auto &script : plan.scripts)
             if (script.identity == package.identity) {
@@ -334,8 +334,8 @@ public:
                            });
       };
       bool tools = !plan.scripts.empty() || !plan.macros.empty();
-      if (tools && protectedPath(fs::path(root->directory) / "target" /
-                                 "mettle-package-work.lock")) {
+      if (tools && protectedPath(fs::path(root->directory) / "build" /
+                                 "nylon-package-work.lock")) {
         problem = "package build lock would overlap immutable Git source";
         return false;
       }
@@ -402,7 +402,7 @@ public:
       }
       plan.root = rebound(plan.rootIdentity, plan.root);
       for (const auto &script : plan.scripts) {
-        auto work = fs::path(script.directory) / "target" / "mettle";
+        auto work = fs::path(script.directory) / "build" / "nylon";
         for (const auto &name : {"build-script", "build-script.stdout", "out"})
           if (protectedPath(work / name)) {
             problem = "build-script output would overlap immutable Git source";
@@ -410,7 +410,7 @@ public:
           }
       }
       for (const auto &macro : plan.macros) {
-        auto work = fs::path(macro.directory) / "target" / "mettle" / "macros";
+        auto work = fs::path(macro.directory) / "build" / "nylon" / "macros";
         for (const auto &suffix : {"", ".request", ".response", ".stderr"})
           if (protectedPath(work / (macro.name + suffix))) {
             problem = "macro output would overlap immutable Git source";
@@ -621,48 +621,77 @@ private:
   }
 };
 
-// `mettle clean`: empties the build cache and, given a package, that
-// package's generated build-script outputs.
+// Cache deletion always requires an explicit cache directory.
 int clean(const Options &options) {
   namespace fs = std::filesystem;
-  Options selected = options;
-  selected.noCache = false;
-  auto store = openStore(selected, false);
-  if (!store) {
-    std::cerr << "mettle: error[io]: no cache directory (use --cache-dir or "
-                 "METTLE_CACHE_DIR)\n";
-    return 1;
+  if (!options.cacheDir.empty()) {
+    Options selected = options;
+    selected.noCache = false;
+    auto store = openStore(selected, false);
+    if (!store) {
+      std::cerr << "nylon: error[io]: no cache directory (use --cache-dir or "
+                   "NYLON_CACHE_DIR)\n";
+      return 1;
+    }
+    std::string problem;
+    auto removed = store->clear(options.dryRun, problem);
+    if (!removed) {
+      std::cerr << "nylon: error[io]: " << problem << '\n';
+      return 1;
+    }
+    std::cout << "nylon: cache " << store->root().generic_string() << ": "
+              << (options.dryRun ? "would remove " : "removed ")
+              << removed->entries << " entries, " << removed->blobs << " blobs, "
+              << removed->bytes << " bytes\n";
+    if (options.input.empty())
+      return 0;
   }
   std::string problem;
-  auto removed = store->clear(options.dryRun, problem);
-  if (!removed) {
-    std::cerr << "mettle: error[io]: " << problem << '\n';
-    return 1;
-  }
-  std::cout << "mettle: cache " << store->root().generic_string() << ": "
-            << (options.dryRun ? "would remove " : "removed ")
-            << removed->entries << " entries, " << removed->blobs << " blobs, "
-            << removed->bytes << " bytes\n";
-  if (!options.input.empty()) {
-    fs::path input(options.input);
+  {
+    fs::path directory(options.input.empty() ? "." : options.input);
     std::error_code error;
-    auto directory =
-        fs::is_directory(input, error) ? input : input.parent_path();
-    if (fs::is_symlink(fs::symlink_status(directory / "target", error))) {
-      std::cerr << "mettle: error[io]: package target is a symlink\n";
+    if (directory.filename() == "nylon.pkg")
+      directory = directory.has_parent_path() ? directory.parent_path() : fs::path(".");
+    if (!fs::is_directory(directory, error)) {
+      std::cerr << "nylon: error[io]: expected a package directory\n";
       return 1;
     }
+    if (fs::is_symlink(fs::symlink_status(directory / "build", error))) {
+      std::cerr << "nylon: error[io]: package target is a symlink\n";
+      return 1;
+    }
+    auto generated = directory / "build" / "nylon";
+    if (fs::is_symlink(fs::symlink_status(generated, error))) {
+      std::cerr << "nylon: error[io]: output directory is a symlink\n";
+      return 1;
+    }
+    if (!fs::exists(generated, error))
+      return error ? 1 : 0;
     PackageWorkCopies workCopies;
     if (!options.dryRun && !workCopies.lock(directory, problem)) {
-      std::cerr << "mettle: error[io]: " << problem << '\n';
+      std::cerr << "nylon: error[io]: " << problem << '\n';
       return 1;
     }
-    auto generated = directory / "target" / "mettle";
     if (fs::exists(generated, error)) {
-      std::cout << "mettle: " << (options.dryRun ? "would remove " : "removed ")
+      for (fs::directory_iterator it(generated, error), end; !error && it != end; it.increment(error)) {
+        auto name = it->path().filename();
+        if (it->is_symlink(error) ||
+            (name != "bin" && name != "out" && name != "doc" && name != "macros" &&
+             name != "package-work" && name != "build-script" && name != "build-script.stdout")) {
+          std::cerr << "nylon: error[io]: unexpected output entry: " << name << '\n';
+          return 1;
+        }
+      }
+      if (error)
+        return 1;
+      std::cout << "nylon: " << (options.dryRun ? "would remove " : "removed ")
                 << generated.generic_string() << '\n';
       if (!options.dryRun)
         fs::remove_all(generated, error);
+      if (error) {
+        std::cerr << "nylon: error[io]: " << error.message() << '\n';
+        return 1;
+      }
     }
   }
   return 0;
@@ -682,7 +711,7 @@ std::string lineAt(const std::string &text, std::size_t line) {
   return text.substr(begin, end == std::string::npos ? end : end - begin);
 }
 
-// `mettle fmt FILE... [--check]`: rewrites each file in its canonical layout
+// `nylon fmt FILE... [--check]`: rewrites each file in its canonical layout
 // (atomically, only when it changes) or, with --check, lists the files that
 // would change. A file that cannot be formatted safely is reported and left
 // untouched. Exit status: 0 clean, 1 drift or an error.
@@ -697,7 +726,7 @@ int formatFiles(const Options &options) {
     std::string text((std::istreambuf_iterator<char>(in)),
                      std::istreambuf_iterator<char>());
     if (!in && !in.eof()) {
-      std::cerr << "mettle: error[io]: cannot read " << input << '\n';
+      std::cerr << "nylon: error[io]: cannot read " << input << '\n';
       status = 1;
       continue;
     }
@@ -731,10 +760,10 @@ int formatFiles(const Options &options) {
                 << lineAt(*formatted, line) << '\n';
       continue;
     }
-    std::string temporary = input + ".mettle-fmt.XXXXXX";
+    std::string temporary = input + ".nylon-fmt.XXXXXX";
     int descriptor = mkstemp(temporary.data());
     if (descriptor < 0) {
-      std::cerr << "mettle: error[io]: cannot stage " << input << '\n';
+      std::cerr << "nylon: error[io]: cannot stage " << input << '\n';
       status = 1;
       continue;
     }
@@ -756,20 +785,20 @@ int formatFiles(const Options &options) {
     if (close(descriptor) != 0)
       staged = false;
     if (!staged) {
-      std::cerr << "mettle: error[io]: cannot write " << input << '\n';
+      std::cerr << "nylon: error[io]: cannot write " << input << '\n';
       status = 1;
       fs::remove(temporary, error);
       continue;
     }
     fs::rename(temporary, input, error);
     if (error) {
-      std::cerr << "mettle: error[io]: cannot replace " << input << ": "
+      std::cerr << "nylon: error[io]: cannot replace " << input << ": "
                 << error.message() << '\n';
       status = 1;
       fs::remove(temporary, error);
       continue;
     }
-    std::cout << "mettle: formatted " << input << '\n';
+    std::cout << "nylon: formatted " << input << '\n';
   }
   return status;
 }
@@ -878,7 +907,7 @@ bool reportFindings(const std::vector<lint::Finding> &findings,
     return denied == 0;
   diagnostics.print(source, std::cerr);
   if (warnings || denied)
-    std::cerr << "mettle: lint: " << warnings << " warning(s), " << denied
+    std::cerr << "nylon: lint: " << warnings << " warning(s), " << denied
               << " denied finding(s)\n";
   return denied == 0;
 }
@@ -905,30 +934,30 @@ packages::Request packageRequest(const Options &options) {
 
 int run(const Options &requested) try {
   if (!requested.sanitizerError.empty()) {
-    std::cerr << "mettle: error[option]: " << requested.sanitizerError << '\n';
+    std::cerr << "nylon: error[option]: " << requested.sanitizerError << '\n';
     return 2;
   }
   if (!requested.sanitizers.empty() && requested.command != "build" &&
       requested.command != "run" && requested.command != "test") {
-    std::cerr << "mettle: error[option]: --sanitize is supported only by "
+    std::cerr << "nylon: error[option]: --sanitize is supported only by "
                  "build, run and test\n";
     return 2;
   }
   if (requested.sanitizers.contains("undefined")) {
-    std::cerr << "mettle: error[feature]: --sanitize undefined is not "
-                 "implemented for emitted Mettle IR; Mettle already checks "
+    std::cerr << "nylon: error[feature]: --sanitize undefined is not "
+                 "implemented for emitted nylon IR; nylon already checks "
                  "integer overflow\n";
     return 1;
   }
   if (requested.sanitizers.contains("address") &&
       requested.sanitizers.contains("thread")) {
-    std::cerr << "mettle: error[feature]: --sanitize address and thread "
+    std::cerr << "nylon: error[feature]: --sanitize address and thread "
                  "cannot be combined\n";
     return 1;
   }
   if (!requested.sanitizers.empty() && requested.command == "build" &&
       requested.emit == "ir") {
-    std::cerr << "mettle: error[feature]: --sanitize requires LLVM "
+    std::cerr << "nylon: error[feature]: --sanitize requires LLVM "
                  "instrumentation and cannot be used with --emit ir\n";
     return 1;
   }
@@ -943,7 +972,7 @@ int run(const Options &requested) try {
     return execute(requested);
   return build(requested, nullptr);
 } catch (const metadata::InvalidMetadata &error) {
-  std::cerr << "mettle: error[metadata]: " << error.what() << '\n';
+  std::cerr << "nylon: error[metadata]: " << error.what() << '\n';
   return 1;
 }
 
@@ -955,6 +984,30 @@ int build(const Options &requested,
   if (failurePhases)
     failurePhases->clear();
   Options options = requested;
+  if (options.command == "build" && options.output.empty()) {
+    std::error_code error;
+    fs::path source(options.input);
+    bool package = fs::is_directory(source, error) || source.filename() == "nylon.pkg";
+    auto root = fs::is_directory(source, error) ? source : source.parent_path();
+    if (root.empty())
+      root = ".";
+    auto name = package ? fs::canonical(root, error).filename() : source.stem();
+    if (error || name.empty() || name == "." || name == "..")
+      return 1;
+    auto dir = root / "build" / "nylon" / "bin";
+    for (const auto &part : {root / "build", dir.parent_path(), dir, dir / name}) {
+      if (fs::is_symlink(fs::symlink_status(part, error))) {
+        std::cerr << "nylon: error[io]: output path contains a symlink\n";
+        return 1;
+      }
+    }
+    fs::create_directories(dir, error);
+    if (error) {
+      std::cerr << "nylon: error[io]: " << error.message() << '\n';
+      return 1;
+    }
+    options.output = (dir / name).string();
+  }
   std::optional<packages::Store> store;
   PackageWorkCopies workCopies;
   std::string input = options.input;
@@ -975,7 +1028,7 @@ int build(const Options &requested,
   if (packageInput(options)) {
     if (options.command != "build" && options.command != "check" &&
         options.command != "lint") {
-      std::cerr << "mettle: error[package]: only 'check', 'lint' and 'build' "
+      std::cerr << "nylon: error[package]: only 'check', 'lint' and 'build' "
                    "accept a package\n";
       return 2;
     }
@@ -987,13 +1040,13 @@ int build(const Options &requested,
     }
     std::string workProblem;
     if (!workCopies.prepare(options, *outcome.plan, workProblem)) {
-      std::cerr << "mettle: error[build]: cannot prepare package work: "
+      std::cerr << "nylon: error[build]: cannot prepare package work: "
                 << workProblem << '\n';
       return 1;
     }
     if (options.unitTests) {
       auto directory = fs::path(options.input);
-      if (directory.filename() == "package.mettle")
+      if (directory.filename() == "nylon.pkg")
         directory = directory.parent_path();
       directory /= "tests";
       directory /= "unit";
@@ -1001,7 +1054,7 @@ int build(const Options &requested,
       if (fs::exists(directory, error))
         unitTestDirectory = directory.lexically_normal().generic_string();
       else if (error) {
-        std::cerr << "mettle: error[io]: cannot inspect "
+        std::cerr << "nylon: error[io]: cannot inspect "
                   << directory.generic_string() << ": " << error.message()
                   << '\n';
         return 1;
@@ -1017,14 +1070,14 @@ int build(const Options &requested,
       options.emit = outcome.plan->emits.front();
     }
     if (options.library && options.emit == "executable") {
-      std::cerr << "mettle: error[package]: a library entry cannot emit an "
+      std::cerr << "nylon: error[package]: a library entry cannot emit an "
                    "executable\n";
       return 1;
     }
     if (!options.library &&
         (options.emit == "static" || options.emit == "shared" ||
          options.emit == "package")) {
-      std::cerr << "mettle: error[package]: library emission requires a "
+      std::cerr << "nylon: error[package]: library emission requires a "
                    "library entry\n";
       return 1;
     }
@@ -1063,14 +1116,14 @@ int build(const Options &requested,
       rootFeatures.insert(extra);
     options.extraLibraries = std::move(generated.libraries);
   } else if (options.packageOptions) {
-    std::cerr << "mettle: error[package]: --entry, --no-default-features, "
+    std::cerr << "nylon: error[package]: --entry, --no-default-features, "
                  "--registry, --locked, --offline and --frozen need a package "
-                 "directory or package.mettle\n";
+                 "directory or nylon.pkg\n";
     return 2;
   }
   auto buffer = llvm::MemoryBuffer::getFile(input);
   if (!buffer) {
-    std::cerr << "mettle: error[io]: cannot read " << input << ": "
+    std::cerr << "nylon: error[io]: cannot read " << input << ": "
               << buffer.getError().message() << '\n';
     return 1;
   }
@@ -1085,7 +1138,7 @@ int build(const Options &requested,
   };
   if (options.command == "build" && options.freestanding &&
       (requestsEmit("executable") || requestsEmit("shared"))) {
-    std::cerr << "mettle: error[feature]: freestanding builds emit static, "
+    std::cerr << "nylon: error[feature]: freestanding builds emit static, "
                  "object, LLVM or IR output\n";
     return 1;
   }
@@ -1094,7 +1147,7 @@ int build(const Options &requested,
        std::find(options.emits.begin(), options.emits.end(), "package") !=
            options.emits.end())) {
     std::cerr
-        << "mettle: error[feature]: compiled Mettle package interfaces require "
+        << "nylon: error[feature]: compiled nylon package interfaces require "
            "the self-hosted compiler; source dependencies remain supported\n";
     return 1;
   }
@@ -1226,7 +1279,7 @@ int build(const Options &requested,
     if (checked.empty())
       return key;
     packages::Sha256 hash;
-    hash.update("mettle-checked-library-consumer-1");
+    hash.update("nylon-checked-library-consumer-1");
     hash.update(key);
     hash.update(checked);
     return hash.finish();
@@ -1243,7 +1296,7 @@ int build(const Options &requested,
       store = openStore(options);
     if (store) {
       packages::Sha256 hash;
-      hash.update("mettle-build-trace-key-1");
+      hash.update("nylon-build-trace-key-1");
       hash.update(inputs.key(options, mounts, configuration.features));
       hash.update(source.path);
       traceKey = "trace-" + hash.finish();
@@ -1285,7 +1338,7 @@ int build(const Options &requested,
                            : packages::Store::Lookup::Miss;
         if (found == packages::Store::Lookup::Hit) {
           if (options.explain)
-            std::cerr << "mettle: cache hit " << key.substr(0, 12)
+            std::cerr << "nylon: cache hit " << key.substr(0, 12)
                       << ": compile and link skipped\n";
           return 0;
         }
@@ -1356,7 +1409,7 @@ int build(const Options &requested,
   if (tree && options.command == "build" &&
       (outputOverwritesSource(options, source, diagnostics) ||
        workCopies.protects(options, diagnostics))) {
-    std::cerr << "mettle: error[io]: output would overwrite the source\n";
+    std::cerr << "nylon: error[io]: output would overwrite the source\n";
     return 1;
   }
   // Executables and objects are reused when every input of the build,
@@ -1400,7 +1453,7 @@ int build(const Options &requested,
       missedLease = {};
       if (!cacheLease) {
         if (options.explain)
-          std::cerr << "mettle: cache unavailable: could not acquire build "
+          std::cerr << "nylon: cache unavailable: could not acquire build "
                        "lease\n";
         cacheKey.reset();
       } else {
@@ -1408,13 +1461,13 @@ int build(const Options &requested,
                             : store->materialize(*cacheKey, options.output);
         if (found == packages::Store::Lookup::Hit) {
           if (options.explain)
-            std::cerr << "mettle: cache hit " << cacheKey->substr(0, 12)
+            std::cerr << "nylon: cache hit " << cacheKey->substr(0, 12)
                       << ": compile and link skipped\n";
           recordTrace(checkedKey.empty() ? "" : checkedCore->name());
           return 0;
         }
         if (options.explain)
-          std::cerr << "mettle: cache "
+          std::cerr << "nylon: cache "
                     << (found == packages::Store::Lookup::Corrupt ||
                                 corruptKey == *cacheKey
                             ? "entry corrupt, rebuilding "
@@ -1641,7 +1694,7 @@ int build(const Options &requested,
       artifacts.push_back({*traceKey, {}, false, *trace});
     bool stored = store->putMany(artifacts);
     if (options.explain)
-      std::cerr << "mettle: cache " << (stored ? "stored " : "could not store ")
+      std::cerr << "nylon: cache " << (stored ? "stored " : "could not store ")
                 << cacheKey->substr(0, 12) << '\n';
     std::error_code absolute;
     auto root = std::filesystem::absolute(source.path, absolute);
@@ -1669,17 +1722,17 @@ int build(const Options &requested,
       for (const auto &note :
            store->commitProject(project.finish(), root, *cacheKey))
         if (options.explain)
-          std::cerr << "mettle: cache " << note << '\n';
+          std::cerr << "nylon: cache " << note << '\n';
     } else {
       for (const auto &note : store->prune(*cacheKey))
         if (options.explain)
-          std::cerr << "mettle: cache " << note << '\n';
+          std::cerr << "nylon: cache " << note << '\n';
     }
   } else if (status == 0 && store && !packageObjects.empty()) {
     for (const auto &note : store->prune())
       if (options.explain)
-        std::cerr << "mettle: cache " << note << '\n';
+        std::cerr << "nylon: cache " << note << '\n';
   }
   return status;
 }
-} // namespace mettle::driver
+} // namespace nylon::driver

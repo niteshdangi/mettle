@@ -3,7 +3,7 @@
 #include "syntax/lexer.h"
 #include "types/layout.h"
 
-namespace mettle {
+namespace nylon {
 std::optional<std::string> Checker::staticInterfaceCall(Node &n,
                                                         bool reachable) {
   const auto &spelling = n.children[0]->text;
@@ -923,4 +923,4 @@ void Checker::fields(bool final) {
   waitingFields.clear();
   fieldChanges.reset();
 }
-} // namespace mettle
+} // namespace nylon

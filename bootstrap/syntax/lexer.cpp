@@ -1,7 +1,7 @@
 #include "syntax/lexer.h"
 #include "support/limits.h"
 
-namespace mettle {
+namespace nylon {
 namespace {
 bool wordStart(unsigned char c) {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
@@ -309,4 +309,4 @@ std::vector<Token> tokenize(const Source &source, Diagnostics &diagnostics) {
     token.context = diagnostics.syntaxContext(token.span);
   return tokens;
 }
-} // namespace mettle
+} // namespace nylon

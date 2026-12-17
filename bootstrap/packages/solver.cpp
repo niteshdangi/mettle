@@ -3,7 +3,7 @@
 #include <deque>
 #include <set>
 
-namespace mettle::packages {
+namespace nylon::packages {
 namespace {
 struct Edge {
   std::string from;
@@ -544,4 +544,4 @@ std::optional<Resolution> resolve(const Problem &request,
                                   Diagnostics &diagnostics) {
   return Solver(request, universe, diagnostics).run();
 }
-} // namespace mettle::packages
+} // namespace nylon::packages

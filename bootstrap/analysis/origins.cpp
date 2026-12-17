@@ -10,7 +10,7 @@
 #include <span>
 #include <stdexcept>
 
-namespace mettle::analysis {
+namespace nylon::analysis {
 namespace {
 using Memory = std::map<Place, Origins>;
 auto rootMemory(const Memory &memory, const Place &place) {
@@ -2779,4 +2779,4 @@ decodeEffects(std::span<const std::uint8_t> bytes,
     return std::nullopt;
   }
 }
-} // namespace mettle::analysis
+} // namespace nylon::analysis

@@ -1,7 +1,7 @@
 #include "semantics/checker.h"
 #include <functional>
 
-namespace mettle {
+namespace nylon {
 void Checker::controlFlow(Function &function) {
   std::vector<Node *> targets;
   std::set<NameKey> lexical;
@@ -288,4 +288,4 @@ bool Checker::desugarIteration(Node &n, Type original) {
                                          std::string(method), std::move(block)};
   return true;
 }
-} // namespace mettle
+} // namespace nylon

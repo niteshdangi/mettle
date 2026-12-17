@@ -6,7 +6,7 @@
 #include <functional>
 #include <map>
 
-namespace mettle::expansion {
+namespace nylon::expansion {
 namespace {
 struct DeriveInfo {
   const char *module, *interface;
@@ -597,4 +597,4 @@ void generateDerives(Module &module, std::size_t index,
           .run();
   }
 }
-} // namespace mettle::expansion
+} // namespace nylon::expansion

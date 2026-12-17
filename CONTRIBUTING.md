@@ -1,10 +1,10 @@
-# Contributing to Mettle
+# Contributing to nylon
 
-The [code quality standard](docs/process/code-quality.md) is normative.
-The [compiler architecture](docs/process/compiler-architecture.md) defines responsibilities,
+The [code quality standard](docs/contributing/code-quality.md) is normative.
+The [compiler architecture](docs/contributing/compiler-architecture.md) defines responsibilities,
 representations and future feature placement. CMake declares the current
 component targets and dependencies.
-The [language specifications](docs/spec/semantic-rules.md) define behavior;
+The [language specifications](spec/semantic-rules.md) define behavior;
 implementation convenience does not override them.
 
 Batch dependent shared-interface changes coherently and run focused checks for
@@ -34,7 +34,7 @@ python3 tools/build.py --configuration Debug --sanitizers
 `--quality` includes CTest, static analysis and clean-rebuild checks; do not
 also run standalone CTest. Repeat static analysis in another configuration only
 when its changed definitions or sources require it.
-The [quality standard](docs/process/code-quality.md#5-unsafe-memory-and-concurrency)
+The [quality standard](docs/contributing/code-quality.md#5-unsafe-memory-and-concurrency)
 owns sanitizer requirements and the toolchain compatibility decision.
 The gated compiler host and target are Linux x86-64, native or WSL2.
 Historical macOS results do not qualify a Linux host.
@@ -51,7 +51,7 @@ Start the dedicated VM first and stop it after dependent work; see the
 ## Changes
 
 Use existing runners and the
-[compiler test categories](docs/process/code-quality.md#6-diagnostics-and-behavioral-tests);
+[compiler test categories](docs/contributing/code-quality.md#6-diagnostics-and-behavioral-tests);
 each regression must guard meaningful behavior.
 
 - Explain the problem, changed behavior and affected compiler/library boundary.

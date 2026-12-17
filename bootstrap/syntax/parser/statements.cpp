@@ -1,7 +1,7 @@
 #include "syntax/lexer.h"
 #include "syntax/parser/detail.h"
 
-namespace mettle::parsing {
+namespace nylon::parsing {
 void Parser::conditions(Node &owner) {
   auto clause = [&] {
     auto result = node(Kind::Condition, peek().span);
@@ -131,4 +131,4 @@ std::unique_ptr<Node> Parser::loopExpression() {
   finish(*result);
   return result;
 }
-} // namespace mettle::parsing
+} // namespace nylon::parsing

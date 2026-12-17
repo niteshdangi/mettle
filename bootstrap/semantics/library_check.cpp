@@ -1,7 +1,7 @@
 #include "semantics/checker.h"
 #include <algorithm>
 
-namespace mettle {
+namespace nylon {
 void Checker::admitConstant(std::string_view canonical) {
   const auto &imports = checked.importedDeclarations;
   if (!imports || !imports->catalog ||
@@ -686,4 +686,4 @@ void Checker::retainDeclarations() {
   }
   checked.declarationContracts = std::move(result);
 }
-} // namespace mettle
+} // namespace nylon

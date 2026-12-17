@@ -10,14 +10,14 @@
 #include <string>
 #include <vector>
 
-namespace mettle::driver {
+namespace nylon::driver {
 // Builds and runs the procedural macro programs of a package graph.
 //
 // Each program is compiled for the host whatever the build target is. An
 // invocation runs it in its package directory with the request (see
 // expansion/procedural.h) on standard input and the package identity in
-// METTLE_PACKAGE_DIR/NAME/VERSION, METTLE_TARGET, METTLE_PROFILE and
-// METTLE_MACRO_API. A result is reused only when the program declared it
+// NYLON_PACKAGE_DIR/NAME/VERSION, NYLON_TARGET, NYLON_PROFILE and
+// NYLON_MACRO_API. A result is reused only when the program declared it
 // `reproducible` and the program binary, the request, every declared input and
 // every declared environment variable are unchanged; undeclared inputs
 // therefore always cause a rerun. Within one build an identical invocation
@@ -58,4 +58,4 @@ private:
                                        const std::string &request,
                                        const std::string &key);
 };
-} // namespace mettle::driver
+} // namespace nylon::driver

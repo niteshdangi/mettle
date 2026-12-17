@@ -14,7 +14,7 @@
 #include <filesystem>
 #include <mutex>
 
-namespace mettle::driver {
+namespace nylon::driver {
 namespace {
 namespace fs = std::filesystem;
 std::optional<std::string> runtimeIdentity;
@@ -26,7 +26,7 @@ std::string fileStamp(const fs::path &path, packages::Store *store) {
   std::string key;
   if (stamp) {
     packages::Sha256 selector;
-    selector.update("mettle-runtime-digest-1\n");
+    selector.update("nylon-runtime-digest-1\n");
     selector.update(path.generic_string());
     selector.update("\n");
     selector.update(*stamp);
@@ -110,15 +110,15 @@ std::optional<packages::Store> openStore(const Options &options,
   if (options.noCache)
     return std::nullopt;
   fs::path root;
-  const char *environment = std::getenv("METTLE_CACHE_DIR");
+  const char *environment = std::getenv("NYLON_CACHE_DIR");
   if (!options.cacheDir.empty())
     root = options.cacheDir;
   else if (environment && *environment)
     root = environment;
   else if (const char *xdg = std::getenv("XDG_CACHE_HOME"); xdg && *xdg)
-    root = fs::path(xdg) / "mettle";
+    root = fs::path(xdg) / "nylon";
   else if (const char *home = std::getenv("HOME"); home && *home)
-    root = fs::path(home) / ".cache" / "mettle";
+    root = fs::path(home) / ".cache" / "nylon";
   else
     return std::nullopt;
   std::error_code error;
@@ -128,18 +128,18 @@ std::optional<packages::Store> openStore(const Options &options,
   packages::Store store(
       root, {options.cacheLimitKib * 1024, options.cacheMaxAgeDays});
   // The toolchain's prebuilt library, when it ships one beside the compiler
-  // (`METTLE_SHIPPED_STORE` overrides `<compiler dir>/../lib/mettle/store`).
+  // (`NYLON_SHIPPED_STORE` overrides `<compiler dir>/../lib/nylon/store`).
   std::error_code ignored;
   fs::path shipped;
-  if (const char *named = std::getenv("METTLE_SHIPPED_STORE"); named && *named)
+  if (const char *named = std::getenv("NYLON_SHIPPED_STORE"); named && *named)
     shipped = named;
   else
     shipped = fs::path(llvm::sys::fs::getMainExecutable(
-                           "mettle",
+                           "nylon",
                            reinterpret_cast<void *>(
                                reinterpret_cast<std::intptr_t>(&openStore))))
                   .parent_path() /
-              ".." / "lib" / "mettle" / "store";
+              ".." / "lib" / "nylon" / "store";
   shipped = fs::weakly_canonical(shipped, ignored);
   if (fs::is_directory(shipped, ignored) && shipped != root)
     store.useShipped(shipped);
@@ -151,20 +151,20 @@ std::optional<packages::Store> openStore(const Options &options,
 namespace {
 std::string identity(packages::Store *store) {
   static const std::string image = [] {
-    std::string text = std::string("mettle ") + METTLE_VERSION + " " +
-                       METTLE_RUNTIME_TARGET +
-                       " sanitized=" + std::to_string(METTLE_RUNTIME_SANITIZED);
+    std::string text = std::string("nylon ") + NYLON_VERSION + " " +
+                       NYLON_RUNTIME_TARGET +
+                       " sanitized=" + std::to_string(NYLON_RUNTIME_SANITIZED);
     auto self = llvm::sys::fs::getMainExecutable(
-        "mettle",
+        "nylon",
         reinterpret_cast<void *>(reinterpret_cast<std::intptr_t>(&openStore)));
     text += "\n" + compilerStamp(self);
     return text;
   }();
   std::lock_guard lock(identityMutex);
   if (!runtimeIdentity)
-    runtimeIdentity = image + "\n" + fileStamp(METTLE_RUNTIME_PATH, store) +
-                      "\n" + fileStamp(METTLE_RUNTIME_ASAN_PATH, store) + "\n" +
-                      fileStamp(METTLE_RUNTIME_TSAN_PATH, store);
+    runtimeIdentity = image + "\n" + fileStamp(NYLON_RUNTIME_PATH, store) +
+                      "\n" + fileStamp(NYLON_RUNTIME_ASAN_PATH, store) + "\n" +
+                      fileStamp(NYLON_RUNTIME_TSAN_PATH, store);
   return *runtimeIdentity;
 }
 } // namespace
@@ -258,7 +258,7 @@ BuildInputs::trace(const std::string &checked) const {
     text += field;
     text.push_back('\0');
   };
-  add("mettle-build-trace-2");
+  add("nylon-build-trace-2");
   add(checked);
   for (const auto &[path, requested] : requests)
     for (const auto &from : requested) {
@@ -295,7 +295,7 @@ std::optional<BuildReplay> BuildInputs::replay(
   };
   auto version = next();
   auto checked = next();
-  if (!version || *version != "mettle-build-trace-2" || !checked)
+  if (!version || *version != "nylon-build-trace-2" || !checked)
     return std::nullopt;
   BuildReplay result{BuildInputs(), {}};
   result.inputs.libraryPrefix = libraryPrefix;
@@ -354,7 +354,7 @@ BuildInputs::key(const Options &options,
     hash.update(field);
     hash.update(std::string_view("\0", 1));
   };
-  add("mettle-build-key-1");
+  add("nylon-build-key-1");
   add(compilerIdentity());
   add(options.emit);
   add(options.library ? "library" : "executable");
@@ -402,7 +402,7 @@ std::optional<std::string> BuildInputs::packageObjectKey(
     hash.update(field);
     hash.update(std::string_view("\0", 1));
   };
-  add("mettle-package-object-key-2");
+  add("nylon-package-object-key-2");
   add(identity);
   add(compilerIdentity());
   add(options.target);
@@ -440,4 +440,4 @@ std::optional<std::string> BuildInputs::packageObjectKey(
     add("dependency:" + alias + "=" + dependency);
   return "pkg-" + hash.finish();
 }
-} // namespace mettle::driver
+} // namespace nylon::driver

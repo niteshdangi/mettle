@@ -6,7 +6,7 @@
 #include <optional>
 #include <string>
 
-namespace mettle {
+namespace nylon {
 // The canonical layout of `source`, or nullopt with a diagnostic when the
 // source does not parse or the result cannot be proven equivalent.
 //
@@ -33,4 +33,4 @@ using SourceExpander =
 std::optional<std::string> format(const Source &source,
                                   Diagnostics &diagnostics,
                                   const SourceExpander &expand = {});
-} // namespace mettle
+} // namespace nylon

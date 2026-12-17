@@ -1,6 +1,6 @@
 #include "semantics/checker.h"
 
-namespace mettle {
+namespace nylon {
 bool Checker::ownerUnsizeCoercion(Node &expression, Type source, Type target,
                                   Span span) {
   if (!checked.types->isProduct(source) || !checked.types->isProduct(target))
@@ -86,4 +86,4 @@ bool Checker::unsizeCoercion(Node &expression, Type source, Type target,
       checked.types->viewType(target, ParameterMode::Mut);
   return true;
 }
-} // namespace mettle
+} // namespace nylon

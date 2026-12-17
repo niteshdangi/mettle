@@ -3,7 +3,7 @@
 #include <functional>
 #include <utility>
 
-namespace mettle::interfaces {
+namespace nylon::interfaces {
 namespace {
 bool structuralAggregate(AggregateKind kind) {
   return kind != AggregateKind::Product && kind != AggregateKind::Enumeration &&
@@ -1803,4 +1803,4 @@ std::optional<Selection> Solver::method(Type self, Type interfaceType,
   return result;
 }
 
-} // namespace mettle::interfaces
+} // namespace nylon::interfaces

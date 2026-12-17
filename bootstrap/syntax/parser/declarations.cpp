@@ -2,7 +2,7 @@
 #include "syntax/parser/detail.h"
 #include <algorithm>
 
-namespace mettle::parsing {
+namespace nylon::parsing {
 Module::Product Parser::product() {
   Module::Product result;
   result.span = peek().span;
@@ -348,4 +348,4 @@ std::unique_ptr<Node> Parser::block() {
   finish(*result);
   return result;
 }
-} // namespace mettle::parsing
+} // namespace nylon::parsing

@@ -3,7 +3,7 @@
 #include <limits>
 #include <set>
 
-namespace mettle::lowering {
+namespace nylon::lowering {
 using ir::Op;
 Place Builder::indexPlace(const Node &node, bool exclusive) {
   if (module.facts(node).indexView != Type::Unknown) {
@@ -624,4 +624,4 @@ Builder::Value Builder::aggregateExpression(const Node &node, bool valueUsed,
   blockScope = savedBlock;
   return unit();
 }
-} // namespace mettle::lowering
+} // namespace nylon::lowering

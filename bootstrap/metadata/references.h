@@ -8,7 +8,7 @@
 #include <string>
 #include <string_view>
 
-namespace mettle::metadata {
+namespace nylon::metadata {
 struct SourceReference {
   std::string revision;
   std::uint32_t begin = 0, end = 0;
@@ -25,4 +25,4 @@ struct DecodeReferences {
       symbol;
   std::function<std::optional<Span>(std::string_view)> sourceRange;
 };
-} // namespace mettle::metadata
+} // namespace nylon::metadata

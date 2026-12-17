@@ -5,7 +5,7 @@
 #include <string>
 #include <string_view>
 
-namespace mettle::packages {
+namespace nylon::packages {
 // Incremental SHA-256 (FIPS 180-4) for lockfile content checksums.
 class Sha256 {
 public:
@@ -20,4 +20,4 @@ private:
   std::uint64_t total = 0;
   std::size_t buffered = 0;
 };
-} // namespace mettle::packages
+} // namespace nylon::packages

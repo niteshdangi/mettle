@@ -3,6 +3,6 @@
 #include "diagnostics/diagnostics.h"
 #include "ir/ir.h"
 
-namespace mettle::ir {
+namespace nylon::ir {
 bool verifyTarget(const Program &program, Diagnostics &diagnostics);
 }

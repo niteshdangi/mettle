@@ -1,0 +1,7 @@
+name: "nylon-editor"
+version: "0.1.0"
+kind: "library"
+dependencies {
+    "nylon-foundation": "../foundation"
+    "nylon-syntax": "../syntax"
+}

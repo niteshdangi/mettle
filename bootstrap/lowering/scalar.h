@@ -9,7 +9,7 @@
 #include <span>
 #include <string>
 
-namespace mettle::lowering {
+namespace nylon::lowering {
 struct ImportedBodies {
   TypeRecords<ir::Function, true> headers;
   std::shared_ptr<const std::vector<ir::FunctionIndex>> headerIndex =
@@ -43,4 +43,4 @@ void erasedAdapters(ir::Program &program, TypeStore &types,
                     const interfaces::Database &database);
 bool witnessSlots(ir::Instruction &instruction, const TypeStore &types,
                   Diagnostics &diagnostics);
-} // namespace mettle::lowering
+} // namespace nylon::lowering

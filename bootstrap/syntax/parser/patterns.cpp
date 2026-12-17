@@ -1,6 +1,6 @@
 #include "syntax/parser/detail.h"
 
-namespace mettle::parsing {
+namespace nylon::parsing {
 Pattern Parser::pattern(int minimum) {
   StateGuard guard(*this);
   if (++nesting > limits::parserNesting)
@@ -155,4 +155,4 @@ std::unique_ptr<Node> Parser::matchExpression() {
   finish(*result);
   return result;
 }
-} // namespace mettle::parsing
+} // namespace nylon::parsing

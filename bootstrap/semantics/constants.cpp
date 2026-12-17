@@ -6,7 +6,7 @@
 #include <deque>
 #include <limits>
 
-namespace mettle {
+namespace nylon {
 using evaluation::Lookup;
 using evaluation::Value;
 
@@ -145,7 +145,7 @@ public:
     return checker.compatibleCallable(substitute(source), substitute(target));
   }
   std::string typeIdentity(Type type) override {
-    return mettle::typeIdentity(checker.typeStore(), substitute(type));
+    return nylon::typeIdentity(checker.typeStore(), substitute(type));
   }
   Type valueType(const Value &value) override {
     if (value.type != Type::Unknown)
@@ -1819,4 +1819,4 @@ std::optional<Type> Checker::inherentConstantValue(std::size_t index,
   }
   return checked.types->substitute(constant.value, bindings);
 }
-} // namespace mettle
+} // namespace nylon

@@ -2,7 +2,7 @@
 #include <functional>
 #include <set>
 
-namespace mettle {
+namespace nylon {
 PointerMetadata TypeStore::pointerMetadata(Type type) const {
   std::set<Type> visited;
   while (visited.insert(type).second) {
@@ -77,4 +77,4 @@ std::optional<std::pair<Type, Type>> TypeStore::erasedTail(Type source,
                                                            Type target) const {
   return tailConversion(*this, source, target, true);
 }
-} // namespace mettle
+} // namespace nylon

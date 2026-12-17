@@ -12,8 +12,8 @@
 #include <string>
 #include <vector>
 
-namespace mettle::driver {
-// The store the options select (`--cache-dir`, METTLE_CACHE_DIR, the user
+namespace nylon::driver {
+// The store the options select (`--cache-dir`, NYLON_CACHE_DIR, the user
 // cache directory), or none when caching is off or no directory is known.
 std::optional<packages::Store> openStore(const Options &options,
                                          bool primeIdentity = true);
@@ -88,4 +88,4 @@ struct BuildReplay {
   // The current key of the shipped library the traced build covers.
   std::string checked;
 };
-} // namespace mettle::driver
+} // namespace nylon::driver

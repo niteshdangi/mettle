@@ -3,7 +3,7 @@
 #include <type_traits>
 #include <utility>
 
-namespace mettle {
+namespace nylon {
 TypeProjection::TypeProjection(const TypeStore &source, const TypeStore *prefix)
     : source(source), prefix(prefix),
       destination(prefix ? std::make_shared<TypeStore>(*prefix)
@@ -173,4 +173,4 @@ Type TypeProjection::type(Type value) {
   destination->defineImportedType(result, std::move(definition));
   return result;
 }
-} // namespace mettle
+} // namespace nylon

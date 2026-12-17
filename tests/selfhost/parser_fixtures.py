@@ -14,9 +14,9 @@ def run_parser_fixtures(evidence, executable, native, directory, run, source, se
         fixture = directory / "path-dependency"
         shutil.copytree(ROOT / "packages" / "path-dependency", fixture, dirs_exist_ok=True)
         package = fixture / "app"
-        manifest = package / "package.mettle"
-        entry = package / "src" / "main.mt"
-        lock = package / "lock.mettle"
+        manifest = package / "nylon.pkg"
+        entry = package / "src" / "main.ny"
+        lock = package / "nylon.lock"
         entry.write_text("fn main() { await work() }\n")
         reference = run([executable, "check", str(package)], 1)
         expected_lock = lock.read_bytes()
@@ -28,9 +28,9 @@ def run_parser_fixtures(evidence, executable, native, directory, run, source, se
         assert lock.read_bytes() == expected_lock, "native check generated a different lock"
         frozen = run([native, "check", str(package), "--frozen"], 1)
         assert frozen.stderr == reference.stderr and lock.read_bytes() == expected_lock, frozen.stderr
-        (fixture / "units" / "package.mettle").unlink()
+        (fixture / "units" / "nylon.pkg").unlink()
         actual = run([native, "check", str(package)], 1)
-        assert "units/package.mettle" in actual.stderr and "error[" in actual.stderr, actual.stderr
+        assert "units/nylon.pkg" in actual.stderr and "error[" in actual.stderr, actual.stderr
         evidence["cases"].append({"name": "package-entry-syntax"})
     if selected("package-scalar-check"):
         import shutil
@@ -39,7 +39,7 @@ def run_parser_fixtures(evidence, executable, native, directory, run, source, se
         shutil.copytree(ROOT / "packages" / "path-dependency", fixture, dirs_exist_ok=True)
         app = fixture / "app"
         math = fixture / "mathlib"
-        external = math / "src" / "twice.mt"
+        external = math / "src" / "twice.ny"
         for package in (app, math):
             run([executable, "check", str(package)])
             actual = run([native, "check", str(package), "--locked"])
@@ -47,7 +47,7 @@ def run_parser_fixtures(evidence, executable, native, directory, run, source, se
         original = external.read_text()
         nested = external.parent / "twice"
         nested.mkdir(exist_ok=True)
-        (nested / "module.mt").write_text(original)
+        (nested / "module.ny").write_text(original)
         for tool in (executable, native):
             actual = run([tool, "check", str(app)], 1)
             assert "error[name]" in actual.stderr and "external module" in actual.stderr, actual.stderr
@@ -55,22 +55,22 @@ def run_parser_fixtures(evidence, executable, native, directory, run, source, se
         for tool in (executable, native):
             run([tool, "check", str(app)])
         for definition, phase, origin in (
-            ("fn double(x: i32): i32 { x * 2 }", "name", math / "src" / "main.mt"),
-            ("pub fn double(x: i32): i32 { true }", "type", nested / "module.mt"),
+            ("fn double(x: i32): i32 { x * 2 }", "name", math / "src" / "lib.ny"),
+            ("pub fn double(x: i32): i32 { true }", "type", nested / "module.ny"),
         ):
-            (nested / "module.mt").write_text(definition)
+            (nested / "module.ny").write_text(definition)
             for tool in (executable, native):
                 actual = run([tool, "check", str(app)], 1)
                 assert f"error[{phase}]" in actual.stderr and str(origin) in actual.stderr, actual.stderr
         evidence["cases"].append({"name": "package-scalar-check"})
     llvm = Path(os.environ.get("LLVM_BIN", ROOT.parent / ".tools" / "linux-x86_64" / "llvm" / "bin"))
-    runtime = os.environ.get("METTLE_RUNTIME", str(Path(executable).parent / "libmettle_runtime.a"))
+    runtime = os.environ.get("NYLON_RUNTIME", str(Path(executable).parent / "libnylon_runtime.a"))
     llvm_env = {"PATH": os.pathsep.join((str(llvm), os.environ.get("PATH", ""))),
-                "METTLE_RUNTIME": runtime}
+                "NYLON_RUNTIME": runtime}
     for name, expected in (("owned-error", "ABABC\n"), ("owned-match-eq", "CDBA")):
         label = f"build-native-{name}"
         if selected(label):
-            path = ROOT / "selfhost" / "fixtures" / f"{name}.mt"
+            path = ROOT / "selfhost" / "fixtures" / f"{name}.ny"
             output = directory / label
             for tool in (executable, native):
                 run([tool, "build", str(path), "--library-dir", str(ROOT.parent / "library"),
@@ -84,19 +84,19 @@ def run_parser_fixtures(evidence, executable, native, directory, run, source, se
         fixture = directory / "file-module-visibility"
         shutil.copytree(ROOT / "packages" / "path-dependency", fixture, dirs_exist_ok=True)
         app = fixture / "app"
-        entry = app / "src" / "main.mt"
+        entry = app / "src" / "main.ny"
         math = fixture / "mathlib" / "src"
-        outer = math / "twice.mt"
+        outer = math / "twice.ny"
         inner = math / "twice" / "inner"
         inner.mkdir(parents=True, exist_ok=True)
-        (inner / "module.mt").write_text(
+        (inner / "module.ny").write_text(
             "pub fn double(x: i32): i32 { super.hidden.scale(x) }\n")
-        hidden = inner.parent / "hidden.mt"
+        hidden = inner.parent / "hidden.ny"
         hidden.write_text("pub parent fn scale(x: i32): i32 { super.times_two(x) }\n")
-        (math / "main.mt").write_text(
+        (math / "lib.ny").write_text(
             '@cfg(true)\npub module twice;\n@cfg(false)\npub module missing;\n'
             'pub module sibling;\n')
-        sibling = math / "sibling.mt"
+        sibling = math / "sibling.ny"
         sibling.write_text("pub fn constant(): i32 { 0 }\n")
         declarations = "pub module inner;\nmodule hidden;\ninternal fn times_two(x: i32): i32 { x * 2 }\n"
         outer.write_text(declarations)
@@ -126,10 +126,10 @@ def run_parser_fixtures(evidence, executable, native, directory, run, source, se
         outer.write_text("pub module inner;\nmodule inner;\nmodule hidden;\n")
         reject(outer, "2:1", "duplicate module|more than one module identity")
         outer.write_text("pub module inner;\nmodule hidden;\nmodule alias_path;\n")
-        (inner.parent / "alias_path.mt").symlink_to(hidden.name)
+        (inner.parent / "alias_path.ny").symlink_to(hidden.name)
         reject(outer, "3:1", "more than one module identity")
         outer.write_text(declarations)
-        standalone = math / "standalone.mt"
+        standalone = math / "standalone.ny"
         standalone.write_text("module twice;\nfn main(): i32 { self.twice.inner.double(21) }\n")
         for tool in (executable, native):
             run([tool, "check", str(standalone)])
@@ -145,13 +145,13 @@ def run_parser_fixtures(evidence, executable, native, directory, run, source, se
         fixture = directory / "scalar-imports"
         shutil.copytree(ROOT / "packages" / "path-dependency", fixture, dirs_exist_ok=True)
         app = fixture / "app"
-        entry = app / "src" / "main.mt"
+        entry = app / "src" / "main.ny"
         math = fixture / "mathlib" / "src"
-        (math / "main.mt").write_text(
+        (math / "lib.ny").write_text(
             "import units;\npub module twice;\n"
             "import twice.double as private_alias;\n"
             "pub fn answer(): i32 { private_alias(units.base()) }\n")
-        (math / "twice.mt").write_text(
+        (math / "twice.ny").write_text(
             "pub fn double(x: i32): i32 { x * 2 }\nfn hidden(): i32 { 0 }\n")
         imports = ("import mathlib as numbers;\n"
                    "import mathlib.{twice as metric, answer as metric, answer as metric};\n"
@@ -191,7 +191,7 @@ def run_parser_fixtures(evidence, executable, native, directory, run, source, se
                          "copy type Wrapper { imported: Imported; qualified: mathlib.Widget }\n"
                          "fn main(): i32 { 0 }\n")
         for visibility, status in (("pub ", 0), ("", 1)):
-            (math / "main.mt").write_text(f"{visibility}copy type Widget {{ value: u64 }}\n")
+            (math / "lib.ny").write_text(f"{visibility}copy type Widget {{ value: u64 }}\n")
             for tool in (executable, native):
                 result = run([tool, "check", str(app)], status)
                 if status:
@@ -201,15 +201,15 @@ def run_parser_fixtures(evidence, executable, native, directory, run, source, se
         library = directory / "reexport-library"
         for root in ("core", "std"):
             (library / root).mkdir(parents=True, exist_ok=True)
-        (library / "core" / "module.mt").write_text(
+        (library / "core" / "module.ny").write_text(
             "pub module values;\npub fn answer(): i32 { values.answer() }\n")
-        (library / "core" / "values.mt").write_text("pub fn answer(): i32 { 42 }\n")
-        root = library / "std" / "module.mt"
+        (library / "core" / "values.ny").write_text("pub fn answer(): i32 { 42 }\n")
+        root = library / "std" / "module.ny"
         root.write_text("module facade;\npub import facade.{value, values};\n"
                         "pub import core.answer as direct;\n"
                         "import direct as private_alias;\npub import private_alias as promoted;\n"
                         "pub import values.answer as chained;\n")
-        facade = root.with_name("facade.mt")
+        facade = root.with_name("facade.ny")
         facade.write_text("pub import core.{answer as value, values};\n")
         entry = source("package-scalar-reexports",
                        "import std.{value as chosen, values as numbers};\n"
@@ -281,12 +281,12 @@ def run_parser_fixtures(evidence, executable, native, directory, run, source, se
         library = directory / "macro-library"
         for name in ("core", "std"):
             (library / name).mkdir(parents=True, exist_ok=True)
-        core = library / "core" / "module.mt"
+        core = library / "core" / "module.ny"
         core.write_text("pub macro adjust { ($n:ident) => { $n + 1 }; }\n"
                         "macro hidden { ($n:ident) => { $n }; }\n"
                         "pub macro future { ($n:expr) => { $n }; }\n"
                         "pub fn adjust(n: i32): i32 { n + 1 }\n")
-        std = library / "std" / "module.mt"
+        std = library / "std" / "module.ny"
         std.write_text("pub import core.{adjust as bump, future};\n")
         path = source("native-macro-imports", "import std.bump as inc;\n"
                       "fn main(): i32 { let n = 20; inc!(n) + std.bump!(n) + inc(n) - 21 }\n")
@@ -394,13 +394,13 @@ def run_parser_fixtures(evidence, executable, native, directory, run, source, se
         library = directory / "native-test-library"
         for root in ("core", "alloc", "std"):
             (library / root).mkdir(parents=True, exist_ok=True)
-        core = library / "core" / "module.mt"
-        std = library / "std" / "module.mt"
+        core = library / "core" / "module.ny"
+        std = library / "std" / "module.ny"
         core.write_text(
             '@cfg(feature = "app")\npub module nonexistent;\npub fn value(): i32 { 21 }\n')
-        (library / "alloc" / "module.mt").write_text("pub fn value(): i32 { core.value() }\n")
+        (library / "alloc" / "module.ny").write_text("pub fn value(): i32 { core.value() }\n")
         std.write_text("pub module numbers;\n")
-        (library / "std" / "numbers.mt").write_text("pub fn answer(): i32 { alloc.value() * 2 }\n")
+        (library / "std" / "numbers.ny").write_text("pub fn answer(): i32 { alloc.value() * 2 }\n")
         entry = source("native-library-source-mounts",
                        "import std.{numbers as n};\nfn main(): i32 { n.answer() }\n")
         output = directory / "native-library-program"
@@ -414,7 +414,7 @@ def run_parser_fixtures(evidence, executable, native, directory, run, source, se
         assert f"{core}:1:23: error[name]" in rejected.stderr and "core <- alloc <- std" in rejected.stderr, rejected.stderr
         std.unlink()
         rejected = run([native, "check", str(entry), "--library-dir", str(library)], 1)
-        assert f"{entry}:1:8: error[name]" in rejected.stderr and "requires NAME/module.mt" in rejected.stderr, rejected.stderr
+        assert f"{entry}:1:8: error[name]" in rejected.stderr and "requires NAME/module.ny" in rejected.stderr, rejected.stderr
         std.symlink_to(entry)
         rejected = run([native, "check", str(entry), "--library-dir", str(library)], 1)
         assert f"{entry}:1:8: error[name]" in rejected.stderr and "more than one module identity" in rejected.stderr, rejected.stderr
@@ -422,7 +422,7 @@ def run_parser_fixtures(evidence, executable, native, directory, run, source, se
         entry.write_text("@cfg(false)\nimport std.{numbers};\nfn main(): i32 { 0 }\n")
         run([native, "check", str(entry), "--library-dir", str(library)])
         entry.write_text("module std;\nimport std.{answer};\nfn main(): i32 { answer() }\n")
-        (entry.parent / "std.mt").write_text("pub fn answer(): i32 { 42 }\n")
+        (entry.parent / "std.ny").write_text("pub fn answer(): i32 { 42 }\n")
         for tool in (executable, native):
             run([tool, "check", str(entry), "--library-dir", str(library)])
 
@@ -431,7 +431,7 @@ def run_parser_fixtures(evidence, executable, native, directory, run, source, se
         library = directory / "target-cfg-library"
         std = library / "std"
         std.mkdir(parents=True, exist_ok=True)
-        (std / "module.mt").write_text(
+        (std / "module.ny").write_text(
             '@cfg(all(target_os = "linux", target_family = "unix", target_arch = "x86_64", '
             'target_endian = "little", target_pointer_width = "64", target_feature = "sse", '
             'target_feature = "sse2", not(target_feature = "avx")))\n'
@@ -458,18 +458,18 @@ def run_parser_fixtures(evidence, executable, native, directory, run, source, se
     if selected("build-native-package-entry"):
         package = directory / "selected-entry"
         package.mkdir(exist_ok=True)
-        (package / "package.mettle").write_text(
+        (package / "nylon.pkg").write_text(
             'name: "selected-entry"\nversion: "0.1.0"\n'
-            'entry { main: "main.mt", other: "other.mt" }\n'
+            'entry { main: "main.ny", other: "other.ny" }\n'
             'features { default: [], answer: [] }\n')
-        (package / "main.mt").write_text("fn main(): i32 { 0 }\n")
-        other = package / "other.mt"
+        (package / "main.ny").write_text("fn main(): i32 { 0 }\n")
+        other = package / "other.ny"
         other.write_text('@cfg(feature = "answer")\nfn main(): i32 { 42 }\n'
                          '@cfg(not(feature = "answer"))\nfn main(): i32 { 0 }\n')
         output = directory / "selected-entry-program"
         options = ["--entry", "other", "--no-default-features", "--features", "answer", "--standalone"]
         run([executable, "check", str(package), *options])
-        lock = package / "lock.mettle"
+        lock = package / "nylon.lock"
         frozen = lock.read_bytes()
         for tool in (executable, native):
             run([tool, "build", str(package), "-o", str(output), *options, "--frozen"], env=llvm_env)
@@ -488,7 +488,7 @@ def run_parser_fixtures(evidence, executable, native, directory, run, source, se
         app = fixture / "app"
         options = ["--no-default-features", "--features", "fancy,,"]
         run([executable, "check", str(app), *options])
-        lock = app / "lock.mettle"
+        lock = app / "nylon.lock"
         expected_lock = lock.read_bytes()
         lock.unlink()
         run([native, "check", str(app), *options])
@@ -506,24 +506,24 @@ def run_parser_fixtures(evidence, executable, native, directory, run, source, se
         shutil.copytree(ROOT / "packages" / "registry" / "util" / "1.3.0", repository)
         git = ["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", "-C", str(repository)]
         run([*git, "init", "-b", "main"])
-        run([*git, "config", "user.name", "Mettle fixture"])
+        run([*git, "config", "user.name", "nylon fixture"])
         run([*git, "config", "user.email", "fixture@example.invalid"])
         run([*git, "add", "."])
         run([*git, "commit", "-m", "first"])
         run([*git, "tag", "first"])
         app = fixture / "app"
         (app / "src").mkdir(parents=True)
-        manifest = app / "package.mettle"
+        manifest = app / "nylon.pkg"
         original = ('name: "git-app"\nversion: "0.1.0"\n'
                     f'dependencies {{ util {{ git: "{repository.as_uri()}", branch: "main" }} }}\n')
         manifest.write_text(original)
-        (app / "src/main.mt").write_text("fn main(): i32 { util.value() - 13 }\n")
+        (app / "src/main.ny").write_text("fn main(): i32 { util.value() - 13 }\n")
         seed_cache = fixture / "seed-cache"
         native_cache = fixture / "native-cache"
         seed_args = [str(app), "--cache-dir", str(seed_cache), "--standalone"]
         native_args = [str(app), "--cache-dir", str(native_cache), "--standalone"]
         run([executable, "check", *seed_args])
-        lock = app / "lock.mettle"
+        lock = app / "nylon.lock"
         expected_lock = lock.read_bytes()
         assert b'git_selectors: ["branch=main"]' in expected_lock
         run([native, "check", *seed_args, "--frozen"])
@@ -532,8 +532,8 @@ def run_parser_fixtures(evidence, executable, native, directory, run, source, se
         lock.unlink()
         run([native, "check", *native_args])
         assert lock.read_bytes() == expected_lock, "native Git resolution produced a different lock"
-        (repository / "src/main.mt").write_text("pub fn value(): i32 { 14 }\n")
-        run([*git, "add", "src/main.mt"])
+        (repository / "src/lib.ny").write_text("pub fn value(): i32 { 14 }\n")
+        run([*git, "add", "src/lib.ny"])
         run([*git, "commit", "-m", "second"])
         for tool, args in ((executable, seed_args), (native, native_args)):
             moved = run([tool, "check", *args, "--locked"], 1)
@@ -558,16 +558,16 @@ def run_parser_fixtures(evidence, executable, native, directory, run, source, se
         shutil.copytree(ROOT / "packages" / "registry-resolution" / "app", app, dirs_exist_ok=True)
         run([executable, "check", str(app)])
         run([native, "check", str(app), "--locked"])
-        manifest = app / "package.mettle"
+        manifest = app / "nylon.pkg"
         manifest.write_text(manifest.read_text().replace('registry {\n    path: "../../registry"\n}\n', ""))
         options = ["--registry", str(registry)]
         run([executable, "check", str(app), *options])
-        lock = app / "lock.mettle"
+        lock = app / "nylon.lock"
         expected_lock = lock.read_bytes()
         lock.unlink()
         run([native, "check", str(app), *options])
         assert lock.read_bytes() == expected_lock, "registry resolution produced a different lock"
-        (registry / "util" / "1.3.0" / "src" / "main.mt").write_text("pub fn value(): i32 { 0 }\n")
+        (registry / "util" / "1.3.0" / "src" / "lib.ny").write_text("pub fn value(): i32 { 0 }\n")
         actual = run([native, "check", str(app), *options], 1)
         assert "checksum mismatch for immutable package 'util' 1.3.0" in actual.stderr, actual.stderr
         assert lock.read_bytes() == expected_lock, "immutable source drift rewrote the lock"
@@ -580,17 +580,17 @@ def run_parser_fixtures(evidence, executable, native, directory, run, source, se
         app = fixture / "app"
         rejected = run([native, "check", str(app)], 1)
         assert "error[feature]" in rejected.stderr and "build scripts" in rejected.stderr, rejected.stderr
-        manifest = app / "package.mettle"
+        manifest = app / "nylon.pkg"
         manifest.write_text(manifest.read_text().split("\nbuild {", 1)[0] + "\n")
-        helper = fixture / "helper" / "src" / "main.mt"
+        helper = fixture / "helper" / "src" / "lib.ny"
         helper.write_text('@cfg(feature = "target")\npub fn target_value(): i32 { 42 }\n')
-        (app / "src" / "main.mt").write_text("fn main(): i32 { helper.target_value() - 42 }\n")
+        (app / "src" / "main.ny").write_text("fn main(): i32 { helper.target_value() - 42 }\n")
         run([executable, "check", str(app)])
-        expected_lock = (app / "lock.mettle").read_bytes()
-        (app / "lock.mettle").unlink()
+        expected_lock = (app / "nylon.lock").read_bytes()
+        (app / "nylon.lock").unlink()
         actual = run([native, "check", str(app)])
         assert not actual.stdout and not actual.stderr, actual.stderr
-        assert (app / "lock.mettle").read_bytes() == expected_lock, "host/target locks differ"
+        assert (app / "nylon.lock").read_bytes() == expected_lock, "host/target locks differ"
         run([native, "check", str(app), "--locked"])
         evidence["cases"].append({"name": "package-host-target-check"})
     if selected("check-scalar-source-location"):
@@ -610,10 +610,10 @@ def run_parser_fixtures(evidence, executable, native, directory, run, source, se
         run([str(program)], 42)
         run(command + ["--profile", "release", "--overflow-checks", "on"], env=llvm_env)
         checked = output.read_text()
-        assert "@llvm.sadd.with.overflow.i32" in checked and "@mettle_rt_panic" in checked, checked
+        assert "@llvm.sadd.with.overflow.i32" in checked and "@nylon_rt_panic" in checked, checked
         result = run(command, 1, env={**llvm_env, "PATH": ""})
         assert "cannot verify or publish build output" in result.stderr, result.stderr
-        assert output.read_text() == checked and not list(directory.glob(".mettle-llvm-*.tmp"))
+        assert output.read_text() == checked and not list(directory.glob(".nylon-llvm-*.tmp"))
         path.write_text("fn main(): i32 { match 1 { _ => 0 } }\n")
         result = run(command, 1, env=llvm_env)
         assert "error[feature]" in result.stderr and output.read_text() == checked, result.stderr
@@ -660,7 +660,7 @@ def run_parser_fixtures(evidence, executable, native, directory, run, source, se
         for tool in (executable, native):
             run([tool, "build", str(path), "-o", str(output)], env=llvm_env)
             run([str(output)], 42)
-        (directory / "product_values.mt").write_text("pub copy type Envelope { pub count: i32 }\n")
+        (directory / "product_values.ny").write_text("pub copy type Envelope { pub count: i32 }\n")
         path.write_text("module product_values;\nimport product_values.Envelope as Item;\n"
                         "fn main(): i32 { let x: Item = product_values.Envelope(41); x.count + Item(1).count }\n")
         for tool in (executable, native):
@@ -687,7 +687,7 @@ def run_parser_fixtures(evidence, executable, native, directory, run, source, se
                       "    let original = Packet(records.Leaf(40))\n"
                       "    forward(original).inner.n + original.inner.n - 40\n"
                       "}\n")
-        (directory / "records.mt").write_text(
+        (directory / "records.ny").write_text(
             "pub copy type Leaf { pub n: i32 }\n"
             "pub copy type Envelope { pub inner: Leaf }\n"
             "@inline(never)\n"
@@ -869,7 +869,7 @@ fn main(): i32 { run(0) + run(1) + run(2) + run(3) + run(4) - 3 }
                       "    let _local = local_state(LocalState.Ready)\n"
                       "    42\n"
                       "}\n")
-        (directory / "records.mt").write_text(
+        (directory / "records.ny").write_text(
             "@layout(i16) pub copy enum State { Start = -2; Stop = 257 }\n"
             "pub fn relay(value: State): State { value }\n")
         output = directory / "enum-values"
@@ -900,7 +900,7 @@ fn main(): i32 { run(0) + run(1) + run(2) + run(3) + run(4) - 3 }
                       "copy type Local { pub value: i32 }\n"
                       "extend Local { static fn new(value: i32): Local { Local(value + 1) } }\n"
                       "fn main(): i32 { Local.new(Alias.new(40).value).value }\n")
-        directory.joinpath("records.mt").write_text(
+        directory.joinpath("records.ny").write_text(
             "pub copy type Counter { pub value: i32 }\n"
             "extend Counter { pub static fn new(value: i32): Counter { Counter(value + 1) } }\n")
         output = directory / "inherent-static"
@@ -1078,7 +1078,7 @@ fn main(): i32 { run(0) + run(1) + run(2) + run(3) + run(4) - 3 }
                       "import Outer.Inner as Chosen\n"
                       "fn main(): i32 { Chosen.value() }\n")
         directory.joinpath("Outer").mkdir()
-        directory.joinpath("Outer", "records.mt").write_text("pub fn bump(n: i32): i32 { n + 1 }\n")
+        directory.joinpath("Outer", "records.ny").write_text("pub fn bump(n: i32): i32 { n + 1 }\n")
         output = directory / "inline-namespaces"
         for tool in (executable, native):
             run([tool, "build", str(path), "-o", str(output)], env=llvm_env)
@@ -1150,7 +1150,7 @@ fn main(): i32 { run(0) + run(1) + run(2) + run(3) + run(4) - 3 }
                       "        (core.mem.size_of<Record>() + core.mem.align_of<Order>()) as i32 + 36\n"
                       "    } else { 0 }\n"
                       "}\n")
-        (directory / "tags.mt").write_text(
+        (directory / "tags.ny").write_text(
             "@layout(i16) pub copy enum Ordering { Less = -1; Equal; Greater }\n")
         output = directory / "enum-layout"
         for tool in (executable, native):
@@ -1238,8 +1238,8 @@ fn main(): i32 {
         library = directory / "stored-callable-library"
         core = library / "core"
         core.mkdir(parents=True)
-        (core / "module.mt").write_text("pub module text\n")
-        (core / "text.mt").write_text("pub type Text { bytes: [u8] }\n")
+        (core / "module.ny").write_text("pub module text\n")
+        (core / "text.ny").write_text("pub type Text { bytes: [u8] }\n")
         path = source("build-native-stored-callable", """\
 import core.text.Text
 
@@ -1313,7 +1313,7 @@ fn main(): i32 {
                       "}\n"
                       "fn add(a: i32, b: i32, c: i32): i32 { a + b + c }\n"
                       "fn main(): i32 { 0 }\n")
-        (directory / "records.mt").write_text(
+        (directory / "records.ny").write_text(
             "pub fn tick(mut trace: i32): Unit throws u8 { trace += 1 }\n"
             "pub fn value(fail: bool): i32 throws u8 { if fail { try stop() } else { 21 } }\n"
             "fn stop(): Never throws u8 { throw 7 }\n")
@@ -1380,7 +1380,7 @@ define i32 @main() {{
                 assert f"{path}:2:" in rejected.stderr and f"error[effects]: {message}" in rejected.stderr, rejected.stderr
         evidence["cases"].append({"name": "build-native-typed-failure"})
     if selected("build-native-nominal-typed-failure"):
-        (directory / "records.mt").write_text(
+        (directory / "records.ny").write_text(
             "pub copy type Packet { pub unit: Unit; pub bytes: read [u8] from static }\n"
             "pub copy type Other { pub unit: Unit; pub bytes: read [u8] from static }\n"
             "@layout(i16) pub copy enum Status { Good = 41; Bad = -7 }\n"
@@ -1463,7 +1463,7 @@ payload:
                 assert f"{path}:2:" in rejected.stderr and f"error[{phase}]" in rejected.stderr, rejected.stderr
         evidence["cases"].append({"name": "build-native-nominal-typed-failure"})
     if selected("build-native-default-arguments"):
-        (directory / "records.mt").write_text("""\
+        (directory / "records.ny").write_text("""\
 extern "C" { unsafe fn putchar(code: i32): i32; }
 const BASE: i32 = 17
 pub fn trace(code: i32, value: i32): i32 {
@@ -1566,8 +1566,8 @@ fn main(): i32 {
         library = directory / "text-library"
         core = library / "core"
         core.mkdir(parents=True)
-        (core / "module.mt").write_text("pub module text\n")
-        (core / "text.mt").write_text("pub type Text { bytes: [u8] }\n")
+        (core / "module.ny").write_text("pub module text\n")
+        (core / "text.ny").write_text("pub type Text { bytes: [u8] }\n")
         path = source("build-native-text", r'''import core.text.Text as Detail
 fn measure(read input: core.text.Text): i32 { input.len() as i32 }
 fn byte_count(read bytes: [u8]): i32 { bytes.len() as i32 }
@@ -1604,9 +1604,9 @@ fn main(): i32 {
         library = directory / "format-piece-library"
         core = library / "core"
         core.mkdir(parents=True)
-        (core / "module.mt").write_text("pub module text\npub module slice\n")
-        (core / "text.mt").write_text("pub type Text { bytes: [u8] }\n")
-        (core / "slice.mt").write_text("""\
+        (core / "module.ny").write_text("pub module text\npub module slice\n")
+        (core / "text.ny").write_text("pub type Text { bytes: [u8] }\n")
+        (core / "slice.ny").write_text("""\
 copy type Raw { data: ptr<read u8>; len: usize }
 pub const fn data(read bytes: [u8]): ptr<read u8> {
     let fat = core.ptr.from_ref(bytes)
@@ -1644,8 +1644,8 @@ fn main(): i32 {
         library = directory / "static-text-library"
         core = library / "core"
         core.mkdir(parents=True)
-        (core / "module.mt").write_text("pub module text\n")
-        (core / "text.mt").write_text("pub type Text { bytes: [u8] }\n")
+        (core / "module.ny").write_text("pub module text\n")
+        (core / "text.ny").write_text("pub type Text { bytes: [u8] }\n")
         path = source("build-native-static-text", """\
 import core.text.Text as Label
 copy enum Phase { Parse; Type }
@@ -1685,8 +1685,8 @@ fn main(): i32 {
         library = directory / "static-text-field-library"
         core = library / "core"
         core.mkdir(parents=True)
-        (core / "module.mt").write_text("pub module text\n")
-        (core / "text.mt").write_text("pub type Text { bytes: [u8] }\n")
+        (core / "module.ny").write_text("pub module text\n")
+        (core / "text.ny").write_text("pub type Text { bytes: [u8] }\n")
         helpers = """\
 import core.text.Text as Message
 pub copy type Span { pub source: u32; pub begin: u32; pub end: u32 }
@@ -1729,7 +1729,7 @@ fn main(): i32 {
             assert f"error[{phase}]" in rejected.stderr and diagnostic in rejected.stderr, rejected.stderr
             if phase != "feature":
                 run([executable, "check", str(path)], 1)
-        (directory / "reports.mt").write_text(helpers)
+        (directory / "reports.ny").write_text(helpers)
         path.write_text("module reports;\nfn leak(value: reports.Report): read core.text.Text from static { value.message }\n"
                         "fn main(): i32 { 0 }\n")
         for tool, tool_options in ((executable, []), (native, options)):
@@ -1998,7 +1998,7 @@ fn main(): i32 {
             path.write_text(text + "fn main(): i32 { 0 }\n")
             rejected = run([native, "check", str(path)], 1)
             assert "error[type]" in rejected.stderr and diagnostic in rejected.stderr, rejected.stderr
-        directory.joinpath("origins.mt").write_text(helpers)
+        directory.joinpath("origins.ny").write_text(helpers)
         path.write_text("module origins;\nfn leak(value: origins.Origin): origins.Span? { value.invocation }\n"
                         "fn main(): i32 { 0 }\n")
         for tool in (executable, native):
@@ -2092,7 +2092,7 @@ fn main(): i32 {
                       "        result + diverge(input) + count - 2\n"
                       "    } else { 0 }\n"
                       "}\n")
-        (directory / "records.mt").write_text(
+        (directory / "records.ny").write_text(
             "@layout(i16) pub copy enum Ordering { Less = -3; Equal = 2; Greater = 17; Other = 42 }\n")
         output = directory / "enum-patterns"
         for tool in (executable, native):
@@ -2124,7 +2124,7 @@ fn main(): i32 {
             emitted = output.read_text()
             for attribute in ("inlinehint", "alwaysinline", "noinline"):
                 assert re.search(r"\b" + attribute + r"\b", emitted), emitted
-        definitions = [line for line in emitted.splitlines() if line.startswith("define internal i32 @mettle.0.")]
+        definitions = [line for line in emitted.splitlines() if line.startswith("define internal i32 @nylon.0.")]
         assert [line.split("uwtable", 1)[1] for line in definitions] == [
             " inlinehint {", " alwaysinline {", " noinline {", " {"
         ], definitions
@@ -2935,19 +2935,19 @@ fn main(): i32 {
         provider = fixture / "provider"
         (app / "src").mkdir(parents=True)
         (provider / "src").mkdir(parents=True)
-        (app / "package.mettle").write_text(
+        (app / "nylon.pkg").write_text(
             'name: "bound-app"\nversion: "0.1.0"\ndependencies { provider: "../provider" }\n')
-        (provider / "package.mettle").write_text(
-            'name: "provider"\nversion: "0.1.0"\nkind: "library"\nentry: "src/lib.mt"\n')
-        (provider / "src" / "lib.mt").write_text(
+        (provider / "nylon.pkg").write_text(
+            'name: "provider"\nversion: "0.1.0"\nkind: "library"\nentry: "src/lib.ny"\n')
+        (provider / "src" / "lib.ny").write_text(
             "pub module contracts\npub module records\npub import contracts.Score as Score\n"
             "pub fn combine(read left: Score, bonus: i32, read right: contracts.Score): i32 {\n"
             "    left.score(bonus) - right.score(bonus)\n"
             "}\n")
-        (provider / "src" / "contracts.mt").write_text(
+        (provider / "src" / "contracts.ny").write_text(
             "pub interface Score { fn score(bonus: i32): i32 }\n"
             "interface Hidden { fn score(bonus: i32): i32 }\n")
-        (provider / "src" / "records.mt").write_text(
+        (provider / "src" / "records.ny").write_text(
             "import super.contracts.Score as ProviderScore\n"
             "pub copy type Packet { pub value: i32 }\n"
             "extend Packet implements ProviderScore { fn score(bonus: i32): i32 { self.value + bonus } }\n")
@@ -2962,7 +2962,7 @@ fn main(): i32 {
                    "    let packet = Local(11)\n"
                    "    path.combine(read remote, 2, packet) - path.combine(read packet, 2, remote) + 2\n"
                    "}\n")
-        entry = app / "src" / "main.mt"
+        entry = app / "src" / "main.ny"
         entry.write_text(program)
         output = directory / "mounted-interface-program"
         for tool in (executable, native):
@@ -2987,19 +2987,19 @@ fn main(): i32 {
         provider = fixture / "provider"
         (app / "src").mkdir(parents=True)
         (provider / "src").mkdir(parents=True)
-        (app / "package.mettle").write_text(
+        (app / "nylon.pkg").write_text(
             'name: "borrow-app"\nversion: "0.1.0"\ndependencies { provider: "../provider" }\n')
-        (provider / "package.mettle").write_text(
-            'name: "provider"\nversion: "0.1.0"\nkind: "library"\nentry: "src/lib.mt"\n')
-        (provider / "src" / "lib.mt").write_text(
+        (provider / "nylon.pkg").write_text(
+            'name: "provider"\nversion: "0.1.0"\nkind: "library"\nentry: "src/lib.ny"\n')
+        (provider / "src" / "lib.ny").write_text(
             "pub module contracts\npub module records\npub import contracts.ItemView as ItemView\n"
             "pub fn difference(read left: ItemView, read right: contracts.ItemView): i32 {\n"
             "    (left.as_item()).value - right.as_item().value\n"
             "}\n")
-        (provider / "src" / "contracts.mt").write_text(
+        (provider / "src" / "contracts.ny").write_text(
             "import super.records.Item as Payload\n"
             "pub interface ItemView { fn as_item(): read Payload from self }\n")
-        (provider / "src" / "records.mt").write_text(
+        (provider / "src" / "records.ny").write_text(
             "import super.contracts.ItemView\n"
             "pub copy type Item { pub value: i32 }\n"
             "pub copy type Remote { pub item: Item }\n"
@@ -3015,7 +3015,7 @@ fn main(): i32 {
                    "    let packet = Local(Payload(12))\n"
                    "    path.difference(read remote, packet) - path.difference(read packet, remote)\n"
                    "}\n")
-        entry = app / "src" / "main.mt"
+        entry = app / "src" / "main.ny"
         entry.write_text(program)
         output = directory / "mounted-interface-borrow-program"
         for tool in (executable, native):
@@ -3037,22 +3037,22 @@ fn main(): i32 {
         provider = directory / "byte-interface-provider"
         for package in (app, provider):
             (package / "src").mkdir(parents=True)
-        (app / "package.mettle").write_text(
+        (app / "nylon.pkg").write_text(
             'name: "byte-app"\nversion: "0.1.0"\ndependencies { provider: "../byte-interface-provider" }\n')
-        (provider / "package.mettle").write_text(
-            'name: "provider"\nversion: "0.1.0"\nkind: "library"\nentry: "src/lib.mt"\n')
-        (provider / "src" / "lib.mt").write_text("""\
+        (provider / "nylon.pkg").write_text(
+            'name: "provider"\nversion: "0.1.0"\nkind: "library"\nentry: "src/lib.ny"\n')
+        (provider / "src" / "lib.ny").write_text("""\
 pub module contracts
 pub module records
 pub import contracts.PathInput as PathInput
 pub fn count(read source: PathInput): usize { source.as_path().bytes.len() }
 pub fn first(read source: contracts.PathInput): u8 { source.as_path().bytes[0] }
 """)
-        (provider / "src" / "contracts.mt").write_text("""\
+        (provider / "src" / "contracts.ny").write_text("""\
 import super.records.Path as Payload
 pub interface PathInput { fn as_path(): read Payload from self }
 """)
-        (provider / "src" / "records.mt").write_text("""\
+        (provider / "src" / "records.ny").write_text("""\
 import super.contracts.PathInput
 pub type Path { pub bytes: [u8] }
 pub fn path_unchecked(read bytes: [u8]): read Path from bytes {
@@ -3087,7 +3087,7 @@ fn main(): i32 {
     path.first(path.records.path_unchecked(read data[1..])) as i32 - path.first(packet) as i32 + path.count(packet) as i32
 }
 """
-        entry = app / "src" / "main.mt"
+        entry = app / "src" / "main.ny"
         entry.write_text(program)
         output = directory / "mounted-byte-interface-program"
         for tool in (executable, native):
@@ -3098,7 +3098,7 @@ fn main(): i32 {
             result = run([tool, "check", str(app), "--offline"], 1)
             assert "error[type]:" in result.stderr, result.stderr
         entry.write_text(program)
-        records = provider / "src" / "records.mt"
+        records = provider / "src" / "records.ny"
         provider_program = records.read_text()
         for definition in (
             "fn wrong(read other: Path): read Path from self { path_unchecked(other.as_bytes()) }",
@@ -3128,17 +3128,17 @@ fn stored(read input: Path): u8 {
         provider = directory / "generic-layout-provider"
         for package in (app, provider):
             (package / "src").mkdir(parents=True)
-        (app / "package.mettle").write_text(
+        (app / "nylon.pkg").write_text(
             'name: "generic-layout-app"\nversion: "0.1.0"\ndependencies { provider: "../generic-layout-provider" }\n')
-        (provider / "package.mettle").write_text(
-            'name: "provider"\nversion: "0.1.0"\nkind: "library"\nentry: "src/lib.mt"\n')
-        (provider / "src" / "lib.mt").write_text("pub module records\n")
-        (provider / "src" / "records.mt").write_text("""\
+        (provider / "nylon.pkg").write_text(
+            'name: "provider"\nversion: "0.1.0"\nkind: "library"\nentry: "src/lib.ny"\n')
+        (provider / "src" / "lib.ny").write_text("pub module records\n")
+        (provider / "src" / "records.ny").write_text("""\
 copy type Size { count: usize }
 pub type Storage<T, U = Size> { ptr: ptr<mut T>; tag: u8; last: U; drop {} }
 pub type Bundle<T> { tag: u8; payload: Storage<T> }
 """)
-        (app / "src" / "main.mt").write_text("""\
+        (app / "src" / "main.ny").write_text("""\
 import provider.records.{ Bundle, Storage }
 copy type Size { count: u8 }
 fn main(): i32 {
@@ -3235,7 +3235,7 @@ fn main(): i32 {
     i32.(Scale<Measure>).scale(3, read m).value + i32.(Scale<Count>).scale(3, read n).value
 }
 """)
-        (path.parent / "contracts.mt").write_text(
+        (path.parent / "contracts.ny").write_text(
             "pub interface Scale<Rhs = Self> { type Output; fn scale(read rhs: Rhs): Self.Output }\n")
         output = directory / "native-nominal-witness-arguments"
         for tool in (executable, native):
@@ -3248,9 +3248,9 @@ fn main(): i32 {
         library = directory / "nominal-witness-library"
         for root in ("core", "std"):
             (library / root).mkdir(parents=True, exist_ok=True)
-        (library / "core" / "module.mt").write_text(
+        (library / "core" / "module.ny").write_text(
             "pub interface Scale<Rhs> { type Output; fn scale(read rhs: Rhs): Self.Output }\n")
-        (library / "std" / "module.mt").write_text(path.read_text().split("extend i32 implements Scale<Count>")[0]
+        (library / "std" / "module.ny").write_text(path.read_text().split("extend i32 implements Scale<Count>")[0]
             .replace("module contracts\nimport contracts.Scale", "import core.Scale")
             .replace("copy type Measure", "pub copy type Measure") +
             "pub fn answer(): i32 { let rhs = Measure(14); i32.(Scale<Measure>).scale(3, read rhs).value }\n")
@@ -3380,7 +3380,7 @@ fn main(): i32 {
     if selected("build-native-caller-location"):
         record = "copy type Site { file: read [u8] from static; line: u64; column: u64 }\n"
         intrinsic = "core.intrinsics.caller_location<Site>()"
-        path = directory / "build-native-caller-location.mt"
+        path = directory / "build-native-caller-location.ny"
         output = directory / "native-caller-location"
         file_length = len(os.fsencode(path.resolve()))
         call = "    let location = /* \u00e9 */ forward()\n"
@@ -3443,16 +3443,16 @@ fn main(): i32 {
         evidence["cases"].append({"name": "build-native-caller-location"})
     if selected("build-native-c-import"):
         imports = ('extern "C" {\n'
-                   '    unsafe fn mettle_c_probe(a: i8, b: i16, c: u8, d: u16, flag: bool, n: isize, unit: Unit): i8\n'
+                   '    unsafe fn nylon_c_probe(a: i8, b: i16, c: u8, d: u16, flag: bool, n: isize, unit: Unit): i8\n'
                    '    fn abs(value: i32): i32\n'
                    '}\n')
-        call = "mettle_c_probe(-7, -300, 240, 45000, true, -5000000000, ())"
+        call = "nylon_c_probe(-7, -300, 240, 45000, true, -5000000000, ())"
         path = source("build-native-c-import", imports +
                       f"fn main(): i32 {{ abs(unsafe {{ {call} }} as i32) }}\n")
         c_source = directory / "native-c-import.c"
         c_source.write_text(
             "#include <stdint.h>\n#include <stdbool.h>\n"
-            "int8_t mettle_c_probe(int8_t a, int16_t b, uint8_t c, uint16_t d, bool flag, intptr_t n) {\n"
+            "int8_t nylon_c_probe(int8_t a, int16_t b, uint8_t c, uint16_t d, bool flag, intptr_t n) {\n"
             "    return a == -7 && b == -300 && c == 240 && d == 45000 && flag && n == -5000000000LL ? -42 : -1;\n"
             "}\n")
         c_object = directory / "native-c-import-c.o"
@@ -3463,8 +3463,8 @@ fn main(): i32 {
         for tool in (executable, native):
             run([tool, "build", str(path), "--emit", "llvm", "-o", str(ir)], env=llvm_env)
             text = ir.read_text()
-            assert "declare signext i8 @mettle_c_probe(i8 signext, i16 signext, i8 zeroext, i16 zeroext, i1 zeroext, i64)" in text, text
-            assert "call signext i8 @mettle_c_probe(i8 signext " in text, text
+            assert "declare signext i8 @nylon_c_probe(i8 signext, i16 signext, i8 zeroext, i16 zeroext, i1 zeroext, i64)" in text, text
+            assert "call signext i8 @nylon_c_probe(i8 signext " in text, text
             run([tool, "build", str(path), "--emit", "object", "-o", str(obj)], env=llvm_env)
             run([str(llvm / "clang++"), f"--ld-path={llvm / 'ld.lld'}",
                  str(obj), str(c_object), runtime, "-pthread", "-o", str(output)], env=llvm_env)
@@ -3483,14 +3483,14 @@ fn main(): i32 {
         evidence["cases"].append({"name": "build-native-c-import"})
     if selected("build-native-c-variadic-import"):
         imports = ('@cfg(target_os = "linux")\n'
-                   'extern "C" { fn mettle_c_variadic_probe(count: i32, ...): i32 }\n')
-        call = "mettle_c_variadic_probe(5, -7i8, 45000u16, true, -5000000000i64, core.ptr.null<i32>())"
-        program = imports + f"fn main(): i32 {{ unsafe {{ mettle_c_variadic_probe(0) + {call} }} }}\n"
+                   'extern "C" { fn nylon_c_variadic_probe(count: i32, ...): i32 }\n')
+        call = "nylon_c_variadic_probe(5, -7i8, 45000u16, true, -5000000000i64, core.ptr.null<i32>())"
+        program = imports + f"fn main(): i32 {{ unsafe {{ nylon_c_variadic_probe(0) + {call} }} }}\n"
         path = source("build-native-c-variadic-import", program)
         c_source = directory / "native-c-variadic.c"
         c_source.write_text(
             "#include <stdarg.h>\n#include <stdint.h>\n"
-            "int mettle_c_variadic_probe(int count, ...) {\n"
+            "int nylon_c_variadic_probe(int count, ...) {\n"
             "    if (!count) return 2;\n"
             "    va_list args;\n"
             "    va_start(args, count);\n"
@@ -3511,7 +3511,7 @@ fn main(): i32 {
             run([str(llvm / "clang++"), f"--ld-path={llvm / 'ld.lld'}",
                  str(obj), str(c_object), runtime, "-pthread", "-o", str(output)], env=llvm_env)
             run([str(output)], 42)
-            for body, phase in ((call, "unsafe"), ("unsafe { mettle_c_variadic_probe() }", "type")):
+            for body, phase in ((call, "unsafe"), ("unsafe { nylon_c_variadic_probe() }", "type")):
                 path.write_text(imports + f"fn main(): i32 {{ {body} }}\n")
                 rejected = run([tool, "check", str(path)], 1)
                 assert f"error[{phase}]" in rejected.stderr, rejected.stderr
@@ -3717,12 +3717,12 @@ fn reject(p: Other<[u8]>): Handle<[u8]> { forward<[u8]>(p) }
             "    slot.load(order) == core.ptr.null_mut<u8>()\n"
             "}\n"
         )
-        path = directory / "atomic-pointer-load.mt"
+        path = directory / "atomic-pointer-load.ny"
         output = directory / "native-atomic-pointer-load"
         library = directory / "atomic-pointer-library"
         core = library / "core"
         core.mkdir(parents=True, exist_ok=True)
-        (core / "module.mt").write_text("")
+        (core / "module.ny").write_text("")
         tools = ((executable, []), (native, ["--library-dir", str(library)]))
         for orders, status in ((("Relaxed", "Acquire", "SeqCst"), 42), (("Release",), -signal.SIGABRT)):
             condition = " && ".join(f"empty(read SLOT, core.sync.atomic.Ordering.{order})" for order in orders)
@@ -3767,7 +3767,7 @@ fn reject(p: Other<[u8]>): Handle<[u8]> { forward<[u8]>(p) }
         library = directory / "atomic-pointer-library"
         core = library / "core"
         core.mkdir(parents=True, exist_ok=True)
-        (core / "module.mt").write_text("")
+        (core / "module.ny").write_text("")
         tools = ((executable, []), (native, ["--library-dir", str(library)]))
         for tool, options in tools:
             for profile in ("debug", "release"):
@@ -4025,7 +4025,7 @@ fn main(): i32 {
         library = directory / "optional-cell-library"
         core = library / "core"
         core.mkdir(parents=True, exist_ok=True)
-        (core / "module.mt").write_text("")
+        (core / "module.ny").write_text("")
         tools = ((executable, []), (native, ["--library-dir", str(library)]))
         for tool, options in tools:
             for profile in ("debug", "release"):
@@ -4064,7 +4064,7 @@ fn main(): i32 {
         library = directory / "sourced-cell-library"
         core = library / "core"
         core.mkdir(parents=True, exist_ok=True)
-        (core / "module.mt").write_text("")
+        (core / "module.ny").write_text("")
         output = directory / "native-sourced-cell-result"
         options = ["--library-dir", str(library)]
         run([native, "build", str(path), "-o", str(output), *options], env=llvm_env)
@@ -4107,7 +4107,7 @@ fn main(): i32 {
         library = directory / "generic-sourced-ref-cell-library"
         core = library / "core"
         core.mkdir(parents=True, exist_ok=True)
-        (core / "module.mt").write_text("")
+        (core / "module.ny").write_text("")
         output = directory / "native-generic-sourced-ref-cell"
         for tool, options in ((executable, []), (native, ["--library-dir", str(library)])):
             run([tool, "build", str(path), "-o", str(output), *options], env=llvm_env)
@@ -4138,7 +4138,7 @@ fn main(): i32 {
         library = directory / "ref-cell-library"
         core = library / "core"
         core.mkdir(parents=True, exist_ok=True)
-        (core / "module.mt").write_text("")
+        (core / "module.ny").write_text("")
         output = directory / "native-ref-cell-storage"
         for tool, options in ((executable, []), (native, ["--library-dir", str(library)])):
             run([tool, "build", str(path), "-o", str(output), *options], env=llvm_env)
@@ -4597,7 +4597,7 @@ fn main(): i32 {
         helper = ("fn abort(): Never { core.intrinsics.abort() }\n"
                   "fn forward(_code: i32): Never { abort() }\n"
                   "fn choose(fatal: bool): i32 { if fatal { forward(0) } else { 42 } }\n")
-        path = directory / "build-native-abort.mt"
+        path = directory / "build-native-abort.ny"
         output = directory / "native-abort"
         for fatal, status in (("false", 42), ("true", -signal.SIGILL)):
             path.write_text(helper + f"fn main(): i32 {{ choose({fatal}) }}\n")
@@ -4616,10 +4616,10 @@ fn main(): i32 {
     if selected("build-native-c-exports"):
         package = directory / "c-export-library"
         package.mkdir(exist_ok=True)
-        (package / "package.mettle").write_text(
-            'name: "c-export-library"\nversion: "0.1.0"\nkind: "library"\nentry: "lib.mt"\n'
+        (package / "nylon.pkg").write_text(
+            'name: "c-export-library"\nversion: "0.1.0"\nkind: "library"\nentry: "lib.ny"\n'
         )
-        entry = package / "lib.mt"
+        entry = package / "lib.ny"
         program = """\
 extern "C" fn signed_byte(value: i8): i8 { value }
 extern "C" fn unsigned_byte(value: u8): u8 { value }
@@ -4638,7 +4638,7 @@ int main() { return bridge(-42) == -42 && unsigned_byte(250) == 250 ? 42 : 1; }
         run([str(llvm / "clang++"), f"--ld-path={llvm / 'ld.lld'}",
              str(caller), str(object_file), runtime, "-pthread", "-o", str(output)], env=llvm_env)
         run([str(output)], 42)
-        (package / "other.mt").write_text("extern \"C\" fn signed_byte(value: i8): i8 { value }\n")
+        (package / "other.ny").write_text("extern \"C\" fn signed_byte(value: i8): i8 { value }\n")
         entry.write_text("module other\n" + program)
         rejected = run([native, "check", str(package)], 1)
         assert "duplicate external C definition" in rejected.stderr, rejected.stderr
@@ -4648,7 +4648,7 @@ int main() { return bridge(-42) == -42 && unsigned_byte(250) == 250 ? 42 : 1; }
         output = directory / "native module.o"
         program = directory / "linked-object"
         command = [native, "build", str(path), "--emit", "object", "-o", str(output)]
-        without_runtime = {**llvm_env, "METTLE_RUNTIME": str(directory / "missing.a")}
+        without_runtime = {**llvm_env, "NYLON_RUNTIME": str(directory / "missing.a")}
         run(command, env=without_runtime)
         run([str(llvm / "clang++"), f"--ld-path={llvm / 'ld.lld'}",
              str(output), runtime, "-pthread", "-o", str(program)], env=llvm_env)
@@ -4656,7 +4656,7 @@ int main() { return bridge(-42) == -42 && unsigned_byte(250) == 250 ? 42 : 1; }
         built = output.read_bytes()
         rejected = run([*command, "--cc", str(directory / "missing-clang")], 1, env=without_runtime)
         assert "error[backend]" in rejected.stderr and output.read_bytes() == built, rejected.stderr
-        assert not list(directory.glob(".mettle-llvm-*.tmp"))
+        assert not list(directory.glob(".nylon-llvm-*.tmp"))
         evidence["cases"].append({"name": "build-native-object"})
     if selected("build-native-executable"):
         path = source("build-native-executable", "fn twice(n: i32): i32 { n + n }\nfn main(): i32 { twice(21) }\n")
@@ -4665,9 +4665,9 @@ int main() { return bridge(-42) == -42 && unsigned_byte(250) == 250 ? 42 : 1; }
         run(command, env=llvm_env)
         run([str(output)], 42)
         built = output.read_bytes()
-        result = run(command, 1, env={**llvm_env, "METTLE_RUNTIME": str(directory / "missing.a")})
+        result = run(command, 1, env={**llvm_env, "NYLON_RUNTIME": str(directory / "missing.a")})
         assert "error[link]" in result.stderr and output.read_bytes() == built, result.stderr
-        assert not list(directory.glob(".mettle-llvm-*.tmp"))
+        assert not list(directory.glob(".nylon-llvm-*.tmp"))
         path.write_text("fn add(n: i32): i32 { n + 1 }\nfn main(): i32 { add(2147483647) }\n")
         run(command, env=llvm_env)
         run([str(output)], "trap")
@@ -4682,8 +4682,8 @@ int main() { return bridge(-42) == -42 && unsigned_byte(250) == 250 ? 42 : 1; }
         root = directory / "restricted-declarations"
         outer = root / "outer"
         outer.mkdir(parents=True, exist_ok=True)
-        entry = root / "main.mt"
-        (outer / "module.mt").write_text("""\
+        entry = root / "main.ny"
+        (outer / "module.ny").write_text("""\
 pub module data
 import self.data.{Alias, COUNT}
 pub fn value(): i32 {
@@ -4692,7 +4692,7 @@ pub fn value(): i32 {
     match data.Mode.Yes { data.Mode.Yes => pair.number }
 }
 """)
-        (outer / "data.mt").write_text("""\
+        (outer / "data.ny").write_text("""\
 pub parent copy type Pair { pub number: i32 }
 pub parent alias Alias = i32
 pub parent copy enum Mode { Yes }
@@ -4713,16 +4713,16 @@ internal const INTERNAL: i32 = 2
     if selected("run-native-program"):
         path = source("run-native-program", """\
 extern "C" {
-    fn mettle_rt_argc(): i32
-    unsafe fn mettle_rt_argv(index: i32): ptr<read u8>
+    fn nylon_rt_argc(): i32
+    unsafe fn nylon_rt_argv(index: i32): ptr<read u8>
     unsafe fn puts(text: ptr<read u8>): i32
     fn getchar(): i32
 }
 fn main(): i32 {
-    if mettle_rt_argc() != 4 { return 1 }
-    let _ = unsafe { puts(mettle_rt_argv(1)) }
-    let _ = unsafe { puts(mettle_rt_argv(2)) }
-    let _ = unsafe { puts(mettle_rt_argv(3)) }
+    if nylon_rt_argc() != 4 { return 1 }
+    let _ = unsafe { puts(nylon_rt_argv(1)) }
+    let _ = unsafe { puts(nylon_rt_argv(2)) }
+    let _ = unsafe { puts(nylon_rt_argv(3)) }
     getchar()
 }
 """)
@@ -4735,7 +4735,7 @@ fn main(): i32 {
             assert result.stdout == "two words\n--flag\n\n" and not result.stderr, result
             assert not list(temporary.iterdir())
             result = run([tool, "run", str(path), "--emit", "object"], 2, env=run_env)
-            assert result.stderr == "mettle: invalid arguments; use --help\n", result
+            assert result.stderr == "nylon: invalid arguments; use --help\n", result
         path.write_text('extern "C" { fn abort(): Never }\nfn main(): i32 { abort() }\n')
         reference = run([executable, "run", str(path)], 128 + signal.SIGABRT, env=run_env)
         result = run([native, "run", str(path)], 128 + signal.SIGABRT, env=run_env)
@@ -4763,24 +4763,24 @@ fn main(): i32 {
         evidence["cases"].append({"name": "fmt-native-files"})
     if selected("doc-native-directory"):
         root = directory / "doc-native-root"
-        for name in ("net", "target"):
+        for name in ("net", "build"):
             (root / name).mkdir(parents=True, exist_ok=True)
-        (root / "net" / "module.mt").write_text(
+        (root / "net" / "module.ny").write_text(
             "//! HTTP module\n/// Sends a request.\npub fn send(): i32 { 42 }\n"
             "fn hidden(): i32 { 0 }\n")
-        (root / "net" / "status.mt").write_text("/// See [missing].\npub fn ready(): bool { true }\n")
-        (root / "target" / "module.mt").write_text("pub fn skipped(): i32 { 0 }\n")
+        (root / "net" / "status.ny").write_text("/// See [missing].\npub fn ready(): bool { true }\n")
+        (root / "build" / "module.ny").write_text("pub fn skipped(): i32 { 0 }\n")
         for suffix, tool in (("oracle", executable), ("native", native)):
             output = directory / f"native-doc-{suffix}"
             command = [tool, "doc", str(root), "-o", str(output)]
             result = run(command)
-            assert result.stdout == f"mettle: documented 2 modules into {output}/index.html\n", result
+            assert result.stdout == f"nylon: documented 2 modules into {output}/index.html\n", result
             assert ("warning[doc-link]: cannot resolve documentation reference 'missing' "
                     "without a package name graph") in result.stderr, result
             page = (output / "net.html").read_text()
             assert "HTTP module" in page and "Sends a request." in page and "hidden" not in page
             assert 'id="ready"' in (output / "net.status.html").read_text()
-            assert not (output / "target.html").exists()
+            assert not (output / "build.html").exists()
             run([*command, "--private"])
             assert 'id="hidden"' in (output / "net.html").read_text()
             symlink = directory / f"native-doc-link-{suffix}"
@@ -4793,37 +4793,45 @@ fn main(): i32 {
     if selected("clean-native-package-work"):
         for suffix, tool in (("oracle", executable), ("native", native)):
             root = directory / f"clean-{suffix}"
-            target = root / "target"
-            generated = target / "mettle"
+            target = root / "build"
+            generated = target / "nylon"
             generated.mkdir(parents=True, exist_ok=True)
-            (generated / "generated.mt").write_text("fn generated() {}")
+            (generated / "build-script.stdout").write_text("fn generated() {}")
             kept = target / "unrelated.txt"
             kept.write_text("keep")
             cache = directory / f"clean-cache-{suffix}"
-            command = [tool, "clean", str(root), "--cache-dir", str(cache)]
+            command = [tool, "clean", str(root)]
+            cache.mkdir(exist_ok=True)
+            unrelated = cache / "unrelated.txt"
+            unrelated.write_text("keep")
+            unknown = generated / "personal.txt"
+            unknown.write_text("keep")
+            run(command, 1)
+            assert unknown.read_text() == "keep"
+            unknown.unlink()
             planned = run([*command, "--dry-run"])
             assert f"would remove {generated}\n" in planned.stdout and generated.exists(), planned
             removed = run(command)
             assert f"removed {generated}\n" in removed.stdout and not generated.exists(), removed
-            assert kept.read_text() == "keep"
+            assert kept.read_text() == "keep" and unrelated.read_text() == "keep"
             foreign = directory / f"clean-foreign-{suffix}"
-            (foreign / "mettle").mkdir(parents=True, exist_ok=True)
+            (foreign / "nylon").mkdir(parents=True, exist_ok=True)
             alias = directory / f"clean-alias-{suffix}"
             alias.mkdir(exist_ok=True)
-            if not (alias / "target").is_symlink():
-                (alias / "target").symlink_to(foreign, target_is_directory=True)
-            refused = run([tool, "clean", str(alias), "--cache-dir", str(cache)], 1)
-            assert "target is a symlink" in refused.stderr and (foreign / "mettle").is_dir(), refused
+            if not (alias / "build").is_symlink():
+                (alias / "build").symlink_to(foreign, target_is_directory=True)
+            refused = run([tool, "clean", str(alias)], 1)
+            assert "target is a symlink" in refused.stderr and (foreign / "nylon").is_dir(), refused
             cache.mkdir(exist_ok=True)
             marker = cache / "unrelated.txt"
             marker.write_text("keep")
             refused = run([tool, "clean", "--cache-dir", str(cache)], 1)
-            assert "not a mettle store" in refused.stderr and marker.read_text() == "keep", refused
+            assert "not a nylon store" in refused.stderr and marker.read_text() == "keep", refused
         evidence["cases"].append({"name": "clean-native-package-work"})
     if selected("lsp-native-stdio"):
         path = source("lsp-native-overlay", "fn disk_is_not_a_valid_program(\n")
         uri = path.as_uri()
-        opened = {"uri": uri, "languageId": "mettle", "version": 1,
+        opened = {"uri": uri, "languageId": "nylon", "version": 1,
                   "text": "fn answer(): i32 { 42 }\n"}
 
         def frame(message):
@@ -5230,7 +5238,7 @@ fn main(): i32 {
             assert "error[lex]: byte text must contain only ASCII characters" in rejected.stderr, rejected.stderr
         evidence["cases"].append({"name": "build-native-static-byte-slices"})
     if selected("build-native-static-byte-signatures"):
-        (directory / "byte_views.mt").write_text(
+        (directory / "byte_views.ny").write_text(
             "pub fn select(keep: bool, bytes: read [u8] from static): read [u8] from static {\n"
             "    if keep { bytes } else { b\"\" }\n"
             "}\n")
@@ -5276,7 +5284,7 @@ fn main(): i32 {
         ir = ir_path.read_text()
         assert re.search(r"sext i32 .* to i64", ir) and "icmp uge i64" in ir, ir
         assert "load i8" in ir and re.search(r"phi i8 .*%checked\d+", ir), ir
-        assert "@mettle_rt_panic(i32 2)" in ir, ir
+        assert "@nylon_rt_panic(i32 2)" in ir, ir
         for expression in ('b""[0]', '(b"ab")[2]', '{ b"ab" }[2]', 'let array = b"ab"; array[2usize]'):
             path.write_text(f"fn main(): i32 {{ {expression} as i32 }}\n")
             for tool in (executable, native):
@@ -5477,22 +5485,22 @@ fn main(): i32 { 0 }
         library = directory / "format-forward-library"
         core = library / "core"
         core.mkdir(parents=True)
-        (core / "module.mt").write_text("pub module fmt\n")
-        (core / "fmt.mt").write_text("""\
+        (core / "module.ny").write_text("pub module fmt\n")
+        (core / "fmt.ny").write_text("""\
 copy type Field { code: i32 }
 pub copy type Message<region r> { fields: read [Field] from r }
 """)
         output = directory / "format-forward.ll"
         run([native, "build", str(path), "--library-dir", str(library), "--emit", "llvm", "-o", str(output)], env=llvm_env)
-        assert re.search(r"call i32 @mettle\.[\d.]+\(%mettle\.product\.[\d.]+ ", output.read_text())
+        assert re.search(r"call i32 @nylon\.[\d.]+\(%nylon\.product\.[\d.]+ ", output.read_text())
         evidence["cases"].append({"name": "check-native-format-positions"})
     if selected("build-native-generic-format-parameter"):
         library = directory / "generic-format-library"
         core = library / "core"
         core.mkdir(parents=True)
-        (core / "module.mt").write_text("pub module fmt\npub module text\n")
-        (core / "text.mt").write_text("pub type Text { bytes: [u8] }\n")
-        (core / "fmt.mt").write_text("""\
+        (core / "module.ny").write_text("pub module fmt\npub module text\n")
+        (core / "text.ny").write_text("pub type Text { bytes: [u8] }\n")
+        (core / "fmt.ny").write_text("""\
 import super.text.Text
 pub copy type Message<region r> { bytes: read [u8] from r }
 pub unsafe fn literal<region r>(read tail: Text from r): Message<region r> {
@@ -5658,7 +5666,7 @@ fn main(): i32 {
         artifact = output.with_suffix(".ll")
         run([native, "build", str(path), "--emit", "llvm", "-o", str(artifact)], env=llvm_env)
         emitted = artifact.read_text()
-        array_slots = re.findall(r"^  %[^ ]+ = alloca \[2 x %mettle\.product\.\d+\.\d+\]", emitted, re.M)
+        array_slots = re.findall(r"^  %[^ ]+ = alloca \[2 x %nylon\.product\.\d+\.\d+\]", emitted, re.M)
         assert len(array_slots) == 3, emitted
         for slot in array_slots:
             before, _ = emitted.split(slot, 1)
@@ -5710,8 +5718,8 @@ fn main(): i32 {
         artifact = directory / "borrowed-product-parameters.ll"
         run([native, "build", str(path), "--emit", "llvm", "-o", str(artifact)], env=llvm_env)
         emitted = artifact.read_text()
-        shape = re.search(r"^(%mettle\.product\.\d+\.\d+) = type "
-                          r"\{i64, (%mettle\.product\.\d+\.\d+), \{ i32, \2 \}, i1\}$", emitted, re.M)
+        shape = re.search(r"^(%nylon\.product\.\d+\.\d+) = type "
+                          r"\{i64, (%nylon\.product\.\d+\.\d+), \{ i32, \2 \}, i1\}$", emitted, re.M)
         entry = re.search(r"^define internal i32 (@[\w.]+)\(\{ ptr, i64 \} %p0, i32 %p1\)", emitted, re.M)
         assert shape and entry, emitted
         origin, span = shape.groups()
@@ -5745,9 +5753,9 @@ entry:
             assert f"error[{native_phase}]" in rejected.stderr, rejected.stderr
         evidence["cases"].append({"name": "build-native-borrowed-product-parameters"})
     if selected("build-native-required-constants"):
-        (directory / "const_values.mt").write_text(
+        (directory / "const_values.ny").write_text(
             "pub const WIDTH: u16 = 65535\npub const ENABLED: bool = true\n")
-        (directory / "const_exports.mt").write_text(
+        (directory / "const_exports.ny").write_text(
             "pub import super.const_values.{ WIDTH as LIMIT, ENABLED }\n")
         path = source("build-native-required-constants",
                       "module const_values;\nmodule const_exports;\n"
@@ -5768,7 +5776,7 @@ entry:
             assert f"{path}:1:21: error[constant]: required integer constant overflows" in rejected.stderr, rejected.stderr
         evidence["cases"].append({"name": "build-native-required-constants"})
     if selected("build-native-static-text-constants"):
-        (directory / "text_values.mt").write_text(
+        (directory / "text_values.ny").write_text(
             "import core.text.Text\n"
             "pub const LABEL: read Text from static = (LITERAL)\n"
             'const LITERAL: read Text from static = "\\u{e9}\\n"\n')
@@ -5783,8 +5791,8 @@ entry:
         library = directory / "static-text-constant-library"
         core = library / "core"
         core.mkdir(parents=True)
-        (core / "module.mt").write_text("pub module text\n")
-        (core / "text.mt").write_text("pub type Text { bytes: [u8] }\n")
+        (core / "module.ny").write_text("pub module text\n")
+        (core / "text.ny").write_text("pub type Text { bytes: [u8] }\n")
         output = directory / "static-text-constants"
         for tool, options in ((executable, []), (native, ["--library-dir", str(library)])):
             for profile in ("debug", "release"):
@@ -5803,7 +5811,7 @@ entry:
             assert f"{path}{diagnostic}" in rejected.stderr, rejected.stderr
         evidence["cases"].append({"name": "build-native-static-text-constants"})
     if selected("build-native-fixed-array-constants"):
-        (directory / "array_values.mt").write_text(
+        (directory / "array_values.ny").write_text(
             "const BASE: i32 = 40\npub const VALUES: [i32; 2] = [-1, BASE + 2]\n")
         declarations = ("module array_values;\nimport array_values.VALUES\n"
                         "fn at(index: i32): i32 { VALUES[index] }\n")
@@ -5929,11 +5937,11 @@ fn main(): i32 { change(mut BYTES); 0 }
                 run([str(output)], 42)
         evidence["cases"].append({"name": "build-native-integer-bits"})
     if selected("build-native-scalar-generics"):
-        (directory / "generic_left.mt").write_text(
+        (directory / "generic_left.ny").write_text(
             "pub fn select<T>(again: bool, take x: T, take y: T): T {\n"
             "    if again { select<T>(false, x, y) } else { take x }\n"
             "}\n")
-        (directory / "generic_right.mt").write_text(
+        (directory / "generic_right.ny").write_text(
             "pub fn select<T>(again: bool, take x: T, take y: T): T {\n"
             "    if again { return select<T>(false, take x, take y) } else { take y }\n"
             "}\n")
@@ -6159,8 +6167,8 @@ fn main(): i32 {
         library = directory / "generic-static-text-library"
         core = library / "core"
         core.mkdir(parents=True)
-        (core / "module.mt").write_text("pub module text\n")
-        (core / "text.mt").write_text("pub type Text { bytes: [u8] }\n")
+        (core / "module.ny").write_text("pub module text\n")
+        (core / "text.ny").write_text("pub type Text { bytes: [u8] }\n")
         output = directory / "generic-static-text-result"
         for tool, options in ((executable, []), (native, ["--library-dir", str(library)])):
             for profile in ("debug", "release"):

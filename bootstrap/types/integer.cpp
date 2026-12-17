@@ -3,7 +3,7 @@
 #include <bit>
 #include <stdexcept>
 
-namespace mettle {
+namespace nylon {
 namespace {
 using Magnitude = std::array<std::uint64_t, 2>;
 bool zero(Magnitude a) { return a[0] == 0 && a[1] == 0; }
@@ -791,4 +791,4 @@ evaluateIntegerMethod(std::string_view method, Type owner,
                        a, b, overflow);
   return finish(value, overflow);
 }
-} // namespace mettle
+} // namespace nylon

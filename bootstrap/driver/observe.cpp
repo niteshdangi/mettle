@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <cstdlib>
 
-namespace mettle::driver {
+namespace nylon::driver {
 namespace fs = std::filesystem;
 
 std::string digest(const std::string &text) {
@@ -63,4 +63,4 @@ std::string variableState(const std::string &name) {
   const char *value = std::getenv(name.c_str());
   return value ? "set:" + digest(value) : "unset";
 }
-} // namespace mettle::driver
+} // namespace nylon::driver

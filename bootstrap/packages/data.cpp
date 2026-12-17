@@ -4,7 +4,7 @@
 #include <charconv>
 #include <unordered_set>
 
-namespace mettle::packages::data {
+namespace nylon::packages::data {
 namespace {
 struct Failure {
   Span span;
@@ -378,4 +378,4 @@ std::string quote(std::string_view text) {
   }
   return out + '"';
 }
-} // namespace mettle::packages::data
+} // namespace nylon::packages::data

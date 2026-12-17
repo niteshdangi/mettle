@@ -1,6 +1,6 @@
 #include "ir/ir.h"
 
-namespace mettle::ir {
+namespace nylon::ir {
 FunctionIndex indexFunction(const Function &function) {
   return {function.name,
           function.result,
@@ -80,4 +80,4 @@ void remapTypes(Function &function, const std::function<Type(Type)> &remap) {
     block.exit.value.type = remap(block.exit.value.type);
   }
 }
-} // namespace mettle::ir
+} // namespace nylon::ir

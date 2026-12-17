@@ -4,7 +4,7 @@
 #include <functional>
 #include <set>
 
-namespace mettle::backend {
+namespace nylon::backend {
 std::optional<unsigned> CAbi::transparentField(Type type) {
   if (!context.program.types->isProduct(type))
     return std::nullopt;
@@ -682,4 +682,4 @@ llvm::Value *CAbi::variadicArgument(llvm::Value *cursor, Type type) {
   result->addIncoming(fromStack, stackEnd);
   return result;
 }
-} // namespace mettle::backend
+} // namespace nylon::backend

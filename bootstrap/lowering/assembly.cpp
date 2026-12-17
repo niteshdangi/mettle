@@ -1,6 +1,6 @@
 #include "lowering/builder.h"
 
-namespace mettle::lowering {
+namespace nylon::lowering {
 Builder::Value Builder::assemblyExpression(const Node &node) {
   const auto &facts = module.facts(node);
   const auto &assembly = *facts.assembly;
@@ -63,4 +63,4 @@ Builder::Value Builder::assemblyExpression(const Node &node) {
   }
   return unit();
 }
-} // namespace mettle::lowering
+} // namespace nylon::lowering

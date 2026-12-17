@@ -11,7 +11,7 @@
 #include <optional>
 #include <sstream>
 
-namespace mettle::driver {
+namespace nylon::driver {
 namespace {
 namespace fs = std::filesystem;
 using expansion::ProcedureResponse;
@@ -107,11 +107,11 @@ ProcedureHost::ProcedureHost(const Options &options,
 bool ProcedureHost::prepare() {
   for (auto &program : programs) {
     const auto &macro = program.macro;
-    auto work = fs::path(macro.directory) / "target" / "mettle" / "macros";
+    auto work = fs::path(macro.directory) / "build" / "nylon" / "macros";
     std::error_code error;
     fs::create_directories(work, error);
     if (error) {
-      std::cerr << "mettle: error[build]: procedural macro '" << macro.name
+      std::cerr << "nylon: error[build]: procedural macro '" << macro.name
                 << "' of '" << macro.package << "': cannot create "
                 << work.generic_string() << ": " << error.message() << '\n';
       return false;
@@ -141,7 +141,7 @@ bool ProcedureHost::prepare() {
                     ? packages::hashFile(program.binary, size)
                     : std::nullopt;
     if (!hash) {
-      std::cerr << "mettle: error[build]: procedural macro '" << macro.name
+      std::cerr << "nylon: error[build]: procedural macro '" << macro.name
                 << "' of '" << macro.package << "' " << macro.version
                 << ": compiling the program failed\n";
       return false;
@@ -166,7 +166,7 @@ ProcedureResponse ProcedureHost::invoke(const std::string &name,
   const auto &macro = selected->macro;
   packages::Sha256 identity;
   for (const auto &field :
-       {std::string("mettle-macro-key-1"), compilerIdentity(), macro.package,
+       {std::string("nylon-macro-key-1"), compilerIdentity(), macro.package,
         macro.version, macro.directory, name, selected->binaryHash,
         options.target, options.profile, request}) {
     identity.update(field);
@@ -175,7 +175,7 @@ ProcedureResponse ProcedureHost::invoke(const std::string &name,
   auto key = identity.finish();
   auto explain = [&](const std::string &message) {
     if (options.explain)
-      std::cerr << "mettle: procedural macro '" << name << "!': " << message
+      std::cerr << "nylon: procedural macro '" << name << "!': " << message
                 << '\n';
   };
 
@@ -207,7 +207,7 @@ ProcedureResponse ProcedureHost::execute(const Program &program,
                                          const std::string &key) {
   const auto &macro = program.macro;
   fs::path directory = macro.directory;
-  fs::path work = directory / "target" / "mettle" / "macros";
+  fs::path work = directory / "build" / "nylon" / "macros";
   auto requestPath = (work / (macro.name + ".request")).generic_string();
   auto responsePath = (work / (macro.name + ".response")).generic_string();
   auto errorPath = (work / (macro.name + ".stderr")).generic_string();
@@ -218,12 +218,12 @@ ProcedureResponse ProcedureHost::execute(const Program &program,
       return failure("cannot write " + requestPath);
   }
   const std::vector<std::pair<const char *, std::string>> environment{
-      {"METTLE_PACKAGE_DIR", macro.directory},
-      {"METTLE_PACKAGE_NAME", macro.package},
-      {"METTLE_PACKAGE_VERSION", macro.version},
-      {"METTLE_TARGET", options.target},
-      {"METTLE_PROFILE", options.profile},
-      {"METTLE_MACRO_API", "1.0"}};
+      {"NYLON_PACKAGE_DIR", macro.directory},
+      {"NYLON_PACKAGE_NAME", macro.package},
+      {"NYLON_PACKAGE_VERSION", macro.version},
+      {"NYLON_TARGET", options.target},
+      {"NYLON_PROFILE", options.profile},
+      {"NYLON_MACRO_API", "1.0"}};
   for (const auto &[name, value] : environment)
     setenv(name, value.c_str(), 1);
   std::error_code error;
@@ -264,4 +264,4 @@ ProcedureResponse ProcedureHost::execute(const Program &program,
   }
   return response;
 }
-} // namespace mettle::driver
+} // namespace nylon::driver

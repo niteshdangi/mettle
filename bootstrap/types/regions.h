@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace mettle {
+namespace nylon {
 class RegionId {
 public:
   constexpr RegionId() = default;
@@ -86,4 +86,4 @@ private:
   std::vector<RegionUniverse> parents{0};
   RegionBinder nextBinder = 1;
 };
-} // namespace mettle
+} // namespace nylon

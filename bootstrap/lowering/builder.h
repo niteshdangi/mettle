@@ -5,7 +5,7 @@
 #include <map>
 #include <stdexcept>
 
-namespace mettle::lowering {
+namespace nylon::lowering {
 struct LoweringLimit : std::runtime_error {
   explicit LoweringLimit(const char *message) : std::runtime_error(message) {}
 };
@@ -15,8 +15,8 @@ public:
   explicit Builder(const CheckedModule &module,
                    const ImportedBodies *imported = nullptr)
       : module(module), imported(imported) {}
-  ir::Function run(const mettle::Function &source, std::size_t index);
-  ir::Function runDefault(const mettle::Function &source, std::size_t index,
+  ir::Function run(const nylon::Function &source, std::size_t index);
+  ir::Function runDefault(const nylon::Function &source, std::size_t index,
                           std::size_t parameter);
   ir::Function runClosure(std::size_t index);
 
@@ -162,4 +162,4 @@ private:
                unsigned dereferences = 0);
   void returnValue(Value value, Span span, bool failure = false);
 };
-} // namespace mettle::lowering
+} // namespace nylon::lowering

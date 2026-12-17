@@ -21,9 +21,9 @@ from unittest.mock import Mock, patch
 
 import selfhost
 import test_linux_target as linux
-import unicode_tables as unicode
+from generators import unicode_tables as unicode
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests" / "harness"))
 import alloc as alloc_runner
 import modules as module_runner
 import packages as package_runner
@@ -31,7 +31,7 @@ import scheduling
 import source as source_runner
 import std as std_runner
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests" / "backend"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests" / "compiler" / "backend"))
 import machine as machine_runner
 
 
@@ -53,8 +53,8 @@ class CacheEnvironmentTests(unittest.TestCase):
             root = Path(temporary)
             core = root / "library/core"
             core.mkdir(parents=True)
-            (core / "module.mt").write_text("pub fn value(): i32 { 42 }\n")
-            source, output = root / "main.mt", root / "main"
+            (core / "module.ny").write_text("pub fn value(): i32 { 42 }\n")
+            source, output = root / "main.ny", root / "main"
             source.write_text("fn main(): i32 { core.value() - 42 }\n")
             output.write_bytes(b"preserve existing artifact")
             cache = root / "cache"
@@ -64,8 +64,8 @@ class CacheEnvironmentTests(unittest.TestCase):
                     [str(COMPILER), "build", str(source),
                      "-o", str(output), "--library-dir", str(root / "library"),
                      "--explain", *extra], text=True, capture_output=True,
-                    env={**os.environ, "METTLE_CACHE_DIR": str(cache),
-                         "METTLE_CACHE_LIMIT_KIB": limit})
+                    env={**os.environ, "NYLON_CACHE_DIR": str(cache),
+                         "NYLON_CACHE_LIMIT_KIB": limit})
                 self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
                 return result.stdout + result.stderr
 
@@ -74,22 +74,22 @@ class CacheEnvironmentTests(unittest.TestCase):
                            for path in (cache / kind).rglob("*") if path.is_file())
 
             rejected = build("invalid", expected=2)
-            self.assertIn("METTLE_CACHE_LIMIT_KIB must be a non-negative integer", rejected)
+            self.assertIn("NYLON_CACHE_LIMIT_KIB must be a non-negative integer", rejected)
             self.assertEqual(output.read_bytes(), b"preserve existing artifact")
-            self.assertIn("mettle: cache miss", build("2097152"))
+            self.assertIn("nylon: cache miss", build("2097152"))
             populated = cache_bytes()
             self.assertGreater(populated, 0)
             source.write_text("fn main(): i32 { core.value() - 41 }\n")
             pruned = build("1")
-            self.assertIn("mettle: cache miss", pruned)
-            self.assertIn("mettle: cache evicted", pruned)
+            self.assertIn("nylon: cache miss", pruned)
+            self.assertIn("nylon: cache evicted", pruned)
             self.assertIn("over the 1024-byte budget", pruned)
             remaining = cache_bytes()
             self.assertLess(remaining, populated)
             source.write_text("fn main(): i32 { core.value() - 40 }\n")
             overridden = build("1", "--cache-limit-kib", "2097152")
-            self.assertIn("mettle: cache miss", overridden)
-            self.assertIn("mettle: cache stored", overridden)
+            self.assertIn("nylon: cache miss", overridden)
+            self.assertIn("nylon: cache stored", overridden)
             self.assertNotIn("-byte budget", overridden)
             self.assertGreater(cache_bytes(), remaining)
 
@@ -108,7 +108,7 @@ class SelfHostLauncherTests(unittest.TestCase):
                 tool.write_text("#!/bin/sh\nexit 0\n")
                 tool.chmod(0o700)
             seed = root / "seed"
-            seed.with_name("libmettle_runtime.a").touch()
+            seed.with_name("libnylon_runtime.a").touch()
             seed.write_text(f"""#!{sys.executable}
 import os
 import shutil
@@ -117,7 +117,7 @@ from pathlib import Path
 
 arguments = sys.argv[1:]
 assert "--frozen" in arguments and "--standalone" in arguments
-assert Path(os.environ["METTLE_RUNTIME"]).is_file()
+assert Path(os.environ["NYLON_RUNTIME"]).is_file()
 assert Path(os.environ["PATH"].split(os.pathsep)[0], "llvm-as").is_file()
 output = Path(arguments[arguments.index("-o") + 1])
 output.with_suffix(".producer").write_text(sys.argv[0])
@@ -125,11 +125,11 @@ shutil.copy2(sys.argv[0], output)
 """)
             seed.chmod(0o700)
             output = root / "out"
-            stage1 = output / "stage1/mettle"
+            stage1 = output / "stage1/nylon"
             args = SimpleNamespace(seed=seed, output=output, command="stage2")
             with patch.object(selfhost, "ROOT", root), \
                     patch.object(selfhost, "artifacts", return_value={"llvm": pin}):
-                with self.assertRaisesRegex(FileNotFoundError, "stage1/mettle"):
+                with self.assertRaisesRegex(FileNotFoundError, "stage1/nylon"):
                     selfhost.run(args)
                 args.command = "stage1"
                 self.assertEqual(selfhost.run(args), 0)
@@ -139,7 +139,7 @@ shutil.copy2(sys.argv[0], output)
                 # The fake compiler copies itself, so stage3 reproduces stage2.
                 self.assertEqual(selfhost.run(args), 0)
             self.assertEqual(stage1.with_suffix(".producer").read_text(), str(seed))
-            self.assertEqual((output / "stage2/mettle.producer").read_text(), str(stage1))
+            self.assertEqual((output / "stage2/nylon.producer").read_text(), str(stage1))
 
 
 class ProbeRunnerTests(unittest.TestCase):
@@ -148,7 +148,7 @@ class ProbeRunnerTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.environment = {**os.environ, "XDG_CACHE_HOME": str(self.root / "cache")}
-        self.environment.pop("METTLE_CACHE_DIR", None)
+        self.environment.pop("NYLON_CACHE_DIR", None)
         for name in ("bootstrap", "native"):
             tool = self.root / name
             tool.write_text(f"""#!{sys.executable}
@@ -157,7 +157,7 @@ import signal
 import sys
 from pathlib import Path
 
-cache = Path(os.environ["METTLE_CACHE_DIR"])
+cache = Path(os.environ["NYLON_CACHE_DIR"])
 cache.mkdir(parents=True, exist_ok=True)
 owner = cache / "owner"
 name = Path(sys.argv[0]).name
@@ -227,7 +227,7 @@ class LibraryRunnerTests(unittest.TestCase):
             with self.subTest(runner=runner.__name__), tempfile.TemporaryDirectory(dir=OUTPUT) as temporary:
                 root = Path(temporary)
                 for name in ("alpha", "beta", "gamma"):
-                    (root / f"{name}.mt").write_text("fn main() { 0 }\n")
+                    (root / f"{name}.ny").write_text("fn main() { 0 }\n")
                 barrier = threading.Barrier(2, timeout=5)
                 lock = threading.Lock()
                 active = peak = 0
@@ -257,9 +257,9 @@ class LibraryRunnerTests(unittest.TestCase):
         for runner in (alloc_runner, std_runner):
             with self.subTest(runner=runner.__name__), tempfile.TemporaryDirectory(dir=OUTPUT) as temporary:
                 root = Path(temporary)
-                (root / "alpha.mt").write_text("fn main() { 0 }\n")
+                (root / "alpha.ny").write_text("fn main() { 0 }\n")
                 with patch.object(runner, "check", side_effect=AssertionError("broken")):
-                    with self.assertRaisesRegex(AssertionError, "alpha.mt.*debug"):
+                    with self.assertRaisesRegex(AssertionError, "alpha.ny.*debug"):
                         runner.main("compiler", root / "out", root, jobs=2)
                 with self.assertRaisesRegex(ValueError, "jobs"):
                     runner.main("compiler", root / "out", root, jobs=0)
@@ -269,10 +269,10 @@ class LibraryRunnerTests(unittest.TestCase):
     def test_core_file_cases_overlap_without_running_other_cases(self):
         with tempfile.TemporaryDirectory(dir=OUTPUT) as temporary:
             root = Path(temporary)
-            library = root / "library"
-            library.mkdir()
+            library = root / "library" / "core"
+            library.mkdir(parents=True)
             for name in ("alpha", "beta", "gamma"):
-                (library / f"{name}.mt").write_text("fn main() { 0 }\n")
+                (library / f"{name}.ny").write_text("fn main() { 0 }\n")
             barrier = threading.Barrier(2, timeout=5)
             builds = []
 
@@ -282,7 +282,7 @@ class LibraryRunnerTests(unittest.TestCase):
                     barrier.wait()
                 return subprocess.CompletedProcess(arguments, 0, "", "")
 
-            with patch.object(module_runner, "__file__", str(root / "modules.py")), \
+            with patch.object(module_runner, "__file__", str(root / "harness" / "modules.py")), \
                     patch.object(module_runner.processes, "run", side_effect=run):
                 module_runner.main("compiler", root / "out", "library", jobs=2,
                                    pattern="^(alpha|gamma)$")
@@ -296,17 +296,17 @@ class SchedulingTests(unittest.TestCase):
             run = root / "run"
             (run / "types").mkdir(parents=True)
             (run / "syntax").mkdir()
-            wanted = run / "syntax" / "wanted.mt"
-            earlier_stem = run / "types" / "alpha.mt"
-            ignored = run / "types" / "ignored.mt"
+            wanted = run / "syntax" / "wanted.ny"
+            earlier_stem = run / "types" / "alpha.ny"
+            ignored = run / "types" / "ignored.ny"
             wanted.write_text("fn main(): i32 { 0 }\n")
             earlier_stem.write_text("fn main(): i32 { 0 }\n")
             ignored.write_text("// unknown: invalid\n")
-            flat = run / "flat.mt"
+            flat = run / "flat.ny"
             flat.write_text("fn main(): i32 { 0 }\n")
             helpers = run / "types" / "source_helpers"
             helpers.mkdir()
-            (helpers / "module.mt").write_text("// unknown: invalid\n")
+            (helpers / "module.ny").write_text("// unknown: invalid\n")
             self.assertEqual(
                 [case.name for case in source_runner.load_cases(
                     "run", root, pattern="^(alpha|wanted)$")],
@@ -322,7 +322,7 @@ class SchedulingTests(unittest.TestCase):
                                if not scheduling.select(
                                    source_runner.PROFILES, lambda profile: f"ignored-{number}:{profile}",
                                    index, 7))
-                path = run / "syntax" / f"{ignored}.mt"
+                path = run / "syntax" / f"{ignored}.ny"
                 path.write_text("// unknown: invalid\n")
                 cases = source_runner.load_cases("run", root, shard_index=index, shard_count=7)
                 expected = bool(scheduling.select(
@@ -333,18 +333,18 @@ class SchedulingTests(unittest.TestCase):
     def test_source_imported_diagnostics_keep_exact_error_contract(self):
         root = OUTPUT / "source-imported-diagnostics"
         root.mkdir(parents=True, exist_ok=True)
-        source = root / "case.mt"
+        source = root / "case.ny"
         source.write_text(
-            "// expect-error-source: core\\num.mt\n"
+            "// expect-error-source: core\\num.ny\n"
             "// expect-error: constant 2840:23 panic during constant evaluation\n"
             "// expect-error-count: 1\ninvalid\n")
         case = source_runner.parse_case(source, "fail")
         for path, phase, message, accepted in (
-                ("/frozen/library/core/num.mt", "constant", "panic during constant evaluation", True),
-                (r"C:\frozen\library\core\num.mt", "constant", "panic during constant evaluation", True),
-                ("/frozen/library/notcore/num.mt", "constant", "panic during constant evaluation", False),
-                ("/frozen/library/core/num.mt", "type", "panic during constant evaluation", False),
-                ("/frozen/library/core/num.mt", "constant", "different failure", False)):
+                ("/frozen/library/core/num.ny", "constant", "panic during constant evaluation", True),
+                (r"C:\frozen\library\core\num.ny", "constant", "panic during constant evaluation", True),
+                ("/frozen/library/notcore/num.ny", "constant", "panic during constant evaluation", False),
+                ("/frozen/library/core/num.ny", "type", "panic during constant evaluation", False),
+                ("/frozen/library/core/num.ny", "constant", "different failure", False)):
             with self.subTest(path=path, phase=phase, message=message):
                 result = subprocess.CompletedProcess(
                     [], 1, "", f"{path}:2840:23: error[{phase}]: {message}\n")
@@ -363,10 +363,10 @@ class SchedulingTests(unittest.TestCase):
             root = Path(temporary)
             helpers = root / "source_helpers"
             helpers.mkdir()
-            module, child = helpers / "module.mt", helpers / "poll.mt"
+            module, child = helpers / "module.ny", helpers / "poll.ny"
             module.write_text("module poll;\n")
             child.write_text("pub fn value(): i32 { 1 }\n")
-            source = root / "case.mt"
+            source = root / "case.ny"
             source.write_text("module source_helpers;\nfn main(): i32 { 0 }\n")
 
             def run(command, **kwargs):
@@ -440,13 +440,13 @@ class SchedulingTests(unittest.TestCase):
             root = Path(temporary)
             compiler = root / "compiler"
             compiler.write_bytes(b"compiler")
-            repeated = root / "repeated.mt"
+            repeated = root / "repeated.ny"
             repeated.write_text("// profiles: debug release debug\nfn main() { 0 }\n")
             self.assertEqual(source_runner.parse_case(repeated, "run").profiles,
                              ("debug", "release"))
             cases = []
             for name in ("alpha", "beta"):
-                path = root / f"{name}.mt"
+                path = root / f"{name}.ny"
                 path.write_text("invalid\n")
                 cases.append(source_runner.Case(
                     name, path, "fail", ("debug", "release"), [], None,
@@ -457,7 +457,7 @@ class SchedulingTests(unittest.TestCase):
             (history / "evidence.json").write_text(json.dumps({"commands": [
                 {"command": [str(compiler), "build", str(cases[1].path),
                              "--profile", "release"], "elapsed_seconds": 30},
-                {"command": ["malformed", "build", "source.mt", "--profile"]}]}))
+                {"command": ["malformed", "build", "source.ny", "--profile"]}]}))
 
             def run(command, **kwargs):
                 barrier.wait()
@@ -492,7 +492,7 @@ class SchedulingTests(unittest.TestCase):
             compiler.write_text("""#!/usr/bin/env python3
 import os, sys, time
 from pathlib import Path
-owner = Path(os.environ["METTLE_CACHE_DIR"]).parent
+owner = Path(os.environ["NYLON_CACHE_DIR"]).parent
 if Path.cwd() != owner:
     sys.exit("working directory escaped case")
 (owner / "owner").write_text(str(os.getppid()))
@@ -506,9 +506,9 @@ while len(list(arrivals.iterdir())) < 2:
     time.sleep(0.01)
 if (Path(__file__).parent / "fail").exists():
     sys.exit("intentional worker failure")
-lock = Path(sys.argv[2]) / "lock.mettle"
+lock = Path(sys.argv[2]) / "nylon.lock"
 if "--locked" in sys.argv or (lock.exists() and lock.read_text() != "version: 3\\n"):
-    sys.exit("lock.mettle")
+    sys.exit("nylon.lock")
 lock.write_text("version: 3\\n")
 """)
             compiler.chmod(0o755)
@@ -518,9 +518,9 @@ lock.write_text("version: 3\\n")
                 [str(compiler), str(output), str(fixtures), selection, "-j", "2"]), 0)
             names = ("missing_lock_locked", "lock_corruption")
             self.assertEqual(len({(output / name / "owner").read_text() for name in names}), 2)
-            self.assertFalse((fixtures / "path-dependency/app/lock.mettle").exists())
-            self.assertFalse((output / names[0] / "path-dependency/app/lock.mettle").exists())
-            self.assertEqual((output / names[1] / "path-dependency/app/lock.mettle").read_text(),
+            self.assertFalse((fixtures / "path-dependency/app/nylon.lock").exists())
+            self.assertFalse((output / names[0] / "path-dependency/app/nylon.lock").exists())
+            self.assertEqual((output / names[1] / "path-dependency/app/nylon.lock").read_text(),
                              "version: 99\n")
             (root / "fail").touch()
             self.assertEqual(package_runner.main(
@@ -539,7 +539,7 @@ class MachineOracleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=OUTPUT) as temporary:
             root = Path(temporary)
             compiler, cxx, runtime, callbacks = [root / name for name in
-                                                ("mettle", "clang++", "runtime.a", "callbacks.a")]
+                                                ("nylon", "clang++", "runtime.a", "callbacks.a")]
             for path in (compiler, cxx, runtime, callbacks):
                 path.write_bytes(b"fixture")
             names = ("machine-target-guarded-wide-vector-c-physical-abi",
@@ -608,8 +608,8 @@ class DebuggerTests(unittest.TestCase):
     def test_registered_sum_summaries_render_native_variants(self):
         fake_lldb = SimpleNamespace(SBError=Mock())
         fake_lldb.SBError.return_value.Success.return_value = True
-        path = Path(__file__).parent / "debug" / "mettle_lldb.py"
-        spec = importlib.util.spec_from_file_location("mettle_lldb", path)
+        path = Path(__file__).parent / "debug" / "nylon_lldb.py"
+        spec = importlib.util.spec_from_file_location("nylon_lldb", path)
         module = importlib.util.module_from_spec(spec)
         with patch.dict(sys.modules, {"lldb": fake_lldb}):
             spec.loader.exec_module(module)
@@ -642,11 +642,11 @@ class LinuxOracleTests(unittest.TestCase):
         original, staged = directory / "original", directory / "staged"
         original.mkdir(parents=True, exist_ok=True)
         staged.mkdir(parents=True, exist_ok=True)
-        source = original / "main.mt"
+        source = original / "main.ny"
         source.write_text('module source_helpers;\nfn main(): i32 { 0 }\n')
         helpers = {
-            "source_helpers/module.mt": b"module nested;\r\n",
-            "source_helpers/nested/module.mt": b"pub fn answer(): i32 { 42 }\n",
+            "source_helpers/module.ny": b"module nested;\r\n",
+            "source_helpers/nested/module.ny": b"pub fn answer(): i32 { 42 }\n",
         }
         for name, content in helpers.items():
             path = original / name
@@ -655,13 +655,13 @@ class LinuxOracleTests(unittest.TestCase):
         case = SimpleNamespace(path=source, output={"stdout": "answer=42\n",
                                                    "stderr": "diagnostic"})
         inputs = linux.stage_source_inputs(case, staged)
-        self.assertEqual((staged / "source.mt").read_bytes(), source.read_bytes())
+        self.assertEqual((staged / "source.ny").read_bytes(), source.read_bytes())
         self.assertEqual(inputs["output"], case.output)
         self.assertEqual(inputs["source_dependencies"], {
             name: hashlib.sha256(content).hexdigest() for name, content in helpers.items()})
         for name, content in helpers.items():
             self.assertEqual((staged / name).read_bytes(), content)
-        nested = "source_helpers/nested/module.mt"
+        nested = "source_helpers/nested/module.ny"
         (original / nested).write_bytes(b"pub fn answer(): i32 { 43 }\n")
         updated = linux.stage_source_inputs(case, staged)
         self.assertNotEqual(updated["source_dependencies"][nested],
@@ -674,7 +674,7 @@ class LinuxOracleTests(unittest.TestCase):
         program.write_bytes(b"mock linked artifact")
         case = source_runner.parse_case(
             linux.ROOT / "tests" / "source" / "run" /
-            "library" / "macros" / "i13-macro-equivalents-panic-print.mt", "run")
+            "library" / "macros" / "i13-macro-equivalents-panic-print.ny", "run")
         request = {"object": "source.o", "program": str(program), "expected": 0,
                    "output": case.output}
         for stdout, stderr, accepted in (
@@ -756,8 +756,8 @@ class UnicodeGeneratorTests(unittest.TestCase):
             path = ucd / "extracted" / name if name == "DerivedGeneralCategory.txt" else ucd / name
             path.write_text(text, encoding="utf-8")
         generated = unicode.render_module(unicode.read_inputs(ucd))
-        (directory / "data.mt").write_text(generated, encoding="utf-8")
-        entry = directory / "main.mt"
+        (directory / "data.ny").write_text(generated, encoding="utf-8")
+        entry = directory / "main.ny"
         entry.write_text("""module data
 fn main(): i32 {
     if !data.is_debug_escape(0u32, false) { return 1 }

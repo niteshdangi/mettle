@@ -4,9 +4,9 @@
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
 
-namespace mettle::driver {
+namespace nylon::driver {
 namespace {
-llvm::json::Value syntax(const mettle::Node &node) {
+llvm::json::Value syntax(const nylon::Node &node) {
   llvm::json::Array children;
   for (const auto &child : node.children)
     children.push_back(syntax(*child));
@@ -56,4 +56,4 @@ void inspect(const Module &tree) {
                                            {"aliases", std::move(aliases)},
                                            {"products", std::move(products)}}));
 }
-} // namespace mettle::driver
+} // namespace nylon::driver

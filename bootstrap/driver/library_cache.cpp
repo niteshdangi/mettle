@@ -29,7 +29,7 @@
 #include <unistd.h>
 #endif
 
-namespace mettle::driver {
+namespace nylon::driver {
 namespace {
 class SnapshotWatch {
 public:
@@ -411,7 +411,7 @@ collectInputs(const std::filesystem::path &directory,
   std::sort(paths.begin(), paths.end());
   packages::Sha256 hash;
   auto field = [&](std::string_view value) { hashField(hash, value); };
-  field("mettle-checked-library-inputs-1");
+  field("nylon-checked-library-inputs-1");
   hashConfiguration(hash, root, configuration);
   LibraryInputs inputs;
   for (const auto &path : paths) {
@@ -419,7 +419,7 @@ collectInputs(const std::filesystem::path &directory,
     if (error)
       return fail("cannot inspect " + path.string() + ": " + error.message());
     if (!fs::is_directory(status) && !fs::is_symlink(status) &&
-        path.extension() != ".mt")
+        path.extension() != ".ny")
       continue;
     stamped.push_back(path);
     auto canonical = fs::canonical(path, error);
@@ -437,7 +437,7 @@ collectInputs(const std::filesystem::path &directory,
     }
     if (error || !fs::is_regular_file(canonical, error))
       return fail("unsupported source entry: " + path.string());
-    if (path.extension() != ".mt") {
+    if (path.extension() != ".ny") {
       field("non-source-link");
       continue;
     }
@@ -470,7 +470,7 @@ collectInputs(const std::filesystem::path &directory,
   inputs.key = hash.finish();
   if (snapshot) {
     std::string record;
-    putField(record, "mettle-library-snapshot-1");
+    putField(record, "nylon-library-snapshot-1");
     putField(record, inputs.key);
     putField(record, std::to_string(inputs.digests.size()));
     for (const auto &[name, digest] : inputs.digests) {
@@ -514,7 +514,7 @@ shippedLibrarySelector(const std::filesystem::path &directory,
   if (root.empty())
     root = fs::weakly_canonical(directory, error);
   return error ? std::string()
-               : selector("mettle-shipped-library-selector-1", root,
+               : selector("nylon-shipped-library-selector-1", root,
                           configuration);
 }
 
@@ -524,14 +524,14 @@ librarySnapshotSelector(const std::filesystem::path &directory,
   std::error_code error;
   auto root = std::filesystem::weakly_canonical(directory, error);
   return error ? std::string()
-               : selector("mettle-library-snapshot-selector-1", root,
+               : selector("nylon-library-snapshot-selector-1", root,
                           configuration);
 }
 
 std::optional<LibraryInputs> restoreLibraryInputs(std::string_view record) {
   std::string_view value, stamp;
   std::size_t digests = 0, stamps = 0;
-  if (!takeField(record, value) || value != "mettle-library-snapshot-1" ||
+  if (!takeField(record, value) || value != "nylon-library-snapshot-1" ||
       !takeField(record, value) || !takeCount(record, digests) || !digests)
     return std::nullopt;
   LibraryInputs inputs;
@@ -618,4 +618,4 @@ collectLibraryInputs(const std::filesystem::path &directory,
                      std::string &problem, std::string *snapshot) {
   return collectInputs(directory, configuration, problem, nullptr, snapshot);
 }
-} // namespace mettle::driver
+} // namespace nylon::driver

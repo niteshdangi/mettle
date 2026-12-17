@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-namespace mettle::expansion {
+namespace nylon::expansion {
 // One derive named by an `@derive(...)` attribute.
 struct DeriveRequest {
   std::string name;
@@ -30,4 +30,4 @@ std::vector<DeriveRequest> deriveRequests(const Attribute &attribute,
 void generateDerives(Module &module, std::size_t product,
                      const std::vector<DeriveRequest> &requests,
                      Diagnostics &diagnostics, const SourceAllocator &allocate);
-} // namespace mettle::expansion
+} // namespace nylon::expansion

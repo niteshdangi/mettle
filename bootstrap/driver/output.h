@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-namespace mettle::driver {
+namespace nylon::driver {
 class BuildInputs;
 struct PackageObject {
   std::string identity, source, key;
@@ -32,4 +32,4 @@ int emit(const Options &options, const Source &source,
          const std::vector<PackageObject> &packageObjects = {},
          packages::Store *store = nullptr,
          std::function<void()> releaseProgram = {});
-} // namespace mettle::driver
+} // namespace nylon::driver

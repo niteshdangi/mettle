@@ -6,7 +6,7 @@
 #include <set>
 #include <tuple>
 
-namespace mettle::lowering {
+namespace nylon::lowering {
 void opaqueAdapters(ir::Program &program, TypeStore &types,
                     const interfaces::Database &database,
                     Diagnostics &diagnostics) {
@@ -419,4 +419,4 @@ void erasedAdapters(ir::Program &program, TypeStore &types,
   }
   callableContracts(program, firstAdapter);
 }
-} // namespace mettle::lowering
+} // namespace nylon::lowering

@@ -10,14 +10,14 @@
 #include <utility>
 #include <vector>
 
-namespace mettle::pipeline {
+namespace nylon::pipeline {
 class FunctionQueries;
 }
-namespace mettle::driver {
+namespace nylon::driver {
 class LibraryQueries;
 struct Options {
   Options();
-  // `mettle fmt FILE...` and `mettle doc PATH...`: `input` is the first path,
+  // `nylon fmt FILE...` and `nylon doc PATH...`: `input` is the first path,
   // `moreInputs` the rest.
   std::vector<std::string> moreInputs;
   bool check = false;
@@ -28,7 +28,7 @@ struct Options {
   // `-g`: source-level DWARF (not implied by any profile, so default output
   // stays byte-identical).
   bool debugInfo = false;
-  // Package builds (the input is a package directory or its package.mettle).
+  // Package builds (the input is a package directory or its nylon.pkg).
   std::string entry;
   // Requested features: a package's solver input, or for a single source
   // file the features that `@cfg(feature = "...")` tests.
@@ -54,7 +54,7 @@ struct Options {
   std::shared_ptr<pipeline::FunctionQueries> functionQueries;
   // Link libraries requested by build scripts.
   std::vector<std::string> extraLibraries;
-  // `mettle run`: arguments after `--`. `mettle test`/`bench`: name filters,
+  // `nylon run`: arguments after `--`. `nylon test`/`bench`: name filters,
   // selection, output format and test timeout. Internally a test or benchmark
   // build selects the harness entry (`test`, `bench`; empty for ordinary
   // builds).
@@ -63,14 +63,14 @@ struct Options {
   std::string format = "human";
   unsigned jobs = 0;
   std::optional<unsigned> timeoutSeconds;
-  // `mettle test --doc` runs only the doctests; `mettle doc --private` also
+  // `nylon test --doc` runs only the doctests; `nylon doc --private` also
   // documents items that are not `pub`.
   bool docOnly = false, documentPrivate = false;
   bool unitTests = false;
   std::string harness;
   bool library = false, emitExplicit = false;
   std::vector<std::string> emits;
-  // `mettle lint`: (level, rule) from `--allow|--warn|--deny RULE`, in order;
+  // `nylon lint`: (level, rule) from `--allow|--warn|--deny RULE`, in order;
   // the rule `warnings` selects every rule not named otherwise.
   std::vector<std::pair<std::string, std::string>> lintLevels;
 };
@@ -79,4 +79,4 @@ void usage();
 int run(const Options &options);
 // The package-plan request for `options`, with Git checkouts via system `git`.
 packages::Request packageRequest(const Options &options);
-} // namespace mettle::driver
+} // namespace nylon::driver

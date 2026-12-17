@@ -24,7 +24,7 @@
 #include <set>
 #include <tuple>
 
-namespace mettle::backend {
+namespace nylon::backend {
 namespace {
 enum class BinaryOperation : std::uint16_t {
   Unknown,
@@ -94,7 +94,7 @@ public:
           const DebugInfoRequest *sourceInfo)
       : program(verified.program()), plans(verified.cleanupPlans()),
         context(context), partition(std::move(partition)),
-        module(std::make_unique<llvm::Module>("mettle", context)),
+        module(std::make_unique<llvm::Module>("nylon", context)),
         builder(context),
         lowering{program, context, *module, builder, functions, {}},
         abi(lowering, program.target.arch != TargetArch::Unknown
@@ -114,10 +114,10 @@ public:
       llvm::report_fatal_error(llvm::Twine(llvm::toString(std::move(error))));
     module->setDataLayout(*layout);
     module->setTargetTriple(llvm::Triple(triple));
-    module->addModuleFlag(llvm::Module::Error, "mettle.pointer.width", 64);
+    module->addModuleFlag(llvm::Module::Error, "nylon.pointer.width", 64);
     if (!program.target.triple.empty())
       module->addModuleFlag(
-          llvm::Module::Error, "mettle.target.triple",
+          llvm::Module::Error, "nylon.target.triple",
           llvm::MDString::get(context, program.target.triple));
     lowering.freestanding = freestanding;
     if (debug)
@@ -157,7 +157,7 @@ public:
   std::unique_ptr<llvm::Module> build() {
     for (std::size_t i = 0; i < program.statics.size(); ++i) {
       const auto &storage = program.statics[i];
-      auto name = storage.externalName.empty() ? "mettle.static." + storage.name
+      auto name = storage.externalName.empty() ? "nylon.static." + storage.name
                                                : storage.externalName;
       auto *global = module->getNamedGlobal(name);
       const bool owns = ownsStatic(i);
@@ -232,11 +232,11 @@ public:
             f.blocks.empty() || (partition.split && !ownsFunction(index))
                 ? llvm::GlobalValue::ExternalLinkage
                 : llvm::GlobalValue::InternalLinkage,
-            "mettle.abi." + f.name, *module);
+            "nylon.abi." + f.name, *module);
       } else if (availableExternally(index))
         function = llvm::cast<llvm::Function>(
             module
-                ->getOrInsertFunction("mettle." + displayPath(f.name),
+                ->getOrInsertFunction("nylon." + displayPath(f.name),
                                       signature)
                 .getCallee());
       else
@@ -247,7 +247,7 @@ public:
                       partition.split && !privateCopy(index)
                           ? llvm::GlobalValue::ExternalLinkage
                           : llvm::GlobalValue::InternalLinkage,
-                      "mettle." + displayPath(f.name), *module)
+                      "nylon." + displayPath(f.name), *module)
                 : llvm::cast<llvm::Function>(
                       module->getOrInsertFunction(f.externalName, signature)
                           .getCallee());
@@ -291,9 +291,9 @@ public:
           family.resize(arguments);
         auto *metadata =
             llvm::MDNode::get(context, llvm::MDString::get(context, family));
-        function->setMetadata("mettle.codegen.family", metadata);
+        function->setMetadata("nylon.codegen.family", metadata);
         if (externals[index])
-          externals[index]->setMetadata("mettle.codegen.family", metadata);
+          externals[index]->setMetadata("nylon.codegen.family", metadata);
       }
       functions.push_back(function);
     }
@@ -361,7 +361,7 @@ public:
           builder.CreateRet(builder.CreateCall(functions[i], arguments));
           break;
         }
-        auto *callback = lowering.callback("mettle.main");
+        auto *callback = lowering.callback("nylon.main");
         auto saved = builder.saveIP();
         builder.SetInsertPoint(
             llvm::BasicBlock::Create(context, "entry", callback));
@@ -373,7 +373,7 @@ public:
         builder.CreateStore(builder.getInt32(0), resultSlot);
         // A nonzero runtime status (uncaught source panic) replaces the result.
         auto *status = builder.CreateCall(
-            lowering.runtime("mettle_rt_main", builder.getInt32Ty(),
+            lowering.runtime("nylon_rt_main", builder.getInt32Ty(),
                              {builder.getPtrTy(), builder.getPtrTy()}),
             {resultSlot, callback});
         builder.CreateRet(builder.CreateSelect(
@@ -499,7 +499,7 @@ private:
       llvm::report_fatal_error("async body contains its own state");
     auto frame = std::make_unique<CleanupFrame>(
         lowering, program.functions[body], plans.at(body),
-        "mettle.coroutine." + program.functions[body].name);
+        "nylon.coroutine." + program.functions[body].name);
     if (partition.split && !partition.library)
       for (auto *callback : {frame->body(), frame->unwind()}) {
         callback->setLinkage(llvm::GlobalValue::ExternalLinkage);
@@ -594,7 +594,7 @@ private:
           *module, llvm::ArrayType::get(builder.getInt8Ty(), text.size()), true,
           llvm::GlobalValue::PrivateLinkage,
           llvm::ConstantDataArray::getString(context, text, false),
-          "mettle.text");
+          "nylon.text");
       global->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
       global->setAlignment(llvm::Align(1));
     }
@@ -630,7 +630,7 @@ private:
             builder.getInt64(position.line), builder.getInt64(position.column)};
   }
   llvm::GlobalVariable *typeIdentityGlobal(const std::string &identity) {
-    const auto symbol = "mettle.type_id." + identity;
+    const auto symbol = "nylon.type_id." + identity;
     auto *global = module->getNamedGlobal(symbol);
     if (!global) {
       global = new llvm::GlobalVariable(*module, builder.getInt8Ty(), true,
@@ -822,7 +822,7 @@ private:
         llvm::ArrayType::get(builder.getPtrTy(), entries.size()), entries);
     auto *table = new llvm::GlobalVariable(
         *module, initializer->getType(), true,
-        llvm::GlobalValue::PrivateLinkage, initializer, "mettle.witness");
+        llvm::GlobalValue::PrivateLinkage, initializer, "nylon.witness");
     witnesses.emplace(std::move(key), table);
     return table;
   }
@@ -849,7 +849,7 @@ private:
     if (!global) {
       global = new llvm::GlobalVariable(*module, callerType(), true,
                                         llvm::GlobalValue::PrivateLinkage,
-                                        initializer, "mettle.caller.location");
+                                        initializer, "nylon.caller.location");
       global->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
     }
     return global;
@@ -868,7 +868,7 @@ private:
     auto *shim = llvm::Function::Create(
         llvm::FunctionType::get(physical->getReturnType(), parameters, false),
         llvm::GlobalValue::LinkOnceODRLinkage,
-        "mettle.caller.shim." + displayPath(source.name), *module);
+        "nylon.caller.shim." + displayPath(source.name), *module);
     shim->setVisibility(llvm::GlobalValue::HiddenVisibility);
     shim->setDSOLocal(true);
     if (!module->getTargetTriple().isOSBinFormatMachO())
@@ -995,7 +995,7 @@ private:
                                          builder.getPtrTy());
     auto *bridge = llvm::Function::Create(
         llvm::FunctionType::get(builder.getVoidTy(), parameters, false),
-        llvm::GlobalValue::InternalLinkage, "mettle.feature.call", *module);
+        llvm::GlobalValue::InternalLinkage, "nylon.feature.call", *module);
     targetAttributes(*bridge, program.target, callee.targetFeatures);
     bridge->addFnAttr(llvm::Attribute::NoInline);
     bridge->setUWTableKind(llvm::UWTableKind::Default);
@@ -1051,7 +1051,7 @@ private:
                                               parameters, contract.variadic);
     auto *thunk = llvm::Function::Create(
         signature, llvm::GlobalValue::InternalLinkage,
-        "mettle.pinned-witness." + std::to_string(pinnedWitnessThunks.size()),
+        "nylon.pinned-witness." + std::to_string(pinnedWitnessThunks.size()),
         *module);
     thunk->setUWTableKind(llvm::UWTableKind::Default);
     targetAttributes(*thunk, program.target, implementation.targetFeatures);
@@ -1167,7 +1167,7 @@ private:
           module.get(), llvm::Intrinsic::trap));
       return;
     }
-    auto function = lowering.runtime("mettle_rt_panic", builder.getVoidTy(),
+    auto function = lowering.runtime("nylon_rt_panic", builder.getVoidTy(),
                                      {builder.getInt32Ty()});
     llvm::cast<llvm::Function>(function.getCallee())
         ->addFnAttr(llvm::Attribute::NoReturn);
@@ -1190,7 +1190,7 @@ private:
       return;
     }
     auto function = lowering.runtime(
-        "mettle_rt_panic_message", builder.getVoidTy(),
+        "nylon_rt_panic_message", builder.getVoidTy(),
         {builder.getPtrTy(), builder.getInt64Ty(), builder.getPtrTy(),
          builder.getInt64Ty(), builder.getInt64Ty(), builder.getInt64Ty()});
     llvm::cast<llvm::Function>(function.getCallee())
@@ -2032,7 +2032,7 @@ private:
         return unit();
       }
       auto function = lowering.runtime(
-          "mettle_rt_panic_fmt", builder.getVoidTy(),
+          "nylon_rt_panic_fmt", builder.getVoidTy(),
           {builder.getPtrTy(), builder.getPtrTy(), builder.getPtrTy(),
            builder.getInt64Ty(), builder.getInt64Ty(), builder.getInt64Ty()});
       llvm::cast<llvm::Function>(function.getCallee())
@@ -3905,7 +3905,7 @@ private:
                     module.get(), llvm::Intrinsic::vaend, {builder.getPtrTy()}),
                 {storage});
           } else
-            result = mettle::targetOperation(n.text)
+            result = nylon::targetOperation(n.text)
                          ? backend::targetOperation(lowering, n, arguments)
                          : machine(n, arguments);
           for (auto operand : n.operands)
@@ -4137,7 +4137,7 @@ private:
             for (auto *argument : arguments)
               members.push_back(argument->getType());
             auto *contextType = llvm::StructType::get(context, members);
-            auto *callback = lowering.callback("mettle.catch");
+            auto *callback = lowering.callback("nylon.catch");
             targetAttributes(*callback, program.target,
                              program.functions[n.callee].targetFeatures);
             auto saved = builder.saveIP();
@@ -4164,7 +4164,7 @@ private:
                   arguments[i],
                   builder.CreateStructGEP(contextType, callContext, i));
             result = builder.CreateCall(
-                lowering.runtime("mettle_rt_catch", builder.getInt32Ty(),
+                lowering.runtime("nylon_rt_catch", builder.getInt32Ty(),
                                  {builder.getPtrTy(), builder.getPtrTy()}),
                 {callContext, callback});
           } else {
@@ -4336,7 +4336,7 @@ private:
       static const std::string message =
           "async future polled after completion or panic";
       auto function = lowering.runtime(
-          "mettle_rt_panic_message", builder.getVoidTy(),
+          "nylon_rt_panic_message", builder.getVoidTy(),
           {builder.getPtrTy(), builder.getInt64Ty(), builder.getPtrTy(),
            builder.getInt64Ty(), builder.getInt64Ty(), builder.getInt64Ty()});
       llvm::cast<llvm::Function>(function.getCallee())
@@ -4366,4 +4366,4 @@ lower(const ir::VerifiedProgram &program, llvm::LLVMContext &context,
   lowerer.checked = checked;
   return lowerer.run();
 }
-} // namespace mettle::backend
+} // namespace nylon::backend

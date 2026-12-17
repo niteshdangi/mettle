@@ -17,16 +17,16 @@
 #include <thread>
 #include <tuple>
 
-mettle::ir::VerifiedProgram::VerifiedProgram(
+nylon::ir::VerifiedProgram::VerifiedProgram(
     Program program, std::unique_ptr<const std::vector<cleanup::Plan>> plans)
     : value(std::move(program)), plans(std::move(plans)) {}
-mettle::ir::VerifiedProgram::VerifiedProgram(VerifiedProgram &&) noexcept =
+nylon::ir::VerifiedProgram::VerifiedProgram(VerifiedProgram &&) noexcept =
     default;
-mettle::ir::VerifiedProgram &
-mettle::ir::VerifiedProgram::operator=(VerifiedProgram &&) noexcept = default;
-mettle::ir::VerifiedProgram::~VerifiedProgram() = default;
+nylon::ir::VerifiedProgram &
+nylon::ir::VerifiedProgram::operator=(VerifiedProgram &&) noexcept = default;
+nylon::ir::VerifiedProgram::~VerifiedProgram() = default;
 
-namespace mettle::pipeline {
+namespace nylon::pipeline {
 static std::function<std::optional<ir::Function>(std::size_t)>
 bodyLoader(const ir::Program &program, const lowering::ImportedBodies *bodies,
            Diagnostics &diagnostics) {
@@ -992,4 +992,4 @@ compile(Module module, Diagnostics &diagnostics, bool requireEntry,
     return std::nullopt;
   return compile(std::move(*prepared), diagnostics);
 }
-} // namespace mettle::pipeline
+} // namespace nylon::pipeline

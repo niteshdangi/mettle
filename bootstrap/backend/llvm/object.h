@@ -11,11 +11,11 @@ namespace llvm {
 class Module;
 }
 
-namespace mettle {
+namespace nylon {
 class TypeStore;
 }
 
-namespace mettle::backend {
+namespace nylon::backend {
 
 // The target used when none is requested. On Darwin ARM64 it carries the
 // documented deployment target instead of the host kernel version.
@@ -52,4 +52,4 @@ llvm::Error partitionObjectModule(llvm::Module &module,
                                   llvm::StringRef symbolNamespace,
                                   UnitConsumer consume);
 
-} // namespace mettle::backend
+} // namespace nylon::backend

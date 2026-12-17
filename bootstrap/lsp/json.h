@@ -7,7 +7,7 @@
 #include <utility>
 #include <vector>
 
-namespace mettle::lsp {
+namespace nylon::lsp {
 // A JSON value (RFC 8259). Objects keep member order; lookup returns the first
 // member of a name. Integers that fit 64 bits stay exact.
 class Json {
@@ -52,4 +52,4 @@ private:
   Object members;
   void write(std::string &out) const;
 };
-} // namespace mettle::lsp
+} // namespace nylon::lsp

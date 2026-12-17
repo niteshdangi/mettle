@@ -9,7 +9,7 @@
 #include <tuple>
 #include <utility>
 
-namespace mettle {
+namespace nylon {
 static bool literalDiscriminant(const Node &node) {
   const Node *value = &node;
   while (value->kind == Kind::Group)
@@ -604,4 +604,4 @@ void Checker::machineDeclarations() {
     }
   }
 }
-} // namespace mettle
+} // namespace nylon

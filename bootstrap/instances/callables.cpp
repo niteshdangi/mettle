@@ -1,6 +1,6 @@
 #include "instances/callables.h"
 
-namespace mettle::instances {
+namespace nylon::instances {
 ir::Function callableContract(Type type, const TypeStore &types) {
   const auto &signature = types.callable(type);
   ir::Function function{"<callable-contract-" + std::to_string(type.index()) +
@@ -11,7 +11,7 @@ ir::Function callableContract(Type type, const TypeStore &types) {
                         {},
                         0};
   function.externalName =
-      "mettle.callable.contract." + std::to_string(type.index());
+      "nylon.callable.contract." + std::to_string(type.index());
   function.indirectContract = true;
   function.abi = signature.abi;
   function.variadic = signature.variadic;
@@ -94,4 +94,4 @@ ir::Function callableAdapter(Type receiver, Type contract, int callee,
   }
   return function;
 }
-} // namespace mettle::instances
+} // namespace nylon::instances

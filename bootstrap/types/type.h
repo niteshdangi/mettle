@@ -21,7 +21,7 @@
 #include <variant>
 #include <vector>
 
-namespace mettle {
+namespace nylon {
 class TypeId {
 public:
   constexpr TypeId() = default;
@@ -1013,4 +1013,4 @@ std::string displayType(const TypeStore &types, Type type,
                         std::span<const Type> namesInMessage = {});
 std::optional<std::vector<std::pair<std::uint32_t, Type>>>
 staticConstantFields(const TypeStore &types, const StaticConstant &constant);
-} // namespace mettle
+} // namespace nylon

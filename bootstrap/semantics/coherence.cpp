@@ -6,7 +6,7 @@
 #include <functional>
 #include <stdexcept>
 
-namespace mettle::interfaces {
+namespace nylon::interfaces {
 namespace {
 Type resolve(Type type, const std::vector<TypeBinding> &bindings,
              TypeStore &types) {
@@ -695,4 +695,4 @@ bool Solver::coherent() {
   }
   return valid;
 }
-} // namespace mettle::interfaces
+} // namespace nylon::interfaces

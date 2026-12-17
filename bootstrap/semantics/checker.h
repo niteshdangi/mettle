@@ -15,7 +15,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace mettle {
+namespace nylon {
 std::vector<LexicalNameSyntax> resultSourceNames(const TypeSyntax &result,
                                                  const TypeSyntax &error = {});
 class Checker {
@@ -714,4 +714,4 @@ private:
     return checked.patterns[&pattern];
   }
 };
-} // namespace mettle
+} // namespace nylon

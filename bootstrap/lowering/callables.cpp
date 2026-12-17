@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <tuple>
 
-namespace mettle::lowering {
+namespace nylon::lowering {
 using ir::Access;
 using ir::Exit;
 using ir::Op;
@@ -49,7 +49,7 @@ void callableContracts(ir::Program &program, std::size_t firstFunction) {
   }
   for (auto &[identity, index] : contracts) {
     const auto &[type, regionSignature, twoPhase, local] = identity;
-    auto name = "mettle.indirect." + std::to_string(type.index());
+    auto name = "nylon.indirect." + std::to_string(type.index());
     if (regionSignature != Type::Unknown)
       name += ".region." + std::to_string(regionSignature.index());
     if (twoPhase)
@@ -385,4 +385,4 @@ Builder::Value Builder::indirectCallExpression(const Node &node) {
     terminate({Exit::Unreachable});
   return track(value, node.span);
 }
-} // namespace mettle::lowering
+} // namespace nylon::lowering

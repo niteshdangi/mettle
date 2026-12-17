@@ -11,7 +11,7 @@
 #include <iterator>
 #include <set>
 
-namespace mettle::backend {
+namespace nylon::backend {
 namespace {
 bool known(Span span) { return span.begin != 0 || span.end != 0; }
 
@@ -159,9 +159,9 @@ DebugInfo::DebugInfo(llvm::Module &module, const ir::Program &program,
   module.addModuleFlag(llvm::Module::Max, "Dwarf Version", 4);
   auto *root = info(0);
   rootFile = root ? root->file : dib.createFile("<unknown>", request.directory);
-  // Mettle has no DWARF language code; C11 is the closest data model.
+  // nylon has no DWARF language code; C11 is the closest data model.
   unit = dib.createCompileUnit(
-      llvm::DISourceLanguageName(llvm::dwarf::DW_LANG_C11), rootFile, "mettle",
+      llvm::DISourceLanguageName(llvm::dwarf::DW_LANG_C11), rootFile, "nylon",
       false, "", 0);
   subroutine = dib.createSubroutineType(
       dib.getOrCreateTypeArray(llvm::ArrayRef<llvm::Metadata *>()));
@@ -506,7 +506,7 @@ llvm::DIType *DebugInfo::build(Type type) {
             (descriptor.methodSlots.size() + parent + 5) * pointerBits,
             llvm::DINode::FlagZero, pointer));
       auto *table = dib.createStructType(
-          unit, "MettleWitness<" + displayPath(store.name(erased)) + ">",
+          unit, "NylonWitness<" + displayPath(store.name(erased)) + ">",
           rootFile, 0, tableBits, pointerBits, llvm::DINode::FlagZero, nullptr,
           dib.getOrCreateArray(tableMembers));
       members.push_back(dib.createMemberType(
@@ -816,4 +816,4 @@ void DebugInfo::finalize() {
   }
   dib.finalize();
 }
-} // namespace mettle::backend
+} // namespace nylon::backend

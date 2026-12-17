@@ -4,7 +4,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace mettle {
+namespace nylon {
 RegionStore::RegionStore() {
   regions.push_back({RegionKind::Unspecified, 0, 0, {}, {}});
   regions.push_back({RegionKind::Static, 0, 0, "static", {}});
@@ -124,4 +124,4 @@ RegionId RegionStore::substitute(RegionId region,
     source = substitute(source, bindings);
   return intersection(std::move(record.sources));
 }
-} // namespace mettle
+} // namespace nylon

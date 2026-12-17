@@ -11,7 +11,7 @@
 #include <tuple>
 #include <unordered_set>
 
-namespace mettle::ir {
+namespace nylon::ir {
 namespace {
 std::optional<Type> pinnedViewPayload(const TypeStore &types, Type type) {
   if (!types.isProduct(type) ||
@@ -1869,4 +1869,4 @@ bool verify(const Program &program, Diagnostics &diagnostics,
   }
   return true;
 }
-} // namespace mettle::ir
+} // namespace nylon::ir

@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <set>
 
-namespace mettle {
+namespace nylon {
 int Checker::join(Node &left, int a, Node &right, int b, Span span) {
   auto leftType = inference.value(a), rightType = inference.value(b);
   if (leftType != rightType && checked.types->isProduct(leftType) &&
@@ -226,4 +226,4 @@ void Checker::coerce(Node &expression, int actual, int expected, Span span) {
   }
   inference.equal(actual, expected, span, true);
 }
-} // namespace mettle
+} // namespace nylon

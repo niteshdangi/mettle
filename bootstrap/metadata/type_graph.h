@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-namespace mettle::metadata {
+namespace nylon::metadata {
 enum class ValidationMode { Eager, OnDemand, OnUse, Trusted };
 class InvalidMetadata final : public std::runtime_error {
 public:
@@ -57,4 +57,4 @@ importTypeGraph(TypeStore &types, std::span<const std::uint8_t> bytes,
                 ValidationMode validation = ValidationMode::Eager,
                 std::shared_ptr<const TypeGraphSymbols> retainedSymbols = {},
                 std::shared_ptr<const void> backing = {});
-} // namespace mettle::metadata
+} // namespace nylon::metadata

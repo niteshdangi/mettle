@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-namespace mettle {
+namespace nylon {
 template <class T> class Declarations {
   using Observer = std::function<void(std::size_t, std::shared_ptr<const T>)>;
   struct Batch;
@@ -701,4 +701,4 @@ template <class T> const std::shared_ptr<T> &Declarations<T>::Deferred::get() {
   });
   return current.value;
 }
-} // namespace mettle
+} // namespace nylon

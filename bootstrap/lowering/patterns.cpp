@@ -2,7 +2,7 @@
 #include <charconv>
 #include <functional>
 
-namespace mettle::lowering {
+namespace nylon::lowering {
 using ir::Op;
 void Builder::patternTest(const Pattern &pattern, const Place &place, int yes,
                           int no) {
@@ -497,4 +497,4 @@ Builder::Value Builder::whilePatternExpression(const Node &node) {
   }
   return unit();
 }
-} // namespace mettle::lowering
+} // namespace nylon::lowering

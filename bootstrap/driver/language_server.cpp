@@ -11,7 +11,7 @@
 #include <string>
 #include <utility>
 
-namespace mettle::driver {
+namespace nylon::driver {
 int languageServer(int argc, char **argv) {
   Options defaults;
   std::string library = defaults.libraryDirectory, triple = defaults.target;
@@ -54,7 +54,7 @@ int languageServer(int argc, char **argv) {
         return Source{canonical.generic_string(),
                       std::string(std::istreambuf_iterator<char>(file), {})};
       },
-      facts, METTLE_VERSION, backend::evaluateNumeric};
+      facts, NYLON_VERSION, backend::evaluateNumeric};
   return lsp::serve(std::cin, std::cout, server);
 }
-} // namespace mettle::driver
+} // namespace nylon::driver

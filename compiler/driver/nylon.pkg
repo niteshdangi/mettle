@@ -1,0 +1,10 @@
+name: "nylon-driver"
+version: "0.1.0"
+dependencies {
+    "nylon-backend-llvm": "../backend-llvm"
+    "nylon-editor": "../editor"
+    "nylon-foundation": "../foundation"
+    "nylon-packages": "../packages"
+    "nylon-pipeline": "../pipeline"
+    "nylon-syntax": "../syntax"
+}

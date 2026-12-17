@@ -4,13 +4,13 @@
 #include <memory>
 #include <vector>
 
-namespace mettle::cleanup {
+namespace nylon::cleanup {
 struct Plan;
 }
-namespace mettle::pipeline {
+namespace nylon::pipeline {
 class Compiler;
 }
-namespace mettle::ir {
+namespace nylon::ir {
 class VerifiedProgram {
 public:
   VerifiedProgram(VerifiedProgram &&) noexcept;
@@ -20,10 +20,10 @@ public:
   const std::vector<cleanup::Plan> &cleanupPlans() const { return *plans; }
 
 private:
-  friend class mettle::pipeline::Compiler;
+  friend class nylon::pipeline::Compiler;
   VerifiedProgram(Program program,
                   std::unique_ptr<const std::vector<cleanup::Plan>> plans);
   Program value;
   std::unique_ptr<const std::vector<cleanup::Plan>> plans;
 };
-} // namespace mettle::ir
+} // namespace nylon::ir

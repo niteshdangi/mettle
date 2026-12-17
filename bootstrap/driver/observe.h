@@ -5,7 +5,7 @@
 #include <utility>
 #include <vector>
 
-namespace mettle::driver {
+namespace nylon::driver {
 // Observations that host programs (build scripts, procedural macros) declare
 // as the inputs of a reproducible result.
 using Files = std::vector<std::pair<std::string, std::string>>;
@@ -22,4 +22,4 @@ std::string inputState(const std::filesystem::path &path);
 
 // `set:HASH` of the value of an environment variable, or `unset`.
 std::string variableState(const std::string &name);
-} // namespace mettle::driver
+} // namespace nylon::driver

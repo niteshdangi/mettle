@@ -4,13 +4,13 @@
 #include "driver/cache.h"
 #include "packages/sha256.h"
 #include "support/limits.h"
-#ifdef METTLE_CLANG_LINK_PLANNER
+#ifdef NYLON_CLANG_LINK_PLANNER
 #include "clang/Basic/Diagnostic.h"
 #include "clang/Driver/Compilation.h"
 #include "clang/Driver/Driver.h"
 #include "llvm/Support/VirtualFileSystem.h"
 #endif
-#ifdef METTLE_LLD_LINKER
+#ifdef NYLON_LLD_LINKER
 #include "lld/Common/Driver.h"
 #include "lld/Common/ErrorHandler.h"
 #endif
@@ -46,11 +46,11 @@
 #include <sched.h>
 #endif
 
-#ifdef METTLE_LLD_LINKER
+#ifdef NYLON_LLD_LINKER
 LLD_HAS_DRIVER(elf)
 #endif
 
-namespace mettle::driver {
+namespace nylon::driver {
 namespace {
 bool canOverlapNativeEmission() {
   if (!llvm::llvm_is_multithreaded())
@@ -121,10 +121,10 @@ bool sameRuntimeTarget(llvm::StringRef requested, llvm::StringRef runtime) {
 
 std::string runtimePath(const Options &options) {
   if (options.sanitizers.contains("address"))
-    return METTLE_RUNTIME_ASAN_PATH;
+    return NYLON_RUNTIME_ASAN_PATH;
   if (options.sanitizers.contains("thread"))
-    return METTLE_RUNTIME_TSAN_PATH;
-  return METTLE_RUNTIME_PATH;
+    return NYLON_RUNTIME_TSAN_PATH;
+  return NYLON_RUNTIME_PATH;
 }
 
 // Reports why the runtime library and native link are unavailable, if so.
@@ -132,8 +132,8 @@ std::optional<std::string> linkUnavailable(const Options &options,
                                            std::string &compiler,
                                            bool needsLinker = true) {
   const auto runtime = runtimePath(options);
-  if (!sameRuntimeTarget(options.target, METTLE_RUNTIME_TARGET))
-    return std::string("runtime is built for ") + METTLE_RUNTIME_TARGET +
+  if (!sameRuntimeTarget(options.target, NYLON_RUNTIME_TARGET))
+    return std::string("runtime is built for ") + NYLON_RUNTIME_TARGET +
            "; use --emit object and link with a target runtime";
   if (!llvm::sys::fs::exists(runtime))
     return std::string("runtime library ") + runtime + " is missing";
@@ -146,7 +146,7 @@ std::optional<std::string> linkUnavailable(const Options &options,
   return std::nullopt;
 }
 
-#ifdef METTLE_CLANG_LINK_PLANNER
+#ifdef NYLON_CLANG_LINK_PLANNER
 std::optional<std::vector<std::string>>
 planNativeLink(llvm::StringRef target, llvm::StringRef lld,
                llvm::ArrayRef<std::string> arguments) {
@@ -197,7 +197,7 @@ planNativeLink(llvm::StringRef target, llvm::StringRef lld,
 }
 #endif
 
-#ifdef METTLE_LLD_LINKER
+#ifdef NYLON_LLD_LINKER
 int linkInProcess(llvm::ArrayRef<std::string> arguments) {
   static std::mutex mutex;
   std::lock_guard lock(mutex);
@@ -211,7 +211,7 @@ int linkInProcess(llvm::ArrayRef<std::string> arguments) {
   std::cout << output;
   std::cerr << diagnostic;
   if (!result.canRunAgain) {
-    std::cerr << "mettle: error[link]: embedded linker cannot recover\n";
+    std::cerr << "nylon: error[link]: embedded linker cannot recover\n";
     std::cout.flush();
     std::cerr.flush();
     lld::exitLld(result.retCode ? result.retCode : 1);
@@ -221,7 +221,7 @@ int linkInProcess(llvm::ArrayRef<std::string> arguments) {
 #endif
 
 int ioFailure(const std::string &action, const std::error_code &error) {
-  std::cerr << "mettle: error[io]: " << action << ": " << error.message()
+  std::cerr << "nylon: error[io]: " << action << ": " << error.message()
             << '\n';
   return 1;
 }
@@ -236,7 +236,7 @@ std::string artifactSuffix(const std::string &format,
                               : "";
 }
 
-constexpr llvm::StringLiteral compressedArchiveMagic("mettle-ar-zstd");
+constexpr llvm::StringLiteral compressedArchiveMagic("nylon-ar-zstd");
 constexpr auto compressedArchiveHeaderSize =
     compressedArchiveMagic.size() + sizeof(std::uint64_t);
 
@@ -335,7 +335,7 @@ llvm::Error emitUnitArchive(llvm::Module &module, const Options &options,
                             std::vector<packages::Store::Artifact> &artifacts,
                             std::ostream &explain) {
   packages::Sha256 namespaceHash;
-  for (const auto &field : {std::string("mettle-object-units-3"), identity,
+  for (const auto &field : {std::string("nylon-object-units-3"), identity,
                             module.getSourceFileName()}) {
     namespaceHash.update(field);
     namespaceHash.update(std::string_view("\0", 1));
@@ -360,7 +360,7 @@ llvm::Error emitUnitArchive(llvm::Module &module, const Options &options,
   if (!found)
     return found.takeError();
   if (*found == packages::Store::Lookup::Corrupt && options.explain)
-    explain << "mettle: machine unit cache " << identity
+    explain << "nylon: machine unit cache " << identity
             << " entry corrupt, rebuilding\n";
   if (*found == packages::Store::Lookup::Hit) {
     auto buffer = llvm::MemoryBuffer::getFile(previousPath.string());
@@ -393,17 +393,17 @@ llvm::Error emitUnitArchive(llvm::Module &module, const Options &options,
   std::vector<std::optional<llvm::NewArchiveMember>> reusedMembers;
   std::deque<std::string> memberNames;
   std::size_t reused = 0, generated = 0;
-  if (auto error = mettle::backend::emitObjectUnits(
+  if (auto error = nylon::backend::emitObjectUnits(
           module, options.target, symbolNamespace, options.profile == "release",
-          [&](llvm::StringRef bitcode, mettle::backend::ObjectUnitKind kind)
+          [&](llvm::StringRef bitcode, nylon::backend::ObjectUnitKind kind)
               -> llvm::Expected<std::string> {
             packages::Sha256 hash;
             hash.update(bucketKey);
-            if (kind == mettle::backend::ObjectUnitKind::Unoptimized)
-              hash.update("mettle-unoptimized-object-unit-1");
+            if (kind == nylon::backend::ObjectUnitKind::Unoptimized)
+              hash.update("nylon-unoptimized-object-unit-1");
             hash.update(bitcode);
             memberNames.push_back(
-                (kind != mettle::backend::ObjectUnitKind::Optimized
+                (kind != nylon::backend::ObjectUnitKind::Optimized
                      ? "retained-"
                      : "") +
                 hash.finish() + ".o");
@@ -454,7 +454,7 @@ llvm::Error emitUnitArchive(llvm::Module &module, const Options &options,
   if (store)
     artifacts.push_back({bucketKey, output.str(), false});
   if (options.explain)
-    explain << "mettle: machine unit cache " << identity << " reused " << reused
+    explain << "nylon: machine unit cache " << identity << " reused " << reused
             << " generated " << generated << '\n';
   return llvm::Error::success();
 }
@@ -532,7 +532,7 @@ std::vector<PackageObject> libraryObjects(
         key == packageKeys.end() || key->second.empty())
       return {};
     packages::Sha256 hash;
-    for (const auto &field : {std::string("mettle-library-object-3"),
+    for (const auto &field : {std::string("nylon-library-object-3"),
                               compilerIdentity(), identity, key->second}) {
       hash.update(field);
       hash.update(std::string_view("\0", 1));
@@ -652,7 +652,7 @@ static int emitOne(const Options &options, const Source &source,
   auto inputPath = std::filesystem::weakly_canonical(source.path, fileError);
   if (!fileError && inputPath == std::filesystem::weakly_canonical(
                                      options.output, fileError)) {
-    std::cerr << "mettle: error[io]: output would overwrite the source\n";
+    std::cerr << "nylon: error[io]: output would overwrite the source\n";
     return 1;
   }
   std::string linker;
@@ -661,12 +661,12 @@ static int emitOne(const Options &options, const Source &source,
   const bool archive = options.emit == "static";
   if (nativeLink || (archive && !options.freestanding))
     if (auto reason = linkUnavailable(options, linker, nativeLink)) {
-      std::cerr << "mettle: error[link]: " << *reason << '\n';
+      std::cerr << "nylon: error[link]: " << *reason << '\n';
       return 1;
     }
   Temporary output;
-  if (auto error = output.create(options.output + ".mettle-%%%%%%")) {
-    std::cerr << "mettle: error[io]: cannot create output beside "
+  if (auto error = output.create(options.output + ".nylon-%%%%%%")) {
+    std::cerr << "nylon: error[io]: cannot create output beside "
               << options.output << ": " << error.message() << '\n';
     return 1;
   }
@@ -674,7 +674,7 @@ static int emitOne(const Options &options, const Source &source,
   bool checked = options.checks.value_or(!release);
   if (options.emit == "ir") {
     std::ostringstream stream;
-    mettle::ir::print(program.program(), stream);
+    nylon::ir::print(program.program(), stream);
     llvm::raw_fd_ostream out(output.path, fileError);
     if (fileError)
       return ioFailure("cannot open " + options.output, fileError);
@@ -699,7 +699,7 @@ static int emitOne(const Options &options, const Source &source,
         program.program().target.pointerBits != facts.pointerBits ||
         program.program().target.baseline != facts.baseline) {
       std::cerr
-          << "mettle: error[internal]: checked target facts disagree with "
+          << "nylon: error[internal]: checked target facts disagree with "
              "the selected backend target\n";
       return 1;
     }
@@ -720,23 +720,23 @@ static int emitOne(const Options &options, const Source &source,
     if (foreign &&
         !((target.getArch() == llvm::Triple::x86_64 && target.isOSLinux()) ||
           (target.getArch() == llvm::Triple::aarch64 && target.isOSDarwin()))) {
-      std::cerr << "mettle: error[feature]: this C ABI implementation supports "
+      std::cerr << "nylon: error[feature]: this C ABI implementation supports "
                    "Linux x86-64 and Darwin ARM64\n";
       return 1;
     }
     if (options.freestanding && foreignUnwind) {
-      std::cerr << "mettle: error[feature]: freestanding abort mode cannot "
+      std::cerr << "nylon: error[feature]: freestanding abort mode cannot "
                    "require a foreign unwind runtime\n";
       return 1;
     }
-    if (auto error = mettle::backend::checkTargetLayout(
+    if (auto error = nylon::backend::checkTargetLayout(
             *program.program().types, options.target)) {
-      std::cerr << "mettle: error[internal]: "
+      std::cerr << "nylon: error[internal]: "
                 << llvm::toString(std::move(error)) << '\n';
       return 1;
     }
     // The comp_dir is the root source's directory, never a temporary path.
-    mettle::backend::DebugInfoRequest debugRequest{
+    nylon::backend::DebugInfoRequest debugRequest{
         {},
         std::filesystem::path(source.path).parent_path().string(),
         [&diagnostics](Span span) { return diagnostics.debugSpan(span); }};
@@ -752,8 +752,8 @@ static int emitOne(const Options &options, const Source &source,
                     });
     if (!backend.module) {
       if (options.explain)
-        std::cerr << "mettle: backend lowering " << options.target << '\n';
-      backend.module = mettle::backend::lower(
+        std::cerr << "nylon: backend lowering " << options.target << '\n';
+      backend.module = nylon::backend::lower(
           program, context, checked, options.target, options.freestanding,
           options.debugInfo && options.emit != "ir" ? &debugRequest : nullptr,
           options.sanitizers.contains("address"),
@@ -768,7 +768,7 @@ static int emitOne(const Options &options, const Source &source,
                    options.emits.begin(), options.emits.end(),
                    [](const auto &format) { return format != "executable"; }) ||
                !options.extraLibraries.empty() ||
-               options.cc != METTLE_CXX_PATH || !options.sysroot.empty()},
+               options.cc != NYLON_CXX_PATH || !options.sysroot.empty()},
           &debugRequest);
     }
     auto &module = backend.module;
@@ -777,17 +777,17 @@ static int emitOne(const Options &options, const Source &source,
         llvm::Triple(llvm::Triple::normalize(options.target)));
     if ((options.emit == "llvm" || sharedBackend) &&
         llvm::verifyModule(*module, &llvm::errs())) {
-      std::cerr << "mettle: error[internal]: invalid generated LLVM module\n";
+      std::cerr << "nylon: error[internal]: invalid generated LLVM module\n";
       return 1;
     }
     if (options.emit == "llvm") {
       auto instrumented =
           !options.sanitizers.empty() ? llvm::CloneModule(*module) : nullptr;
       auto &printed = instrumented ? *instrumented : *module;
-      if (auto error = mettle::backend::instrumentModule(
+      if (auto error = nylon::backend::instrumentModule(
               printed, options.sanitizers.contains("address"),
               options.sanitizers.contains("thread"))) {
-        std::cerr << "mettle: error[backend]: "
+        std::cerr << "nylon: error[backend]: "
                   << llvm::toString(std::move(error)) << '\n';
         return 1;
       }
@@ -809,7 +809,7 @@ static int emitOne(const Options &options, const Source &source,
         std::error_code absoluteError;
         const auto beside =
             std::filesystem::absolute(options.output, absoluteError).string();
-        if (auto error = work.create(beside + ".mettle-link"))
+        if (auto error = work.create(beside + ".nylon-link"))
           return ioFailure(
               "cannot create link directory beside " + options.output, error);
         directory = std::filesystem::path(work.path.str().str());
@@ -844,13 +844,13 @@ static int emitOne(const Options &options, const Source &source,
         if (reusedObject)
           return llvm::Error::success();
         if (options.explain)
-          rootLog << "mettle: backend object " << options.target << '\n';
+          rootLog << "nylon: backend object " << options.target << '\n';
         auto generated = sharedBackend ? llvm::CloneModule(*module) : nullptr;
         auto &lowered = generated ? *generated : *module;
         if (rootUnits)
           return emitUnitArchive(lowered, options, objectPath, directory,
                                  "root", store, rootArtifacts, rootLog);
-        return mettle::backend::emitObject(
+        return nylon::backend::emitObject(
             lowered, options.target,
             sharedBackend ? backend.object.path.str()
                           : llvm::StringRef(objectPath),
@@ -885,7 +885,7 @@ static int emitOne(const Options &options, const Source &source,
                                consumer.functions[function].externalName);
           }
           packages::Sha256 key;
-          key.update("mettle-demanded-native-object-2");
+          key.update("nylon-demanded-native-object-2");
           key.update(package.key);
           for (const auto &[name, symbol] : *nativeDemand) {
             key.update(std::string_view("\0", 1));
@@ -913,24 +913,24 @@ static int emitOne(const Options &options, const Source &source,
               packageKey = package.key;
             else {
               if (*found == packages::Store::Lookup::Corrupt && options.explain)
-                std::cerr << "mettle: " << cacheLabel
+                std::cerr << "nylon: " << cacheLabel
                           << "entry corrupt, rebuilding " << cacheIdentity
                           << '\n';
               found = restoreUnitArchive(*store, packageKey, packagePath);
             }
           }
           if (!found) {
-            std::cerr << "mettle: error[cache]: "
+            std::cerr << "nylon: error[cache]: "
                       << llvm::toString(found.takeError()) << '\n';
             return 1;
           }
           if (*found == packages::Store::Lookup::Hit) {
             reused = true;
             if (options.explain)
-              std::cerr << "mettle: " << cacheLabel << "hit " << cacheIdentity
+              std::cerr << "nylon: " << cacheLabel << "hit " << cacheIdentity
                         << " " << packageKey.substr(4, 12) << '\n';
           } else if (options.explain) {
-            std::cerr << "mettle: " << cacheLabel
+            std::cerr << "nylon: " << cacheLabel
                       << (*found == packages::Store::Lookup::Corrupt
                               ? "entry corrupt, rebuilding "
                               : "miss ")
@@ -938,19 +938,19 @@ static int emitOne(const Options &options, const Source &source,
                       << '\n';
           }
         } else if (options.explain) {
-          std::cerr << "mettle: " << cacheLabel << "miss " << cacheIdentity
+          std::cerr << "nylon: " << cacheLabel << "miss " << cacheIdentity
                     << " (disabled)\n";
         }
         if (!reused) {
           const auto *source = &program;
           if (package.library && !(source = package.library())) {
-            std::cerr << "mettle: error[internal]: cannot specialize library "
+            std::cerr << "nylon: error[internal]: cannot specialize library "
                          "package "
                       << cacheIdentity << '\n';
             return 1;
           }
           if (native && options.explain)
-            std::cerr << "mettle: native code demand "
+            std::cerr << "nylon: native code demand "
                       << source->program().functions.size() << " functions\n";
           if (native && rootUnits && !overlapNative.has_value())
             overlapNative = canOverlapNativeEmission();
@@ -964,7 +964,7 @@ static int emitOne(const Options &options, const Source &source,
             packagePaths.push_back(std::move(packagePath));
             continue;
           }
-          auto dependency = mettle::backend::lower(
+          auto dependency = nylon::backend::lower(
               *source, context, checked, options.target, options.freestanding,
               nullptr, false, false,
               {true, package.identity, false, bool(package.library)},
@@ -977,16 +977,16 @@ static int emitOne(const Options &options, const Source &source,
               return emitUnitArchive(*dependency, options, packagePath,
                                      directory, package.identity, store,
                                      packageArtifacts, std::cerr);
-            return mettle::backend::emitObject(*dependency, options.target,
+            return nylon::backend::emitObject(*dependency, options.target,
                                                packagePath, false);
           };
           if (auto error = emitDependency()) {
-            std::cerr << "mettle: error[backend]: package " << cacheIdentity
+            std::cerr << "nylon: error[backend]: package " << cacheIdentity
                       << ": " << llvm::toString(std::move(error)) << '\n';
             return 1;
           }
           if (backend.failed) {
-            std::cerr << "mettle: error[assembly]: target assembly/code "
+            std::cerr << "nylon: error[assembly]: target assembly/code "
                          "generation rejected package '"
                       << package.identity << "':\n"
                       << backend.diagnostics;
@@ -1001,7 +1001,7 @@ static int emitOne(const Options &options, const Source &source,
       }
       if (!reusedObject && sharedBackend)
         if (auto error =
-                backend.object.create(options.output + ".mettle-object-%%%%%%"))
+                backend.object.create(options.output + ".nylon-object-%%%%%%"))
           return ioFailure("cannot stage reusable object", error);
       std::vector<packages::Store::Artifact> nativeArtifacts;
       std::ostringstream nativeLog;
@@ -1010,7 +1010,7 @@ static int emitOne(const Options &options, const Source &source,
         nativeEmission = std::async(std::launch::async, [&] {
           for (auto &entry : nativeObjects) {
             const auto &identity = entry.package->identity;
-            entry.backend->module = mettle::backend::lower(
+            entry.backend->module = nylon::backend::lower(
                 *entry.source, entry.backend->context, checked, options.target,
                 options.freestanding, nullptr, false, false,
                 {true, identity, false, bool(entry.package->library)},
@@ -1021,13 +1021,13 @@ static int emitOne(const Options &options, const Source &source,
             if (auto error = emitUnitArchive(
                     *entry.backend->module, options, entry.path, directory,
                     identity, store, nativeArtifacts, nativeLog)) {
-              nativeLog << "mettle: error[backend]: package "
+              nativeLog << "nylon: error[backend]: package "
                         << identity.substr(7) << ": "
                         << llvm::toString(std::move(error)) << '\n';
               return 1;
             }
             if (entry.backend->failed) {
-              nativeLog << "mettle: error[assembly]: target assembly/code "
+              nativeLog << "nylon: error[assembly]: target assembly/code "
                            "generation rejected package '"
                         << identity.substr(7) << "':\n"
                         << entry.backend->diagnostics;
@@ -1063,11 +1063,11 @@ static int emitOne(const Options &options, const Source &source,
       if (options.explain)
         std::cerr << rootLog.str();
       if (!rootError.empty()) {
-        std::cerr << "mettle: error[backend]: " << rootError << '\n';
+        std::cerr << "nylon: error[backend]: " << rootError << '\n';
         return 1;
       }
       if (backend.failed) {
-        std::cerr << "mettle: error[assembly]: target assembly/code generation "
+        std::cerr << "nylon: error[assembly]: target assembly/code generation "
                      "rejected the program:\n"
                   << backend.diagnostics;
         return 1;
@@ -1086,7 +1086,7 @@ static int emitOne(const Options &options, const Source &source,
         std::vector<llvm::NewArchiveMember> members;
         auto object = llvm::NewArchiveMember::getFile(objectPath, true);
         if (!object) {
-          std::cerr << "mettle: error[io]: "
+          std::cerr << "nylon: error[io]: "
                     << llvm::toString(object.takeError()) << '\n';
           return 1;
         }
@@ -1102,7 +1102,7 @@ static int emitOne(const Options &options, const Source &source,
           auto runtime =
               llvm::object::Archive::create(runtimeBuffer->getMemBufferRef());
           if (!runtime) {
-            std::cerr << "mettle: error[link]: "
+            std::cerr << "nylon: error[link]: "
                       << llvm::toString(runtime.takeError()) << '\n';
             return 1;
           }
@@ -1112,14 +1112,14 @@ static int emitOne(const Options &options, const Source &source,
             auto member = llvm::NewArchiveMember::getOldMember(child, true);
             if (!member) {
               llvm::consumeError(std::move(error));
-              std::cerr << "mettle: error[link]: "
+              std::cerr << "nylon: error[link]: "
                         << llvm::toString(member.takeError()) << '\n';
               return 1;
             }
             members.push_back(std::move(*member));
           }
           if (error) {
-            std::cerr << "mettle: error[link]: "
+            std::cerr << "nylon: error[link]: "
                       << llvm::toString(std::move(error)) << '\n';
             return 1;
           }
@@ -1128,7 +1128,7 @@ static int emitOne(const Options &options, const Source &source,
                 output.path, members, llvm::SymtabWritingMode::NormalSymtab,
                 llvm::object::Archive::getDefaultKindForTriple(target), true,
                 false)) {
-          std::cerr << "mettle: error[link]: "
+          std::cerr << "nylon: error[link]: "
                     << llvm::toString(std::move(error)) << '\n';
           return 1;
         }
@@ -1149,7 +1149,7 @@ static int emitOne(const Options &options, const Source &source,
           if (archiveInput) {
             auto retained = retainedArchive(path);
             if (!retained) {
-              std::cerr << "mettle: error[link]: "
+              std::cerr << "nylon: error[link]: "
                         << llvm::toString(retained.takeError()) << '\n';
               return false;
             }
@@ -1186,7 +1186,7 @@ static int emitOne(const Options &options, const Source &source,
           arguments.push_back("-l" + library);
         if (llvm::Triple(options.target).isOSLinux()) {
           arguments.push_back("-fuse-ld=lld");
-          if (options.cc == METTLE_CXX_PATH) {
+          if (options.cc == NYLON_CXX_PATH) {
             auto directory =
                 std::filesystem::path(linker).parent_path().string();
             if (auto lld =
@@ -1212,7 +1212,7 @@ static int emitOne(const Options &options, const Source &source,
           arguments.push_back("-fno-sanitize-recover=all");
           arguments.push_back("-fno-omit-frame-pointer");
         }
-#if METTLE_RUNTIME_SANITIZED
+#if NYLON_RUNTIME_SANITIZED
         else {
           arguments.push_back("-fsanitize=address,undefined");
           arguments.push_back("-fno-sanitize-recover=all");
@@ -1220,14 +1220,14 @@ static int emitOne(const Options &options, const Source &source,
 #endif
         if (target.isOSLinux() && options.emit == "executable")
           arguments.push_back("-Wl,--as-needed");
-#ifdef METTLE_CLANG_LINK_PLANNER
+#ifdef NYLON_CLANG_LINK_PLANNER
         if (!bundledLld.empty() && options.emit == "executable" &&
             options.sysroot.empty() && options.sanitizers.empty())
           if (auto plan = planNativeLink(options.target, bundledLld, arguments))
             arguments = std::move(*plan);
 #endif
         int linkStatus;
-#ifdef METTLE_LLD_LINKER
+#ifdef NYLON_LLD_LINKER
         if (!bundledLld.empty() && arguments.front() == bundledLld)
           linkStatus = linkInProcess(arguments);
         else
@@ -1246,7 +1246,7 @@ static int emitOne(const Options &options, const Source &source,
           std::filesystem::remove(linkLog, ignored);
         }
         if (linkStatus != 0) {
-          std::cerr << "mettle: error[link]: native link failed\n";
+          std::cerr << "nylon: error[link]: native link failed\n";
           return 1;
         }
         if (options.debugInfo && llvm::Triple(options.target).isOSDarwin()) {
@@ -1261,14 +1261,14 @@ static int emitOne(const Options &options, const Source &source,
             if (auto found = llvm::sys::findProgramByName("dsymutil"))
               tool = *found;
           if (tool.empty()) {
-            std::cerr << "mettle: warning[debug]: dsymutil not found; the "
+            std::cerr << "nylon: warning[debug]: dsymutil not found; the "
                          "executable has no debug symbols\n";
           } else {
             const auto bundle = options.output + ".dSYM";
             std::vector<llvm::StringRef> symbolArguments{tool, linked, "-o",
                                                          bundle};
             if (llvm::sys::ExecuteAndWait(tool, symbolArguments) != 0) {
-              std::cerr << "mettle: error[debug]: dsymutil failed\n";
+              std::cerr << "nylon: error[debug]: dsymutil failed\n";
               return 1;
             }
           }
@@ -1280,7 +1280,7 @@ static int emitOne(const Options &options, const Source &source,
         bool stored = storeObjectArtifacts(*store, std::move(packageArtifacts));
         if (options.explain)
           for (const auto &[package, key] : packagesToStore)
-            std::cerr << "mettle: "
+            std::cerr << "nylon: "
                       << (package->identity.starts_with("native:")
                               ? "library object cache "
                               : "package object cache ")
@@ -1293,7 +1293,7 @@ static int emitOne(const Options &options, const Source &source,
     }
   }
   if (auto error = llvm::sys::fs::rename(output.path, options.output)) {
-    std::cerr << "mettle: error[io]: cannot publish output: " << error.message()
+    std::cerr << "nylon: error[io]: cannot publish output: " << error.message()
               << '\n';
     return 1;
   }
@@ -1306,7 +1306,7 @@ int emit(const Options &options, const Source &source,
          const std::vector<PackageObject> &packageObjects,
          packages::Store *store, std::function<void()> releaseProgram) {
   if (outputOverwritesSource(options, source, diagnostics)) {
-    std::cerr << "mettle: error[io]: output would overwrite the source\n";
+    std::cerr << "nylon: error[io]: output would overwrite the source\n";
     return 1;
   }
   const llvm::Triple target(options.target);
@@ -1318,7 +1318,7 @@ int emit(const Options &options, const Source &source,
                    store, nullptr, releaseProgram);
   namespace fs = std::filesystem;
   TemporaryDirectory work;
-  if (auto error = work.create(options.output + ".mettle-outputs"))
+  if (auto error = work.create(options.output + ".nylon-outputs"))
     return ioFailure("cannot stage requested outputs", error);
   const fs::path directory(work.path.str().str());
   std::error_code directoryError;
@@ -1346,7 +1346,7 @@ int emit(const Options &options, const Source &source,
         directory / "backups" / ("backup-" + std::to_string(artifacts.size()));
     std::error_code error;
     if (fs::equivalent(source.path, artifact.destination, error)) {
-      std::cerr << "mettle: error[io]: output would overwrite the source\n";
+      std::cerr << "nylon: error[io]: output would overwrite the source\n";
       return 1;
     }
     error.clear();
@@ -1417,4 +1417,4 @@ int emit(const Options &options, const Source &source,
   }
   return 0;
 }
-} // namespace mettle::driver
+} // namespace nylon::driver

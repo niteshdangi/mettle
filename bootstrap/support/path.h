@@ -5,7 +5,7 @@
 #include <string>
 #include <string_view>
 
-namespace mettle {
+namespace nylon {
 inline std::string displayPath(std::string_view canonical) {
   std::string result;
   result.reserve(canonical.size());
@@ -39,4 +39,4 @@ displayPath(std::string_view canonical,
   }
   return std::string(shortName);
 }
-} // namespace mettle
+} // namespace nylon

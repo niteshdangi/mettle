@@ -1,7 +1,7 @@
 #include "semantics/checker.h"
 #include "support/limits.h"
 
-namespace mettle {
+namespace nylon {
 int Checker::aggregate(Node &n, bool reachable) {
   if (n.kind == Kind::Tuple) {
     std::vector<int> children;
@@ -245,4 +245,4 @@ int Checker::aggregate(Node &n, bool reachable) {
   scopes.pop_back();
   return inference.fresh(Type::Unit);
 }
-} // namespace mettle
+} // namespace nylon

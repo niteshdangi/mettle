@@ -16,7 +16,7 @@
 #include <numeric>
 #include <vector>
 
-namespace mettle::backend {
+namespace nylon::backend {
 namespace {
 class UnitMaterializer final : public llvm::ValueMaterializer {
 public:
@@ -163,7 +163,7 @@ llvm::Error partitionObjectModule(llvm::Module &module,
     return consume(module, nullptr);
   for (auto *global : definitions)
     if (global->hasLocalLinkage() && !assemblyLocals.contains(global)) {
-      global->setName("mettle.unit." + symbolNamespace + "." +
+      global->setName("nylon.unit." + symbolNamespace + "." +
                       global->getName());
       global->setLinkage(llvm::GlobalValue::ExternalLinkage);
       global->setVisibility(llvm::GlobalValue::HiddenVisibility);
@@ -184,7 +184,7 @@ llvm::Error partitionObjectModule(llvm::Module &module,
   for (std::size_t index = 0; index < definitions.size(); ++index)
     if (auto *function = llvm::dyn_cast<llvm::Function>(definitions[index])) {
       std::string family = function->getName().str();
-      if (auto *metadata = function->getMetadata("mettle.codegen.family"))
+      if (auto *metadata = function->getMetadata("nylon.codegen.family"))
         if (auto *name =
                 llvm::dyn_cast<llvm::MDString>(metadata->getOperand(0)))
           family = name->getString().str();
@@ -267,4 +267,4 @@ llvm::Error partitionObjectModule(llvm::Module &module,
       return error;
   return llvm::Error::success();
 }
-} // namespace mettle::backend
+} // namespace nylon::backend

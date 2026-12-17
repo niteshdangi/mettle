@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <utility>
 
-namespace mettle {
+namespace nylon {
 namespace {
 bool specializesBounds(const GenericParameter &parameter) {
   return std::any_of(parameter.bounds.begin(), parameter.bounds.end(),
@@ -1149,4 +1149,4 @@ std::optional<Type> Checker::associatedConstant(const Node &node) {
     return *type;
   return std::nullopt;
 }
-} // namespace mettle
+} // namespace nylon

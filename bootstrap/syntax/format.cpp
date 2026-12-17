@@ -8,7 +8,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace mettle {
+namespace nylon {
 namespace {
 constexpr std::size_t indentWidth = 4;
 
@@ -588,4 +588,4 @@ std::optional<std::string> format(const Source &source,
     return refuse("is not a fixed point of the formatter");
   return text;
 }
-} // namespace mettle
+} // namespace nylon

@@ -2,6 +2,6 @@
 
 #include "ir/ir.h"
 
-namespace mettle::instances {
+namespace nylon::instances {
 void expandArrays(ir::Function &function, const TypeStore &types);
-} // namespace mettle::instances
+} // namespace nylon::instances

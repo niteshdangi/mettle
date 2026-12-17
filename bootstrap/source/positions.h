@@ -2,7 +2,7 @@
 
 #include "source/source.h"
 
-namespace mettle {
+namespace nylon {
 class SourcePositions {
 public:
   explicit SourcePositions(std::string_view text);
@@ -12,4 +12,4 @@ private:
   std::size_t size;
   std::vector<std::size_t> lines{0}, continuations;
 };
-} // namespace mettle
+} // namespace nylon

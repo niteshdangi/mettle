@@ -1,7 +1,7 @@
 #include "types/target.h"
 #include "semantics/checker.h"
 
-namespace mettle {
+namespace nylon {
 std::set<std::string> Checker::availableFeatures() const {
   auto features = guardedFeatures;
   if (current) {
@@ -173,4 +173,4 @@ std::optional<int> Checker::targetCall(Node &call, bool reachable) {
                          : operation->kind == K::Extract ? operation->element
                                                          : vector);
 }
-} // namespace mettle
+} // namespace nylon

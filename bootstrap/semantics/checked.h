@@ -12,7 +12,7 @@
 #include <unordered_map>
 #include <utility>
 
-namespace mettle {
+namespace nylon {
 namespace metadata {
 struct EncodeReferences;
 }
@@ -390,4 +390,4 @@ private:
   std::shared_ptr<const ImportedDeclarations> importedDeclarations;
   std::shared_ptr<ImportedDeclarations> declarationContracts;
 };
-} // namespace mettle
+} // namespace nylon

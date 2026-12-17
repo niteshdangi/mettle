@@ -4,7 +4,7 @@
 #include <functional>
 #include <unordered_set>
 
-namespace mettle {
+namespace nylon {
 void Checker::products() {
   std::vector<Type> identities(module.products.size(), Type::Unknown);
   std::vector<Type> defined;
@@ -176,4 +176,4 @@ void Checker::products() {
   if (!diagnostics.empty())
     return;
 }
-} // namespace mettle
+} // namespace nylon

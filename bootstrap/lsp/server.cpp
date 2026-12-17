@@ -23,7 +23,7 @@
 #include <string_view>
 #include <vector>
 
-namespace mettle::lsp {
+namespace nylon::lsp {
 namespace {
 constexpr int parseError = -32700, invalidRequest = -32600,
               methodNotFound = -32601, internalError = -32603,
@@ -302,7 +302,7 @@ private:
                 Json::object({{"prepareProvider", Json::boolean(true)}})},
                {"positionEncoding", Json::string("utf-16")}})},
          {"serverInfo",
-          Json::object({{"name", Json::string("mettle")},
+          Json::object({{"name", Json::string("nylon")},
                         {"version", Json::string(config.version)}})}});
   }
 
@@ -647,7 +647,7 @@ private:
       list.push(Json::object({{"range", rangeJson(doc.lines, begin, end)},
                               {"severity", Json::integer(1)},
                               {"code", Json::string(item.phase)},
-                              {"source", Json::string("mettle")},
+                              {"source", Json::string("nylon")},
                               {"message", Json::string(message)}}));
     }
     auto dumped = list.dump();
@@ -746,7 +746,7 @@ private:
         auto value = Json::object(
             {{"kind", Json::string("markdown")},
              {"value",
-              Json::string("```mettle\n" + inferred->display + "\n```")}});
+              Json::string("```nylon\n" + inferred->display + "\n```")}});
         respond(id, Json::object(
                         {{"contents", std::move(value)},
                          {"range", rangeJson(doc->lines, inferred->span.begin,
@@ -1057,4 +1057,4 @@ int serve(std::istream &in, std::ostream &out,
           const Configuration &configuration) {
   return Server(in, out, configuration).run();
 }
-} // namespace mettle::lsp
+} // namespace nylon::lsp

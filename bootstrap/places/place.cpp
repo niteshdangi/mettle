@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <iterator>
 
-namespace mettle {
+namespace nylon {
 bool alignedPlace(const TypeStore &types, Type root,
                   std::span<const Projection> fields) {
   auto initial = objectLayout(types, root);
@@ -205,4 +205,4 @@ bool analysisOnly(const Place &place) {
                               projection.type != Type::Unknown;
                      });
 }
-} // namespace mettle
+} // namespace nylon

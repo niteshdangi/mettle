@@ -6,7 +6,7 @@
 #include <set>
 #include <unordered_map>
 
-namespace mettle {
+namespace nylon {
 MachineMethod machineMethod(std::string_view name) {
   static const std::unordered_map<std::string_view, MachineMethod> methods{
       {"abort", MachineMethod::Abort},
@@ -1944,4 +1944,4 @@ bool machineResultMatches(const TypeStore &types,
                                                     ? signature.value
                                                     : Type::Bool};
 }
-} // namespace mettle
+} // namespace nylon

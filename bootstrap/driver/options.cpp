@@ -7,97 +7,38 @@
 #include <iostream>
 #include <system_error>
 
-namespace mettle::driver {
+namespace nylon::driver {
 Options::Options()
-    : target(backend::defaultTargetTriple()), cc(METTLE_CXX_PATH),
-      sysroot(METTLE_SYSROOT_PATH), libraryDirectory(METTLE_LIBRARY_PATH) {}
+    : target(backend::defaultTargetTriple()), cc(NYLON_CXX_PATH),
+      sysroot(NYLON_SYSROOT_PATH), libraryDirectory(NYLON_LIBRARY_PATH) {}
 void usage() {
-  std::cout
-      << "Usage: mettle check|tokens|syntax FILE\n"
-         "         (rewrites pre-cutover spellings to the target syntax of "
-         "language-grammar section 13; prints to stdout, never edits FILE)\n"
-         "       mettle fmt FILE... [--check]\n"
-         "         (canonical layout, rewriting files in place; --check lists "
-         "files that would change and exits 1 without rewriting)\n"
-         "       mettle doc [PATH...] [-o DIR] [--private] [package options]\n"
-         "         (writes static HTML documentation of the `pub` items of "
-         "the .mt files under each PATH, default `.`, to DIR, default "
-         "target/mettle/doc; package inputs resolve references across "
-         "dependencies; fenced examples are run by mettle test)\n"
-         "       mettle lint FILE|PACKAGE [--format human|json] "
-         "[--allow|--warn|--deny RULE]... "
-         "[build options]\n"
-         "         (runs the front end, then semantic lints over the checked "
-         "program: unused-binding, unused-mutability, unused-import, "
-         "unreachable-code, unused-outcome, implicit-argument-access; "
-         "RULE `warnings` selects all; "
-         "exits 1 on a denied finding; @allow/@warn/@deny(RULE) on a function "
-         "overrides the flags inside it)\n"
-         "       mettle build FILE -o OUTPUT [--emit "
-         "executable|static|shared|object|llvm|ir|package]\n"
-         "         [--profile debug|release] [--overflow-checks on|off]\n"
-         "         [--target TRIPLE] [--cc CXX] [--sysroot PATH]\n"
-         "         [--library-dir PATH] [--features a,b]\n"
-         "         [--sanitize address|undefined|thread] "
-         "(instrument emitted programs)\n"
-         "         [-g] (source-level DWARF; on Darwin an executable also gets "
-         "OUTPUT.dSYM from dsymutil)\n"
-         "         [--freestanding] (static/object/LLVM/IR output, aborting "
-         "panics, "
-         "no implicit hosted entry)\n"
-         "       mettle check|build PACKAGE_DIR|package.mettle [-o OUTPUT]\n"
-         "         [--entry NAME] [--features a,b] [--no-default-features]\n"
-         "         [--registry DIR]... [--locked] [--offline] [--frozen]\n"
-         "         (resolves package.mettle, verifies or writes lock.mettle "
-         "and mounts dependencies)\n"
-         "       mettle run FILE|PACKAGE [build options] [-- ARGS...]\n"
-         "         (builds into a temporary directory, runs the program with "
-         "ARGS and exits with its status; a signal exits 128+signal)\n"
-         "       mettle test FILE|PACKAGE [FILTER...] [--exact] "
-         "[--include-ignored|--ignored] [--doc] [--jobs N] "
-         "[--timeout SECONDS] [--format human|json] [build options]\n"
-         "         (runs package @test functions and its fenced examples, "
-         "each in its own process; "
-         "--doc runs only the examples)\n"
-         "       mettle bench FILE|PACKAGE [FILTER...] [--exact] "
-         "[--format human|json] [build options]\n"
-         "         (runs the package's @bench functions; release profile "
-         "unless --profile is given)\n"
-         "       mettle lsp [--library-dir DIR] [--target TRIPLE] "
-         "[--freestanding]\n"
-         "         (language server: LSP over standard input and output)\n"
-         "       mettle serve\n"
-         "         (resident compiler: one JSON object per line with an "
-         "arguments array for check or build; EOF stops the server)\n"
-         "       mettle serve --stop\n"
-         "         (stops the automatic resident compiler for the current "
-         "working directory and cache)\n"
-         "       mettle clean [PACKAGE_DIR] [--cache-dir DIR] [--dry-run]\n"
-         "         (empties the build cache; with a package also removes its "
-         "target/mettle outputs)\n"
-         "Build cache (builds of executables/objects): [--cache-dir DIR] "
-         "[--no-cache] [--cache-limit-kib N] [--cache-max-age-days N] "
-         "[--explain]\n"
-         "Linux check/build commands reuse a local compiler until it has "
-         "been idle for ten minutes. [--standalone] disables this reuse; "
-         "--no-cache also uses a standalone compiler.\n"
-         "Executable output requires the runtime target (the default); use "
-         "--emit object for other targets.\n"
-         "Scalar/product compiler with field initialization, owned moves, "
-         "read/mut/take calls and control flow.\n"
-         "Stored views, destructors and unwind cleanup remain incomplete.\n";
+  std::cout << R"(Usage: nylon <command> [options]
+
+  nylon check [INPUT]         Check a file or package
+  nylon build [INPUT] [-o FILE]  Compile a file or package
+  nylon run [INPUT] [-- ARGS...]  Build and run a program
+  nylon test [INPUT] [--doc]  Run tests and documentation examples
+  nylon bench [INPUT]         Run benchmarks
+  nylon fmt FILE... [--check]  Format files or check formatting
+  nylon lint [INPUT]          Report lint diagnostics
+  nylon doc [PATH...] [-o DIR]  Generate API documentation
+  nylon clean [DIR] [--dry-run]  Remove package outputs
+
+INPUT defaults to the current package. Use --cache-dir DIR with clean
+to explicitly clear a cache. Use --version to print the compiler version.
+)";
 }
 std::optional<Options> options(int argc, char **argv) {
   if (argc < 2)
     return std::nullopt;
   Options result;
-  if (const char *limit = std::getenv("METTLE_CACHE_LIMIT_KIB")) {
+  if (const char *limit = std::getenv("NYLON_CACHE_LIMIT_KIB")) {
     std::string_view value(limit);
     auto parsed = std::from_chars(value.data(), value.data() + value.size(),
                                   result.cacheLimitKib);
     if (value.empty() || value.size() >= 10 || parsed.ec != std::errc{} ||
         parsed.ptr != value.data() + value.size()) {
-      std::cerr << "mettle: METTLE_CACHE_LIMIT_KIB must be a non-negative "
+      std::cerr << "nylon: NYLON_CACHE_LIMIT_KIB must be a non-negative "
                    "integer of at most 9 digits\n";
       return std::nullopt;
     }
@@ -276,13 +217,14 @@ std::optional<Options> options(int argc, char **argv) {
     else
       return std::nullopt;
   }
-  if (result.command == "doc" && result.input.empty())
+  if (result.input.empty() && (result.command == "doc" || result.command == "build" ||
+      result.command == "check" || result.command == "run" || result.command == "lint" || selection))
     result.input = ".";
   if (result.command == "bench" && !profileGiven)
     result.profile = "release";
   if ((result.input.empty() && result.command != "clean") ||
       (result.check && result.command != "fmt") ||
-      (result.command == "build" && result.output.empty()) ||
+
       ((result.command == "run" || selection) &&
        (!result.output.empty() || result.emit != "executable" ||
         result.freestanding)) ||
@@ -295,4 +237,4 @@ std::optional<Options> options(int argc, char **argv) {
     return std::nullopt;
   return result;
 }
-} // namespace mettle::driver
+} // namespace nylon::driver

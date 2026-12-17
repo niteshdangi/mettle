@@ -1,7 +1,7 @@
 #include "documentation/markdown.h"
 #include <string_view>
 
-namespace mettle::documentation {
+namespace nylon::documentation {
 namespace {
 std::string_view trimmed(std::string_view text) {
   auto begin = text.find_first_not_of(" \t");
@@ -75,4 +75,4 @@ std::vector<Block> blocks(const Doc &doc) {
   flush();
   return result;
 }
-} // namespace mettle::documentation
+} // namespace nylon::documentation

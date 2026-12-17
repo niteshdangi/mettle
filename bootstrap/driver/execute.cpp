@@ -28,7 +28,7 @@
 
 extern char **environ;
 
-namespace mettle::driver {
+namespace nylon::driver {
 namespace {
 namespace fs = std::filesystem;
 
@@ -47,7 +47,7 @@ struct WorkDirectory {
     auto base = fs::temp_directory_path(error);
     if (error)
       return error;
-    return llvm::sys::fs::createUniqueDirectory((base / "mettle-").string(),
+    return llvm::sys::fs::createUniqueDirectory((base / "nylon-").string(),
                                                 path);
   }
   fs::path file(const std::string &name) const {
@@ -186,7 +186,7 @@ int buildInto(const Options &options, const WorkDirectory &work,
   selected.emitExplicit = true;
   selected.emit = "executable";
   selected.emits.clear();
-  program = work.file("mettle-program").string();
+  program = work.file("nylon-program").string();
   selected.output = program;
   return build(selected, tests, sourceModules);
 }
@@ -194,7 +194,7 @@ int buildInto(const Options &options, const WorkDirectory &work,
 int runProgram(const Options &options) {
   WorkDirectory work;
   if (auto error = work.create()) {
-    std::cerr << "mettle: error[io]: cannot create a temporary directory: "
+    std::cerr << "nylon: error[io]: cannot create a temporary directory: "
               << error.message() << '\n';
     return 1;
   }
@@ -203,12 +203,12 @@ int runProgram(const Options &options) {
     return status;
   auto outcome = spawn(program, options.programArguments, "");
   if (!outcome.started) {
-    std::cerr << "mettle: error[io]: cannot run the program: "
+    std::cerr << "nylon: error[io]: cannot run the program: "
               << outcome.problem << '\n';
     return 1;
   }
   if (outcome.signaled) {
-    std::cerr << "mettle: program terminated by " << signalName(outcome.signal)
+    std::cerr << "nylon: program terminated by " << signalName(outcome.signal)
               << '\n';
     return 128 + outcome.signal;
   }
@@ -518,7 +518,7 @@ int runUnitTests(const Options &options, bool &built,
                  std::vector<resolution::SourceModule> &sourceModules) {
   WorkDirectory work;
   if (auto error = work.create()) {
-    std::cerr << "mettle: error[io]: cannot create a temporary directory: "
+    std::cerr << "nylon: error[io]: cannot create a temporary directory: "
               << error.message() << '\n';
     return 1;
   }
@@ -620,7 +620,7 @@ int runDoctests(const Options &requested,
                 std::vector<resolution::SourceModule> sourceModules) {
   WorkDirectory work;
   if (auto error = work.create()) {
-    std::cerr << "mettle: error[io]: cannot create a temporary directory: "
+    std::cerr << "nylon: error[io]: cannot create a temporary directory: "
               << error.message() << '\n';
     return 1;
   }
@@ -770,7 +770,7 @@ std::string number(double value) {
 int runBenchmarks(const Options &options) {
   WorkDirectory work;
   if (auto error = work.create()) {
-    std::cerr << "mettle: error[io]: cannot create a temporary directory: "
+    std::cerr << "nylon: error[io]: cannot create a temporary directory: "
               << error.message() << '\n';
     return 1;
   }
@@ -886,4 +886,4 @@ int execute(const Options &options) {
   return options.command == "test" ? runTests(selected)
                                    : runBenchmarks(selected);
 }
-} // namespace mettle::driver
+} // namespace nylon::driver

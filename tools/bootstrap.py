@@ -34,9 +34,9 @@ def sha256(path):
 
 
 def artifacts(selected):
-    data = json.loads((ROOT / "tools/toolchain-artifacts.json").read_text())
+    data = json.loads((ROOT / "infra/toolchain/artifacts.json").read_text())
     result = data["platforms"][selected]
-    pins = json.loads((ROOT / "docs/toolchain-pins.json").read_text())["sources"]
+    pins = json.loads((ROOT / "infra/toolchain/pins.json").read_text())["sources"]
     expected = {"llvm": pins[0]["tag"].removeprefix("llvmorg-"),
                 "cmake": pins[1]["tag"].removeprefix("v"),
                 "ninja": pins[2]["tag"].removeprefix("v")}

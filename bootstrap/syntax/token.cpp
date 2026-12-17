@@ -3,7 +3,7 @@
 #include <array>
 #include <initializer_list>
 
-namespace mettle {
+namespace nylon {
 namespace {
 bool contains(std::initializer_list<std::string_view> values,
               std::string_view value) {
@@ -77,4 +77,4 @@ std::string_view compoundSymbol(std::string_view input) {
       return symbol;
   return {};
 }
-} // namespace mettle
+} // namespace nylon

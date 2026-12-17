@@ -2,7 +2,7 @@
 #include <functional>
 #include <set>
 
-namespace mettle::lowering {
+namespace nylon::lowering {
 using ir::Exit;
 using ir::Op;
 
@@ -23,7 +23,7 @@ int Builder::defaultIndex(std::size_t callee, std::size_t parameter) const {
   throw std::runtime_error("missing checked parameter default");
 }
 
-ir::Function Builder::runDefault(const mettle::Function &source,
+ir::Function Builder::runDefault(const nylon::Function &source,
                                  std::size_t index, std::size_t parameter) {
   const auto &checked = module.function(index);
   const auto &body = *source.parameters[parameter].defaultValue;
@@ -270,4 +270,4 @@ Builder::Value Builder::defaultArgument(
   }
   return result;
 }
-} // namespace mettle::lowering
+} // namespace nylon::lowering

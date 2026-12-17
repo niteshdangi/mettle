@@ -2,7 +2,7 @@
 #include "support/limits.h"
 #include <set>
 
-namespace mettle::expansion {
+namespace nylon::expansion {
 bool knownAttribute(const std::string &name) {
   static const std::set<std::string> names{
       "cfg",           "derive",      "layout",         "align",
@@ -174,4 +174,4 @@ bool evaluateCfg(const Attribute &attribute, const Configuration &configuration,
                  Diagnostics &diagnostics) {
   return Evaluator(attribute, configuration, diagnostics).run();
 }
-} // namespace mettle::expansion
+} // namespace nylon::expansion

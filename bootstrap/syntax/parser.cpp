@@ -2,7 +2,7 @@
 #include "syntax/parser/detail.h"
 #include <algorithm>
 
-namespace mettle::parsing {
+namespace nylon::parsing {
 std::optional<std::size_t> Parser::fragmentEnd(std::string_view kind,
                                                std::size_t begin) {
   StateGuard guard(*this);
@@ -145,9 +145,9 @@ void Parser::run(Module &module, std::vector<std::string> scope, bool nested) {
     separators();
   }
 }
-} // namespace mettle::parsing
+} // namespace nylon::parsing
 
-namespace mettle {
+namespace nylon {
 struct FragmentParser::Impl {
   Diagnostics diagnostics;
   parsing::Parser parser;
@@ -333,4 +333,4 @@ void completeDeclarations(Module &module) {
     implementation.methods.clear();
   }
 }
-} // namespace mettle
+} // namespace nylon

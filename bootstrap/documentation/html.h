@@ -7,7 +7,7 @@
 #include <string_view>
 #include <vector>
 
-namespace mettle::documentation {
+namespace nylon::documentation {
 struct File {
   std::string name, content;
 };
@@ -20,4 +20,4 @@ using ReferenceResolver = std::function<std::optional<std::string>(
 // network access.
 std::vector<File> render(std::vector<Page> pages,
                          const ReferenceResolver &resolve = {});
-} // namespace mettle::documentation
+} // namespace nylon::documentation

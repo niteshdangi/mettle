@@ -5,7 +5,7 @@
 #include <set>
 #include <tuple>
 
-namespace mettle::parsing {
+namespace nylon::parsing {
 struct ParseFailure {};
 
 class Parser {
@@ -143,7 +143,7 @@ private:
       related.push_back(
           {"help",
            {},
-           "use dotted paths for qualified names in Mettle source"});
+           "use dotted paths for qualified names in nylon source"});
     if (!failedAt || *failedAt != span.begin)
       diagnostics.error(std::move(phase), span, std::move(message),
                         std::move(related));
@@ -269,4 +269,4 @@ private:
   std::unique_ptr<Node> formatString();
   std::unique_ptr<Node> assemblyExpression(std::string variant, Span span);
 };
-} // namespace mettle::parsing
+} // namespace nylon::parsing

@@ -8,7 +8,7 @@
 #include <string_view>
 #include <utility>
 
-namespace mettle::documentation {
+namespace nylon::documentation {
 namespace {
 constexpr std::string_view style =
     R"(:root{color-scheme:light dark;--fg:#1d1f21;--bg:#fff;--dim:#6b7280;--rule:#e5e7eb;--code:#f4f5f7;--accent:#b45309}
@@ -193,7 +193,7 @@ std::string renderDoc(const Doc &doc, const Links &links, std::uint32_t scope,
           shown.push_back(line);
       auto fence = classify(block.info);
       bool plain =
-          block.info.empty() || (fence.mettle && fence.mode == Mode::Run);
+          block.info.empty() || (fence.nylon && fence.mode == Mode::Run);
       out += "<figure>";
       if (!plain)
         out += "<figcaption>" + escape(block.info) + "</figcaption>";
@@ -487,7 +487,7 @@ std::vector<File> render(std::vector<Page> pages,
   search += "]\n";
   files.push_back({"search-index.json", search});
   files.push_back(
-      {"search-index.js", "const mettleSearch = " + search + ";\n"});
+      {"search-index.js", "const NylonSearch = " + search + ";\n"});
   files.push_back(
       {"search.js",
        "const input = document.getElementById('search');\n"
@@ -496,7 +496,7 @@ std::vector<File> render(std::vector<Page> pages,
        "  results.replaceChildren();\n"
        "  const query = input.value.trim().toLowerCase();\n"
        "  if (!query) return;\n"
-       "  for (const item of mettleSearch) {\n"
+       "  for (const item of NylonSearch) {\n"
        "    if (!item.name.toLowerCase().includes(query)) continue;\n"
        "    const li = document.createElement('li');\n"
        "    const link = document.createElement('a');\n"
@@ -508,4 +508,4 @@ std::vector<File> render(std::vector<Page> pages,
   files.insert(files.begin(), File{"index.html", std::move(index)});
   return files;
 }
-} // namespace mettle::documentation
+} // namespace nylon::documentation

@@ -4,7 +4,7 @@
 #include "llvm/Support/Error.h"
 #include <vector>
 
-namespace mettle::backend {
+namespace nylon::backend {
 namespace {
 const llvm::fltSemantics &semantics(Type type) {
   return type == Type::F32 ? llvm::APFloat::IEEEsingle()
@@ -287,4 +287,4 @@ evaluateNumeric(std::string_view operation, Type owner,
   }
   return std::nullopt;
 }
-} // namespace mettle::backend
+} // namespace nylon::backend

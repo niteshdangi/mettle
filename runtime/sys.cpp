@@ -302,7 +302,7 @@ struct Pipe {
 #endif
       return false;
     for (int &end : ends) {
-      int duplicate = mettle_rt_dup(end);
+      int duplicate = nylon_rt_dup(end);
       if (duplicate < 0)
         return false;
       ::close(end);
@@ -601,8 +601,8 @@ void eraseReactorRegistration(ReactorState &state, std::uint64_t token,
 }
 } // namespace
 
-extern "C" std::int32_t mettle_rt_errno() { return errno; }
-extern "C" std::int32_t mettle_rt_errno_kind(std::int32_t code) {
+extern "C" std::int32_t nylon_rt_errno() { return errno; }
+extern "C" std::int32_t nylon_rt_errno_kind(std::int32_t code) {
   if (code == ENOTSUP || code == EOPNOTSUPP || code == ENOSYS)
     return 22;
   if (code == EWOULDBLOCK)
@@ -692,7 +692,7 @@ extern "C" std::int32_t mettle_rt_errno_kind(std::int32_t code) {
   }
 }
 
-extern "C" std::int32_t mettle_rt_random_fill(std::uint8_t *buffer,
+extern "C" std::int32_t nylon_rt_random_fill(std::uint8_t *buffer,
                                               std::size_t count) {
   if (count == 0)
     return 0;
@@ -765,13 +765,13 @@ extern "C" std::int32_t mettle_rt_random_fill(std::uint8_t *buffer,
   return close(descriptor) == 0 ? 0 : -1;
 }
 
-extern "C" void mettle_rt_set_errno(std::int32_t value) { errno = value; }
+extern "C" void nylon_rt_set_errno(std::int32_t value) { errno = value; }
 
-extern "C" std::int32_t mettle_rt_errno_is_range(std::int32_t code) {
+extern "C" std::int32_t nylon_rt_errno_is_range(std::int32_t code) {
   return code == ERANGE;
 }
 
-extern "C" std::int32_t mettle_rt_current_exe(std::uint8_t *buffer,
+extern "C" std::int32_t nylon_rt_current_exe(std::uint8_t *buffer,
                                               std::size_t capacity,
                                               std::size_t *length) {
 #if defined(__linux__) || defined(__ANDROID__)
@@ -803,7 +803,7 @@ extern "C" std::int32_t mettle_rt_current_exe(std::uint8_t *buffer,
 #endif
 }
 
-extern "C" std::int32_t mettle_rt_home_dir(std::uint8_t *buffer,
+extern "C" std::int32_t nylon_rt_home_dir(std::uint8_t *buffer,
                                            std::size_t capacity,
                                            std::size_t *length) {
   const char *home = std::getenv("HOME");
@@ -862,11 +862,11 @@ extern "C" std::int32_t mettle_rt_home_dir(std::uint8_t *buffer,
   }
 }
 
-extern "C" std::int32_t mettle_rt_dup(std::int32_t fd) {
+extern "C" std::int32_t nylon_rt_dup(std::int32_t fd) {
   return retry([&] { return fcntl(fd, F_DUPFD_CLOEXEC, 3); });
 }
 
-extern "C" std::int32_t mettle_rt_pipe(std::int32_t *descriptors) {
+extern "C" std::int32_t nylon_rt_pipe(std::int32_t *descriptors) {
   int ends[2] = {-1, -1};
 #ifdef __linux__
   if (pipe2(ends, O_CLOEXEC) != 0)
@@ -891,7 +891,7 @@ extern "C" std::int32_t mettle_rt_pipe(std::int32_t *descriptors) {
   return 0;
 }
 
-extern "C" std::int32_t mettle_rt_open(const char *path, std::int32_t flags,
+extern "C" std::int32_t nylon_rt_open(const char *path, std::int32_t flags,
                                        std::uint32_t mode) {
   int native = O_CLOEXEC;
   bool read = (flags & openRead) != 0;
@@ -908,7 +908,7 @@ extern "C" std::int32_t mettle_rt_open(const char *path, std::int32_t flags,
   return retry([&] { return open(path, native, static_cast<mode_t>(mode)); });
 }
 
-extern "C" std::int32_t mettle_rt_stat(const char *path, std::int32_t fd,
+extern "C" std::int32_t nylon_rt_stat(const char *path, std::int32_t fd,
                                        std::int32_t follow, std::int64_t *out) {
   struct stat info;
   int result = fd >= 0       ? fstat(fd, &info)
@@ -932,7 +932,7 @@ extern "C" std::int32_t mettle_rt_stat(const char *path, std::int32_t fd,
   return 0;
 }
 
-extern "C" std::int32_t mettle_rt_stat_full(const char *path, std::int32_t fd,
+extern "C" std::int32_t nylon_rt_stat_full(const char *path, std::int32_t fd,
                                             std::int32_t follow,
                                             std::int64_t *out) {
   if (!out) {
@@ -1020,7 +1020,7 @@ extern "C" std::int32_t mettle_rt_stat_full(const char *path, std::int32_t fd,
   return 0;
 }
 
-extern "C" std::int32_t mettle_rt_file_set_times(
+extern "C" std::int32_t nylon_rt_file_set_times(
     std::int32_t fd, std::uint32_t mask, std::int64_t accessedSeconds,
     std::uint32_t accessedNanoseconds, std::int64_t modifiedSeconds,
     std::uint32_t modifiedNanoseconds) {
@@ -1045,7 +1045,7 @@ extern "C" std::int32_t mettle_rt_file_set_times(
   return futimens(fd, times);
 }
 
-extern "C" const char *mettle_rt_readdir(void *directory) {
+extern "C" const char *nylon_rt_readdir(void *directory) {
   errno = 0;
   while (dirent *entry = readdir(static_cast<DIR *>(directory))) {
     const char *name = entry->d_name;
@@ -1055,7 +1055,7 @@ extern "C" const char *mettle_rt_readdir(void *directory) {
   return nullptr;
 }
 
-extern "C" std::int32_t mettle_rt_remove_dir_all(const char *path) {
+extern "C" std::int32_t nylon_rt_remove_dir_all(const char *path) {
   try {
     std::string pathName(path);
     while (pathName.size() > 1 && pathName.back() == '/')
@@ -1087,7 +1087,7 @@ extern "C" std::int32_t mettle_rt_remove_dir_all(const char *path) {
     stack.push_back({std::move(root), rootName});
     while (!stack.empty()) {
       auto &frame = stack.back();
-      const char *entry = mettle_rt_readdir(frame.directory.get());
+      const char *entry = nylon_rt_readdir(frame.directory.get());
       if (entry) {
         int entryParent = dirfd(frame.directory.get());
         if (fstatat(entryParent, entry, &info, AT_SYMLINK_NOFOLLOW) != 0)
@@ -1117,25 +1117,25 @@ extern "C" std::int32_t mettle_rt_remove_dir_all(const char *path) {
   }
 }
 
-extern "C" std::int32_t mettle_rt_argc() { return arguments().count; }
+extern "C" std::int32_t nylon_rt_argc() { return arguments().count; }
 
-extern "C" const char *mettle_rt_argv(std::int32_t index) {
+extern "C" const char *nylon_rt_argv(std::int32_t index) {
   auto args = arguments();
   return index >= 0 && index < args.count ? args.values[index] : nullptr;
 }
 
-extern "C" const char *const *mettle_rt_environ() { return environment(); }
+extern "C" const char *const *nylon_rt_environ() { return environment(); }
 
 extern "C" std::int32_t
-mettle_rt_spawn(const char *program, const char *const *argv,
+nylon_rt_spawn(const char *program, const char *const *argv,
                 const char *const *envp, const char *cwd,
                 const std::int32_t *modes, std::int32_t *fds) {
-  return mettle_rt_spawn_with_sources(program, argv, envp, cwd, modes, nullptr,
+  return nylon_rt_spawn_with_sources(program, argv, envp, cwd, modes, nullptr,
                                       fds);
 }
 
 extern "C" std::int32_t
-mettle_rt_spawn_with_sources(const char *program, const char *const *argv,
+nylon_rt_spawn_with_sources(const char *program, const char *const *argv,
                              const char *const *envp, const char *cwd,
                              const std::int32_t *modes,
                              const std::int32_t *sources, std::int32_t *fds) {
@@ -1154,7 +1154,7 @@ mettle_rt_spawn_with_sources(const char *program, const char *const *argv,
   Pipe snapshots[3];
   for (int i = 0; i < 3; ++i)
     if (modes[i] == 3) {
-      snapshots[i].ends[0] = mettle_rt_dup(sources[i]);
+      snapshots[i].ends[0] = nylon_rt_dup(sources[i]);
       if (snapshots[i].ends[0] < 0)
         return -1;
     }
@@ -1190,7 +1190,7 @@ mettle_rt_spawn_with_sources(const char *program, const char *const *argv,
   return child;
 }
 
-extern "C" std::int32_t mettle_rt_poll(std::int32_t fd, std::int32_t write,
+extern "C" std::int32_t nylon_rt_poll(std::int32_t fd, std::int32_t write,
                                        std::int32_t timeoutMillis) {
   pollfd request{fd, static_cast<short>(write ? POLLOUT : POLLIN), 0};
   using Clock = std::chrono::steady_clock;
@@ -1213,7 +1213,7 @@ extern "C" std::int32_t mettle_rt_poll(std::int32_t fd, std::int32_t write,
   return result < 0 ? -1 : result > 0 ? 1 : 0;
 }
 
-extern "C" std::int32_t mettle_rt_poll_pair(std::int32_t first,
+extern "C" std::int32_t nylon_rt_poll_pair(std::int32_t first,
                                             std::int32_t second) {
   pollfd requests[2] = {{first, POLLIN, 0}, {second, POLLIN, 0}};
   int result = retry([&] { return poll(requests, 2, -1); });
@@ -1223,7 +1223,7 @@ extern "C" std::int32_t mettle_rt_poll_pair(std::int32_t first,
          (requests[1].revents != 0 && second >= 0 ? 2 : 0);
 }
 
-extern "C" std::int32_t mettle_rt_sock_new(std::int32_t kind,
+extern "C" std::int32_t nylon_rt_sock_new(std::int32_t kind,
                                            std::int32_t family) {
   const int nativeFamily = family == 4   ? AF_INET
                            : family == 6 ? AF_INET6
@@ -1249,7 +1249,7 @@ extern "C" std::int32_t mettle_rt_sock_new(std::int32_t kind,
   return fd;
 }
 
-extern "C" std::int32_t mettle_rt_unix_sock_new(std::int32_t kind) {
+extern "C" std::int32_t nylon_rt_unix_sock_new(std::int32_t kind) {
   int type = kind == 0 ? SOCK_STREAM : SOCK_DGRAM;
 #ifdef __linux__
   type |= SOCK_CLOEXEC;
@@ -1287,7 +1287,7 @@ bool unixSocketAddress(const std::uint8_t *path, std::size_t pathSize,
 }
 } // namespace
 
-extern "C" std::int32_t mettle_rt_unix_sock_bind(std::int32_t fd,
+extern "C" std::int32_t nylon_rt_unix_sock_bind(std::int32_t fd,
                                                  const std::uint8_t *path,
                                                  std::size_t pathSize) {
   sockaddr_un address{};
@@ -1297,7 +1297,7 @@ extern "C" std::int32_t mettle_rt_unix_sock_bind(std::int32_t fd,
   return bind(fd, reinterpret_cast<sockaddr *>(&address), size);
 }
 
-extern "C" std::int32_t mettle_rt_unix_sock_connect(std::int32_t fd,
+extern "C" std::int32_t nylon_rt_unix_sock_connect(std::int32_t fd,
                                                     const std::uint8_t *path,
                                                     std::size_t pathSize) {
   sockaddr_un address{};
@@ -1308,12 +1308,12 @@ extern "C" std::int32_t mettle_rt_unix_sock_connect(std::int32_t fd,
                       std::numeric_limits<std::uint64_t>::max());
 }
 
-extern "C" std::int32_t mettle_rt_unix_sock_listen(std::int32_t fd,
+extern "C" std::int32_t nylon_rt_unix_sock_listen(std::int32_t fd,
                                                    std::int32_t backlog) {
   return listen(fd, backlog);
 }
 
-extern "C" std::int32_t mettle_rt_unix_sock_accept(std::int32_t fd) {
+extern "C" std::int32_t nylon_rt_unix_sock_accept(std::int32_t fd) {
 #ifdef __linux__
   return accept4(fd, nullptr, nullptr, SOCK_CLOEXEC);
 #else
@@ -1325,7 +1325,7 @@ extern "C" std::int32_t mettle_rt_unix_sock_accept(std::int32_t fd) {
 }
 
 extern "C" std::int32_t
-mettle_rt_sock_bind(std::int32_t fd, std::int32_t family,
+nylon_rt_sock_bind(std::int32_t fd, std::int32_t family,
                     const std::uint8_t *address, std::size_t addressSize,
                     std::uint16_t port, std::uint32_t flowinfo,
                     std::uint32_t scopeId) {
@@ -1340,7 +1340,7 @@ mettle_rt_sock_bind(std::int32_t fd, std::int32_t family,
 }
 
 extern "C" std::int32_t
-mettle_rt_sock_connect(std::int32_t fd, std::int32_t family,
+nylon_rt_sock_connect(std::int32_t fd, std::int32_t family,
                        const std::uint8_t *address, std::size_t addressSize,
                        std::uint16_t port, std::uint32_t flowinfo,
                        std::uint32_t scopeId) {
@@ -1353,7 +1353,7 @@ mettle_rt_sock_connect(std::int32_t fd, std::int32_t family,
       [&] { return connect(fd, reinterpret_cast<sockaddr *>(&value), size); });
 }
 
-extern "C" std::int32_t mettle_rt_sock_connect_timeout(
+extern "C" std::int32_t nylon_rt_sock_connect_timeout(
     std::int32_t fd, std::int32_t family, const std::uint8_t *address,
     std::size_t addressSize, std::uint16_t port, std::uint32_t flowinfo,
     std::uint32_t scopeId, std::uint64_t timeoutMicros) {
@@ -1367,7 +1367,7 @@ extern "C" std::int32_t mettle_rt_sock_connect_timeout(
 }
 
 extern "C" std::int32_t
-mettle_rt_sock_accept(std::int32_t fd, std::int32_t timeoutMillis,
+nylon_rt_sock_accept(std::int32_t fd, std::int32_t timeoutMillis,
                       std::int32_t nonblocking, std::int32_t *timedOut,
                       std::int32_t *family, std::uint8_t *address,
                       std::size_t addressCapacity, std::uint16_t *port,
@@ -1467,7 +1467,7 @@ mettle_rt_sock_accept(std::int32_t fd, std::int32_t timeoutMillis,
       retry([&] { return fcntl(accepted, F_SETFD, flags | FD_CLOEXEC); }) < 0)
     return -1;
 #endif
-  if (mettle_rt_set_blocking(accepted) != 0)
+  if (nylon_rt_set_blocking(accepted) != 0)
     return -1;
 #ifdef SO_NOSIGPIPE
   int on = 1;
@@ -1480,7 +1480,7 @@ mettle_rt_sock_accept(std::int32_t fd, std::int32_t timeoutMillis,
 }
 
 extern "C" std::int32_t
-mettle_rt_sock_name(std::int32_t fd, std::int32_t peer, std::int32_t *family,
+nylon_rt_sock_name(std::int32_t fd, std::int32_t peer, std::int32_t *family,
                     std::uint8_t *address, std::size_t addressCapacity,
                     std::uint16_t *port, std::uint32_t *flowinfo,
                     std::uint32_t *scopeId) {
@@ -1495,7 +1495,7 @@ mettle_rt_sock_name(std::int32_t fd, std::int32_t peer, std::int32_t *family,
              : -1;
 }
 
-extern "C" std::int64_t mettle_rt_sock_send(std::int32_t fd,
+extern "C" std::int64_t nylon_rt_sock_send(std::int32_t fd,
                                             const std::uint8_t *data,
                                             std::size_t size) {
 #ifdef MSG_NOSIGNAL
@@ -1506,7 +1506,7 @@ extern "C" std::int64_t mettle_rt_sock_send(std::int32_t fd,
   return retry([&] { return send(fd, data, size, flags); });
 }
 
-extern "C" std::int64_t mettle_rt_sock_sendto(
+extern "C" std::int64_t nylon_rt_sock_sendto(
     std::int32_t fd, const std::uint8_t *data, std::size_t size,
     std::int32_t family, const std::uint8_t *address, std::size_t addressSize,
     std::uint16_t port, std::uint32_t flowinfo, std::uint32_t scopeId) {
@@ -1521,7 +1521,7 @@ extern "C" std::int64_t mettle_rt_sock_sendto(
   });
 }
 
-extern "C" std::int64_t mettle_rt_sock_recvfrom(
+extern "C" std::int64_t nylon_rt_sock_recvfrom(
     std::int32_t fd, std::uint8_t *data, std::size_t size, std::int32_t peek,
     std::int32_t *family, std::uint8_t *address, std::size_t addressCapacity,
     std::uint16_t *port, std::uint32_t *flowinfo, std::uint32_t *scopeId) {
@@ -1539,7 +1539,7 @@ extern "C" std::int64_t mettle_rt_sock_recvfrom(
   return received;
 }
 
-extern "C" std::int32_t mettle_rt_sock_timeout(std::int32_t fd,
+extern "C" std::int32_t nylon_rt_sock_timeout(std::int32_t fd,
                                                std::int32_t send,
                                                std::uint64_t micros) {
   const auto seconds = micros / 1000000;
@@ -1556,7 +1556,7 @@ extern "C" std::int32_t mettle_rt_sock_timeout(std::int32_t fd,
                     sizeof value);
 }
 
-extern "C" std::int32_t mettle_rt_sock_set_nodelay(std::int32_t fd,
+extern "C" std::int32_t nylon_rt_sock_set_nodelay(std::int32_t fd,
                                                    std::int32_t enabled) {
   const int value = enabled != 0;
   return retry([&] {
@@ -1564,7 +1564,7 @@ extern "C" std::int32_t mettle_rt_sock_set_nodelay(std::int32_t fd,
   });
 }
 
-extern "C" std::int32_t mettle_rt_sock_get_timeout(std::int32_t fd,
+extern "C" std::int32_t nylon_rt_sock_get_timeout(std::int32_t fd,
                                                    std::int32_t send,
                                                    std::uint64_t *seconds,
                                                    std::uint32_t *nanos) {
@@ -1645,7 +1645,7 @@ bool socketOption(std::int32_t fd, std::int32_t option,
 }
 } // namespace
 
-extern "C" std::int32_t mettle_rt_sock_set_option(std::int32_t fd,
+extern "C" std::int32_t nylon_rt_sock_set_option(std::int32_t fd,
                                                   std::int32_t option,
                                                   std::uint32_t value) {
   SocketOptionInfo info{};
@@ -1668,7 +1668,7 @@ extern "C" std::int32_t mettle_rt_sock_set_option(std::int32_t fd,
   });
 }
 
-extern "C" std::int32_t mettle_rt_sock_get_option(std::int32_t fd,
+extern "C" std::int32_t nylon_rt_sock_get_option(std::int32_t fd,
                                                   std::int32_t option,
                                                   std::uint32_t *value) {
   if (!value) {
@@ -1707,7 +1707,7 @@ extern "C" std::int32_t mettle_rt_sock_get_option(std::int32_t fd,
 }
 
 extern "C" std::int32_t
-mettle_rt_sock_membership_v4(std::int32_t fd, const std::uint8_t *group,
+nylon_rt_sock_membership_v4(std::int32_t fd, const std::uint8_t *group,
                              const std::uint8_t *interfaceAddress,
                              std::int32_t join) {
   if (!group || !interfaceAddress) {
@@ -1726,7 +1726,7 @@ mettle_rt_sock_membership_v4(std::int32_t fd, const std::uint8_t *group,
 }
 
 extern "C" std::int32_t
-mettle_rt_sock_membership_v6(std::int32_t fd, const std::uint8_t *group,
+nylon_rt_sock_membership_v6(std::int32_t fd, const std::uint8_t *group,
                              std::uint32_t interfaceIndex, std::int32_t join) {
   if (!group) {
     errno = EINVAL;
@@ -1743,7 +1743,7 @@ mettle_rt_sock_membership_v6(std::int32_t fd, const std::uint8_t *group,
   });
 }
 
-extern "C" std::int32_t mettle_rt_sock_get_nodelay(std::int32_t fd,
+extern "C" std::int32_t nylon_rt_sock_get_nodelay(std::int32_t fd,
                                                    std::int32_t *enabled) {
   if (!enabled) {
     errno = EINVAL;
@@ -1759,7 +1759,7 @@ extern "C" std::int32_t mettle_rt_sock_get_nodelay(std::int32_t fd,
   return 0;
 }
 
-extern "C" std::int32_t mettle_rt_sock_error(std::int32_t fd,
+extern "C" std::int32_t nylon_rt_sock_error(std::int32_t fd,
                                              std::int32_t *error) {
   if (!error) {
     errno = EINVAL;
@@ -1770,7 +1770,7 @@ extern "C" std::int32_t mettle_rt_sock_error(std::int32_t fd,
       [&] { return getsockopt(fd, SOL_SOCKET, SO_ERROR, error, &size); });
 }
 
-extern "C" std::uint8_t *mettle_rt_resolve(const std::uint8_t *host,
+extern "C" std::uint8_t *nylon_rt_resolve(const std::uint8_t *host,
                                            std::size_t hostSize,
                                            std::uint16_t port,
                                            std::size_t *count) {
@@ -1824,7 +1824,7 @@ extern "C" std::uint8_t *mettle_rt_resolve(const std::uint8_t *host,
 }
 
 extern "C" std::int32_t
-mettle_rt_resolve_get(std::uint8_t *rawHandle, std::size_t index,
+nylon_rt_resolve_get(std::uint8_t *rawHandle, std::size_t index,
                       std::int32_t *family, std::uint8_t *address,
                       std::size_t addressCapacity, std::uint16_t *port,
                       std::uint32_t *flowinfo, std::uint32_t *scopeId) {
@@ -1845,11 +1845,11 @@ mettle_rt_resolve_get(std::uint8_t *rawHandle, std::size_t index,
              : -1;
 }
 
-extern "C" void mettle_rt_resolve_free(std::uint8_t *rawHandle) {
+extern "C" void nylon_rt_resolve_free(std::uint8_t *rawHandle) {
   delete reinterpret_cast<ResolveHandle *>(rawHandle);
 }
 
-extern "C" std::int32_t mettle_rt_clock(std::int32_t clock, std::int64_t *out) {
+extern "C" std::int32_t nylon_rt_clock(std::int32_t clock, std::int64_t *out) {
   timespec value;
   if (clock_gettime(clock == 0 ? CLOCK_MONOTONIC : CLOCK_REALTIME, &value) != 0)
     return -1;
@@ -1858,7 +1858,7 @@ extern "C" std::int32_t mettle_rt_clock(std::int32_t clock, std::int64_t *out) {
   return 0;
 }
 
-extern "C" void mettle_rt_sleep(std::uint64_t seconds, std::uint32_t nanos) {
+extern "C" void nylon_rt_sleep(std::uint64_t seconds, std::uint32_t nanos) {
   do {
     const auto part = std::min(seconds, static_cast<std::uint64_t>(INT_MAX));
     timespec request{static_cast<time_t>(part), static_cast<long>(nanos)};
@@ -1870,7 +1870,7 @@ extern "C" void mettle_rt_sleep(std::uint64_t seconds, std::uint32_t nanos) {
   } while (seconds != 0);
 }
 
-extern "C" void *mettle_rt_reactor_new() {
+extern "C" void *nylon_rt_reactor_new() {
   auto state = std::unique_ptr<ReactorState>(new (std::nothrow) ReactorState);
   if (!state)
     return nullptr;
@@ -1882,7 +1882,7 @@ extern "C" void *mettle_rt_reactor_new() {
   return state.release();
 }
 
-extern "C" void mettle_rt_reactor_close(void *rawReactor) {
+extern "C" void nylon_rt_reactor_close(void *rawReactor) {
   if (!rawReactor)
     return;
   auto *state = static_cast<ReactorState *>(rawReactor);
@@ -1924,7 +1924,7 @@ extern "C" void mettle_rt_reactor_close(void *rawReactor) {
   delete state;
 }
 
-extern "C" std::uint64_t mettle_rt_reactor_watch(void *rawReactor,
+extern "C" std::uint64_t nylon_rt_reactor_watch(void *rawReactor,
                                                  std::int32_t fd,
                                                  std::int32_t write, void *data,
                                                  void (*wake)(void *),
@@ -1944,7 +1944,7 @@ extern "C" std::uint64_t mettle_rt_reactor_watch(void *rawReactor,
 }
 
 extern "C" std::uint64_t
-mettle_rt_reactor_timer(void *rawReactor, std::uint64_t seconds,
+nylon_rt_reactor_timer(void *rawReactor, std::uint64_t seconds,
                         std::uint32_t nanos, void *data, void (*wake)(void *),
                         void (*release)(void *)) {
   if (!rawReactor || !wake || !release || nanos >= 1000000000U) {
@@ -1960,7 +1960,7 @@ mettle_rt_reactor_timer(void *rawReactor, std::uint64_t seconds,
                                 registration, seconds, nanos);
 }
 
-extern "C" void mettle_rt_reactor_cancel(void *rawReactor,
+extern "C" void nylon_rt_reactor_cancel(void *rawReactor,
                                          std::uint64_t token) {
   if (!rawReactor)
     return;
@@ -1969,7 +1969,7 @@ extern "C" void mettle_rt_reactor_cancel(void *rawReactor,
                              true);
 }
 
-extern "C" void mettle_rt_reactor_wake(void *rawReactor) {
+extern "C" void nylon_rt_reactor_wake(void *rawReactor) {
   if (!rawReactor)
     return;
   auto &state = *static_cast<ReactorState *>(rawReactor);
@@ -1978,7 +1978,7 @@ extern "C" void mettle_rt_reactor_wake(void *rawReactor) {
     triggerReactor(state);
 }
 
-extern "C" std::int32_t mettle_rt_reactor_wait(void *rawReactor) {
+extern "C" std::int32_t nylon_rt_reactor_wait(void *rawReactor) {
   if (!rawReactor) {
     errno = EINVAL;
     return -1;
@@ -2154,21 +2154,21 @@ extern "C" std::int32_t mettle_rt_reactor_wait(void *rawReactor) {
 #endif
 }
 
-extern "C" std::int32_t mettle_rt_sock_is_nonblocking(std::int32_t fd) {
+extern "C" std::int32_t nylon_rt_sock_is_nonblocking(std::int32_t fd) {
   int flags = retry([&] { return fcntl(fd, F_GETFL); });
   if (flags < 0)
     return -1;
   return (flags & O_NONBLOCK) != 0;
 }
 
-extern "C" std::int32_t mettle_rt_set_nonblocking(std::int32_t fd) {
+extern "C" std::int32_t nylon_rt_set_nonblocking(std::int32_t fd) {
   const int flags = retry([&] { return fcntl(fd, F_GETFL); });
   if (flags < 0)
     return -1;
   return retry([&] { return fcntl(fd, F_SETFL, flags | O_NONBLOCK); });
 }
 
-extern "C" std::int32_t mettle_rt_set_blocking(std::int32_t fd) {
+extern "C" std::int32_t nylon_rt_set_blocking(std::int32_t fd) {
   const int flags = retry([&] { return fcntl(fd, F_GETFL); });
   if (flags < 0)
     return -1;
@@ -2176,7 +2176,7 @@ extern "C" std::int32_t mettle_rt_set_blocking(std::int32_t fd) {
 }
 
 extern "C" std::int32_t
-mettle_rt_sock_connect_start(std::int32_t fd, std::int32_t family,
+nylon_rt_sock_connect_start(std::int32_t fd, std::int32_t family,
                              const std::uint8_t *address,
                              std::size_t addressSize, std::uint16_t port,
                              std::uint32_t flowinfo, std::uint32_t scopeId) {
@@ -2196,7 +2196,7 @@ mettle_rt_sock_connect_start(std::int32_t fd, std::int32_t family,
   return -1;
 }
 
-extern "C" std::int32_t mettle_rt_sock_connect_status(std::int32_t fd) {
+extern "C" std::int32_t nylon_rt_sock_connect_status(std::int32_t fd) {
   int failure = 0;
   socklen_t size = sizeof failure;
   if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &failure, &size) != 0)

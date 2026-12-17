@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <iterator>
 
-namespace mettle::ir {
+namespace nylon::ir {
 bool verifyTarget(const Program &program, Diagnostics &diagnostics) {
   bool valid = true;
   auto fail = [&](Span span, std::string message) {
@@ -158,4 +158,4 @@ bool verifyTarget(const Program &program, Diagnostics &diagnostics) {
   }
   return valid;
 }
-} // namespace mettle::ir
+} // namespace nylon::ir

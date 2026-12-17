@@ -2,7 +2,7 @@
 #include "support/path.h"
 #include <ostream>
 
-namespace mettle::ir {
+namespace nylon::ir {
 void print(const Program &program, std::ostream &out) {
   for (std::size_t index = 0; index < program.statics.size(); ++index) {
     const auto &storage = program.statics[index];
@@ -55,4 +55,4 @@ void print(const Program &program, std::ostream &out) {
     }
   }
 }
-} // namespace mettle::ir
+} // namespace nylon::ir

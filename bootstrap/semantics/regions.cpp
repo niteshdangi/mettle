@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <unordered_set>
 
-namespace mettle {
+namespace nylon {
 std::vector<LexicalNameSyntax> resultSourceNames(const TypeSyntax &result,
                                                  const TypeSyntax &error) {
   std::vector<LexicalNameSyntax> names;
@@ -5390,4 +5390,4 @@ void Checker::checkRegions() {
       })
       .run();
 }
-} // namespace mettle
+} // namespace nylon

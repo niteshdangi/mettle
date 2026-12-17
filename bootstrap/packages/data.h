@@ -8,7 +8,7 @@
 #include <utility>
 #include <vector>
 
-namespace mettle::packages::data {
+namespace nylon::packages::data {
 struct Value {
   enum class Kind { String, Integer, Number, Boolean, None, Array, Object };
   Kind kind = Kind::Object;
@@ -42,6 +42,6 @@ inline Value::~Value() = default;
 // Reports syntax faults as `phase` diagnostics; preserves source byte spans.
 std::optional<Value> parse(const Source &source, Diagnostics &diagnostics,
                            const std::string &phase);
-// A quoted .mettle string, using Mettle's ordinary text escapes.
+// A quoted .nylon string, using nylon's ordinary text escapes.
 std::string quote(std::string_view text);
-} // namespace mettle::packages::data
+} // namespace nylon::packages::data

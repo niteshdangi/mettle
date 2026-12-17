@@ -1,7 +1,7 @@
 #include "semantics/checker.h"
 #include "support/limits.h"
 
-namespace mettle {
+namespace nylon {
 Flow combine(Flow a, Flow b) {
   if (!a.normal)
     return a;
@@ -143,4 +143,4 @@ Flow Checker::flow(Node &n, std::string_view owner) {
   facts(n).flow = result;
   return result;
 }
-} // namespace mettle
+} // namespace nylon

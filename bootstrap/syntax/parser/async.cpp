@@ -24,7 +24,7 @@
 //
 // The backend keeps the body's frame inline in the returned future and resumes
 // it at the suspension point, so `await` composes with every statement form.
-namespace mettle::parsing {
+namespace nylon::parsing {
 std::unique_ptr<Node> Parser::awaitExpression(NodeOwner operand, Span span) {
   auto id = std::to_string(awaitTemporaries++);
   auto pending = "<await-" + id + ">", ready = "<ready-" + id + ">";
@@ -151,4 +151,4 @@ void Parser::lowerAsync(Function &function, bool inferResult) {
   finish(*body);
   function.body = std::move(body);
 }
-} // namespace mettle::parsing
+} // namespace nylon::parsing

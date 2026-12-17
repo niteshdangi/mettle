@@ -8,7 +8,7 @@
 #include <optional>
 #include <set>
 
-namespace mettle {
+namespace nylon {
 void Checker::exhaustiveness() {
   using Row = std::vector<const Pattern *>;
   using Matrix = std::vector<Row>;
@@ -412,4 +412,4 @@ void Checker::exhaustiveness() {
     error("limit", subject, exception.what());
   }
 }
-} // namespace mettle
+} // namespace nylon

@@ -10,7 +10,7 @@
 #include <set>
 #include <span>
 
-namespace mettle::analysis {
+namespace nylon::analysis {
 using Origins = std::set<int>;
 using ViewPath = std::vector<Projection>;
 using ViewOrigins = std::map<ViewPath, Origins>;
@@ -165,4 +165,4 @@ Origins strongAncestors(const Origins &origins,
                         const std::map<int, Loan> &loans);
 bool disjointLoans(const Origins &authority, int other,
                    const std::map<int, Loan> &loans);
-} // namespace mettle::analysis
+} // namespace nylon::analysis

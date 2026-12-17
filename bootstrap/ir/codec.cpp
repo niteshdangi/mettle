@@ -12,7 +12,7 @@
 #include <type_traits>
 #include <unordered_map>
 
-namespace mettle::ir {
+namespace nylon::ir {
 namespace {
 using metadata::SymbolKind;
 struct InvalidArchive {
@@ -1687,4 +1687,4 @@ DecodeResult decodeProgram(std::span<const std::uint8_t> bytes,
   result.lazyFunctions.reset();
   return result;
 }
-} // namespace mettle::ir
+} // namespace nylon::ir

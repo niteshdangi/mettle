@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-namespace mettle::documentation {
+namespace nylon::documentation {
 // A block of documentation text: a paragraph (`lines` are its text lines), a
 // heading, a bullet list (`lines` are the entries) or a fenced code block
 // (`lines` are the raw code lines, `numbers` their source lines, `info` the
@@ -21,4 +21,4 @@ struct Block {
 // deliberately small: paragraphs, `#` headings, `-`/`*` lists and ``` fences;
 // inline code is handled by the renderer.
 std::vector<Block> blocks(const Doc &doc);
-} // namespace mettle::documentation
+} // namespace nylon::documentation

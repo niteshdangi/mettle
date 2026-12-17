@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <array>
 
-namespace mettle {
+namespace nylon {
 std::optional<Type> Checker::machineAnnotation(const TypeSyntax &syntax,
                                                Span span,
                                                std::string_view owner) {
@@ -268,4 +268,4 @@ Checker::machineFloatingValue(Type type, std::string_view member) {
   }
   return std::nullopt;
 }
-} // namespace mettle
+} // namespace nylon

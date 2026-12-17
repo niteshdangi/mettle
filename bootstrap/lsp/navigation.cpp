@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <set>
 
-namespace mettle::lsp {
+namespace nylon::lsp {
 namespace {
 const Declaration &declaration(const Files &files, std::size_t file, int id) {
   return files[file].index->declarations()[static_cast<std::size_t>(id)];
@@ -165,7 +165,7 @@ std::optional<Hover> hoverAt(const Files &files, std::size_t file,
     if (i > 0)
       hover.markdown += "\n\n";
     hover.markdown +=
-        "```mettle\n" + declarationOf(files, targets[i]).signature + "\n```";
+        "```nylon\n" + declarationOf(files, targets[i]).signature + "\n```";
   }
   return hover;
 }
@@ -321,4 +321,4 @@ RenamePlan planRename(const Files &files, std::size_t file, std::size_t offset,
   plan.edits.assign(edits.begin(), edits.end());
   return plan;
 }
-} // namespace mettle::lsp
+} // namespace nylon::lsp

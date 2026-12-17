@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-namespace mettle::ir {
+namespace nylon::ir {
 enum class Access { Owned, Read, Mut };
 enum class InlineHint { Default, Hint, Always, Never };
 struct Value {
@@ -353,4 +353,4 @@ struct Program {
 };
 
 void print(const Program &program, std::ostream &out);
-} // namespace mettle::ir
+} // namespace nylon::ir

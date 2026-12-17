@@ -1,7 +1,7 @@
 #include "syntax/lexer.h"
 #include <charconv>
 
-namespace mettle {
+namespace nylon {
 std::optional<std::uint32_t> characterLiteral(std::string_view text, bool byte,
                                               Diagnostics &diagnostics,
                                               Span span) {
@@ -111,9 +111,9 @@ std::string quoteText(std::string_view value) {
   result += '"';
   return result;
 }
-} // namespace mettle
+} // namespace nylon
 
-namespace mettle {
+namespace nylon {
 namespace {
 void appendScalar(std::string &out, std::uint32_t value) {
   if (value < 0x80) {
@@ -254,4 +254,4 @@ std::optional<std::string> textLiteral(std::string_view text,
   }
   return result;
 }
-} // namespace mettle
+} // namespace nylon

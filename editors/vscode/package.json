@@ -1,0 +1,61 @@
+{
+  "name": "nylon-language",
+  "displayName": "nylon Language",
+  "description": "Syntax highlighting for .ny sources, nylon.pkg and nylon.lock.",
+  "version": "0.0.4",
+  "publisher": "nylon-local",
+  "private": true,
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": ["Programming Languages"],
+  "files": [
+    "README.md",
+    "language-configuration.json",
+    "nylon-data-configuration.json",
+    "syntaxes/nylon.tmLanguage.json",
+    "syntaxes/nylon-data.tmLanguage.json"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "nylon",
+        "aliases": ["nylon"],
+        "extensions": [".ny"],
+        "configuration": "./language-configuration.json"
+      },
+      {
+        "id": "nylon-data",
+        "aliases": ["nylon-data"],
+        "filenames": ["nylon.pkg", "nylon.lock"],
+        "configuration": "./nylon-data-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "nylon",
+        "scopeName": "source.nylon",
+        "path": "./syntaxes/nylon.tmLanguage.json",
+        "unbalancedBracketScopes": ["keyword.operator.nylon"],
+        "tokenTypes": {
+          "meta.interpolation.nylon": "other"
+        }
+      },
+      {
+        "language": "nylon-data",
+        "scopeName": "source.nylon-data",
+        "path": "./syntaxes/nylon-data.tmLanguage.json"
+      }
+    ],
+    "configurationDefaults": {
+      "[nylon]": {
+        "editor.tabSize": 4,
+        "editor.insertSpaces": true
+      },
+      "[nylon-data]": {
+        "editor.tabSize": 4,
+        "editor.insertSpaces": true
+      }
+    }
+  }
+}

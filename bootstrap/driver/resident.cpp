@@ -34,7 +34,7 @@
 extern char **environ;
 #endif
 
-namespace mettle::driver {
+namespace nylon::driver {
 #ifdef __linux__
 namespace {
 class Descriptor {
@@ -200,16 +200,16 @@ Endpoint endpoint(const Options &options) {
   namespace fs = std::filesystem;
   fs::path cache = options.cacheDir;
   if (cache.empty()) {
-    if (auto value = std::getenv("METTLE_CACHE_DIR"); value && *value)
+    if (auto value = std::getenv("NYLON_CACHE_DIR"); value && *value)
       cache = value;
     else if (auto value = std::getenv("XDG_CACHE_HOME"); value && *value)
-      cache = fs::path(value) / "mettle";
+      cache = fs::path(value) / "nylon";
     else if (auto value = std::getenv("HOME"); value && *value)
-      cache = fs::path(value) / ".cache" / "mettle";
+      cache = fs::path(value) / ".cache" / "nylon";
   }
   packages::Sha256 hash;
   for (const auto &field :
-       {std::string("mettle-resident-1"), compilerIdentity(),
+       {std::string("nylon-resident-1"), compilerIdentity(),
         fs::current_path().generic_string(),
         cache.empty()
             ? std::string{}
@@ -232,8 +232,8 @@ Endpoint endpoint(const Options &options) {
   }
   Endpoint result;
   result.name = hash.finish();
-  result.directory = "/tmp/mettle-resident-" + std::to_string(::getuid());
-  auto name = "mettle-" + std::to_string(::getuid()) + "-" + result.name;
+  result.directory = "/tmp/nylon-resident-" + std::to_string(::getuid());
+  auto name = "nylon-" + std::to_string(::getuid()) + "-" + result.name;
   if (name.size() + 1 > sizeof(result.address.sun_path))
     throw std::length_error("resident socket name exceeds host representation");
   result.address.sun_family = AF_UNIX;
@@ -446,7 +446,7 @@ Descriptor start(const Endpoint &endpoint) {
       auto failure = errno ? errno : EIO;
       if (writeReady.get() >= 0)
         ::write(writeReady.get(), &failure, sizeof(failure));
-      std::cerr << "mettle: error[resident]: " << error.what() << '\n';
+      std::cerr << "nylon: error[resident]: " << error.what() << '\n';
       ::_exit(1);
     }
   }
@@ -510,7 +510,7 @@ std::optional<int> residentCompilation(const Options &options, int argc,
     std::cout << decodeBytes(response.find("stdoutBytes"));
     std::cerr << decodeBytes(response.find("stderrBytes"));
     if (options.explain) {
-      std::cerr << "mettle: resident compiler ";
+      std::cerr << "nylon: resident compiler ";
       for (auto name :
            {"queryHits", "functionQueryHits", "instanceQueryHits"}) {
         auto count = response.find(name);
@@ -522,7 +522,7 @@ std::optional<int> residentCompilation(const Options &options, int argc,
     }
     return static_cast<int>(*value);
   } catch (const std::exception &error) {
-    std::cerr << "mettle: error[resident]: " << error.what()
+    std::cerr << "nylon: error[resident]: " << error.what()
               << "; use --standalone to compile without the service\n";
     return 1;
   }
@@ -548,7 +548,7 @@ int stopResidentCompilation(const Options &options) {
       throw std::runtime_error("resident compiler did not confirm shutdown");
     return 0;
   } catch (const std::exception &error) {
-    std::cerr << "mettle: error[resident]: " << error.what() << '\n';
+    std::cerr << "nylon: error[resident]: " << error.what() << '\n';
     return 1;
   }
 #else
@@ -556,4 +556,4 @@ int stopResidentCompilation(const Options &options) {
   return 0;
 #endif
 }
-} // namespace mettle::driver
+} // namespace nylon::driver

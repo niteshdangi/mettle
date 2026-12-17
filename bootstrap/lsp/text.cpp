@@ -1,7 +1,7 @@
 #include "lsp/text.h"
 #include <algorithm>
 
-namespace mettle::lsp {
+namespace nylon::lsp {
 namespace {
 std::size_t sequenceLength(unsigned char lead) {
   if (lead < 0xc0)
@@ -101,4 +101,4 @@ std::string pathFromUri(std::string_view uri) {
   }
   return path;
 }
-} // namespace mettle::lsp
+} // namespace nylon::lsp

@@ -2,7 +2,7 @@
 #include "syntax/parser/detail.h"
 #include <utility>
 
-namespace mettle::parsing {
+namespace nylon::parsing {
 // `T.(Interface).member` builds the node of `<T implements Interface>::member`.
 std::unique_ptr<Node> Parser::interfaceMember(std::unique_ptr<Node> subject) {
   TypeSyntax receiver;
@@ -464,4 +464,4 @@ std::unique_ptr<Node> Parser::primary() {
   --nesting;
   return result;
 }
-} // namespace mettle::parsing
+} // namespace nylon::parsing

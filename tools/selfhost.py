@@ -1,4 +1,4 @@
-"""Build and test individual stages of the Mettle compiler on Linux x86-64."""
+"""Build and test individual stages of the nylon compiler on Linux x86-64."""
 
 import argparse
 import filecmp
@@ -22,7 +22,7 @@ def run(args):
     if host != "linux-x86_64":
         raise RuntimeError("self-hosting requires a Linux x86-64 host")
     seed = executable(args.seed.resolve())
-    runtime = seed.with_name("libmettle_runtime.a")
+    runtime = seed.with_name("libnylon_runtime.a")
     if not runtime.is_file():
         raise FileNotFoundError(f"expected the seed runtime archive at {runtime}")
     llvm = artifacts(host)["llvm"]
@@ -36,11 +36,11 @@ def run(args):
     executable(bin_dir / "llvm-as")
 
     output = args.output.resolve()
-    stage1 = output / "stage1" / "mettle"
+    stage1 = output / "stage1" / "nylon"
     environment = {**os.environ,
                    "PATH": os.pathsep.join((str(bin_dir), os.environ.get("PATH", os.defpath))),
-                   "METTLE_RUNTIME": str(runtime),
-                   "METTLE_CACHE_DIR": str(output / "seed-cache")}
+                   "NYLON_RUNTIME": str(runtime),
+                   "NYLON_CACHE_DIR": str(output / "seed-cache")}
     def invoke(command):
         status = subprocess.run(command, cwd=ROOT, env=environment).returncode
         return status if status >= 0 else 128 - status
@@ -59,10 +59,10 @@ def run(args):
     if args.command == "stage1":
         return build(seed, driver, stage1)
     if args.command == "stage2":
-        return build(executable(stage1), driver, output / "stage2" / "mettle")
+        return build(executable(stage1), driver, output / "stage2" / "nylon")
     if args.command == "stage3":
-        stage2 = executable(output / "stage2" / "mettle")
-        stage3 = output / "stage3" / "mettle"
+        stage2 = executable(output / "stage2" / "nylon")
+        stage3 = output / "stage3" / "nylon"
         if status := build(stage2, driver, stage3):
             return status
         if not filecmp.cmp(stage2, stage3, shallow=False):
@@ -73,7 +73,7 @@ def run(args):
     probes = ROOT / "tests" / "selfhost"
     report = output / "parity"
     if args.suite == "unicode":
-        native = report / "mettle-unicode"
+        native = report / "nylon-unicode"
         if status := build(seed, probes / "unicode", native):
             return status
     else:
@@ -90,13 +90,13 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     build = ROOT / "build" / "linux-x86_64"
-    parser.add_argument("--seed", type=Path, default=build / "Debug" / "mettle",
-                        help="C++ seed executable beside libmettle_runtime.a")
+    parser.add_argument("--seed", type=Path, default=build / "Debug" / "nylon",
+                        help="C++ seed executable beside libnylon_runtime.a")
     parser.add_argument("--output", type=Path, default=build / "selfhost",
                         help="directory for stage executables, parity evidence, and caches")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("stage1", help="build the Mettle compiler with the C++ seed")
-    commands.add_parser("stage2", help="build the Mettle compiler with an existing stage1")
+    commands.add_parser("stage1", help="build the nylon compiler with the C++ seed")
+    commands.add_parser("stage2", help="build the nylon compiler with an existing stage1")
     commands.add_parser("stage3", help="rebuild with an existing stage2 and require identical bytes")
     parity = commands.add_parser("parity", help="run a native lexer, parser, or Unicode suite")
     parity.add_argument("suite", choices=("lexer", "parser", "unicode"))

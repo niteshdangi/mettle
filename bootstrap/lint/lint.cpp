@@ -7,7 +7,7 @@
 #include <optional>
 #include <tuple>
 
-namespace mettle::lint {
+namespace nylon::lint {
 namespace {
 using Overrides = std::map<std::string, Level>;
 
@@ -347,4 +347,4 @@ std::vector<Finding> run(const CheckedModule &module,
                          const Configuration &configuration) {
   return Linter(module, configuration).run();
 }
-} // namespace mettle::lint
+} // namespace nylon::lint

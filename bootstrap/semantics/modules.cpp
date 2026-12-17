@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <limits>
 
-namespace mettle {
+namespace nylon {
 void Checker::admitNative(std::string_view canonical) const {
   const auto &imports = checked.importedDeclarations;
   if (!imports || !imports->catalog)
@@ -190,4 +190,4 @@ bool Checker::visibleField(Type type, std::size_t field, Span use,
   }
   return true;
 }
-} // namespace mettle
+} // namespace nylon

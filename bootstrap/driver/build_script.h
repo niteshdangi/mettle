@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace mettle::driver {
+namespace nylon::driver {
 // What the build scripts of a package graph contribute to the compile.
 struct ScriptResults {
   struct Host {
@@ -29,7 +29,7 @@ void injectHostContext(Options &host,
                        const ScriptResults &results);
 
 // Compiles each script for the host and runs it in its package directory.
-// A script's stdout lines `mettle:KEY=VALUE` declare its results:
+// A script's stdout lines `nylon:KEY=VALUE` declare its results:
 //   rerun-if-changed=PATH   file or directory (relative to the package)
 //   rerun-if-env-changed=VAR
 //   reproducible            the output is a function of the declared inputs
@@ -37,12 +37,12 @@ void injectHostContext(Options &host,
 //                           the root module NAME
 //   feature=NAME            enable `@cfg(feature = "NAME")` for the package
 //   link-lib=NAME           link -lNAME
-// The out directory is `target/mettle/out` in the package, also passed as
-// METTLE_OUT_DIR. A script is rerun on every build unless it declares
+// The out directory is `build/nylon/out` in the package, also passed as
+// NYLON_OUT_DIR. A script is rerun on every build unless it declares
 // `reproducible` and every declared input, its binary and its outputs are
 // unchanged; undeclared inputs therefore always cause a rerun. Reports
 // `build` diagnostics to stderr and returns false on failure. `store` may be
 // null (no reuse).
 bool runBuildScripts(const Options &options, const packages::Plan &plan,
                      packages::Store *store, ScriptResults &results);
-} // namespace mettle::driver
+} // namespace nylon::driver

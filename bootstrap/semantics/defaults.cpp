@@ -1,7 +1,7 @@
 #include "semantics/checker.h"
 #include <functional>
 
-namespace mettle {
+namespace nylon {
 void Checker::parameterDefaults(Function &function) {
   auto parameterScope = scopes.back();
   facts(function).defaultAbiResults.resize(function.parameters.size(),
@@ -146,4 +146,4 @@ void Checker::completeArguments(Node &node, const Function &function,
             "missing required argument '" + function.parameters[i].name + "'");
   }
 }
-} // namespace mettle
+} // namespace nylon

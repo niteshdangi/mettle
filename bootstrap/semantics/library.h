@@ -12,7 +12,7 @@
 #include <string_view>
 #include <tuple>
 
-namespace mettle {
+namespace nylon {
 class TypeProjection;
 struct DeclarationEnvironment {
   std::map<std::pair<std::string, std::uint64_t>, Type> names;
@@ -457,4 +457,4 @@ LibraryDeclarationImport importLibraryDeclarations(
     std::function<bool(std::size_t, std::span<const std::uint8_t>)>
         verifyPayload = {},
     std::shared_ptr<const LibraryDeclarationIndex> catalog = nullptr);
-} // namespace mettle
+} // namespace nylon

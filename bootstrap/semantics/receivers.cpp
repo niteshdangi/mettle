@@ -6,7 +6,7 @@
 #include <set>
 #include <tuple>
 
-namespace mettle {
+namespace nylon {
 namespace {
 ParameterMode receiverMode(const Function &function) {
   return function.receiver == "mut"    ? ParameterMode::Mut
@@ -1130,4 +1130,4 @@ bool Checker::borrowCoercion(Node &node, int actual, Type target,
   facts(node).borrowConversion = std::move(*plan);
   return true;
 }
-} // namespace mettle
+} // namespace nylon

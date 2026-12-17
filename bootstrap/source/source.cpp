@@ -2,7 +2,7 @@
 #include "source/positions.h"
 #include <algorithm>
 
-namespace mettle {
+namespace nylon {
 SourceText::SourceText(SourceText &&other) noexcept
     : storage(std::move(other.storage)) {
   other.storage = std::string{};
@@ -149,4 +149,4 @@ std::string printableUtf8(std::string_view text) {
   }
   return result;
 }
-} // namespace mettle
+} // namespace nylon

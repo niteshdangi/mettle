@@ -5,7 +5,7 @@
 #include <set>
 #include <stdexcept>
 
-namespace mettle {
+namespace nylon {
 Type TypeStore::declaredRegions(Type type) {
   std::map<Type, Type> known;
   std::set<Type> active;
@@ -395,4 +395,4 @@ Type TypeStore::substituteRegions(Type type,
   };
   return visit(type, bindings);
 }
-} // namespace mettle
+} // namespace nylon

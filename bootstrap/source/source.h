@@ -12,7 +12,7 @@
 #include <variant>
 #include <vector>
 
-namespace mettle {
+namespace nylon {
 using SourceId = std::uint32_t;
 struct Span {
   std::size_t begin = 0;
@@ -99,4 +99,4 @@ SourcePosition sourcePosition(const Source &source, std::size_t offset);
 
 std::optional<std::size_t> invalidUtf8(std::string_view text);
 std::string printableUtf8(std::string_view text);
-} // namespace mettle
+} // namespace nylon

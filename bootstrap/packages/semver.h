@@ -6,7 +6,7 @@
 #include <string_view>
 #include <vector>
 
-namespace mettle::packages {
+namespace nylon::packages {
 struct Version {
   std::uint64_t major = 0, minor = 0, patch = 0;
   std::vector<std::string> pre;
@@ -45,4 +45,4 @@ std::optional<Requirement> parseRequirement(std::string_view text,
                                             std::string &error);
 // Union of several requirement strings.
 Requirement unite(std::vector<Requirement> parts);
-} // namespace mettle::packages
+} // namespace nylon::packages

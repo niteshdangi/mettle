@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace mettle::packages {
+namespace nylon::packages {
 enum class SourceKind { Root, Path, Registry, Git };
 
 struct Candidate {
@@ -73,4 +73,4 @@ struct Resolution {
 std::optional<Resolution> resolve(const Problem &request,
                                   const Universe &universe,
                                   Diagnostics &diagnostics);
-} // namespace mettle::packages
+} // namespace nylon::packages

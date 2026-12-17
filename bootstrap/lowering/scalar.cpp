@@ -1,10 +1,10 @@
 #include "lowering/builder.h"
 #include "metadata/references.h"
 
-namespace mettle::lowering {
+namespace nylon::lowering {
 using ir::Exit;
 using ir::Op;
-ir::Function Builder::run(const mettle::Function &source, std::size_t index) {
+ir::Function Builder::run(const nylon::Function &source, std::size_t index) {
   auto abiResult = module.function(index).abiResult;
   if (source.asyncDefaultFutureInferred)
     abiResult = module.function(index).asyncDefaultBodyResult;
@@ -417,4 +417,4 @@ ir::Program lower(const CheckedModule &module, Diagnostics &diagnostics,
   return result;
 }
 
-} // namespace mettle::lowering
+} // namespace nylon::lowering

@@ -3,7 +3,7 @@
 #include "syntax/lexer.h"
 #include <array>
 
-namespace mettle {
+namespace nylon {
 
 void Checker::requireUnsafe(Span span) {
   if (!unsafeDepth)
@@ -590,4 +590,4 @@ int Checker::checkNode(Node &n, bool reachable) {
   nodeVariables[&n] = result;
   return result;
 }
-} // namespace mettle
+} // namespace nylon

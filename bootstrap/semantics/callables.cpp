@@ -6,7 +6,7 @@
 #include <map>
 #include <set>
 
-namespace mettle {
+namespace nylon {
 namespace {
 ParameterMode parameterMode(std::string_view spelling, Type type,
                             const TypeStore &types) {
@@ -673,4 +673,4 @@ int Checker::indirectCall(Node &node, bool reachable, int calleeVariable) {
   return closure ? functionVariables.at(&closure->declaration)
                  : inference.fresh(signature.result);
 }
-} // namespace mettle
+} // namespace nylon

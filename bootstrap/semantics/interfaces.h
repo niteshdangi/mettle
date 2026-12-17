@@ -20,7 +20,7 @@
 #include <type_traits>
 #include <utility>
 
-namespace mettle::interfaces {
+namespace nylon::interfaces {
 // Transferable/Shareable are structural cross-thread properties; Static marks
 // a type holding no view with a non-static region. UnwindSafe and
 // RefUnwindSafe are structural panic-safety properties.
@@ -626,4 +626,4 @@ private:
                     std::vector<RegionBinding> &bindings,
                     RegionEnvironment &environment);
 };
-} // namespace mettle::interfaces
+} // namespace nylon::interfaces

@@ -6,7 +6,7 @@
 #include <type_traits>
 #include <utility>
 
-namespace mettle::expansion {
+namespace nylon::expansion {
 namespace {
 constexpr std::string_view magic{"MTMACRO\1", 8};
 
@@ -388,4 +388,4 @@ std::optional<MacroLibrary> decodeMacros(std::string_view bytes,
     return std::nullopt;
   return library;
 }
-} // namespace mettle::expansion
+} // namespace nylon::expansion

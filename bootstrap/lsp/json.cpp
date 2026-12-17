@@ -6,7 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 
-namespace mettle::lsp {
+namespace nylon::lsp {
 Json Json::boolean(bool value) {
   Json result;
   result.kind = Type::Boolean;
@@ -420,4 +420,4 @@ std::string Json::dump() const {
 std::optional<Json> Json::parse(std::string_view text) {
   return Parser(text).document();
 }
-} // namespace mettle::lsp
+} // namespace nylon::lsp

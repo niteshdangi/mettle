@@ -6,7 +6,7 @@
 #include <utility>
 #include <vector>
 
-namespace mettle::lsp {
+namespace nylon::lsp {
 // A zero-based LSP position: `character` counts UTF-16 code units.
 struct Position {
   std::size_t line = 0;
@@ -31,6 +31,6 @@ private:
   std::size_t lineEnd(std::size_t line) const;
 };
 
-// `file:///a%20b.mt` -> `/a b.mt`; any other URI is returned unchanged.
+// `file:///a%20b.ny` -> `/a b.ny`; any other URI is returned unchanged.
 std::string pathFromUri(std::string_view uri);
-} // namespace mettle::lsp
+} // namespace nylon::lsp

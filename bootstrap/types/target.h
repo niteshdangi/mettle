@@ -3,7 +3,7 @@
 #include "types/type.h"
 #include <set>
 
-namespace mettle {
+namespace nylon {
 enum class TargetArch { Unknown, X86_64, Aarch64 };
 enum class TargetSystem { Unknown, Linux, Darwin };
 struct TargetFacts {
@@ -59,4 +59,4 @@ struct TargetOperation {
 };
 std::optional<TargetOperation> targetOperation(std::string_view name);
 bool nativeVector(const TypeStore &types, Type type);
-} // namespace mettle
+} // namespace nylon

@@ -4,7 +4,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace mettle {
+namespace nylon {
 namespace {
 constexpr std::uint32_t builtins = builtinTypeCount;
 bool sameSignature(const CallableType &a, const CallableType &b) {
@@ -211,4 +211,4 @@ bool TypeStore::constrainCallableParameter(
   }
   return true;
 }
-} // namespace mettle
+} // namespace nylon

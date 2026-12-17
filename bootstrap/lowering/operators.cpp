@@ -1,7 +1,7 @@
 #include "lowering/builder.h"
 #include <algorithm>
 
-namespace mettle::lowering {
+namespace nylon::lowering {
 Builder::Value Builder::operatorExpression(const Node &node) {
   const auto &facts = module.facts(node);
   auto argument = [&](std::size_t index) {
@@ -128,4 +128,4 @@ Builder::Value Builder::operatorExpression(const Node &node) {
     terminate({ir::Exit::Unreachable});
   return track(result, node.span);
 }
-} // namespace mettle::lowering
+} // namespace nylon::lowering

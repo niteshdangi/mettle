@@ -4,16 +4,16 @@
 #include <string>
 #include <vector>
 
-namespace mettle::documentation {
+namespace nylon::documentation {
 // What a fenced code block in documentation asks of the test runner.
 enum class Mode { Run, NoRun, Ignore, ShouldPanic, CompileFail };
 
-// The fence info string is a comma/space separated list: `mettle` (default,
+// The fence info string is a comma/space separated list: `nylon` (default,
 // may be omitted), `no_run`, `ignore`, `should_panic`, `compile_fail` or
 // `compile_fail(PHASE)`. Any other word (`text`, `sh`, ...) marks a block that
-// is not Mettle source.
+// is not nylon source.
 struct Fence {
-  bool mettle = true;
+  bool nylon = true;
   Mode mode = Mode::Run;
   std::string phase;
 };
@@ -42,4 +42,4 @@ std::string testName(std::size_t index);
 std::string withTests(const std::string &source,
                       const std::vector<Example> &examples,
                       const std::vector<std::size_t> &picks);
-} // namespace mettle::documentation
+} // namespace nylon::documentation

@@ -3,7 +3,7 @@
 #include "support/path.h"
 #include <algorithm>
 
-namespace mettle {
+namespace nylon {
 
 std::vector<DiagnosticMessage>
 Checker::vocabularyHelp(std::string_view spelling) const {
@@ -201,4 +201,4 @@ int Checker::local(std::string name, int variable, bool mutableBinding,
       variable, slot, current};
   return slot;
 }
-} // namespace mettle
+} // namespace nylon

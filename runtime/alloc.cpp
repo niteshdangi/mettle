@@ -18,16 +18,16 @@ void *allocateAligned(std::size_t size, std::size_t align) {
 }
 } // namespace
 
-extern "C" std::uint8_t *mettle_rt_alloc(std::size_t size, std::size_t align) {
+extern "C" std::uint8_t *nylon_rt_alloc(std::size_t size, std::size_t align) {
   return static_cast<std::uint8_t *>(allocateAligned(size, align));
 }
 
-extern "C" void mettle_rt_dealloc(std::uint8_t *pointer, std::size_t,
+extern "C" void nylon_rt_dealloc(std::uint8_t *pointer, std::size_t,
                                   std::size_t) {
   std::free(pointer);
 }
 
-extern "C" std::uint8_t *mettle_rt_realloc(std::uint8_t *pointer,
+extern "C" std::uint8_t *nylon_rt_realloc(std::uint8_t *pointer,
                                            std::size_t oldSize,
                                            std::size_t align,
                                            std::size_t newSize) {

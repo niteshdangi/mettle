@@ -16,14 +16,14 @@
 #include <string>
 #include <utility>
 
-namespace mettle::lowering {
+namespace nylon::lowering {
 struct ImportedBodies;
 }
-namespace mettle::instances {
+namespace nylon::instances {
 class Queries;
 }
 
-namespace mettle::pipeline {
+namespace nylon::pipeline {
 using PackageOwners = std::map<SourceId, std::string>;
 // Called once with the checked module, before lowering. The module is alive
 // only for the call; observers collect facts and never alter the compilation.
@@ -118,4 +118,4 @@ compile(Module module, Diagnostics &diagnostics, bool requireEntry = true,
         const PackageOwners &packageOwners = {},
         NumericEvaluator numericEvaluator = nullptr,
         const resolution::SourcePackages &sourcePackages = {});
-} // namespace mettle::pipeline
+} // namespace nylon::pipeline

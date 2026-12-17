@@ -1,7 +1,7 @@
 #include "semantics/inference.h"
 #include <algorithm>
 
-namespace mettle {
+namespace nylon {
 TypeInference::Changes::Changes(TypeInference &inference)
     : inference(inference), previous(inference.changes) {
   inference.changes = this;
@@ -258,4 +258,4 @@ void TypeInference::set(int variable, Type type) {
     changed(variable);
   }
 }
-} // namespace mettle
+} // namespace nylon

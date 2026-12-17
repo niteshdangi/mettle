@@ -2,7 +2,7 @@
 
 #include "types/type.h"
 
-namespace mettle {
+namespace nylon {
 enum class MachineFamily : std::uint8_t {
   Unknown,
   None,
@@ -340,4 +340,4 @@ std::optional<IntegerMethodResult>
 evaluateIntegerMethod(std::string_view method, Type owner,
                       std::span<const NumericLiteral> operands,
                       unsigned pointerBits, bool littleEndian);
-} // namespace mettle
+} // namespace nylon

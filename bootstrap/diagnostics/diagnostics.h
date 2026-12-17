@@ -12,7 +12,7 @@
 #include <utility>
 #include <vector>
 
-namespace mettle {
+namespace nylon {
 struct DiagnosticMessage {
   std::string kind;
   std::optional<Span> span;
@@ -327,4 +327,4 @@ private:
   }
 };
 
-} // namespace mettle
+} // namespace nylon

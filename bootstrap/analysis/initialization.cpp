@@ -9,7 +9,7 @@
 #include <set>
 #include <thread>
 
-namespace mettle::analysis {
+namespace nylon::analysis {
 namespace {
 struct State {
   std::vector<bool> definite, possible, ever, moved;
@@ -640,4 +640,4 @@ void initialization(const ir::Program &program, Diagnostics &diagnostics,
     for (auto &item : d.items)
       diagnostics.items.push_back(std::move(item));
 }
-} // namespace mettle::analysis
+} // namespace nylon::analysis

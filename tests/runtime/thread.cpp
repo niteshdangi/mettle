@@ -36,27 +36,27 @@ void require(bool condition, const char *message) {
 }
 
 void selectCases() {
-  const auto initial = mettle_rt_select_epoch();
+  const auto initial = nylon_rt_select_epoch();
   std::array<std::thread, 8> notifiers;
   for (auto &notifier : notifiers)
     notifier = std::thread([] {
       for (int i = 0; i < 1000; ++i)
-        mettle_rt_select_notify();
+        nylon_rt_select_notify();
     });
   for (auto &notifier : notifiers)
     notifier.join();
-  require(mettle_rt_select_epoch() == initial + 8000,
+  require(nylon_rt_select_epoch() == initial + 8000,
           "concurrent selector notifications lost a generation");
-  mettle_rt_select_wait(initial);
+  nylon_rt_select_wait(initial);
 
   std::array<std::atomic<int>, 8> ready{}, done{};
   std::array<std::thread, 8> waiters;
   for (std::size_t i = 0; i < waiters.size(); ++i)
     waiters[i] = std::thread([&, i] {
       for (int round = 1; round <= 256; ++round) {
-        const auto epoch = mettle_rt_select_epoch();
+        const auto epoch = nylon_rt_select_epoch();
         ready[i].store(round, std::memory_order_release);
-        mettle_rt_select_wait(epoch);
+        nylon_rt_select_wait(epoch);
         done[i].store(round, std::memory_order_release);
       }
     });
@@ -64,7 +64,7 @@ void selectCases() {
     for (auto &state : ready)
       while (state.load(std::memory_order_acquire) < round)
         std::this_thread::yield();
-    mettle_rt_select_notify();
+    nylon_rt_select_notify();
     for (auto &state : done)
       while (state.load(std::memory_order_acquire) < round)
         std::this_thread::yield();
@@ -77,10 +77,10 @@ void selectCases() {
   require(pthread_create(
               &cancelled, nullptr,
               [](void *raw) -> void * {
-                const auto epoch = mettle_rt_select_epoch();
+                const auto epoch = nylon_rt_select_epoch();
                 static_cast<std::atomic<bool> *>(raw)->store(
                     true, std::memory_order_release);
-                mettle_rt_select_wait(epoch);
+                nylon_rt_select_wait(epoch);
                 return nullptr;
               },
               &cancelling) == 0,
@@ -91,9 +91,9 @@ void selectCases() {
   void *result = nullptr;
   require(pthread_join(cancelled, &result) == 0 && result == PTHREAD_CANCELED,
           "selector wait did not honor cancellation");
-  const auto epoch = mettle_rt_select_epoch();
-  mettle_rt_select_notify();
-  mettle_rt_select_wait(epoch);
+  const auto epoch = nylon_rt_select_epoch();
+  nylon_rt_select_notify();
+  nylon_rt_select_wait(epoch);
 }
 
 #ifdef __linux__
@@ -109,31 +109,31 @@ void wakeTimer(void *data) {
   auto &timer = *static_cast<TimerWake *>(data);
   ++timer.wakes;
   if (timer.cancel)
-    mettle_rt_reactor_cancel(timer.reactor, timer.cancel);
+    nylon_rt_reactor_cancel(timer.reactor, timer.cancel);
 }
 
 void reactorTimerCases() {
-  void *reactor = mettle_rt_reactor_new();
+  void *reactor = nylon_rt_reactor_new();
   require(reactor != nullptr, "reactor allocation failed");
   std::array<TimerWake, 4096> timers;
   std::array<std::uint64_t, 4096> tokens;
   for (std::size_t i = 0; i < timers.size(); ++i) {
     timers[i].reactor = reactor;
-    tokens[i] = mettle_rt_reactor_timer(reactor, 0, 0, &timers[i], wakeTimer,
+    tokens[i] = nylon_rt_reactor_timer(reactor, 0, 0, &timers[i], wakeTimer,
                                         releaseTimer);
     require(tokens[i] != 0, "expired timer registration failed");
   }
   timers[0].cancel = tokens[1];
   TimerWake future;
-  const auto futureToken = mettle_rt_reactor_timer(
+  const auto futureToken = nylon_rt_reactor_timer(
       reactor, std::numeric_limits<std::uint64_t>::max(), 0, &future, wakeTimer,
       releaseTimer);
   require(futureToken != 0, "future timer registration failed");
   std::thread canceller([&] {
     for (std::size_t i = 1; i < timers.size(); i += 2)
-      mettle_rt_reactor_cancel(reactor, tokens[i]);
+      nylon_rt_reactor_cancel(reactor, tokens[i]);
   });
-  require(mettle_rt_reactor_wait(reactor) == 1,
+  require(nylon_rt_reactor_wait(reactor) == 1,
           "expired batch was not delivered");
   canceller.join();
   for (std::size_t i = 0; i < timers.size(); ++i) {
@@ -145,23 +145,23 @@ void reactorTimerCases() {
   }
   require(future.wakes == 0 && future.releases == 0,
           "future timer was consumed with the expired batch");
-  mettle_rt_reactor_close(reactor);
+  nylon_rt_reactor_close(reactor);
   require(future.wakes == 0 && future.releases == 1,
           "closing did not release the future timer");
 }
 #endif
 
 void reentrantMutexCases(bool checkOwnershipErrors = true) {
-  void *mutex = mettle_rt_reentrant_mutex_new();
+  void *mutex = nylon_rt_reentrant_mutex_new();
   require(mutex != nullptr, "recursive mutex allocation failed");
-  require(mettle_rt_mutex_lock(mutex) == 0 && mettle_rt_mutex_lock(mutex) == 0,
+  require(nylon_rt_mutex_lock(mutex) == 0 && nylon_rt_mutex_lock(mutex) == 0,
           "recursive mutex did not allow same-thread nesting");
   const auto excluded = [&] {
     std::thread worker([&] {
-      require(mettle_rt_mutex_try_lock(mutex) == 1,
+      require(nylon_rt_mutex_try_lock(mutex) == 1,
               "recursive mutex admitted a different thread while owned");
       if (checkOwnershipErrors)
-        require(mettle_rt_mutex_unlock(mutex) != 0,
+        require(nylon_rt_mutex_unlock(mutex) != 0,
                 "recursive mutex admitted a non-owner unlock");
     });
     worker.join();
@@ -169,23 +169,23 @@ void reentrantMutexCases(bool checkOwnershipErrors = true) {
   excluded();
   std::atomic<bool> attempting{false}, acquired{false};
   std::thread waiter([&] {
-    require(mettle_rt_mutex_try_lock(mutex) == 1,
+    require(nylon_rt_mutex_try_lock(mutex) == 1,
             "recursive waiter was not initially excluded");
     attempting.store(true, std::memory_order_release);
-    require(mettle_rt_mutex_lock(mutex) == 0, "recursive waiter lock failed");
+    require(nylon_rt_mutex_lock(mutex) == 0, "recursive waiter lock failed");
     acquired.store(true, std::memory_order_release);
-    require(mettle_rt_mutex_unlock(mutex) == 0,
+    require(nylon_rt_mutex_unlock(mutex) == 0,
             "recursive waiter unlock failed");
   });
   while (!attempting.load(std::memory_order_acquire))
     std::this_thread::yield();
   require(!acquired.load(std::memory_order_acquire),
           "recursive waiter acquired at depth two");
-  require(mettle_rt_mutex_unlock(mutex) == 0, "recursive inner unlock failed");
+  require(nylon_rt_mutex_unlock(mutex) == 0, "recursive inner unlock failed");
   excluded();
   require(!acquired.load(std::memory_order_acquire),
           "recursive waiter acquired before the outermost unlock");
-  require(mettle_rt_mutex_unlock(mutex) == 0, "recursive outer unlock failed");
+  require(nylon_rt_mutex_unlock(mutex) == 0, "recursive outer unlock failed");
   waiter.join();
   require(acquired.load(std::memory_order_acquire),
           "recursive waiter did not acquire after the outermost unlock");
@@ -194,55 +194,55 @@ void reentrantMutexCases(bool checkOwnershipErrors = true) {
   for (auto &worker : workers)
     worker = std::thread([&] {
       for (int i = 0; i < 1000; ++i) {
-        require(mettle_rt_mutex_lock(mutex) == 0 &&
-                    mettle_rt_mutex_lock(mutex) == 0,
+        require(nylon_rt_mutex_lock(mutex) == 0 &&
+                    nylon_rt_mutex_lock(mutex) == 0,
                 "recursive worker lock failed");
         ++protectedValue;
-        require(mettle_rt_mutex_unlock(mutex) == 0 &&
-                    mettle_rt_mutex_unlock(mutex) == 0,
+        require(nylon_rt_mutex_unlock(mutex) == 0 &&
+                    nylon_rt_mutex_unlock(mutex) == 0,
                 "recursive worker unlock failed");
       }
     });
   for (auto &worker : workers)
     worker.join();
   require(protectedValue == 2000, "recursive mutex lost a protected update");
-  mettle_rt_mutex_free(mutex);
+  nylon_rt_mutex_free(mutex);
 }
 
 void rwlockDowngradeCases() {
-  void *lock = mettle_rt_rwlock_new();
+  void *lock = nylon_rt_rwlock_new();
   require(lock != nullptr, "rwlock allocation failed");
-  require(mettle_rt_rwlock_downgrade(nullptr) == -EINVAL &&
-              mettle_rt_rwlock_downgrade(lock) == -EPERM,
+  require(nylon_rt_rwlock_downgrade(nullptr) == -EINVAL &&
+              nylon_rt_rwlock_downgrade(lock) == -EPERM,
           "downgrade without a writer hold did not report failure");
-  require(mettle_rt_rwlock_write(lock) == 0, "downgrade writer lock failed");
-  require(mettle_rt_rwlock_read(lock) == EDEADLK &&
-              mettle_rt_rwlock_write(lock) == EDEADLK &&
-              mettle_rt_rwlock_try_read(lock) == 1 &&
-              mettle_rt_rwlock_try_write(lock) == 1,
+  require(nylon_rt_rwlock_write(lock) == 0, "downgrade writer lock failed");
+  require(nylon_rt_rwlock_read(lock) == EDEADLK &&
+              nylon_rt_rwlock_write(lock) == EDEADLK &&
+              nylon_rt_rwlock_try_read(lock) == 1 &&
+              nylon_rt_rwlock_try_write(lock) == 1,
           "writer relock lost its error or busy result");
   std::thread nonOwner([&] {
-    require(mettle_rt_rwlock_downgrade(lock) == -EPERM &&
-                mettle_rt_rwlock_unlock(lock) == EPERM &&
-                mettle_rt_rwlock_try_read(lock) == 1,
+    require(nylon_rt_rwlock_downgrade(lock) == -EPERM &&
+                nylon_rt_rwlock_unlock(lock) == EPERM &&
+                nylon_rt_rwlock_try_read(lock) == 1,
             "non-owner conversion or unlock released the writer");
   });
   nonOwner.join();
-  require(mettle_rt_rwlock_downgrade(lock) == 0, "writer downgrade failed");
-  require(mettle_rt_rwlock_downgrade(lock) == -EPERM &&
-              mettle_rt_rwlock_try_read(lock) == 0 &&
-              mettle_rt_rwlock_try_write(lock) == 1,
+  require(nylon_rt_rwlock_downgrade(lock) == 0, "writer downgrade failed");
+  require(nylon_rt_rwlock_downgrade(lock) == -EPERM &&
+              nylon_rt_rwlock_try_read(lock) == 0 &&
+              nylon_rt_rwlock_try_write(lock) == 1,
           "failed second downgrade changed the shared hold");
-  require(mettle_rt_rwlock_unlock(lock) == 0 &&
-              mettle_rt_rwlock_try_write(lock) == 1 &&
-              mettle_rt_rwlock_unlock(lock) == 0 &&
-              mettle_rt_rwlock_try_write(lock) == 0 &&
-              mettle_rt_rwlock_unlock(lock) == 0,
+  require(nylon_rt_rwlock_unlock(lock) == 0 &&
+              nylon_rt_rwlock_try_write(lock) == 1 &&
+              nylon_rt_rwlock_unlock(lock) == 0 &&
+              nylon_rt_rwlock_try_write(lock) == 0 &&
+              nylon_rt_rwlock_unlock(lock) == 0,
           "downgrade did not retain exactly one read hold");
-  mettle_rt_rwlock_free(lock);
+  nylon_rt_rwlock_free(lock);
 
-  lock = mettle_rt_rwlock_new();
-  require(lock && mettle_rt_rwlock_write(lock) == 0,
+  lock = nylon_rt_rwlock_new();
+  require(lock && nylon_rt_rwlock_write(lock) == 0,
           "contended downgrade setup failed");
   int value = 0;
   std::atomic<bool> writerContended{false}, writerAcquired{false};
@@ -251,48 +251,48 @@ void rwlockDowngradeCases() {
   std::atomic<bool> finalRead{false}, finalReadChecked{false},
       releaseRead{false};
   std::thread writer([&] {
-    require(mettle_rt_rwlock_try_write(lock) == 1,
+    require(nylon_rt_rwlock_try_write(lock) == 1,
             "pending writer did not observe exclusive contention");
     writerContended.store(true, std::memory_order_release);
-    require(mettle_rt_rwlock_write(lock) == 0, "pending writer lock failed");
+    require(nylon_rt_rwlock_write(lock) == 0, "pending writer lock failed");
     writerAcquired.store(true, std::memory_order_release);
     require(value == 42, "downgrade did not publish to the next writer");
     value = 84;
-    require(mettle_rt_rwlock_unlock(lock) == 0, "pending writer unlock failed");
+    require(nylon_rt_rwlock_unlock(lock) == 0, "pending writer unlock failed");
   });
   std::thread reader([&] {
-    require(mettle_rt_rwlock_try_read(lock) == 1,
+    require(nylon_rt_rwlock_try_read(lock) == 1,
             "pending reader did not observe exclusive contention");
     readerContended.store(true, std::memory_order_release);
     // This gate schedules acquisition; only the rwlock publishes the payload.
     while (!readerGo.load(std::memory_order_relaxed))
       std::this_thread::yield();
-    require(mettle_rt_rwlock_read(lock) == 0, "downgraded reader lock failed");
+    require(nylon_rt_rwlock_read(lock) == 0, "downgraded reader lock failed");
     require(value == 42, "downgrade did not publish to another reader");
     readerAcquired.store(true, std::memory_order_release);
     while (!finalRead.load(std::memory_order_acquire))
       std::this_thread::yield();
-    require(mettle_rt_rwlock_try_write(lock) == 1 && value == 42,
+    require(nylon_rt_rwlock_try_write(lock) == 1 && value == 42,
             "writer acquired before the final reader released");
     finalReadChecked.store(true, std::memory_order_release);
     while (!releaseRead.load(std::memory_order_acquire))
       std::this_thread::yield();
-    require(mettle_rt_rwlock_unlock(lock) == 0, "final reader unlock failed");
+    require(nylon_rt_rwlock_unlock(lock) == 0, "final reader unlock failed");
   });
   while (!writerContended.load(std::memory_order_acquire) ||
          !readerContended.load(std::memory_order_acquire))
     std::this_thread::yield();
   value = 42;
-  require(mettle_rt_rwlock_downgrade(lock) == 0, "contended downgrade failed");
+  require(nylon_rt_rwlock_downgrade(lock) == 0, "contended downgrade failed");
   require(!writerAcquired.load(std::memory_order_acquire) && value == 42 &&
-              mettle_rt_rwlock_try_write(lock) == 1,
+              nylon_rt_rwlock_try_write(lock) == 1,
           "writer intervened during downgrade");
   readerGo.store(true, std::memory_order_relaxed);
   while (!readerAcquired.load(std::memory_order_acquire))
     std::this_thread::yield();
   require(!writerAcquired.load(std::memory_order_acquire),
           "writer acquired through the downgraded read hold");
-  require(mettle_rt_rwlock_unlock(lock) == 0,
+  require(nylon_rt_rwlock_unlock(lock) == 0,
           "downgraded reader unlock failed");
   finalRead.store(true, std::memory_order_release);
   while (!finalReadChecked.load(std::memory_order_acquire))
@@ -304,12 +304,12 @@ void rwlockDowngradeCases() {
   writer.join();
   require(writerAcquired.load(std::memory_order_acquire) && value == 84,
           "writer did not acquire after the final read release");
-  mettle_rt_rwlock_free(lock);
+  nylon_rt_rwlock_free(lock);
 }
 
 void filesystemTimeCases() {
   struct File {
-    char path[40] = "mettle-runtime-times-XXXXXX";
+    char path[40] = "nylon-runtime-times-XXXXXX";
     char link[48]{};
     int fd = mkstemp(path);
     ~File() {
@@ -322,12 +322,12 @@ void filesystemTimeCases() {
   } file;
   require(file.fd >= 0 && write(file.fd, "abc", 3) == 3,
           "timestamp fixture creation failed");
-  require(mettle_rt_file_set_times(file.fd, 3, 10, 123456700, 20, 987654300) ==
+  require(nylon_rt_file_set_times(file.fd, 3, 10, 123456700, 20, 987654300) ==
               0,
           "setting both descriptor timestamps failed");
   std::array<std::int64_t, 10> initial{}, updated{};
   const auto snapshot = [&](auto &out) {
-    require(mettle_rt_stat_full(nullptr, file.fd, 1, out.data()) == 0,
+    require(nylon_rt_stat_full(nullptr, file.fd, 1, out.data()) == 0,
             "descriptor full metadata failed");
     require((out[9] & 3) == 3 && out[4] >= 0 && out[4] < 1000000000 &&
                 out[6] >= 0 && out[6] < 1000000000,
@@ -338,26 +338,26 @@ void filesystemTimeCases() {
               initial[4] == 987654300 && initial[5] == 10 &&
               initial[6] == 123456700,
           "full metadata lost size, kind or timestamp precision");
-  require(mettle_rt_file_set_times(file.fd, 2, 0, UINT_MAX, -1, 999999900) == 0,
+  require(nylon_rt_file_set_times(file.fd, 2, 0, UINT_MAX, -1, 999999900) == 0,
           "modified-only pre-epoch timestamp failed");
   snapshot(updated);
   require(updated[3] == -1 && updated[4] == 999999900 &&
               updated[5] == initial[5] && updated[6] == initial[6],
           "modified-only update changed access time or lost pre-epoch sign");
-  require(mettle_rt_file_set_times(file.fd, 1, 30, 456789100, 0, UINT_MAX) == 0,
+  require(nylon_rt_file_set_times(file.fd, 1, 30, 456789100, 0, UINT_MAX) == 0,
           "accessed-only timestamp failed");
   snapshot(initial);
   require(initial[5] == 30 && initial[6] == 456789100 &&
               initial[3] == updated[3] && initial[4] == updated[4],
           "accessed-only update changed modification time");
-  require(mettle_rt_file_set_times(file.fd, 0, INT64_MIN, UINT_MAX, INT64_MAX,
+  require(nylon_rt_file_set_times(file.fd, 0, INT64_MIN, UINT_MAX, INT64_MAX,
                                    UINT_MAX) == 0,
           "omitted timestamps were validated or written");
   snapshot(updated);
   require(initial == updated, "empty timestamp update changed metadata");
   for (auto mask : {1u, 2u, 4u}) {
     errno = 0;
-    require(mettle_rt_file_set_times(file.fd, mask, 0, 1000000000, 0,
+    require(nylon_rt_file_set_times(file.fd, mask, 0, 1000000000, 0,
                                      1000000000) == -1 &&
                 errno == EINVAL,
             "invalid timestamp fields or mask did not report EINVAL");
@@ -365,23 +365,23 @@ void filesystemTimeCases() {
   snapshot(updated);
   require(initial == updated, "invalid timestamp request partially updated");
   if (!std::in_range<time_t>(INT64_MIN)) {
-    require(mettle_rt_file_set_times(file.fd, 1, INT64_MIN, 0, 0, 0) == -1 &&
+    require(nylon_rt_file_set_times(file.fd, 1, INT64_MIN, 0, 0, 0) == -1 &&
                 errno == EOVERFLOW,
             "timestamp outside time_t silently narrowed");
   }
   errno = 0;
-  require(mettle_rt_file_set_times(-1, 1, 0, 0, 0, 0) == -1 && errno == EBADF,
+  require(nylon_rt_file_set_times(-1, 1, 0, 0, 0, 0) == -1 && errno == EBADF,
           "descriptor timestamp failure lost errno");
   std::array<std::int64_t, 5> legacy{};
-  require(mettle_rt_stat(file.path, -1, 1, legacy.data()) == 0 &&
+  require(nylon_rt_stat(file.path, -1, 1, legacy.data()) == 0 &&
               std::equal(legacy.begin(), legacy.end(), initial.begin()),
           "full metadata changed the legacy five-slot ABI");
   std::snprintf(file.link, sizeof file.link, "%s-link", file.path);
   require(symlink(file.path, file.link) == 0, "timestamp symlink setup failed");
-  require(mettle_rt_stat_full(file.link, -1, 0, updated.data()) == 0 &&
+  require(nylon_rt_stat_full(file.link, -1, 0, updated.data()) == 0 &&
               updated[1] == 2,
           "full metadata followed a no-follow symlink");
-  require(mettle_rt_stat_full(file.link, -1, 1, updated.data()) == 0 &&
+  require(nylon_rt_stat_full(file.link, -1, 1, updated.data()) == 0 &&
               updated == initial,
           "full metadata did not follow a symlink coherently");
 #ifdef __linux__
@@ -400,14 +400,14 @@ void filesystemTimeCases() {
   }
 #endif
   errno = 0;
-  require(mettle_rt_stat_full(file.path, -1, 1, nullptr) == -1 &&
+  require(nylon_rt_stat_full(file.path, -1, 1, nullptr) == -1 &&
               errno == EINVAL,
           "null metadata output was accepted");
   require(unlink(file.path) == 0, "timestamp fixture unlink failed");
   updated.fill(-17);
   const auto unchanged = updated;
   errno = 0;
-  require(mettle_rt_stat_full(file.path, -1, 1, updated.data()) == -1 &&
+  require(nylon_rt_stat_full(file.path, -1, 1, updated.data()) == -1 &&
               errno == ENOENT && updated == unchanged,
           "failed metadata lookup lost errno or published a partial snapshot");
   snapshot(updated);
@@ -426,7 +426,7 @@ bool closesOnExec(int fd) {
   std::snprintf(number, sizeof number, "%d", fd);
   const pid_t child = fork();
   if (child == 0) {
-    execl("/proc/self/exe", "mettle-thread-tests", "--fd-probe", number,
+    execl("/proc/self/exe", "nylon-thread-tests", "--fd-probe", number,
           nullptr);
     _exit(127);
   }
@@ -442,11 +442,11 @@ bool closesOnExec(int fd) {
 void descriptorCases() {
   DescriptorAudit audit;
   descriptorAudit = &audit;
-  int socket = mettle_rt_sock_new(0, 4);
+  int socket = nylon_rt_sock_new(0, 4);
   const char *args[] = {"/bin/true", nullptr};
   const std::int32_t modes[] = {0, 0, 0};
   std::int32_t fds[3];
-  int child = mettle_rt_spawn(args[0], args, nullptr, nullptr, modes, fds);
+  int child = nylon_rt_spawn(args[0], args, nullptr, nullptr, modes, fds);
   descriptorAudit = nullptr;
   require(socket >= 0, "socket creation failed");
   ::close(socket);
@@ -531,7 +531,7 @@ void sleepCases() {
     Script script;
     script.sleep = true;
     ScriptScope scope(script);
-    mettle_rt_sleep(seconds, 987654321);
+    nylon_rt_sleep(seconds, 987654321);
     require(script.sleepCalls >= 3 && script.sleptSeconds == seconds &&
                 script.sleptNanos == 987654321,
             "interrupted sleep lost or duplicated duration");
@@ -544,7 +544,7 @@ void sleepCases() {
     ScriptScope scope(script);
     bool stopped = false;
     try {
-      mettle_rt_sleep(seconds, 123);
+      nylon_rt_sleep(seconds, 123);
     } catch (const SleepPrefixComplete &) {
       stopped = true;
     }
@@ -556,7 +556,7 @@ void sleepCases() {
   script.sleep = true;
   ScriptScope scope(script);
   const auto nanos = std::numeric_limits<std::uint64_t>::max();
-  mettle_rt_thread_sleep(nanos);
+  nylon_rt_thread_sleep(nanos);
   require(script.sleepCalls == 3 && script.sleptSeconds == nanos / 1000000000 &&
               script.sleptNanos == static_cast<long>(nanos % 1000000000),
           "thread sleep lost its interrupted remainder");
@@ -568,7 +568,7 @@ void conditionCases() {
     Script script;
     script.failure = failure;
     ScriptScope scope(script);
-    require(mettle_rt_cond_new() == nullptr,
+    require(nylon_rt_cond_new() == nullptr,
             "condition initialization failure was ignored");
     require(
         script.attributeInits == 1 &&
@@ -583,19 +583,19 @@ void conditionCases() {
   }
   Script script;
   ScriptScope scope(script);
-  auto *condition = mettle_rt_cond_new();
-  auto *mutex = mettle_rt_mutex_new();
-  require(condition && mutex && mettle_rt_mutex_lock(mutex) == 0,
+  auto *condition = nylon_rt_cond_new();
+  auto *mutex = nylon_rt_mutex_new();
+  require(condition && mutex && nylon_rt_mutex_lock(mutex) == 0,
           "condition script setup failed");
-  require(mettle_rt_cond_wait_timeout(condition, mutex, 200000001) == 0,
+  require(nylon_rt_cond_wait_timeout(condition, mutex, 200000001) == 0,
           "condition notification/spurious return was not successful");
-  require(mettle_rt_cond_wait_timeout(condition, mutex, 0) == 1,
+  require(nylon_rt_cond_wait_timeout(condition, mutex, 0) == 1,
           "zero condition timeout did not report timeout");
-  require(mettle_rt_cond_wait_timeout(condition, mutex, 1) == -1,
+  require(nylon_rt_cond_wait_timeout(condition, mutex, 1) == -1,
           "condition wait error was not propagated");
-  require(mettle_rt_mutex_unlock(mutex) == 0, "condition mutex lost ownership");
-  mettle_rt_cond_free(condition);
-  mettle_rt_mutex_free(mutex);
+  require(nylon_rt_mutex_unlock(mutex) == 0, "condition mutex lost ownership");
+  nylon_rt_cond_free(condition);
+  nylon_rt_mutex_free(mutex);
   require(script.clockReads > 0 && script.waits == 3 &&
               sameTime(script.limits[0], {21, 100000001}) &&
               sameTime(script.limits[1], {21, 0}) &&
@@ -611,7 +611,7 @@ void rwlockInitializationCases() {
     Script script;
     script.failure = failure;
     ScriptScope scope(script);
-    require(mettle_rt_rwlock_new() == nullptr,
+    require(nylon_rt_rwlock_new() == nullptr,
             "rwlock initialization failure published a handle");
     require(
         script.mutexInits == 1 &&
@@ -629,9 +629,9 @@ void rwlockInitializationCases() {
   }
   Script script;
   ScriptScope scope(script);
-  void *lock = mettle_rt_rwlock_new();
+  void *lock = nylon_rt_rwlock_new();
   require(lock != nullptr, "rwlock monitor initialization failed");
-  mettle_rt_rwlock_free(lock);
+  nylon_rt_rwlock_free(lock);
   require(script.mutexInits == 1 && script.mutexDestroys == 1 &&
               script.conditionInits == 1 && script.conditionDestroys == 1 &&
               script.attributeInits == 1 && script.attributeDestroys == 1,
@@ -645,7 +645,7 @@ void parkingCases() {
     script.failure = failure;
     std::thread worker([&] {
       activeScript = &script;
-      mettle_rt_thread_park_timeout(1);
+      nylon_rt_thread_park_timeout(1);
     });
     worker.join();
     require(
@@ -665,14 +665,14 @@ void parkingCases() {
   Script script;
   std::thread worker([&] {
     activeScript = &script;
-    auto identity = mettle_rt_thread_current();
-    mettle_rt_thread_unpark(identity);
-    mettle_rt_thread_park_timeout(0);
+    auto identity = nylon_rt_thread_current();
+    nylon_rt_thread_unpark(identity);
+    nylon_rt_thread_park_timeout(0);
     require(script.waits == 0,
             "preexisting park token did not bypass the wait");
-    mettle_rt_thread_park_timeout(200000001);
-    mettle_rt_thread_park_timeout(1);
-    mettle_rt_thread_park_timeout(0);
+    nylon_rt_thread_park_timeout(200000001);
+    nylon_rt_thread_park_timeout(1);
+    nylon_rt_thread_park_timeout(0);
   });
   worker.join();
   require(script.waits == 4 && script.clockReads > 0 &&
@@ -708,13 +708,13 @@ struct AcceptPeer {
 int acceptWithScript(AcceptScript &script, int timeout, int nonblocking,
                      AcceptPeer &peer, std::size_t capacity = 16) {
   AcceptScope scope(script);
-  return mettle_rt_sock_accept(script.fd, timeout, nonblocking, &peer.timedOut,
+  return nylon_rt_sock_accept(script.fd, timeout, nonblocking, &peer.timedOut,
                                &peer.family, peer.address.data(), capacity,
                                &peer.port, &peer.flowinfo, &peer.scopeId);
 }
 void acceptCases() {
-  Descriptor listener(mettle_rt_sock_new(0, 4));
-  require(listener.value >= 0 && mettle_rt_set_nonblocking(listener.value) == 0,
+  Descriptor listener(nylon_rt_sock_new(0, 4));
+  require(listener.value >= 0 && nylon_rt_set_nonblocking(listener.value) == 0,
           "accept listener setup failed");
   sockaddr_in address{};
   address.sin_family = AF_INET;
@@ -727,7 +727,7 @@ void acceptCases() {
   require(getsockname(listener.value, reinterpret_cast<sockaddr *>(&address),
                       &size) == 0,
           "accept listener address failed");
-  Descriptor thief(mettle_rt_dup(listener.value));
+  Descriptor thief(nylon_rt_dup(listener.value));
   require(thief.value >= 3, "accept listener clone failed");
   const int initialFlags = fcntl(listener.value, F_GETFL);
   auto fresh = [&](AcceptKind kind) {
@@ -869,7 +869,7 @@ bool spawnModes(const char *executable, int mask,
   const char *arguments[] = {executable, "--stdio-probe",
                              mode[0] == 'i' ? inherited : mode, nullptr};
   std::int32_t fds[3]{-2, -2, -2};
-  const auto pid = mettle_rt_spawn(executable, arguments, nullptr, nullptr,
+  const auto pid = nylon_rt_spawn(executable, arguments, nullptr, nullptr,
                                    modes.data(), fds);
   if (pid < 0)
     return false;
@@ -925,7 +925,7 @@ bool borrowedStdio(const char *executable) {
       if (write(feed.value, "q", 1) != 1)
         return false;
       std::int32_t fds[3]{-2, -2, -2};
-      Child child{mettle_rt_spawn_with_sources(executable, arguments, nullptr,
+      Child child{nylon_rt_spawn_with_sources(executable, arguments, nullptr,
                                                nullptr, modes, sources, fds)};
       if (child.pid <= 0 || !child.finish() || fds[0] != -1 || fds[1] != -1 ||
           fds[2] != -1 || fcntl(input.value, F_GETFD) != flags ||
@@ -937,7 +937,7 @@ bool borrowedStdio(const char *executable) {
         return false;
     }
   }
-  Descriptor hole(mettle_rt_dup(input.value));
+  Descriptor hole(nylon_rt_dup(input.value));
   const int invalid = hole.value;
   if (invalid < 0)
     return false;
@@ -946,7 +946,7 @@ bool borrowedStdio(const char *executable) {
                                   std::array<std::int32_t, 3>{3, 3, 1}}) {
     const std::int32_t invalidSources[] = {input.value, invalid, -1};
     std::int32_t fds[3]{-2, -2, -2};
-    Child child{mettle_rt_spawn_with_sources(executable, arguments, nullptr,
+    Child child{nylon_rt_spawn_with_sources(executable, arguments, nullptr,
                                              nullptr, failureModes.data(),
                                              invalidSources, fds)};
     const int failure = errno;
@@ -957,11 +957,11 @@ bool borrowedStdio(const char *executable) {
   }
   for (bool badDirectory : {false, true}) {
     const char *program =
-        badDirectory ? executable : "/proc/self/mettle-test-missing";
-    const char *cwd = badDirectory ? "/proc/self/mettle-test-missing" : nullptr;
+        badDirectory ? executable : "/proc/self/nylon-test-missing";
+    const char *cwd = badDirectory ? "/proc/self/nylon-test-missing" : nullptr;
     const std::int32_t failureModes[] = {1, 3, 1};
     std::int32_t fds[3]{-2, -2, -2};
-    Child child{mettle_rt_spawn_with_sources(program, arguments, nullptr, cwd,
+    Child child{nylon_rt_spawn_with_sources(program, arguments, nullptr, cwd,
                                              failureModes, sources, fds)};
     const int failure = errno;
     if (child.pid != -1 || failure != ENOENT || fds[0] != -1 || fds[1] != -1 ||
@@ -977,8 +977,8 @@ bool borrowedStdio(const char *executable) {
   if (pipe(errorEnds) != 0)
     return false;
   Descriptor error(errorEnds[0]), errorSink(errorEnds[1]);
-  Descriptor savedInput(mettle_rt_dup(0)), savedOutput(mettle_rt_dup(1)),
-      savedError(mettle_rt_dup(2));
+  Descriptor savedInput(nylon_rt_dup(0)), savedOutput(nylon_rt_dup(1)),
+      savedError(nylon_rt_dup(2));
   if (savedInput.value < 0 || savedOutput.value < 0 || savedError.value < 0 ||
       dup2(input.value, 0) < 0 || dup2(sink.value, 1) < 0 ||
       dup2(errorSink.value, 2) < 0)
@@ -992,7 +992,7 @@ bool borrowedStdio(const char *executable) {
     const char *standardArguments[] = {executable, "--stdio-probe", "p",
                                        nullptr};
     std::int32_t fds[3]{-2, -2, -2};
-    Child child{mettle_rt_spawn_with_sources(executable, standardArguments,
+    Child child{nylon_rt_spawn_with_sources(executable, standardArguments,
                                              nullptr, nullptr, modes,
                                              standardSources.data(), fds)};
     if (child.pid <= 0 || !child.finish() || fds[0] != -1 || fds[1] != -1 ||
@@ -1052,10 +1052,10 @@ bool closedStdio(const char *executable, int mask) {
   for (auto modes : {std::array<std::int32_t, 3>{2, 2, 2},
                      std::array<std::int32_t, 3>{1, 1, 1},
                      std::array<std::int32_t, 3>{0, 0, 0}}) {
-    const char *missing[] = {"/proc/self/mettle-test-missing", nullptr};
+    const char *missing[] = {"/proc/self/nylon-test-missing", nullptr};
     std::int32_t fds[3]{-2, -2, -2};
     errno = 0;
-    const auto pid = mettle_rt_spawn(missing[0], missing, nullptr, nullptr,
+    const auto pid = nylon_rt_spawn(missing[0], missing, nullptr, nullptr,
                                      modes.data(), fds);
     const auto failure = errno;
     Child unexpected{pid};
@@ -1108,9 +1108,9 @@ bool isolatedStdio(int mask) {
 #endif
 
 struct Shared {
-  void *mutex = mettle_rt_mutex_new();
-  void *cond = mettle_rt_cond_new();
-  void *rwlock = mettle_rt_rwlock_new();
+  void *mutex = nylon_rt_mutex_new();
+  void *cond = nylon_rt_cond_new();
+  void *rwlock = nylon_rt_rwlock_new();
   long counter = 0;
   bool ready = false;
   std::atomic<int> waiting{0};
@@ -1120,19 +1120,19 @@ struct Shared {
 void count(void *raw) {
   auto &shared = *static_cast<Shared *>(raw);
   for (int i = 0; i < 20000; ++i) {
-    require(mettle_rt_mutex_lock(shared.mutex) == 0, "lock failed");
+    require(nylon_rt_mutex_lock(shared.mutex) == 0, "lock failed");
     ++shared.counter;
-    require(mettle_rt_mutex_unlock(shared.mutex) == 0, "unlock failed");
+    require(nylon_rt_mutex_unlock(shared.mutex) == 0, "unlock failed");
   }
 }
 
 void wait_ready(void *raw) {
   auto &shared = *static_cast<Shared *>(raw);
-  mettle_rt_mutex_lock(shared.mutex);
+  nylon_rt_mutex_lock(shared.mutex);
   shared.waiting.fetch_add(1, std::memory_order_release);
   while (!shared.ready)
-    mettle_rt_cond_wait(shared.cond, shared.mutex);
-  mettle_rt_mutex_unlock(shared.mutex);
+    nylon_rt_cond_wait(shared.cond, shared.mutex);
+  nylon_rt_mutex_unlock(shared.mutex);
   shared.woken.fetch_add(1);
 }
 
@@ -1140,9 +1140,9 @@ std::atomic<int> destroyed{0};
 void destroy_slot(void *) { destroyed.fetch_add(1); }
 void set_slot(void *raw) {
   auto key = *static_cast<std::uintptr_t *>(raw);
-  require(mettle_rt_tls_get(key) == nullptr, "slot is per thread");
+  require(nylon_rt_tls_get(key) == nullptr, "slot is per thread");
   static int token;
-  require(mettle_rt_tls_set(key, &token) == 0, "set slot");
+  require(nylon_rt_tls_set(key, &token) == 0, "set slot");
 }
 struct TlsDestroyingProbe {
   std::uintptr_t firstKey;
@@ -1153,23 +1153,23 @@ struct TlsDestroyingProbe {
 };
 void observeFirstTlsDestructor(void *raw) {
   auto &probe = *static_cast<TlsDestroyingProbe *>(raw);
-  probe.firstObserved = mettle_rt_tls_is_destroying(probe.firstKey);
-  probe.reinstallStatus = mettle_rt_tls_set(probe.firstKey, &probe);
+  probe.firstObserved = nylon_rt_tls_is_destroying(probe.firstKey);
+  probe.reinstallStatus = nylon_rt_tls_set(probe.firstKey, &probe);
 }
 void observeLaterTlsDestructor(void *raw) {
   auto &probe = *static_cast<TlsDestroyingProbe *>(raw);
-  probe.laterObserved = mettle_rt_tls_is_destroying(probe.firstKey);
+  probe.laterObserved = nylon_rt_tls_is_destroying(probe.firstKey);
 }
 void setTlsDestroyingProbe(void *raw) {
   auto &probe = *static_cast<TlsDestroyingProbe *>(raw);
-  require(mettle_rt_tls_is_destroying(probe.firstKey) == 0,
+  require(nylon_rt_tls_is_destroying(probe.firstKey) == 0,
           "TLS key began destroying before thread exit");
-  require(mettle_rt_tls_set(probe.secondKey, &probe) == 0 &&
-              mettle_rt_tls_set(probe.firstKey, &probe) == 0,
+  require(nylon_rt_tls_set(probe.secondKey, &probe) == 0 &&
+              nylon_rt_tls_set(probe.firstKey, &probe) == 0,
           "set TLS destructor probes");
 }
 void identify(void *raw) {
-  *static_cast<std::uintptr_t *>(raw) = mettle_rt_thread_current();
+  *static_cast<std::uintptr_t *>(raw) = nylon_rt_thread_current();
 }
 void interruptPoll(int) {}
 } // namespace
@@ -1471,7 +1471,7 @@ int main(int argc, char **argv) {
     Script script;
     script.failure = InitFailure::Mutex;
     ScriptScope scope(script);
-    require(mettle_rt_reentrant_mutex_new() == nullptr &&
+    require(nylon_rt_reentrant_mutex_new() == nullptr &&
                 script.mutexInits == 1 && script.mutexDestroys == 0,
             "recursive mutex initialization failure published invalid state");
   }
@@ -1487,18 +1487,18 @@ int main(int argc, char **argv) {
   reentrantMutexCases();
   rwlockDowngradeCases();
   filesystemTimeCases();
-  std::uintptr_t previous = mettle_rt_thread_current();
-  require(previous == mettle_rt_thread_current(), "current identity is stable");
+  std::uintptr_t previous = nylon_rt_thread_current();
+  require(previous == nylon_rt_thread_current(), "current identity is stable");
   for (int i = 0; i < 128; ++i) {
     std::uintptr_t observed = 0, handle = 0;
-    require(mettle_rt_thread_spawn(identify, &observed, &handle) == 0,
+    require(nylon_rt_thread_spawn(identify, &observed, &handle) == 0,
             "spawn identity");
-    require(mettle_rt_thread_join(handle) == 0, "join identity");
+    require(nylon_rt_thread_join(handle) == 0, "join identity");
     require(handle == observed && handle != previous, "thread identity reused");
-    mettle_rt_thread_unpark(previous);
+    nylon_rt_thread_unpark(previous);
     char name[64]{};
     if (i != 0)
-      require(mettle_rt_thread_name(previous, name, sizeof name) < 0,
+      require(nylon_rt_thread_name(previous, name, sizeof name) < 0,
               "exited thread name must not access a recycled pthread");
     previous = handle;
   }
@@ -1507,70 +1507,70 @@ int main(int argc, char **argv) {
 
   std::uintptr_t workers[4];
   for (auto &worker : workers)
-    require(mettle_rt_thread_spawn(count, &shared, &worker) == 0, "spawn");
+    require(nylon_rt_thread_spawn(count, &shared, &worker) == 0, "spawn");
   for (auto worker : workers)
-    require(mettle_rt_thread_join(worker) == 0, "join");
+    require(nylon_rt_thread_join(worker) == 0, "join");
   require(shared.counter == 4 * 20000, "lost update under the mutex");
 
   // The error-checking mutex reports a relock instead of deadlocking.
-  require(mettle_rt_mutex_lock(shared.mutex) == 0, "lock");
-  require(mettle_rt_mutex_lock(shared.mutex) != 0, "relock must fail");
-  require(mettle_rt_mutex_try_lock(shared.mutex) != 0, "try_lock while held");
-  require(mettle_rt_mutex_unlock(shared.mutex) == 0, "unlock");
+  require(nylon_rt_mutex_lock(shared.mutex) == 0, "lock");
+  require(nylon_rt_mutex_lock(shared.mutex) != 0, "relock must fail");
+  require(nylon_rt_mutex_try_lock(shared.mutex) != 0, "try_lock while held");
+  require(nylon_rt_mutex_unlock(shared.mutex) == 0, "unlock");
 
   std::uintptr_t waiters[3];
   for (auto &waiter : waiters)
-    require(mettle_rt_thread_spawn(wait_ready, &shared, &waiter) == 0, "spawn");
+    require(nylon_rt_thread_spawn(wait_ready, &shared, &waiter) == 0, "spawn");
   while (shared.waiting.load(std::memory_order_acquire) != 3)
     std::this_thread::yield();
-  mettle_rt_mutex_lock(shared.mutex);
+  nylon_rt_mutex_lock(shared.mutex);
   shared.ready = true;
-  mettle_rt_cond_notify_all(shared.cond);
-  mettle_rt_mutex_unlock(shared.mutex);
+  nylon_rt_cond_notify_all(shared.cond);
+  nylon_rt_mutex_unlock(shared.mutex);
   for (auto waiter : waiters)
-    mettle_rt_thread_join(waiter);
+    nylon_rt_thread_join(waiter);
   require(shared.woken.load() == 3, "waiters missed the broadcast");
 
-  mettle_rt_mutex_lock(shared.mutex);
-  require(mettle_rt_cond_wait_timeout(shared.cond, shared.mutex, 1000000) == 1,
+  nylon_rt_mutex_lock(shared.mutex);
+  require(nylon_rt_cond_wait_timeout(shared.cond, shared.mutex, 1000000) == 1,
           "timed wait must time out");
-  mettle_rt_mutex_unlock(shared.mutex);
+  nylon_rt_mutex_unlock(shared.mutex);
 
-  require(mettle_rt_rwlock_read(shared.rwlock) == 0, "read");
-  require(mettle_rt_rwlock_try_read(shared.rwlock) == 0, "second reader");
-  require(mettle_rt_rwlock_try_write(shared.rwlock) == 1, "writer excluded");
-  mettle_rt_rwlock_unlock(shared.rwlock);
-  mettle_rt_rwlock_unlock(shared.rwlock);
-  require(mettle_rt_rwlock_write(shared.rwlock) == 0, "write");
-  require(mettle_rt_rwlock_try_read(shared.rwlock) == 1, "reader excluded");
-  require(mettle_rt_rwlock_try_write(shared.rwlock) == 1,
+  require(nylon_rt_rwlock_read(shared.rwlock) == 0, "read");
+  require(nylon_rt_rwlock_try_read(shared.rwlock) == 0, "second reader");
+  require(nylon_rt_rwlock_try_write(shared.rwlock) == 1, "writer excluded");
+  nylon_rt_rwlock_unlock(shared.rwlock);
+  nylon_rt_rwlock_unlock(shared.rwlock);
+  require(nylon_rt_rwlock_write(shared.rwlock) == 0, "write");
+  require(nylon_rt_rwlock_try_read(shared.rwlock) == 1, "reader excluded");
+  require(nylon_rt_rwlock_try_write(shared.rwlock) == 1,
           "recursive writer excluded");
-  mettle_rt_rwlock_unlock(shared.rwlock);
+  nylon_rt_rwlock_unlock(shared.rwlock);
 
-  auto key = mettle_rt_tls_key_new(destroy_slot);
+  auto key = nylon_rt_tls_key_new(destroy_slot);
   require(key != 0, "tls key");
   std::uintptr_t other;
-  require(mettle_rt_thread_spawn(set_slot, &key, &other) == 0, "spawn");
-  mettle_rt_thread_join(other);
+  require(nylon_rt_thread_spawn(set_slot, &key, &other) == 0, "spawn");
+  nylon_rt_thread_join(other);
   require(destroyed.load() == 1, "thread exit must run the slot destructor");
-  require(mettle_rt_tls_get(key) == nullptr, "main slot is independent");
-  mettle_rt_tls_key_free(key);
+  require(nylon_rt_tls_get(key) == nullptr, "main slot is independent");
+  nylon_rt_tls_key_free(key);
 
-  const auto firstKey = mettle_rt_tls_key_new(observeFirstTlsDestructor);
-  const auto secondKey = mettle_rt_tls_key_new(observeLaterTlsDestructor);
+  const auto firstKey = nylon_rt_tls_key_new(observeFirstTlsDestructor);
+  const auto secondKey = nylon_rt_tls_key_new(observeLaterTlsDestructor);
   require(firstKey != 0 && secondKey != 0, "TLS destructor-state keys");
   TlsDestroyingProbe probe{firstKey, secondKey};
-  require(mettle_rt_thread_spawn(setTlsDestroyingProbe, &probe, &other) == 0,
+  require(nylon_rt_thread_spawn(setTlsDestroyingProbe, &probe, &other) == 0,
           "spawn TLS destructor-state probe");
-  require(mettle_rt_thread_join(other) == 0, "join TLS destructor-state probe");
+  require(nylon_rt_thread_join(other) == 0, "join TLS destructor-state probe");
   require(probe.firstObserved == 1 && probe.laterObserved == 1 &&
               probe.reinstallStatus == EBUSY &&
-              mettle_rt_tls_is_destroying(firstKey) == 0,
+              nylon_rt_tls_is_destroying(firstKey) == 0,
           "TLS destructor state did not reject reinstalling a destroyed key");
-  mettle_rt_tls_key_free(firstKey);
-  mettle_rt_tls_key_free(secondKey);
+  nylon_rt_tls_key_free(firstKey);
+  nylon_rt_tls_key_free(secondKey);
 
-  require(mettle_rt_thread_parallelism() >= 1, "parallelism");
+  require(nylon_rt_thread_parallelism() >= 1, "parallelism");
   // Signals may interrupt poll, but must not restart its finite deadline.
   struct sigaction action{}, previousAction{};
   action.sa_handler = interruptPoll;
@@ -1581,7 +1581,7 @@ int main(int argc, char **argv) {
   itimerval timer{{0, 5000}, {0, 5000}}, previousTimer{};
   require(setitimer(ITIMER_REAL, &timer, &previousTimer) == 0, "start signals");
   const auto start = std::chrono::steady_clock::now();
-  const auto ready = mettle_rt_poll(pipeEnds[0], 0, 30);
+  const auto ready = nylon_rt_poll(pipeEnds[0], 0, 30);
   const auto elapsed = std::chrono::steady_clock::now() - start;
   itimerval stopped{};
   require(setitimer(ITIMER_REAL, &stopped, nullptr) == 0, "stop signals");
@@ -1593,8 +1593,8 @@ int main(int argc, char **argv) {
   require(ready == 0 && elapsed >= std::chrono::milliseconds(20) &&
               elapsed < std::chrono::seconds(2),
           "interruption extended poll deadline");
-  mettle_rt_cond_free(shared.cond);
-  mettle_rt_mutex_free(shared.mutex);
-  mettle_rt_rwlock_free(shared.rwlock);
+  nylon_rt_cond_free(shared.cond);
+  nylon_rt_mutex_free(shared.mutex);
+  nylon_rt_rwlock_free(shared.rwlock);
   return 0;
 }

@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <charconv>
 
-namespace mettle::parsing {
+namespace nylon::parsing {
 TypeSyntax Parser::type(bool effect, unsigned *parsedDepth) {
   StateGuard guard(*this);
   if (++nesting > limits::parserNesting)
@@ -205,4 +205,4 @@ TypeSyntax Parser::type(bool effect, unsigned *parsedDepth) {
     *parsedDepth = depth;
   return result;
 }
-} // namespace mettle::parsing
+} // namespace nylon::parsing

@@ -5,7 +5,7 @@
 #include <map>
 #include <string_view>
 
-namespace mettle::documentation {
+namespace nylon::documentation {
 Fence classify(const std::string &info) {
   Fence fence;
   bool ignore = false, fail = false, panic = false, skip = false;
@@ -19,7 +19,7 @@ Fence classify(const std::string &info) {
       end = info.size();
     std::string_view word(info.data() + i, end - i);
     i = end;
-    if (word == "mettle")
+    if (word == "nylon")
       continue;
     if (word == "ignore")
       ignore = true;
@@ -33,7 +33,7 @@ Fence classify(const std::string &info) {
       fail = true;
       fence.phase = std::string(word.substr(13, word.size() - 14));
     } else
-      fence.mettle = false;
+      fence.nylon = false;
   }
   fence.mode = ignore  ? Mode::Ignore
                : fail  ? Mode::CompileFail
@@ -59,7 +59,7 @@ void fromDoc(const Doc &doc, const std::string &page, const std::string &owner,
     if (block.kind != Block::Kind::Code)
       continue;
     auto fence = classify(block.info);
-    if (!fence.mettle)
+    if (!fence.nylon)
       continue;
     Example example;
     example.insertion = insertion;
@@ -140,4 +140,4 @@ std::string withTests(const std::string &source,
     result.insert(at->first, at->second);
   return result;
 }
-} // namespace mettle::documentation
+} // namespace nylon::documentation

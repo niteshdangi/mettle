@@ -2,7 +2,7 @@
 
 #include "ir/ir.h"
 
-namespace mettle::ir {
+namespace nylon::ir {
 struct Dominance {
   std::vector<std::vector<int>> predecessors;
   std::vector<int> rank, immediate;
@@ -13,4 +13,4 @@ struct Dominance {
 private:
   std::vector<int> entry, end;
 };
-} // namespace mettle::ir
+} // namespace nylon::ir

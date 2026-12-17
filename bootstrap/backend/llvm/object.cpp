@@ -44,7 +44,7 @@
 #include <string>
 #include <vector>
 
-namespace mettle::backend {
+namespace nylon::backend {
 
 namespace {
 void initializeTargets() {
@@ -94,11 +94,11 @@ createMachine(const llvm::Triple &triple, bool optimize) {
 
 std::string defaultTargetTriple() {
   llvm::Triple triple(llvm::sys::getDefaultTargetTriple());
-#ifdef METTLE_DARWIN_DEPLOYMENT_TARGET
+#ifdef NYLON_DARWIN_DEPLOYMENT_TARGET
   // The host triple embeds the kernel version, which makes the linker reject
   // objects as built for a newer OS than the runtime's deployment target.
   if (triple.isOSDarwin() && triple.isAArch64())
-    return "arm64-apple-macosx" METTLE_DARWIN_DEPLOYMENT_TARGET;
+    return "arm64-apple-macosx" NYLON_DARWIN_DEPLOYMENT_TARGET;
 #endif
   return triple.str();
 }
@@ -419,7 +419,7 @@ static llvm::Error verifyObject(llvm::Module &module,
                                 llvm::TargetMachine &machine) {
   std::string diagnostic;
   if (auto *identity = llvm::dyn_cast_or_null<llvm::MDString>(
-          module.getModuleFlag("mettle.target.triple"));
+          module.getModuleFlag("nylon.target.triple"));
       identity &&
       llvm::Triple::normalize(identity->getString()) != targetTriple.str())
     return llvm::createStringError(
@@ -433,7 +433,7 @@ static llvm::Error verifyObject(llvm::Module &module,
         llvm::inconvertibleErrorCode(),
         "module data layout disagrees with the target machine");
   module.setDataLayout(machineLayout);
-  if (module.getModuleFlag("mettle.pointer.width") &&
+  if (module.getModuleFlag("nylon.pointer.width") &&
       module.getDataLayout().getPointerSizeInBits() != 64)
     return llvm::createStringError(
         llvm::inconvertibleErrorCode(),
@@ -532,7 +532,7 @@ splitEntryOptimization(llvm::Module &module, llvm::StringRef symbolNamespace,
     for (auto &function : module)
       if (!function.isDeclaration() && !function.hasLocalLinkage() &&
           !function.hasAvailableExternallyLinkage())
-        if (auto *family = function.getMetadata("mettle.codegen.family"))
+        if (auto *family = function.getMetadata("nylon.codegen.family"))
           entryFamilies.insert(family);
   for (auto &function : module) {
     if (function.hasExternalWeakLinkage() || function.hasPrefixData() ||
@@ -541,7 +541,7 @@ splitEntryOptimization(llvm::Module &module, llvm::StringRef symbolNamespace,
       return nullptr;
     if (function.isDeclaration())
       continue;
-    auto *family = function.getMetadata("mettle.codegen.family");
+    auto *family = function.getMetadata("nylon.codegen.family");
     auto *familyName =
         family && family->getNumOperands() == 1
             ? llvm::dyn_cast<llvm::MDString>(family->getOperand(0))
@@ -645,7 +645,7 @@ splitEntryOptimization(llvm::Module &module, llvm::StringRef symbolNamespace,
   for (auto &reference : module)
     if (exports.contains(&reference)) {
       if (reference.hasLocalLinkage()) {
-        reference.setName("mettle.split." + symbolNamespace + "." +
+        reference.setName("nylon.split." + symbolNamespace + "." +
                           reference.getName());
         reference.setLinkage(llvm::GlobalValue::ExternalLinkage);
         reference.setVisibility(llvm::GlobalValue::HiddenVisibility);
@@ -848,4 +848,4 @@ llvm::Error emitObjectUnits(llvm::Module &module, llvm::StringRef triple,
   return llvm::Error::success();
 }
 
-} // namespace mettle::backend
+} // namespace nylon::backend

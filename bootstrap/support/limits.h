@@ -7,7 +7,7 @@
 // Resource limits protect the compiler from exhausting its own stack, memory
 // or time. Recursion depths are bounded by the stack the compiler runs on;
 // count limits only trip on pathological input, far above any real program.
-namespace mettle::limits {
+namespace nylon::limits {
 // Self-hosted source spans use per-file 32-bit byte offsets.
 inline constexpr std::size_t sourceBytes =
     std::numeric_limits<std::uint32_t>::max();
@@ -34,4 +34,4 @@ inline constexpr std::size_t constEvalSteps = std::size_t{1} << 24;
 inline constexpr unsigned constEvalDepth = 256;
 // Objects must stay addressable: sizes are bounded by the signed pointer range.
 inline constexpr std::uint64_t objectBytes = std::uint64_t{1} << 62;
-} // namespace mettle::limits
+} // namespace nylon::limits

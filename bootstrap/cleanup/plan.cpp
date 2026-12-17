@@ -6,7 +6,7 @@
 #include <stdexcept>
 #include <unordered_map>
 
-namespace mettle::cleanup {
+namespace nylon::cleanup {
 Plan plan(const ir::Function &function, const TypeStore &types) {
   Plan result;
   result.scopes.resize(function.scopes.size());
@@ -138,4 +138,4 @@ Plan plan(const ir::Function &function, const TypeStore &types) {
     }
   return result;
 }
-} // namespace mettle::cleanup
+} // namespace nylon::cleanup

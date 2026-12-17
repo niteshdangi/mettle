@@ -12,7 +12,7 @@
 #include <optional>
 #include <sstream>
 
-namespace mettle::driver {
+namespace nylon::driver {
 namespace {
 namespace fs = std::filesystem;
 
@@ -75,7 +75,7 @@ std::optional<std::string> parseDeclarations(const std::string &text,
   for (std::string line; std::getline(lines, line);) {
     if (!line.empty() && line.back() == '\r')
       line.pop_back();
-    if (line.rfind("mettle:", 0) != 0)
+    if (line.rfind("nylon:", 0) != 0)
       continue;
     auto body = line.substr(7);
     auto split = body.find('=');
@@ -209,7 +209,7 @@ private:
   std::set<std::string> taken, hostTaken;
 
   bool fail(const packages::BuildScript &script, const std::string &message) {
-    std::cerr << "mettle: error[build]: build script of '" << script.package
+    std::cerr << "nylon: error[build]: build script of '" << script.package
               << "' " << script.version << ": " << message << '\n';
     return false;
   }
@@ -217,7 +217,7 @@ private:
   void explain(const packages::BuildScript &script,
                const std::string &message) {
     if (options.explain)
-      std::cerr << "mettle: build script of '" << script.package
+      std::cerr << "nylon: build script of '" << script.package
                 << "': " << message << '\n';
   }
 
@@ -262,7 +262,7 @@ private:
 
   bool one(const packages::BuildScript &script) try {
     fs::path directory = script.directory;
-    fs::path work = directory / "target" / "mettle";
+    fs::path work = directory / "build" / "nylon";
     fs::path outDirectory = work / "out";
     fs::path binary = work / "build-script";
     std::error_code error;
@@ -303,7 +303,7 @@ private:
     const auto &scriptTarget = script.host ? host.target : options.target;
     packages::Sha256 identity;
     for (const auto &field :
-         {std::string("mettle-script-key-1"), compilerIdentity(),
+         {std::string("nylon-script-key-1"), compilerIdentity(),
           script.package, script.version, script.directory, *binaryHash,
           scriptTarget, options.profile, joined}) {
       identity.update(field);
@@ -332,13 +332,13 @@ private:
     auto log = (work / "build-script.stdout").generic_string();
     for (const auto &[name, value] :
          std::vector<std::pair<const char *, std::string>>{
-             {"METTLE_OUT_DIR", outDirectory.generic_string()},
-             {"METTLE_PACKAGE_DIR", script.directory},
-             {"METTLE_PACKAGE_NAME", script.package},
-             {"METTLE_PACKAGE_VERSION", script.version},
-             {"METTLE_TARGET", scriptTarget},
-             {"METTLE_PROFILE", options.profile},
-             {"METTLE_FEATURES", joined}})
+             {"NYLON_OUT_DIR", outDirectory.generic_string()},
+             {"NYLON_PACKAGE_DIR", script.directory},
+             {"NYLON_PACKAGE_NAME", script.package},
+             {"NYLON_PACKAGE_VERSION", script.version},
+             {"NYLON_TARGET", scriptTarget},
+             {"NYLON_PROFILE", options.profile},
+             {"NYLON_FEATURES", joined}})
       setenv(name, value.c_str(), 1);
     auto previous = fs::current_path(error);
     fs::current_path(directory, error);
@@ -432,4 +432,4 @@ bool runBuildScripts(const Options &options, const packages::Plan &plan,
                      packages::Store *store, ScriptResults &results) {
   return Runner(options, plan, store, results).run();
 }
-} // namespace mettle::driver
+} // namespace nylon::driver

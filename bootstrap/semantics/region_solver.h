@@ -8,7 +8,7 @@
 #include <utility>
 #include <vector>
 
-namespace mettle {
+namespace nylon {
 enum class RegionAnswer { Proven, Rejected, Inconclusive };
 using RegionOutlives = RegionRequirement;
 struct RegionEnvironment {
@@ -64,4 +64,4 @@ private:
   RegionSolver &regions;
   bool boundRejected = false;
 };
-} // namespace mettle
+} // namespace nylon

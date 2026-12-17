@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <functional>
 
-namespace mettle {
+namespace nylon {
 namespace {
 AssemblyMode operandMode(std::string_view mode) {
   return mode == "in"          ? AssemblyMode::In
@@ -197,4 +197,4 @@ void Checker::finishAssembly() {
     checked.assemblyItems.push_back(*facts(*node).assembly);
   }
 }
-} // namespace mettle
+} // namespace nylon

@@ -18,7 +18,7 @@
 #include <set>
 #include <sstream>
 
-namespace mettle::driver {
+namespace nylon::driver {
 namespace {
 using Symbol = std::pair<metadata::SymbolKind, std::uint32_t>;
 struct ImportedStorage {
@@ -30,8 +30,8 @@ struct ImportedStorage {
 constexpr std::string_view nativePackage = "native:standard-library";
 constexpr std::array<std::string_view, 3> nativeRoots{"core", "alloc", "std"};
 
-#ifdef METTLE_PREPARED_BUILTIN_METHOD_INDEX
-#include "mettle_builtin_method_index.inc"
+#ifdef NYLON_PREPARED_BUILTIN_METHOD_INDEX
+#include "nylon_builtin_method_index.inc"
 #endif
 
 std::string macroRevision(const Source &source) {
@@ -168,7 +168,7 @@ bool CheckedLibrary::loadArchive(std::string &error, bool shipped) {
                                                           archiveContent)) {
       archive = std::move(*reused);
       if (options.explain)
-        std::cerr << "mettle: checked library archive query hit " << root << " "
+        std::cerr << "nylon: checked library archive query hit " << root << " "
                   << archiveKey.substr(0, 12) << '\n';
       return true;
     }
@@ -192,13 +192,13 @@ bool CheckedLibrary::loadArchive(std::string &error, bool shipped) {
       options.libraryQueries->publishArchive(root, archiveKey, archiveContent,
                                              archive);
     if (options.explain)
-      std::cerr << "mettle: checked library interface cache hit " << root << " "
+      std::cerr << "nylon: checked library interface cache hit " << root << " "
                 << archiveKey.substr(0, 12)
                 << (archive.trusted ? " (authenticated)" : "") << '\n';
     return true;
   }
   if (stored.status == packages::Store::Lookup::Corrupt && options.explain)
-    std::cerr << "mettle: checked library interface cache corrupt " << root
+    std::cerr << "nylon: checked library interface cache corrupt " << root
               << (error.empty() ? "" : ": " + error) << "; rebuilding\n";
   return false;
 }
@@ -251,7 +251,7 @@ bool CheckedLibrary::prepareArchive(std::string &error) {
                                   library.identifyMacroSource);
   };
   Source bootstrap{(std::filesystem::path(options.libraryDirectory) /
-                    ("__checked_" + root + "__.mt"))
+                    ("__checked_" + root + "__.ny"))
                        .generic_string(),
                    "import " + root + " as checked_library_bootstrap\n"};
   auto provider = [&](const std::string &path) -> std::optional<Source> {
@@ -525,9 +525,9 @@ bool CheckedLibrary::prepareArchive(std::string &error) {
                                            archive);
   for (const auto &note : store.prune(archiveKey))
     if (options.explain)
-      std::cerr << "mettle: " << note << '\n';
+      std::cerr << "nylon: " << note << '\n';
   if (options.explain)
-    std::cerr << "mettle: checked library interface cache stored " << root
+    std::cerr << "nylon: checked library interface cache stored " << root
               << " " << archiveKey.substr(0, 12) << '\n';
   return publishShippedSelector(error);
 }
@@ -554,13 +554,13 @@ bool CheckedLibrary::prepareInputs(std::string &error) {
           entry.bytes.find_first_not_of("0123456789abcdef") ==
               std::string::npos) {
         if (options.explain)
-          std::cerr << "mettle: shipped library selector hit " << root << '\n';
+          std::cerr << "nylon: shipped library selector hit " << root << '\n';
         archiveKey = std::move(entry.bytes);
         shippedArchive = inputsPrepared = true;
         return true;
       }
       if (entry.status != packages::Store::Lookup::Miss && options.explain)
-        std::cerr << "mettle: shipped library selector unusable " << root
+        std::cerr << "nylon: shipped library selector unusable " << root
                   << "; scanning sources\n";
     }
   }
@@ -575,7 +575,7 @@ bool CheckedLibrary::collectInputs(std::string &error) {
     inputs = options.libraryQueries->snapshots.collect(
         directory, cacheConfiguration, error, fallback);
     if (!fallback.empty() && options.explain)
-      std::cerr << "mettle: checked library snapshot reuse unavailable " << root
+      std::cerr << "nylon: checked library snapshot reuse unavailable " << root
                 << ": " << fallback << "; scanning sources\n";
   } else {
     auto selector = librarySnapshotSelector(directory, cacheConfiguration);
@@ -594,7 +594,7 @@ bool CheckedLibrary::collectInputs(std::string &error) {
         inputs = std::make_shared<const LibraryInputs>(std::move(*collected));
         if (!selector.empty() && !snapshot.empty() &&
             !store.putData(selector, snapshot) && options.explain)
-          std::cerr << "mettle: cannot record checked library snapshot " << root
+          std::cerr << "nylon: cannot record checked library snapshot " << root
                     << '\n';
       }
     }
@@ -648,13 +648,13 @@ CheckedLibrary::builtinMethodIndex() {
   if (!prepareInputs(error)) {
     ineligible = true;
     if (options.explain)
-      std::cerr << "mettle: builtin method index unavailable: " << error
+      std::cerr << "nylon: builtin method index unavailable: " << error
                 << "; using source\n";
     return std::nullopt;
   }
   methodIndexUsed = true;
   packages::Sha256 identity;
-  identity.update("mettle.builtin-methods.2:");
+  identity.update("nylon.builtin-methods.2:");
   identity.update(archiveKey);
   auto key = identity.finish();
   if (shippedArchive && !shippedLoaded) {
@@ -662,18 +662,18 @@ CheckedLibrary::builtinMethodIndex() {
     if (shipped.status == packages::Store::Lookup::Hit)
       if (auto index = decodeMethodIndex(std::move(shipped.bytes))) {
         if (options.explain)
-          std::cerr << "mettle: shipped builtin method index hit\n";
+          std::cerr << "nylon: shipped builtin method index hit\n";
         return index;
       }
     if (!loadShipped(error)) {
       ineligible = true;
       if (options.explain)
-        std::cerr << "mettle: builtin method index unavailable: " << error
+        std::cerr << "nylon: builtin method index unavailable: " << error
                   << "; using source\n";
       return std::nullopt;
     }
   }
-#ifdef METTLE_PREPARED_BUILTIN_METHOD_INDEX
+#ifdef NYLON_PREPARED_BUILTIN_METHOD_INDEX
   auto directory = std::filesystem::path(options.libraryDirectory) / "core";
   if (std::all_of(std::begin(builtinMethodDigests),
                   std::end(builtinMethodDigests), [&](const auto &entry) {
@@ -703,7 +703,7 @@ CheckedLibrary::builtinMethodIndex() {
       receiverDiagnostics->error("io", {},
                                  "cannot publish builtin method index");
     else if (options.explain)
-      std::cerr << "mettle: prepared builtin method index hit\n";
+      std::cerr << "nylon: prepared builtin method index hit\n";
     return index;
   }
 #endif
@@ -717,12 +717,12 @@ CheckedLibrary::builtinMethodIndex() {
   if (stored.status == packages::Store::Lookup::Hit)
     if (auto index = decodeMethodIndex(std::move(stored.bytes))) {
       if (options.explain)
-        std::cerr << "mettle: builtin method index cache hit "
+        std::cerr << "nylon: builtin method index cache hit "
                   << key.substr(0, 12) << '\n';
       return index;
     }
   if (stored.status != packages::Store::Lookup::Miss && options.explain)
-    std::cerr << "mettle: builtin method index cache corrupt; using source\n";
+    std::cerr << "nylon: builtin method index cache corrupt; using source\n";
   auto index = resolution::discoverBuiltinMethods(
       options.libraryDirectory,
       [&](const std::string &path) -> std::optional<Source> {
@@ -1415,7 +1415,7 @@ bool CheckedLibraries::mount(resolution::Library &library,
         return true;
       unit->ineligible = true;
       if (unit->options.explain)
-        std::cerr << "mettle: checked library interface cache ineligible "
+        std::cerr << "nylon: checked library interface cache ineligible "
                   << unit->root << ": " << error << "; using source\n";
       return false;
     };
@@ -1537,4 +1537,4 @@ CheckedLibraries::packageSources() const {
   }
   return sources;
 }
-} // namespace mettle::driver
+} // namespace nylon::driver

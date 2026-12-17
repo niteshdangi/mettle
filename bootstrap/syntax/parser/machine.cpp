@@ -1,7 +1,7 @@
 #include "syntax/parser/detail.h"
 #include <charconv>
 
-namespace mettle::parsing {
+namespace nylon::parsing {
 std::string Parser::textLiteral() {
   auto token = peek();
   if (token.kind != TokenKind::Text)
@@ -136,4 +136,4 @@ void Parser::staticDeclaration(Module &module, ItemSyntax item, bool foreign) {
   if (module.statics.size() > limits::products)
     fail("static declaration limit exceeded", "limit");
 }
-} // namespace mettle::parsing
+} // namespace nylon::parsing

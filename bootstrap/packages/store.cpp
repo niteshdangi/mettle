@@ -20,7 +20,7 @@
 #include <unistd.h>
 #include <utility>
 
-namespace mettle::packages {
+namespace nylon::packages {
 namespace {
 namespace fs = std::filesystem;
 
@@ -410,7 +410,7 @@ struct Store::Accounting {
         return false;
       blobs[key] = Blob{size, static_cast<std::size_t>(references)};
     } else if (kind == 'S') {
-      if (key != "mettle-accounting-2")
+      if (key != "nylon-accounting-2")
         return false;
       total = in.number();
       for (unsigned bucket = 0; bucket < 256; ++bucket) {
@@ -530,7 +530,7 @@ struct Store::Accounting {
     }
     content.clear();
     std::string summary(1, 'S');
-    string(summary, "mettle-accounting-2");
+    string(summary, "nylon-accounting-2");
     number(summary, total);
     for (unsigned bucket = 0; bucket < 256; ++bucket) {
       number(summary, entryCounts[bucket]);
@@ -877,7 +877,7 @@ bool Store::prepare() {
   auto marker = directory / "VERSION";
   if (!fs::exists(marker, error)) {
     std::ofstream out(marker, std::ios::trunc);
-    out << "mettle-store 1\n";
+    out << "nylon-store 1\n";
   }
   return true;
 }
@@ -1221,7 +1221,7 @@ Store::Lookup Store::localMaterialize(const std::string &key,
     invalidate(key, *content);
     return Lookup::Miss;
   }
-  std::string temporary = destination.string() + ".mettle-cache-XXXXXX";
+  std::string temporary = destination.string() + ".nylon-cache-XXXXXX";
   int descriptor = mkstemp(temporary.data());
   if (descriptor < 0)
     return Lookup::Miss;
@@ -1551,7 +1551,7 @@ std::optional<StoreUsage> Store::clear(bool dryRun, std::string &error) {
   if (!fs::exists(directory / "VERSION", code)) {
     if (!fs::is_empty(directory, code)) {
       error = directory.generic_string() +
-              " is not a mettle store (no VERSION file); refusing to delete";
+              " is not a nylon store (no VERSION file); refusing to delete";
       return std::nullopt;
     }
     return StoreUsage{};
@@ -1602,7 +1602,7 @@ std::optional<StoreUsage> Store::clear(bool dryRun, std::string &error) {
     return removed;
   auto restoreMarker = [&] {
     std::ofstream marker(directory / "VERSION", std::ios::trunc);
-    marker << "mettle-store 1\n";
+    marker << "nylon-store 1\n";
     marker.close();
     if (!marker)
       error += "; could not restore cache marker";
@@ -1627,4 +1627,4 @@ std::optional<StoreUsage> Store::clear(bool dryRun, std::string &error) {
   }
   return removed;
 }
-} // namespace mettle::packages
+} // namespace nylon::packages

@@ -5,7 +5,7 @@
 #include <optional>
 #include <set>
 
-namespace mettle {
+namespace nylon {
 class TypeInference {
 public:
   class Changes {
@@ -73,4 +73,4 @@ private:
   int root(int variable);
   bool occurs(int variable, int within);
 };
-} // namespace mettle
+} // namespace nylon

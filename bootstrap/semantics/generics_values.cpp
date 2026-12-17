@@ -1,7 +1,7 @@
 #include "semantics/checker.h"
 #include <algorithm>
 
-namespace mettle {
+namespace nylon {
 void Checker::seedInterfaceBindings(const Node &node,
                                     const GenericEnvironment &environment,
                                     std::vector<TypeBinding> &bindings) {
@@ -193,4 +193,4 @@ std::optional<CallableType> Checker::genericFunctionValue(Node &node,
       normalizeGenericType(signature.abiResult, bindings, node.span);
   return signature;
 }
-} // namespace mettle
+} // namespace nylon

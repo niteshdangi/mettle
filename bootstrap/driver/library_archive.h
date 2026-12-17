@@ -10,7 +10,7 @@
 #include <span>
 #include <unordered_map>
 
-namespace mettle::driver {
+namespace nylon::driver {
 struct LibraryArchive;
 
 class LibrarySources {
@@ -117,4 +117,4 @@ std::optional<std::string> encodeLibraryArchive(const LibraryArchive &archive,
 std::optional<LibraryArchive> decodeLibraryArchive(
     std::string_view bytes, std::string_view identity, std::string &error,
     std::shared_ptr<const void> backing = nullptr, bool authenticated = false);
-} // namespace mettle::driver
+} // namespace nylon::driver

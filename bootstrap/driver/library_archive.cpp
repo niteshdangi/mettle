@@ -12,7 +12,7 @@
 #include <unistd.h>
 #endif
 
-namespace mettle::driver {
+namespace nylon::driver {
 namespace {
 void populate(const void *data, std::size_t size) {
 #if defined(__linux__) && defined(MADV_POPULATE_READ)
@@ -724,7 +724,7 @@ std::optional<std::string> encodeLibraryArchive(const LibraryArchive &archive,
     return std::nullopt;
   }
   Writer out;
-  out.text("mettle-checked-library-7");
+  out.text("nylon-checked-library-7");
   out.text(data.identity);
   out.integer(static_cast<std::uint32_t>(data.sources.size()));
   std::vector<PayloadRange> excluded;
@@ -846,7 +846,7 @@ decodeLibraryArchive(std::string_view bytes, std::string_view identity,
     backing = std::move(snapshot);
   }
   Reader in(bytes.substr(0, bytes.size() - 64), error);
-  if (in.textView() != "mettle-checked-library-7")
+  if (in.textView() != "nylon-checked-library-7")
     in.fail("unsupported format");
   auto revision = in.text();
   if (revision != identity || revision.empty())
@@ -1025,4 +1025,4 @@ decodeLibraryArchive(std::string_view bytes, std::string_view identity,
   archive.sources.validated = true;
   return archive;
 }
-} // namespace mettle::driver
+} // namespace nylon::driver

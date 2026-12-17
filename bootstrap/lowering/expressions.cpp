@@ -1,6 +1,6 @@
 #include "lowering/builder.h"
 
-namespace mettle::lowering {
+namespace nylon::lowering {
 using ir::Exit;
 using ir::Op;
 ir::Value Builder::expression(const Node &node, bool consume, bool valueUsed) {
@@ -449,4 +449,4 @@ ir::Value Builder::rawExpression(const Node &node, bool consume,
   }
   throw std::runtime_error("unhandled checked syntax node");
 }
-} // namespace mettle::lowering
+} // namespace nylon::lowering

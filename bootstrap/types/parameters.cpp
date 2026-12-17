@@ -8,7 +8,7 @@
 #include <tuple>
 #include <unordered_set>
 
-namespace mettle {
+namespace nylon {
 namespace {
 constexpr std::uint32_t builtins = builtinTypeCount;
 std::optional<std::uint64_t> arrayCountValue(const TypeStore &types,
@@ -1015,4 +1015,4 @@ bool TypeStore::matchesSubstitution(
       return false;
   return true;
 }
-} // namespace mettle
+} // namespace nylon

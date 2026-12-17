@@ -9,7 +9,7 @@
 #include <string_view>
 #include <utility>
 
-namespace mettle {
+namespace nylon {
 struct Node;
 class NodeOwner {
 public:
@@ -554,4 +554,4 @@ std::unique_ptr<Node> formatRecipe(Span span,
                                    std::vector<std::unique_ptr<Node>> holes,
                                    std::vector<std::unique_ptr<Node>> pieces);
 bool isStatement(Kind kind);
-} // namespace mettle
+} // namespace nylon
