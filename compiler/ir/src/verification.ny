@@ -916,6 +916,12 @@ fn compatible_store_value(read program: Program, target_ty: DataType, val_ty: Da
 
 fn verify_ext_op(read program: Program, read block: Block, read values: List<DataType>, ext: ExtOp, span: Span): DataType throws InvalidIr {
     let k = ext.kind
+    if k == 90u8 {
+        if ext.a >= values.len() || program.types.enumeration_of(ext.decode_type()).is_none() {
+            throw InvalidIr(Violation.Operand, span)
+        }
+        return DataType.from_scalar(Scalar.Usize)
+    }
     if k == 25u8 {
         if ext.a >= values.len() { throw InvalidIr(Violation.Operand, span) }
         if !is_fat_ptr_like(program, values[ext.a]) && !is_pointer_like(program, values[ext.a]) {

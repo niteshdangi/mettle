@@ -11,6 +11,37 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
     let k = op.kind
     let parameters = read function.parameters
     if k == 3u8 || k == 23u8 || k == 24u8 { return }
+    if k == 90u8 {
+        // The variant tag, widened to `usize`.
+        let present(id) = program.types.enumeration_of(op.decode_type()) else { throw EmitError.InvalidIr(span) }
+        let present(item) = enumeration(program, id) else { throw EmitError.InvalidIr(span) }
+        let value = value_at(program, block, block_id, base, op.a)
+        let deref = is_llvm_ptr_slot(program, function, block, op.a)
+        var width = 32u32
+        if item.variants.is_empty() {
+            let present(tag) = item.representation.tag() else { throw EmitError.InvalidIr(span) }
+            width = tag.integer_width()
+        }
+        if deref {
+            append_format(mut out, f"  %enum.ord.{index} = load i{width}, ptr ")
+            append_value(mut out, value)
+            out.push('\n')
+        } else if item.variants.is_empty() {
+            append_format(mut out, f"  %enum.ord.{index} = add i{width} 0, ")
+            append_value(mut out, value)
+            out.push('\n')
+        } else {
+            append_format(mut out, f"  %enum.ord.{index} = extractvalue ")
+            append_enum_type(mut out, id)
+            out.push_str(" ")
+            append_value(mut out, value)
+            out.push_str(", 0\n")
+        }
+        if width < 64u32 { append_format(mut out, f"  %v{index} = zext i{width} %enum.ord.{index} to i64\n") }
+        else if width == 64u32 { append_format(mut out, f"  %v{index} = add i64 0, %enum.ord.{index}\n") }
+        else { append_format(mut out, f"  %v{index} = trunc i{width} %enum.ord.{index} to i64\n") }
+        return
+    }
     if k == 50u8 {
         out.push_str("  call void @llvm.va_start.p0(ptr ")
         append_value(mut out, value_at(program, block, block_id, base, op.a))

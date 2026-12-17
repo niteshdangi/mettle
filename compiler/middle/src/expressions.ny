@@ -120,6 +120,15 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
         throw LoweringError.Inconsistent(span)
     }
     let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(span) }
+    // A compiler hint without operands (`core.hint.cold_path()`) has no lowering of its own.
+    if item.kind.is(NodeKind.Call), fact.binding.is_none(), let present(unit) = value_type(mut builder.types, fact), unit.is_scalar(Scalar.Unit),
+        item.children.end - item.children.begin == 2u32 {
+        let arguments = parsed.nodes[child(parsed, item, 1).index as usize]
+        if arguments.children.begin == arguments.children.end {
+            builder.emit(Operation.Unit, Scalar.Unit, span)
+            return
+        }
+    }
     if let present(Binding.DirectCallbackArgument) = fact.binding {
         builder.emit(Operation.Unit, Scalar.Unit, span)
         return

@@ -7,6 +7,7 @@ import nylon_syntax.{ NodeId, NodeKind, Parsed, text_literal }
 import nylon_types.{ CopyPayload, DataType, FieldType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement }
 import super.{ Builder, LocalEvent, LoweringError, Value, Work, binary, callee_param_names, child, coerce_call_arg, emit_zero_value, lower_bytes_eq, operator, owns_value, spill_store_value, store_builtin_scalar, unwrap_byte_list_chain, value_type }
 import super.places.{ lower_read_slice_element, storage_place }
+import super.intrinsics.{ lower_mixed_sequence_eq, lower_structural_order }
 import super.match_arms.optional_cell_pointer;
 import super.patterns.{ field_data_type }
 
@@ -1897,6 +1898,18 @@ pub parent fn lower_binary<region r>(mut builder: Builder<region r>, read source
         let e2 = builder.edge(done)
         builder.close(Terminator.Jump(take e2))
         builder.enter(done)
+        return
+    }
+    if (op == b"==" || op == b"!="),
+        try lower_mixed_sequence_eq(mut builder, checked, left, right, op == b"==", at) {
+        return
+    }
+    if (op == b"<" || op == b"<=" || op == b">" || op == b">="),
+        !builder.types.is_text_data(left.value_type) && !builder.types.is_byte_view_data(left.value_type) &&
+        left.value_type.scalar().is_none() &&
+        (builder.types.optional_payload_of(left.value_type).is_present() || builder.types.array_of(left.value_type).is_present() ||
+         builder.types.array_place(left.value_type).is_present() || builder.types.slice_element_of(left.value_type).is_present()) {
+        try lower_structural_order(mut builder, checked, op, left, right, at)
         return
     }
     if (op == b"==" || op == b"!="), let present(p) = builder.types.product_or_place(left.value_type) {

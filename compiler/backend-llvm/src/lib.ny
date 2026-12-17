@@ -1010,7 +1010,7 @@ fn slot_data_type(read program: Program, read function: Function, read block: Bl
                     slot = ext.a
                 } else if ext.kind == 5u8 || ext.kind == 8u8 || ext.kind == 0u8 || ext.kind == 25u8 || ext.kind == 42u8 || ext.kind == 43u8 || ext.kind == 44u8 || ext.kind == 45u8 || ext.kind == 51u8 {
                     return ext.decode_type()
-                } else if ext.kind == 1u8 {
+                } else if ext.kind == 1u8 || ext.kind == 90u8 {
                     return DataType.from_scalar(Scalar.Usize)
                 } else if ext.kind == 2u8 {
                     return DataType.from_scalar(Scalar.Bool)

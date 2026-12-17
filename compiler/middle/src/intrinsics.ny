@@ -5119,6 +5119,18 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
         builder.emit_value(Operation.Ext(ExtOp.make(0u8, builder.types.thin_pointer(pointer), operand.slot)), builder.types.thin_pointer(pointer), span)
         return
     }
+    if k == 90u8 {
+        let operand = try builder.pop_value(span)
+        var enumeration = builder.types.enumeration_of(operand.value_type)
+        if let present((id, _)) = builder.types.enumeration_place(operand.value_type) { enumeration = present(id) }
+        if let present(id) = enumeration {
+            let ty = builder.types.enumeration_data(id)
+            builder.emit(Operation.Ext(ExtOp.make(90u8, ty, operand.slot)), Scalar.Usize, span)
+        } else {
+            builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
+        }
+        return
+    }
     if k == 1u8 {
         let operand = try builder.pop_value(span)
         builder.emit(Operation.Ext(ExtOp.make(1u8, DataType.from_scalar(Scalar.Usize), operand.slot)), Scalar.Usize, span)
@@ -7129,6 +7141,285 @@ fn lower_bytes_cmp<region r>(mut builder: Builder<region r>, lhs_b: Value, rhs_b
     builder.enter(done)
 }
 
+// The view of a scalar array's elements, or none for any other value.
+fn array_as_slice<region r>(mut builder: Builder<region r>, value: Value, span: Span): Value? throws LoweringError {
+    var array: ScalarArray? = builder.types.array_of(value.value_type)
+    var is_place = false
+    if let present((found, _)) = builder.types.array_place(value.value_type) {
+        array = present(found)
+        is_place = true
+    }
+    let present(found) = array else { return none }
+    let address = if is_place { value } else {
+        try builder.address(value, span)
+        try builder.pop_value(span)
+    }
+    let pointer_ty = builder.types.thin_pointer(nylon_types.ThinPointer(PointerAccess.Read, Pointee.Scalar(found.element)))
+    let element = if found.element.is(Scalar.U8) { SliceElement.Byte } else { SliceElement.Scalar(found.element) }
+    let slice_ty = builder.types.backing_view(SliceBacking.Anonymous, element)
+    builder.emit_value(Operation.Ext(ExtOp.make(3u8, pointer_ty, address.slot)), pointer_ty, span)
+    let pointer = try builder.pop_value(span)
+    builder.emit(Operation.Integer(Scalar.Usize, found.count as u128), Scalar.Usize, span)
+    let length = try builder.pop_value(span)
+    builder.emit_value(Operation.Ext(ExtOp.make(8u8, slice_ty, pointer.slot, length.slot)), slice_ty, span)
+    present(try builder.pop_value(span))
+}
+
+// Lexicographic order: the first unequal element decides, otherwise the lengths do.
+fn lower_sequence_cmp<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, left: Value, right: Value,
+    ord_id: EnumId, less_bits: u128, eq_bits: u128, gt_bits: u128, span: Span): Unit throws LoweringError {
+    let present(element_ty) = builder.types.slice_element_of(left.value_type) else { throw LoweringError.Inconsistent(span) }
+    let ord_ty = builder.types.enumeration_data(ord_id)
+    builder.emit(Operation.SliceLength(left.slot), Scalar.Usize, span)
+    let left_length = try builder.pop_value(span)
+    builder.emit(Operation.SliceLength(right.slot), Scalar.Usize, span)
+    let right_length = try builder.pop_value(span)
+    builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
+    let zero = try builder.pop_value(span)
+    let done = builder.continuation(present(ord_ty), span)
+    let base = builder.values.len()
+    builder.values.push(zero)
+    builder.values.push(left_length)
+    builder.values.push(right_length)
+    builder.values.push(left)
+    builder.values.push(right)
+    let header = builder.continuation(none, span)
+    let enter_loop = builder.edge(header)
+    builder.close(Terminator.Jump(take enter_loop))
+    builder.enter(header)
+    let index = builder.values[base]
+    let in_left = builder.values[base + 1usize]
+    builder.emit(Operation.Compare(Comparison.Less, Scalar.Usize, index.slot, in_left.slot), Scalar.Bool, span)
+    let below_left = try builder.pop_value(span)
+    let index_again = builder.values[base]
+    let in_right = builder.values[base + 2usize]
+    builder.emit(Operation.Compare(Comparison.Less, Scalar.Usize, index_again.slot, in_right.slot), Scalar.Bool, span)
+    let below_right = try builder.pop_value(span)
+    builder.emit(Operation.Bitwise(Bitwise.And, Scalar.Bool, below_left.slot, below_right.slot), Scalar.Bool, span)
+    let in_both = try builder.pop_value(span)
+    let step = builder.continuation(none, span)
+    let go_step = builder.edge(step)
+    let tail_left = builder.values[base + 1usize]
+    let tail_right = builder.values[base + 2usize]
+    builder.values.truncate(base)
+    builder.values.push(tail_left)
+    builder.values.push(tail_right)
+    let tail = builder.continuation(none, span)
+    let go_tail = builder.edge(tail)
+    builder.values.truncate(base)
+    builder.close(Terminator.Branch(in_both.slot, take go_step, take go_tail))
+    builder.enter(step)
+    let at_index = builder.values[base]
+    let from_left = builder.values[base + 3usize]
+    let from_right = builder.values[base + 4usize]
+    let (first, second) = if let present(product) = builder.types.product_of(element_ty) {
+        let place_ty = builder.types.place(Pointee.Product(product), PointerAccess.Read)
+        builder.emit_value(Operation.Ext(ExtOp(21u8, 0u8, 1u8, Scalar.Unit, product.module_index, product.index, from_left.slot, at_index.slot, 0usize)), place_ty, span)
+        let found = try builder.pop_value(span)
+        builder.emit_value(Operation.Ext(ExtOp(21u8, 0u8, 1u8, Scalar.Unit, product.module_index, product.index, from_right.slot, at_index.slot, 0usize)), place_ty, span)
+        (found, try builder.pop_value(span))
+    } else {
+        let read_ty = if owns_value(checked, builder.types, element_ty) { builder.types.borrowed_field(element_ty) } else { element_ty }
+        builder.emit_value(Operation.SliceIndex(from_left.slot, at_index.slot, Scalar.Usize, read_ty, false), read_ty, span)
+        let found = try builder.pop_value(span)
+        builder.emit_value(Operation.SliceIndex(from_right.slot, at_index.slot, Scalar.Usize, read_ty, false), read_ty, span)
+        (found, try builder.pop_value(span))
+    }
+    try lower_value_cmp(mut builder, checked, first, second, ord_id, less_bits, eq_bits, gt_bits, span)
+    let order = try builder.pop_value(span)
+    // The nested comparison may have opened blocks, so the loop state is read again.
+    let current = builder.values[base]
+    builder.emit(Operation.Integer(Scalar.Usize, 1u128), Scalar.Usize, span)
+    let one = try builder.pop_value(span)
+    builder.emit(Operation.Arithmetic(Arithmetic.Add, Scalar.Usize, current.slot, one.slot), Scalar.Usize, span)
+    let next = try builder.pop_value(span)
+    builder.emit(Operation.EnumTest(ord_id, eq_bits, order.slot), Scalar.Bool, span)
+    let same = try builder.pop_value(span)
+    let keep_left = builder.values[base + 1usize]
+    let keep_right = builder.values[base + 2usize]
+    let keep_first = builder.values[base + 3usize]
+    let keep_second = builder.values[base + 4usize]
+    builder.values.truncate(base)
+    builder.values.push(next)
+    builder.values.push(keep_left)
+    builder.values.push(keep_right)
+    builder.values.push(keep_first)
+    builder.values.push(keep_second)
+    let again = builder.edge(header)
+    builder.values.truncate(base)
+    builder.values.push(order)
+    let decided = builder.edge(done)
+    builder.values.truncate(base)
+    builder.close(Terminator.Branch(same.slot, take again, take decided))
+    builder.enter(tail)
+    let length_left = builder.values[base]
+    let length_right = builder.values[base + 1usize]
+    builder.values.truncate(base)
+    try lower_value_cmp(mut builder, checked, length_left, length_right, ord_id, less_bits, eq_bits, gt_bits, span)
+    let by_length = builder.edge(done)
+    builder.close(Terminator.Jump(take by_length))
+    builder.enter(done)
+}
+
+// `none` orders before every present value; two present values order by their payloads.
+fn lower_optional_cmp<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, left_in: Value, right_in: Value,
+    ord_id: EnumId, less_bits: u128, eq_bits: u128, gt_bits: u128, span: Span): Unit throws LoweringError {
+    var left = left_in
+    var right = right_in
+    if left.root.is_present(), let present(payload) = builder.types.optional_payload_of(left.value_type),
+        let CopyPayload.Product(_) = payload {
+        try builder.borrow_owned_optional(left, span)
+        left = try builder.pop_value(span)
+    }
+    if right.root.is_present(), let present(payload) = builder.types.optional_payload_of(right.value_type),
+        let CopyPayload.Product(_) = payload {
+        try builder.borrow_owned_optional(right, span)
+        right = try builder.pop_value(span)
+    }
+    let present(left_payload) = builder.types.optional_payload_of(left.value_type) else { throw LoweringError.Inconsistent(span) }
+    let present(right_payload) = builder.types.optional_payload_of(right.value_type) else { throw LoweringError.Inconsistent(span) }
+    let ord_ty = builder.types.enumeration_data(ord_id)
+    let done = builder.continuation(present(ord_ty), span)
+    let base = builder.values.len()
+    builder.values.push(right)
+    let left_some = builder.continuation(present(builder.types.copy_value_type(left_payload)), span)
+    let left_none = builder.continuation(none, span)
+    let to_some = builder.edge(left_some)
+    let to_none = builder.edge(left_none)
+    builder.values.truncate(base)
+    builder.close(Terminator.SwitchOptional(left_payload, left.slot, take to_some, take to_none))
+    builder.enter(left_none)
+    let other = builder.values[base]
+    builder.values.truncate(base)
+    let none_some = builder.continuation(present(builder.types.copy_value_type(right_payload)), span)
+    let none_none = builder.continuation(none, span)
+    let to_none_some = builder.edge(none_some)
+    let to_none_none = builder.edge(none_none)
+    builder.close(Terminator.SwitchOptional(right_payload, other.slot, take to_none_some, take to_none_none))
+    builder.enter(none_some)
+    let _ = try builder.pop_value(span)
+    builder.emit_value(Operation.EnumVariant(ord_id, less_bits), ord_ty, span)
+    let first = builder.edge(done)
+    builder.close(Terminator.Jump(take first))
+    builder.enter(none_none)
+    builder.emit_value(Operation.EnumVariant(ord_id, eq_bits), ord_ty, span)
+    let second = builder.edge(done)
+    builder.close(Terminator.Jump(take second))
+    builder.enter(left_some)
+    let left_value = try builder.pop_value(span)
+    let pending = builder.values[base]
+    builder.values.truncate(base)
+    let some_none = builder.continuation(none, span)
+    builder.values.push(left_value)
+    let some_some = builder.continuation(present(builder.types.copy_value_type(right_payload)), span)
+    let to_some_some = builder.edge(some_some)
+    builder.values.truncate(base)
+    let to_some_none = builder.edge(some_none)
+    builder.close(Terminator.SwitchOptional(right_payload, pending.slot, take to_some_some, take to_some_none))
+    builder.enter(some_none)
+    builder.emit_value(Operation.EnumVariant(ord_id, gt_bits), ord_ty, span)
+    let third = builder.edge(done)
+    builder.close(Terminator.Jump(take third))
+    builder.enter(some_some)
+    let right_value = try builder.pop_value(span)
+    let held = builder.values[base]
+    builder.values.truncate(base)
+    try lower_value_cmp(mut builder, checked, held, right_value, ord_id, less_bits, eq_bits, gt_bits, span)
+    let fourth = builder.edge(done)
+    builder.close(Terminator.Jump(take fourth))
+    builder.enter(done)
+}
+
+// The element view of a `List<T>`, or none for any other value.
+fn list_as_slice<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, value: Value,
+    span: Span): Value? throws LoweringError {
+    let present(id) = builder.types.product_or_place(value.value_type) else { return none }
+    let product = read checked[id.module_index].products[id.index]
+    if product.name.as_slice() != b"List" || product.fields.len() != 4usize { return none }
+    let present(field_pointer) = builder.types.field_pointer_of(product.fields[0usize].field_type) else { return none }
+    let present(element) = SliceElement.from_pointee(field_pointer.pointee) else { return none }
+    var place = if value.root.is_present() { try builder.read_value(value, span, false) } else { value }
+    if builder.types.stored_type(place.value_type).is_none() {
+        try builder.address(place, span)
+        place = try builder.pop_value(span)
+    }
+    let pointer_ty = try field_data_type(mut builder.types, product.fields[0usize].field_type, span)
+    let slice_ty = builder.types.backing_view(SliceBacking.Anonymous, element)
+    builder.emit_value(Operation.LoadField(id, 0usize, place.slot), pointer_ty, span)
+    let pointer = try builder.pop_value(span)
+    builder.emit(Operation.LoadField(id, 1usize, place.slot), Scalar.Usize, span)
+    let length = try builder.pop_value(span)
+    builder.emit_value(Operation.Ext(ExtOp.make(8u8, slice_ty, pointer.slot, length.slot)), slice_ty, span)
+    present(try builder.pop_value(span))
+}
+
+fn sequence_view<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, value: Value,
+    span: Span): Value? throws LoweringError {
+    if builder.types.slice_element_of(value.value_type).is_present() { return present(value) }
+    if let present(view) = try array_as_slice(mut builder, value, span) { return present(view) }
+    try list_as_slice(mut builder, checked, value, span)
+}
+
+// Equality between two different sequence shapes, such as a list and an array, compares their elements.
+// Returns false when the operands are not such a pair.
+pub parent fn lower_mixed_sequence_eq<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>,
+    left: Value, right: Value, want_eq: bool, span: Span): bool throws LoweringError {
+    let left_list = if let present(id) = builder.types.product_or_place(left.value_type) {
+        checked[id.module_index].products[id.index].name.as_slice() == b"List"
+    } else { false }
+    let right_list = if let present(id) = builder.types.product_or_place(right.value_type) {
+        checked[id.module_index].products[id.index].name.as_slice() == b"List"
+    } else { false }
+    let left_sequence = left_list || builder.types.slice_element_of(left.value_type).is_present() ||
+        builder.types.array_of(left.value_type).is_present() || builder.types.array_place(left.value_type).is_present()
+    let right_sequence = right_list || builder.types.slice_element_of(right.value_type).is_present() ||
+        builder.types.array_of(right.value_type).is_present() || builder.types.array_place(right.value_type).is_present()
+    // Two lists, two arrays and two slices already compare in `lower_value_eq`.
+    if !left_sequence || !right_sequence || left_list == right_list { return false }
+    let present(first) = try sequence_view(mut builder, checked, left, span) else { return false }
+    builder.values.push(first)
+    let present(second) = try sequence_view(mut builder, checked, right, span) else { throw LoweringError.Inconsistent(span) }
+    let held = try builder.pop_value(span)
+    try lower_value_eq(mut builder, checked, held, second, want_eq, span)
+    true
+}
+
+// `<`, `<=`, `>` and `>=` on arrays, slices and optionals, through the structural `Ordering`.
+pub parent fn lower_structural_order<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>,
+    read op: [u8], left: Value, right: Value, span: Span): Unit throws LoweringError {
+    var found: EnumId? = none
+    var less_bits = 0u128
+    var eq_bits = 0u128
+    var gt_bits = 0u128
+    for module_index in 0usize..checked.len() {
+        for index in 0usize..checked[module_index].enumerations.len() {
+            let candidate = read checked[module_index].enumerations[index]
+            if candidate.name.as_slice() != b"Ordering" || candidate.has_payloads || candidate.variants.len() != 3usize { continue }
+            if let present(less) = candidate.variant_indices.get(b"Less".to_vec()),
+                let present(equal) = candidate.variant_indices.get(b"Equal".to_vec()),
+                let present(greater) = candidate.variant_indices.get(b"Greater".to_vec()) {
+                found = present(EnumId(module_index, index))
+                less_bits = candidate.variants[*less].discriminant_bits
+                eq_bits = candidate.variants[*equal].discriminant_bits
+                gt_bits = candidate.variants[*greater].discriminant_bits
+            }
+        }
+        if found.is_present() { break }
+    }
+    let present(ord_id) = found else { throw LoweringError.Unsupported(span) }
+    try lower_value_cmp(mut builder, checked, left, right, ord_id, less_bits, eq_bits, gt_bits, span)
+    let order = try builder.pop_value(span)
+    // `<` and `>` test for their variant; `<=` and `>=` exclude the opposite one.
+    let wanted = if read op == b"<" || read op == b">=" { less_bits } else { gt_bits }
+    builder.emit(Operation.EnumTest(ord_id, wanted, order.slot), Scalar.Bool, span)
+    if read op == b"<=" || read op == b">=" {
+        let test = try builder.pop_value(span)
+        builder.emit(Operation.Boolean(false), Scalar.Bool, span)
+        let no = try builder.pop_value(span)
+        builder.emit(Operation.Compare(Comparison.Equal, Scalar.Bool, test.slot, no.slot), Scalar.Bool, span)
+    }
+}
+
 fn lower_value_cmp<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, left: Value, right: Value,
     ord_id: EnumId, less_bits: u128, eq_bits: u128, gt_bits: u128, span: Span): Unit throws LoweringError {
     let ord_ty = builder.types.enumeration_data(ord_id)
@@ -7191,6 +7482,21 @@ fn lower_value_cmp<region r>(mut builder: Builder<region r>, read checked: List<
         builder.emit_value(Operation.ProjectByteTail(bp, right.slot), anon_bytes, span)
         let rb = try builder.pop_value(span)
         try lower_bytes_cmp(mut builder, lb, rb, ord_id, less_bits, eq_bits, gt_bits, span)
+        return
+    }
+    if builder.types.optional_payload_of(left.value_type).is_present() {
+        try lower_optional_cmp(mut builder, checked, left, right, ord_id, less_bits, eq_bits, gt_bits, span)
+        return
+    }
+    if let present(as_slice) = try array_as_slice(mut builder, left, span) {
+        builder.values.push(as_slice)
+        let present(other) = try array_as_slice(mut builder, right, span) else { throw LoweringError.Inconsistent(span) }
+        let first = try builder.pop_value(span)
+        try lower_value_cmp(mut builder, checked, first, other, ord_id, less_bits, eq_bits, gt_bits, span)
+        return
+    }
+    if builder.types.slice_element_of(left.value_type).is_present() {
+        try lower_sequence_cmp(mut builder, checked, left, right, ord_id, less_bits, eq_bits, gt_bits, span)
         return
     }
     if let present(prod) = builder.types.product_or_place(left.value_type) {

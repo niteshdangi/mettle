@@ -3219,7 +3219,9 @@ fn assign(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, r
     }
     state.exclusive = false
     if operator_text(source, item).as_slice() != b"=" {
-        let present(ty) = state.place_type(types, place) else { throw Unsupported(item.span, 1996u32) }
+        // A compound assignment reads and writes one scalar type; a static's place may not carry it.
+        let value_type = value.ty
+        let ty = state.place_type(types, place).or(value_type)
         let held = state.emit(BorrowOp.Load, ty, ValueAccess.Owned, List<BorrowValue>(), present(place.duplicate()), item.span)
         var operands = List<BorrowValue>()
         { let copied0 = held; operands.push(copied0) }
