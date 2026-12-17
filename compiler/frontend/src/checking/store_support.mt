@@ -782,9 +782,11 @@ internal fn store_unify<region r>(read context: Context<region r>, mut body: Bod
         }
     }
     if let ValueType.TrackedSlice(a_se, a_backing) = actual, let ValueType.TrackedSlice(e_se, e_backing) = expected {
-        if !a_backing.is(e_backing) { return false }
         let a_norm = context.types.store.normalize_slice_element(a_se)
         let e_norm = context.types.store.normalize_slice_element(e_se)
+        // An unspecified expected region accepts a slice of any region: it only forgets where the view lives.
+        let backing_matches = a_backing.is(e_backing) || e_backing.is(SliceBacking.Anonymous)
+        if !backing_matches { return false }
         if a_norm.is(e_norm) { return true }
         if let SliceElement.Store(a) = a_norm {
             return store_unify(context, mut body, ValueType.Store(a), ValueType.from_data(context.types.store, context.types.store.slice_element_value_type(e_norm)))

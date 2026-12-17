@@ -3659,6 +3659,16 @@ fn scalar_method_opcode(read spelling: [u8]): (u8, u32)? {
     if spelling == b"unchecked_neg" { return present((133u8, 0u32)) }
     if spelling == b"unchecked_shl" { return present((134u8, 1u32)) }
     if spelling == b"unchecked_shr" { return present((135u8, 1u32)) }
+    if spelling == b"checked_sub_signed" { return present((140u8, 1u32)) }
+    if spelling == b"wrapping_sub_signed" { return present((141u8, 1u32)) }
+    if spelling == b"saturating_sub_signed" { return present((142u8, 1u32)) }
+    if spelling == b"strict_sub_signed" { return present((143u8, 1u32)) }
+    if spelling == b"bit_width" { return present((144u8, 0u32)) }
+    if spelling == b"unbounded_shl" { return present((145u8, 1u32)) }
+    if spelling == b"unbounded_shr" { return present((146u8, 1u32)) }
+    if spelling == b"lowest_one" { return present((147u8, 0u32)) }
+    if spelling == b"highest_one" { return present((148u8, 0u32)) }
+    if spelling == b"checked_signed_diff" { return present((149u8, 1u32)) }
     none
 }
 
@@ -3676,6 +3686,10 @@ fn scalar_overflowing_opcode(read spelling: [u8]): (u8, u32)? {
     if spelling == b"overflowing_add_signed" { return present((109u8, 1u32)) }
     if spelling == b"overflowing_add_unsigned" { return present((110u8, 1u32)) }
     if spelling == b"overflowing_sub_unsigned" { return present((111u8, 1u32)) }
+    if spelling == b"overflowing_sub_signed" { return present((114u8, 1u32)) }
+    if spelling == b"carrying_add" { return present((115u8, 2u32)) }
+    if spelling == b"borrowing_sub" { return present((116u8, 2u32)) }
+    if spelling == b"carrying_mul" { return present((117u8, 2u32)) }
     none
 }
 
@@ -3763,6 +3777,11 @@ fn float_method_opcode(read spelling: [u8]): (u8, u32)? {
     if spelling == b"powi" { return present((51u8, 1u32)) }
     if spelling == b"clamp" { return present((52u8, 2u32)) }
     if spelling == b"clone" { return present((56u8, 0u32)) }
+    if spelling == b"algebraic_add" { return present((60u8, 1u32)) }
+    if spelling == b"algebraic_sub" { return present((61u8, 1u32)) }
+    if spelling == b"algebraic_mul" { return present((62u8, 1u32)) }
+    if spelling == b"algebraic_div" { return present((63u8, 1u32)) }
+    if spelling == b"algebraic_rem" { return present((64u8, 1u32)) }
     none
 }
 
@@ -3878,22 +3897,24 @@ fn check_scalar_receiver<region r>(read context: Context<region r>, mut body: Bo
         if (op == 51u8 || (op >= 53u8 && op <= 56u8) || op == 66u8 || op == 71u8 || op == 72u8) && !sc.is_signed() {
             throw CheckError(CheckPhase.Type, member, "unresolved method for this receiver type")
         }
-        if (op == 52u8 || op == 57u8 || op == 70u8 || (op >= 75u8 && op <= 78u8)) && sc.is_signed() {
+        if (op == 52u8 || op == 57u8 || op == 70u8 || (op >= 75u8 && op <= 78u8) || (op >= 140u8 && op <= 143u8) || op == 149u8) && sc.is_signed() {
             throw CheckError(CheckPhase.Type, member, "unresolved method for this receiver type")
         }
-        if op >= 130u8 && op <= 135u8 {
-            // Unsafe contract: the exact result fits (add/sub/mul/neg) or the count is below the width (shl/shr).
+        if (op >= 130u8 && op <= 135u8) || (op >= 140u8 && op <= 149u8) {
             if sc.integer_width() == 0u32 {
                 throw CheckError(CheckPhase.Type, member, "unresolved method for this receiver type")
             }
+        }
+        if op >= 130u8 && op <= 135u8 {
+            // Unsafe contract: the exact result fits (add/sub/mul/neg) or the count is below the width (shl/shr).
             try require_call_safety(true, body.unsafe_context, member)
         }
         if argc != expected_argc {
             throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
         }
-        let exp_arg_sc: Scalar = if op == 134u8 || op == 135u8 || op == 22u8 || op == 23u8 || op == 24u8 || op == 25u8 || op == 26u8 ||
+        let exp_arg_sc: Scalar = if op == 134u8 || op == 135u8 || op == 145u8 || op == 146u8 || op == 22u8 || op == 23u8 || op == 24u8 || op == 25u8 || op == 26u8 ||
             op == 43u8 || op == 44u8 || op == 45u8 || op == 67u8 || op == 68u8 || op == 69u8 { Scalar.U32 }
-            else if op == 35u8 || op == 37u8 || op == 46u8 || op == 57u8 || op == 70u8 { signed_counterpart(sc) }
+            else if op == 35u8 || op == 37u8 || op == 46u8 || op == 57u8 || op == 70u8 || (op >= 140u8 && op <= 143u8) { signed_counterpart(sc) }
             else if op == 36u8 || op == 38u8 || op == 47u8 || op == 48u8 ||
                 (op >= 53u8 && op <= 56u8) || op == 71u8 || op == 72u8 { unsigned_counterpart(sc) }
             else { sc }
@@ -3906,14 +3927,15 @@ fn check_scalar_receiver<region r>(read context: Context<region r>, mut body: Bo
             completes = completes && av.is_present()
         }
         let res: ValueType? = if !completes { none }
-            else if op <= 4u8 || op == 73u8 { present(ValueType.Concrete(Scalar.U32)) }
+            else if op <= 4u8 || op == 73u8 || op == 144u8 { present(ValueType.Concrete(Scalar.U32)) }
             else if (op >= 5u8 && op <= 7u8) || op == 76u8 || (op >= 81u8 && op <= 91u8) || op == 94u8 {
                 present(ValueType.Concrete(Scalar.Bool))
             }
             else if op == 14u8 || op == 32u8 || op == 51u8 { present(ValueType.Concrete(unsigned_counterpart(sc))) }
             else if op == 52u8 { present(ValueType.Concrete(signed_counterpart(sc))) }
-            else if op == 20u8 || op == 21u8 || op == 49u8 { present(ValueType.Optional(mettle_types.CopyPayload.Scalar(Scalar.U32))) }
-            else if (op >= 17u8 && op <= 19u8) || (op >= 39u8 && op <= 48u8) || op == 78u8 || op == 80u8 {
+            else if op == 20u8 || op == 21u8 || op == 49u8 || op == 147u8 || op == 148u8 { present(ValueType.Optional(mettle_types.CopyPayload.Scalar(Scalar.U32))) }
+            else if op == 149u8 { present(ValueType.Optional(mettle_types.CopyPayload.Scalar(signed_counterpart(sc)))) }
+            else if (op >= 17u8 && op <= 19u8) || (op >= 39u8 && op <= 48u8) || op == 78u8 || op == 80u8 || op == 140u8 {
                 present(ValueType.Optional(mettle_types.CopyPayload.Scalar(sc)))
             }
             else { present(ValueType.Concrete(sc)) }
@@ -3926,26 +3948,34 @@ fn check_scalar_receiver<region r>(read context: Context<region r>, mut body: Bo
         if (op == 101u8 || op == 110u8 || op == 111u8) && !sc.is_signed() {
             throw CheckError(CheckPhase.Type, member, "unresolved method for this receiver type")
         }
-        if op == 109u8 && sc.is_signed() {
+        if (op == 109u8 || op == 114u8 || (op >= 115u8 && op <= 117u8)) && sc.is_signed() {
             throw CheckError(CheckPhase.Type, member, "unresolved method for this receiver type")
         }
         if argc != expected_argc {
             throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
         }
         let exp_arg_sc: Scalar = if op == 106u8 || op == 107u8 || op == 108u8 { Scalar.U32 }
-            else if op == 109u8 { signed_counterpart(sc) }
+            else if op == 109u8 || op == 114u8 { signed_counterpart(sc) }
             else if op == 110u8 || op == 111u8 { unsigned_counterpart(sc) }
             else { sc }
         var completes = true
-        if expected_argc == 1u32 {
+        if expected_argc >= 1u32 {
             let arg0 = child(parsed, arguments, 0u32)
             let exp_arg = ValueType.Concrete(exp_arg_sc)
             let av = try expression(context, mut body, arg0, reachable, false, false, present(exp_arg))
             try require_value_type(context, mut body, av, exp_arg, node(parsed, arg0).span)
             completes = av.is_present()
         }
+        if expected_argc >= 2u32 {
+            // The second digit of carry/borrow arithmetic: a flag for add/sub, a digit for the product.
+            let arg1 = child(parsed, arguments, 1u32)
+            let exp_second = if op == 117u8 { ValueType.Concrete(sc) } else { ValueType.Concrete(Scalar.Bool) }
+            let bv = try expression(context, mut body, arg1, reachable && completes, false, false, present(exp_second))
+            try require_value_type(context, mut body, bv, exp_second, node(parsed, arg1).span)
+            completes = completes && bv.is_present()
+        }
         let c0 = ValueType.Concrete(sc)
-        let c1 = ValueType.Concrete(Scalar.Bool)
+        let c1 = if op == 117u8 { ValueType.Concrete(sc) } else { ValueType.Concrete(Scalar.Bool) }
         let tuple_id = if let present(key) = tuple_key_from_values(context.types.store, [c0, c1]),
             let present(tid) = context.tuples.get(key) {
             *tid
@@ -3956,7 +3986,8 @@ fn check_scalar_receiver<region r>(read context: Context<region r>, mut body: Bo
         }
         let res = if completes { present(ValueType.Product(tuple_id)) } else { none }
         let arg0 = if expected_argc >= 1u32 { child(parsed, arguments, 0u32) } else { NodeId(0u32) }
-        body.record(id, Fact(res, present(Binding.ScalarMethod(op, receiver_id, arg0, NodeId(0u32))), none))
+        let arg1 = if expected_argc >= 2u32 { child(parsed, arguments, 1u32) } else { NodeId(0u32) }
+        body.record(id, Fact(res, present(Binding.ScalarMethod(op, receiver_id, arg0, arg1)), none))
         return present(ReceiverCall.Checked(res))
     }
     let ovf_1 = argc == 1u32 && (spelling == b"overflowing_add" || spelling == b"overflowing_sub" || spelling == b"overflowing_mul")
