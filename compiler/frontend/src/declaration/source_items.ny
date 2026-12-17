@@ -540,7 +540,7 @@ pub fn active_items(read bytes: [u8], read parsed: Parsed, read features: List<S
                  spelling == b"warn" || spelling == b"deny" || spelling == b"forbid" || spelling == b"expect") {
                 continue
             }
-            if (item.kind.is(NodeKind.Product) || item.kind.is(NodeKind.Enumeration)) &&
+            if (item.kind.is(NodeKind.Product) || item.kind.is(NodeKind.Enumeration) || item.kind.is(NodeKind.Union)) &&
                 (spelling == b"layout" || spelling == b"align" || spelling == b"packed" || spelling == b"nonexhaustive") {
                 continue
             }

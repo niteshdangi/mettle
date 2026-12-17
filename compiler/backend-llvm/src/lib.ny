@@ -2489,6 +2489,8 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
     var scalar_atomic_adds = 0u8
     var scalar_atomic_subs = 0u8
     var scalar_atomic_xchgs = 0u8
+    // Widths used by each of and, or, xor, nand, max, min, umax, umin.
+    var scalar_atomic_masks = [0u8; 8]
     var scalar_atomic_cmpxchg = 0u8
     for module_index in 0usize..program.modules.len() {
         let functions = read program.modules[module_index].functions
@@ -2520,6 +2522,11 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
                                 else if ext.flags == 2u8 { scalar_atomic_adds |= bit }
                                 else if ext.flags == 3u8 { scalar_atomic_subs |= bit }
                                 else if ext.flags == 4u8 { scalar_atomic_xchgs |= bit }
+                                else if ext.flags >= 10u8 {
+                                    let unsigned_order = ext.flags >= 14u8 && !ext.scalar.is_signed()
+                                    let slot = (ext.flags - 10u8) as usize + (if unsigned_order { 2usize } else { 0usize })
+                                    scalar_atomic_masks[slot] |= bit
+                                }
                             }
                         },
                         _ => {}
@@ -2539,6 +2546,14 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
         if (scalar_atomic_adds & bit) != 0u8 { can_panic = true; append_scalar_atomic_rmw(mut out, "add", bits) }
         if (scalar_atomic_subs & bit) != 0u8 { can_panic = true; append_scalar_atomic_rmw(mut out, "sub", bits) }
         if (scalar_atomic_xchgs & bit) != 0u8 { can_panic = true; append_scalar_atomic_rmw(mut out, "xchg", bits) }
+        for slot in 0usize..8usize {
+            if (scalar_atomic_masks[slot] & bit) == 0u8 { continue }
+            let op_name = if slot == 0usize { "and" } else if slot == 1usize { "or" } else if slot == 2usize { "xor" }
+                else if slot == 3usize { "nand" } else if slot == 4usize { "max" } else if slot == 5usize { "min" }
+                else if slot == 6usize { "umax" } else { "umin" }
+            can_panic = true
+            append_scalar_atomic_rmw(mut out, op_name, bits)
+        }
         if (scalar_atomic_cmpxchg & bit) != 0u8 { can_panic = true; append_scalar_atomic_compare_exchange(mut out, bits) }
     }
     if can_abort { out.push_str("declare void @llvm.trap()\n\n") }

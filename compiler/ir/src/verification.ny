@@ -1271,7 +1271,7 @@ fn verify_ext_op(read program: Program, read block: Block, read values: List<Dat
         return DataType.from_scalar(Scalar.Unit)
     }
     if k == 55u8 {
-        if ext.flags < 1u8 || ext.flags > 4u8 || ext.a >= values.len() || ext.b >= values.len() || ext.c >= values.len() {
+        if ext.flags < 1u8 || (ext.flags > 4u8 && ext.flags < 10u8) || ext.flags > 15u8 || ext.a >= values.len() || ext.b >= values.len() || ext.c >= values.len() {
             throw InvalidIr(Violation.Operand, span)
         }
         let present((sc, _)) = program.types.scalar_place(values[ext.a]) else { throw InvalidIr(Violation.Operand, span) }

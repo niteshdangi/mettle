@@ -62,7 +62,11 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
             append_value(mut out, value_at(program, block, block_id, base, op.c))
             out.push_str(")\n")
         } else {
-            let rmw_name = if op.flags == 2u8 { "add" } else if op.flags == 3u8 { "sub" } else { "xchg" }
+            let rmw_name = if op.flags == 2u8 { "add" } else if op.flags == 3u8 { "sub" } else if op.flags == 4u8 { "xchg" }
+                else if op.flags == 10u8 { "and" } else if op.flags == 11u8 { "or" } else if op.flags == 12u8 { "xor" }
+                else if op.flags == 13u8 { "nand" }
+                else if op.flags == 14u8 { if op.scalar.is_signed() { "max" } else { "umax" } }
+                else { if op.scalar.is_signed() { "min" } else { "umin" } }
             if is_bool { append_format(mut out, f"  %a{index}.r = call i{bits} @nylon.atomic.rmw.{rmw_name}.i{bits}(ptr ") }
             else { append_format(mut out, f"  %v{index} = call i{bits} @nylon.atomic.rmw.{rmw_name}.i{bits}(ptr ") }
             append_value(mut out, value_at(program, block, block_id, base, op.a))

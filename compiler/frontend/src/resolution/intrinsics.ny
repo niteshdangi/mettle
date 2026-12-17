@@ -513,7 +513,8 @@ fn pointer_module_call<region r>(read context: Context<region r>, mut body: Body
     let is_ptr_drop = try intrinsic_path(context, body, path, b"drop_in_place", scope, b"ptr")
     let is_mem_forget = try intrinsic_path(context, body, path, b"forget", scope, b"mem")
     let is_mem_drop = try intrinsic_path(context, body, path, b"drop", scope, b"mem")
-    let is_hint_cold = try intrinsic_path(context, body, path, b"cold_path", scope, b"hint")
+    let is_hint_cold = (try intrinsic_path(context, body, path, b"cold_path", scope, b"hint")) ||
+        (try intrinsic_path(context, body, path, b"spin_loop", scope, b"hint"))
     if is_hint_cold && arguments.children.begin == arguments.children.end {
         let res = present(ValueType.Concrete(Scalar.Unit))
         body.record(id, Fact(res, none, none))
@@ -888,7 +889,7 @@ internal fn byte_pointer_intrinsic<region r>(read context: Context<region r>, mu
             spelling != b"from_raw_parts_mut" && spelling != b"assert_unchecked" &&
             spelling != b"unreachable_unchecked" && spelling != b"transmute_copy" &&
             spelling != b"data" && spelling != b"fence" && spelling != b"new" &&
-            spelling != b"new_unchecked" && spelling != b"cold_path" { return false }
+            spelling != b"new_unchecked" && spelling != b"cold_path" && spelling != b"spin_loop" && spelling != b"compiler_fence" { return false }
     } else if !callee.kind.is(NodeKind.Name) ||
         (spelling != b"min" && spelling != b"max" && spelling != b"slice_ptr" && spelling != b"slice_ptr_mut") {
         return false
@@ -906,7 +907,8 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
     let from_mut = callee.kind.is(NodeKind.Field) && (try intrinsic_path(context, body, path, b"from_mut", scope, b"ptr"))
     let mem_replace = callee.kind.is(NodeKind.Field) && (try intrinsic_path(context, body, path, b"replace", scope, b"mem"))
     let transmute = callee.kind.is(NodeKind.GenericApply) && (try intrinsic_path(context, body, path, b"transmute", scope, b"mem"))
-    if callee.kind.is(NodeKind.Field), let present(_) = take try atomic_path(context, path, b"fence") {
+    if callee.kind.is(NodeKind.Field), (try atomic_path(context, path, b"fence")).is_present() ||
+        (try atomic_path(context, path, b"compiler_fence")).is_present() {
         if arguments.children.end - arguments.children.begin != 1u32 {
             throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
         }

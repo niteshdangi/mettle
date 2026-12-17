@@ -175,7 +175,7 @@ pub parent fn schedule_ptr_intrinsic<region r>(mut builder: Builder<region r>, r
         builder.work.push(Work.PtrIntrinsic(id))
         if flags == 0u8 {
             builder.work.push(Work.Evaluate(b))
-        } else if flags >= 1u8 && flags <= 4u8 {
+        } else if (flags >= 1u8 && flags <= 4u8) || flags >= 10u8 {
             builder.work.push(Work.Evaluate(c))
             builder.work.push(Work.Evaluate(b))
         } else if flags == 5u8 {
@@ -6958,7 +6958,7 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
             builder.emit(Operation.AtomicLoad(addr.slot, order.slot), sc, span)
             return
         }
-        if flags >= 1u8 && flags <= 4u8 {
+        if (flags >= 1u8 && flags <= 4u8) || flags >= 10u8 {
             let order = try builder.pop_value(span)
             let val = try builder.pop_value(span)
             let addr = if a_is_place {
