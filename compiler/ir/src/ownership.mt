@@ -243,8 +243,10 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
         if let present(outcome) = program.types.outcome_of(descriptor.value_type) { try verify_outcome(program, outcome, function.span) }
         if let present(parameter) = descriptor.parameter {
             let following = parameter + 1usize
-            if seen_local || parameter < next_parameter || parameter >= function.parameters.len() || !owned_parameters.insert(parameter) ||
-                !function.parameters[parameter].is(descriptor.value_type) {
+            let known = parameter < function.parameters.len() && function.parameters[parameter].is(descriptor.value_type)
+            let ordered = !seen_local && parameter >= next_parameter && parameter < function.parameters.len()
+            let inserted = owned_parameters.insert(parameter)
+            if !ordered || !inserted || !known {
                 throw InvalidIr(Violation.Ownership, function.span)
             }
             entry[root] = 1u8
