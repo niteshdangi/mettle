@@ -2155,7 +2155,9 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                 let present(receiver_type) = method.annotation, let present(binder_id) = header.region_binder,
                 let receiver_annotation = node(parsed, receiver_type), receiver_annotation.kind.is(NodeKind.TypeSources),
                 (try name(bytes, parsed, node(parsed, child(parsed, receiver_annotation, 1u32)))).as_slice() ==
-                (try name(bytes, parsed, node(parsed, binder_id))).as_slice() {
+                (try name(bytes, parsed, node(parsed, binder_id))).as_slice(),
+                annotation.kind.is(NodeKind.TypeApply),
+                node(parsed, child(parsed, annotation, 1u32)).children.end - node(parsed, child(parsed, annotation, 1u32)).children.begin > 1u32 {
                 // `receiver mut self: Formatter<region r> from b` returning `DebugStruct<region r, region b>`:
                 // the result views the receiver, like the read-receiver case above.
                 match capture region_product_type_mut(mut store, sources, declarations, layouts, module_mounts, libraries,
