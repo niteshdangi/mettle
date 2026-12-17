@@ -645,6 +645,75 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                         }
                         throw unsupported(base.span)
                     }
+                    if let NominalType.Alias(alias_id) = target {
+                        // A generic alias: its target, read in the alias's module, with each type
+                        // parameter bound to the written argument; region arguments are skipped.
+                        let present(alias_parameters) = super.nominal_types.generic_alias_parameters(sources, declarations, alias_id) else {
+                            throw unsupported(base.span)
+                        }
+                        let actuals = node(parsed, child(parsed, annotation, 1u32))
+                        let alias_source = source_file(sources, alias_id.module_index)
+                        let alias_parsed = read alias_source.syntax
+                        var substitutions = Map<List<u8>, TypeIdentity>()
+                        var next_actual = actuals.children.begin
+                        for position in alias_parameters.children.begin..alias_parameters.children.end {
+                            let parameter = node(alias_parsed, alias_parsed.children[position as usize])
+                            if parameter.operation.is_present() { continue }
+                            while next_actual < actuals.children.end &&
+                                node(parsed, parsed.children[next_actual as usize]).kind.is(NodeKind.TypeRegionArgument) {
+                                next_actual += 1u32
+                            }
+                            if next_actual >= actuals.children.end {
+                                throw CheckError(CheckPhase.Type, actuals.span, "missing generic type argument")
+                            }
+                            let actual = try generic_type_argument(parsed, parsed.children[next_actual as usize])
+                            next_actual += 1u32
+                            let substituted = if actual.kind.is(NodeKind.TypeName) && actual.children.end - actual.children.begin == 1u32 {
+                                let spelling = try name(source.bytes.as_slice(), parsed, node(parsed, child(parsed, actual, 0u32)))
+                                match bindings {
+                                    TypeBindings.Empty => none,
+                                    TypeBindings.Outer => if let present(value) = outer.get(spelling) { present(*value) } else { none },
+                                    TypeBindings.Local(index) => if let present(value) = environments[index].substitutions.get(spelling) {
+                                        present(*value)
+                                    } else { none }
+                                }
+                            } else { none }
+                            let byte_slice = byte_slice_annotation(source.bytes.as_slice(), parsed, actual)
+                            let is_slice = byte_slice || actual.kind.is(NodeKind.TypeSlice)
+                            let is_text = if substituted.is_present() || !actual.kind.is(NodeKind.TypeName) { false }
+                                else if let present(NominalType.Text) = try annotation_nominal(sources, declarations, package_mounts,
+                                    libraries, scope, actual) { true } else { false }
+                            let argument = if let present(value) = substituted { value }
+                                else if byte_slice { registry.store.identity_slice(Pointee.Scalar(Scalar.U8)) }
+                                else if is_text { registry.store.identity_text() }
+                                else {
+                                    let written = if is_slice { node(parsed, child(parsed, actual, 0u32)) } else { actual }
+                                    let resolved = if let TypeBindings.Local(index) = bindings {
+                                        try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry, mut applications,
+                                            environments[index].substitutions, TypeWork.Target(scope, written, TypeBindings.Outer, depth + 1usize, false))
+                                    } else {
+                                        try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry, mut applications,
+                                            outer, TypeWork.Target(scope, written, bindings, depth + 1usize, false))
+                                    }
+                                    if is_slice { registry.store.identity_slice(resolved) } else { registry.store.identity_named(resolved) }
+                                }
+                            if argument.is_unknown() { throw unsupported(actual.span) }
+                            let parameter_name = try name(alias_source.bytes.as_slice(), alias_parsed, node(alias_parsed, child(alias_parsed, parameter, 0u32)))
+                            let _ = substitutions.insert(take parameter_name, argument)
+                        }
+                        while next_actual < actuals.children.end {
+                            if !node(parsed, parsed.children[next_actual as usize]).kind.is(NodeKind.TypeRegionArgument) {
+                                throw CheckError(CheckPhase.Type, actuals.span, "excess generic type arguments")
+                            }
+                            next_actual += 1u32
+                        }
+                        let alias_target_id = declarations[alias_id.module_index].aliases[alias_id.index].target
+                        let alias_target = node(alias_parsed, alias_target_id)
+                        let value = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry, mut applications,
+                            substitutions, TypeWork.Target(alias_id.module_index, alias_target, TypeBindings.Outer, depth + 1usize, false))
+                        values.push(value)
+                        continue
+                    }
                     let (origin, is_enum, param_count) = match target {
                         NominalType.Product(origin) => {
                             let header = read declarations[origin.module_index].products[origin.index]
@@ -712,6 +781,9 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                         throw unsupported(annotation.span)
                     }
                     if let NominalType.Alias(id) = target {
+                        if super.nominal_types.generic_alias_parameters(sources, declarations, id).is_present() {
+                            throw CheckError(CheckPhase.Type, annotation.span, "missing generic type argument")
+                        }
                         work.push(TypeWork.EnterAlias(id, depth))
                     } else if let NominalType.Product(origin) = target,
                         all_default_parameters(declarations[origin.module_index].products[origin.index].parameters) &&

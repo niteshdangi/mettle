@@ -1457,6 +1457,34 @@ extend Table {
         result
     }
 
+    // Typed interfaces (a `Self?` result, a `take` method) keep their methods in `typed_methods`, which
+    // `scalar_instance_method` and `enum_instance_method` do not search. A scalar or enum receiver finds such a
+    // method here only when exactly one interface of this table declares it and implements it for the target.
+    pub fn typed_instance_method(target: Target, read method: List<u8>, span: Span): FunctionId? throws CheckError {
+        var found: FunctionId? = none
+        var count = 0usize
+        for definition in self.declarations.as_slice() {
+            if definition.unsafe_interface { continue }
+            if !definition.parameters.is_empty() && !definition.parameters[0usize].self_default { continue }
+            if !definition.typed_methods.contains_key(method) || definition.generic_methods.contains_key(method) { continue }
+            var args = List<Pointee>()
+            if !definition.parameters.is_empty() {
+                match capture definition.complete_arguments(target, mut args, span) {
+                    success(_) => {},
+                    failure(_) => { continue }
+                }
+            }
+            let lookup_key = target.key(args.as_slice())
+            let instance = if let present(index) = definition.ordinary.get(lookup_key) { *index }
+                else if let present(index) = definition.fallbacks.get(lookup_key) { *index }
+                else { continue }
+            let present(selected) = self.witness_method(instance, method) else { continue }
+            count += 1usize
+            found = present(selected)
+        }
+        if count == 1usize { found } else { none }
+    }
+
     pub fn enum_instance_method(target: EnumId, read method: List<u8>, span: Span): FunctionId? throws CheckError {
         let self_key = Pointee.Enumeration(target).identity_key()
         var result: FunctionId? = none

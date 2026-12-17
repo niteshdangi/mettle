@@ -229,7 +229,7 @@ fn inferred_enum_owner<region r>(read context: Context<region r>, mut body: Body
 
 internal fn check_receiver_call<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode,
     id: NodeId, callee: SyntaxNode, path: SyntaxNode, arguments: SyntaxNode, reachable: bool, 
-    capturing: bool, byte_view: bool, expected_value: ValueType?): ReceiverCall throws CheckError {
+    capturing: bool, byte_view: bool, expected_value: ValueType?, evaluated: bool = false): ReceiverCall throws CheckError {
     let bytes = context.source.bytes.as_slice()
     let parsed = read context.source.syntax
     var instance: FunctionId? = none
@@ -421,7 +421,12 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
         body.record(id, Fact(result, present(Binding.ConstructVariant(*ordinal)), none))
         return ReceiverCall.Checked(result)
     }
-    if is_value && (!body.required_constant || integer_method.is_present()) {
+    // A float method on a float literal or constant is checked in a required constant; constant
+    // evaluation computes `clamp` and rejects the methods it cannot evaluate.
+    let constant_float = if body.required_constant && integer_method.is_none() && float_method_opcode(spelling).is_present() {
+        try constant_float_receiver(context, body, base)
+    } else { false }
+    if is_value && (!body.required_constant || integer_method.is_present() || constant_float) {
         var operand = ungroup(parsed, base)
         let outer = node(parsed, operand)
         let explicit = if outer.kind.is(NodeKind.Unary) {
@@ -439,8 +444,12 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
         } else { none }
         if explicit.is_present() { operand = ungroup(parsed, child(parsed, outer, 0u32)) }
         let receiver_id = if explicit.is_present() { operand } else { base }
-        let placed = try checked_place(context, mut body, receiver_id)
-        let input = if let present(place) = placed.as_view() { place.target.scalar }
+        // `evaluated`: the caller already checked the base expression; reuse its fact.
+        let placed = if evaluated { none } else { try checked_place(context, mut body, receiver_id) }
+        let input = if evaluated {
+                if let present(fact) = checked_fact(body, base) { fact.scalar } else { none }
+            }
+            else if let present(place) = placed.as_view() { place.target.scalar }
             else if receiver_node.kind.is(NodeKind.Name),
                 let present(found) = context.resolve(body, try name(bytes, parsed, receiver_node)),
                 context.format_parameter(found.binding) {
@@ -1539,6 +1548,9 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
         if let present(info) = context.declarations[product.module_index].coroutines.get(product.index),
             spelling == b"poll" {
             present(info.0)
+        } else if spelling == b"iter" && arguments.children.begin == arguments.children.end && callee.kind.is(NodeKind.Field),
+            let present(view) = try list_iter_as_slice(context, mut body, product, callee.span) {
+            present(view)
         } else if spelling == b"hash_one" && arguments.children.end - arguments.children.begin == 1u32,
             let present(mangled) = take {
                 let a0 = child(parsed, arguments, 0u32)
@@ -1928,8 +1940,9 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                 }
             }
         }
-        // `UnsafeCell.get_ref`/`get_mut` form ordinary views of the shared-mutable payload: unsafe.
-        if (spelling == b"get_ref" || spelling == b"get_mut") && arguments.children.begin == arguments.children.end,
+        // `UnsafeCell.get_ref` forms an ordinary shared view of the shared-mutable payload: unsafe.
+        // `get_mut` borrows the cell itself exclusively, so its view of the payload is safe.
+        if spelling == b"get_ref" && arguments.children.begin == arguments.children.end,
             let present(app) = context.declarations[product.module_index].products[product.index].application.as_view(),
             let present(core_root) = context.libraries.get(b"core".to_vec()),
             let present(cell_mod) = declared_module(context.sources, *core_root, b"cell".to_vec()),
@@ -2237,6 +2250,27 @@ fn declared_const<region r>(read context: Context<region r>, function: FunctionI
     present(false)
 }
 
+// `list.iter()` on an `alloc.vec.List` reads as `list.as_slice()`. A slice's `.iter()` stands for the slice
+// itself in this checker (see the `iter` case of `check_non_nominal_receiver`), so `List.iter`, whose body is
+// `self.as_slice().iter()`, cannot check against its declared `SliceIter` result; its `as_slice` gives the
+// same items. `alloc.vec` itself keeps its own definitions.
+fn list_iter_as_slice<region r>(read context: Context<region r>, mut body: Body, product: ProductId,
+    span: Span): FunctionId? throws CheckError {
+    let present(application) = context.declarations[product.module_index].products[product.index].application.as_view() else { return none }
+    let present(alloc_root) = context.libraries.get(b"alloc".to_vec()) else { return none }
+    let present(vector) = declared_module(context.sources, *alloc_root, b"vec".to_vec()) else { return none }
+    if vector.index != application.origin.module_index || context.owner.module_index == vector.index ||
+        context.declarations[vector.index].products[application.origin.index].name.as_slice() != b"List" {
+        return none
+    }
+    if let present(d) = context.declarations[product.module_index].inherent_methods.get((0u8, product.index, b"as_slice".to_vec())),
+        let present(fi) = context.declarations[d.module_index].definition_ids[d.index] {
+        return present(FunctionId(d.module_index, fi))
+    }
+    body.product_demand = present(ProductDemand.GenericMethod(product, b"as_slice".to_vec(), span))
+    throw unsupported(span)
+}
+
 // A method that only the `Deref` target of the receiver's product declares: the receiver is
 // loaned to `deref` (or `deref_mut` for a mutable method) as that call's `self`, the member node
 // records the projecting call for lowering, and the method is resolved on the target product.
@@ -2302,6 +2336,25 @@ fn enum_witness_method_any<region r>(read context: Context<region r>, target: En
     for mod_i in 0usize..context.declarations.len() {
         if mod_i == context.owner.module_index || mod_i == target.module_index { continue }
         if let present(found) = try context.declarations[mod_i].interfaces.enum_instance_method(
+            target, method_name, member.span) {
+            return present(found)
+        }
+    }
+    none
+}
+
+// A scalar or enum receiver's method from a typed interface (one with `Self?` results or `take` methods, such as
+// `core.iter.ranges.Step`), searched in the current module first and then in every other module.
+fn typed_witness_method_any<region r>(read context: Context<region r>, target: interfaces.Target,
+    member: SyntaxNode): FunctionId? throws CheckError {
+    let method_name = try name(context.source.bytes.as_slice(), context.source.syntax, member)
+    if let present(found) = try context.declarations[context.owner.module_index].interfaces.typed_instance_method(
+        target, method_name, member.span) {
+        return present(found)
+    }
+    for mod_i in 0usize..context.declarations.len() {
+        if mod_i == context.owner.module_index { continue }
+        if let present(found) = try context.declarations[mod_i].interfaces.typed_instance_method(
             target, method_name, member.span) {
             return present(found)
         }
@@ -3383,7 +3436,7 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             return result
         }
     }
-    if !body.required_constant, let present(val) = input, let present(sc) = value_scalar(context, mut body, val), sc.is_float() {
+    if let present(val) = input, let present(sc) = value_scalar(context, mut body, val), sc.is_float() {
         if let present(result) = try check_float_receiver(context, mut body, id, receiver_id, arguments, member.span, sc, reachable) {
             return result
         }
@@ -3431,6 +3484,21 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
         let present(value) = input, let present(element) = slice_receiver_element(context, value),
         let present(target) = try generic_slice_target(context, mut body, callee, member, receiver_node, receiver_id, value, element) {
         return ReceiverCall.Resolve(present(target), true)
+    }
+    if !body.required_constant && !view_measure && !integer_bytes && integer_method.is_none(), let present(value) = input {
+        let typed_target = if let present(scalar) = value_scalar(context, mut body, value) { present(interfaces.Target.Scalar(scalar)) }
+            else if let ValueType.Enumeration(enumeration) = value { present(interfaces.Target.Enumeration(enumeration)) }
+            else if let ValueType.Store(tid) = value, let present(enumeration) = store_enum_id(context, store_unwrap_view(context, tid).0) {
+                present(interfaces.Target.Enumeration(enumeration))
+            } else { none }
+        if let present(lookup) = typed_target, let present(target) = try typed_witness_method_any(context, lookup, member) {
+            if let present(place) = placed.as_view() {
+                try loan_place(mut body, place, receiver_id, operand, receiver_node.span, reachable, LoanMode.Shared)
+            } else {
+                let _ = body.mutable_arguments.insert(receiver_id.index, MutArgument.Temporary(receiver_id))
+            }
+            return ReceiverCall.Resolve(present(target), false)
+        }
     }
     let present(method) = integer_method else { throw unsupported(callee.span) }
     let scalar = if let present(value) = input {
@@ -3602,6 +3670,34 @@ fn scalar_overflowing_opcode(read spelling: [u8]): (u8, u32)? {
     if spelling == b"overflowing_add_unsigned" { return present((110u8, 1u32)) }
     if spelling == b"overflowing_sub_unsigned" { return present((111u8, 1u32)) }
     none
+}
+
+// A float receiver a required constant can evaluate: a float literal (grouped or negated), a float
+// constant, or an associated constant of `f32` or `f64` such as `f64.NAN`.
+fn constant_float_receiver<region r>(read context: Context<region r>, read body: Body, operand_id: NodeId): bool throws CheckError {
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    var current = node(parsed, ungroup(parsed, operand_id))
+    while current.kind.is(NodeKind.Unary) && current.children.end - current.children.begin == 1u32 {
+        let operation = try operator_span(parsed, current)
+        if read bytes[operation.begin as usize..operation.end as usize] != b"-" { return false }
+        current = node(parsed, ungroup(parsed, child(parsed, current, 0u32)))
+    }
+    if current.kind.is(NodeKind.Floating) { return true }
+    if current.kind.is(NodeKind.Field) && current.children.end - current.children.begin == 2u32 {
+        let owner = node(parsed, child(parsed, current, 0u32))
+        if !owner.kind.is(NodeKind.Name) { return false }
+        let owner_spelling = read bytes[owner.span.begin as usize..owner.span.end as usize]
+        return owner_spelling == b"f32" || owner_spelling == b"f64"
+    }
+    if !current.kind.is(NodeKind.Name) { return false }
+    let spelling = try name(bytes, parsed, current)
+    if context.resolve(body, spelling).is_present() { return false }
+    if let present(constant) = try constant_target(context, context.owner.module_index, spelling, current.span),
+        let ConstantType.Scalar(scalar) = context.constants[constant].ty {
+        return scalar.is_float()
+    }
+    false
 }
 
 fn float_method_opcode(read spelling: [u8]): (u8, u32)? {

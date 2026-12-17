@@ -64,8 +64,10 @@ fn ref_cell_constructor<region r>(read context: Context<region r>, mut body: Bod
             if let present(sc) = store_scalar(tid) { Pointee.Scalar(sc) }
             else if let present(p) = store_product_id(context, tid) { Pointee.Product(p) }
             else if let present(e) = store_enum_id(context, tid) { Pointee.Enumeration(e) }
+            else if context.types.store.array_parts(tid).is_present() { context.types.store.pointee_form(tid) }
             else { Pointee.Store(tid) }
         },
+        ValueType.Array(array) => Pointee.Array(array),
         _ => { throw unsupported(span) }
     }
     let present(cell) = context.declarations[core].ref_cells.get(payload.identity_key()) else {
@@ -657,9 +659,26 @@ internal fn call_expression<region r>(read context: Context<region r>, mut body:
     if !body.required_constant && callee.kind.is(NodeKind.GenericApply),
         let present(method) = try pointer_method(context, body, callee, path) {
         let input = try expression(context, mut body, child(parsed, path, 0u32), reachable)
-        let result = try check_pointer_method(context, mut body, method, callee, path, arguments, input, reachable)
-        body.record(id, Fact(result, present(method), none))
-        return result
+        // A product receiver (`NonNull<T>.from_mut(...).cast<U>()`) calls the product's own
+        // method; its already-checked base goes to the receiver path, which does not check it again.
+        let product_receiver = match input {
+            present(ValueType.Product(_) | ValueType.ReadProduct(_)) => true,
+            present(ValueType.Store(tid)) => store_product_id(context, tid).is_present(),
+            _ => false
+        }
+        if !product_receiver {
+            let result = try check_pointer_method(context, mut body, method, callee, path, arguments, input, reachable)
+            body.record(id, Fact(result, present(method), none))
+            return result
+        }
+        match try check_receiver_call(context, mut body, item, id, callee, path, arguments, reachable,
+            capturing, byte_view, expected_value, true) {
+            ReceiverCall.Checked(result) => { return result },
+            ReceiverCall.Resolve(target, by_value) => {
+                return try check_direct_call(context, mut body, item, id, callee, path, arguments, target, by_value,
+                    reachable, byte_view, expected_value, capturing, projecting, scoped_argument)
+            }
+        }
     }
     var instance: FunctionId? = none
     var value_receiver = false
@@ -3045,6 +3064,23 @@ fn resolve_scope_module<region r>(read context: Context<region r>, read body: Bo
 // Whether the method `method` declared in the body of product `origin` has its own generic
 // parameters; none when the body declares no such method.
 fn declared_method_generics<region r>(read context: Context<region r>, origin: ProductId, read method: [u8]): bool? {
+    // Methods of the product, wherever declared, are its inherent methods: their own declaration
+    // says whether they bind generic parameters (`fn make<U>()`), separate from the owner's.
+    let wanted = read method[0usize..method.len()]
+    if let present(found) = context.declarations[origin.module_index].inherent_methods.get((0u8, origin.index, wanted.to_vec())) {
+        let declaration = *found
+        let header = read context.declarations[declaration.module_index].function_headers[declaration.index]
+        let declared = source_file(context.sources, declaration.module_index)
+        let declared_syntax = read declared.syntax
+        let function = node(declared_syntax, header.declaration)
+        if !function.kind.is(NodeKind.Function) { return none }
+        for part in function.children.begin..function.children.end {
+            let piece = node(declared_syntax, declared_syntax.children[part as usize])
+            if piece.kind.is(NodeKind.GenericParameters) { return present(true) }
+            if piece.kind.is(NodeKind.Parameters) { break }
+        }
+        return present(false)
+    }
     let members = context.declarations[origin.module_index].products[origin.index].members
     if !members.kind.is(NodeKind.Members) { return none }
     let source = source_file(context.sources, origin.module_index)
@@ -3058,7 +3094,7 @@ fn declared_method_generics<region r>(read context: Context<region r>, origin: P
         for part in member.children.begin..member.children.end {
             let piece = node(syntax, syntax.children[part as usize])
             if !matched && piece.kind.is(NodeKind.Name) {
-                if read text[piece.span.begin as usize..piece.span.end as usize] != method { break }
+                if read text[piece.span.begin as usize..piece.span.end as usize] != wanted { break }
                 matched = true
             } else if matched && piece.kind.is(NodeKind.GenericParameters) { generic = true }
         }

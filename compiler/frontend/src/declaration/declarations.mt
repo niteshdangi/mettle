@@ -15,7 +15,8 @@ import super.super.{ ActiveItem, AliasId, AliasState, AsyncKind, CheckError, Che
     Declarations, DefaultArguments, Enumeration, Function, FunctionDeclaration, FunctionHeader, FunctionId, ImportItem, Imported,
     MacroId, ModuleVisibility, NominalType, ProductField, ProductHeader, ProductParameter, SourceModule, TypeAlias, child, integer,
     library_root, name, node, primitive_scalar, root_node, scalar_type, source_file, unsupported };
-import super.super.types.nominal_types.{ atomic_annotation, atomic_name, nominal_header, optional_cell_annotation, product_header, static_read_pointee };
+import super.super.types.nominal_types.{ atomic_annotation, atomic_name, nominal_header, optional_cell_annotation, product_header, require_alias_parameters,
+    static_read_pointee };
 import super.declaration_syntax.{ enumeration, foreign_functions, item_visibility, parameter_annotation, signature_header };
 import super.super.generics.generic_bodies.generic_type_argument;
 import super.super.resolution.name_lookup.{ declared_module, mounted_module };
@@ -233,13 +234,20 @@ internal fn collect(mut store: mettle_types.TypeStore, read sources: List<Source
         if macro_only { continue }
         if item.kind.is(NodeKind.Alias) {
             let (offset, visibility, _) = try nominal_header(bytes, parsed, item, declaration.offset, has_parent)
-            if item.children.end - item.children.begin != offset + 2u32 { throw unsupported(item.span) }
+            let alias_children = item.children.end - item.children.begin
+            // `alias Name<region r, T: Bound> = Target`: type arguments are substituted where it is applied.
+            let generic_alias = alias_children == offset + 3u32 &&
+                node(parsed, child(parsed, item, offset + 1u32)).kind.is(NodeKind.GenericParameters)
+            if alias_children != offset + 2u32 && !generic_alias { throw unsupported(item.span) }
+            if generic_alias {
+                try require_alias_parameters(bytes, parsed, node(parsed, child(parsed, item, offset + 1u32)), item.span)
+            }
             let identifier = node(parsed, child(parsed, item, offset))
             let id = AliasId(index, aliases.len())
             if type_names.insert(try name(bytes, parsed, identifier), NominalType.Alias(id)).is_present() {
                 throw CheckError(CheckPhase.Name, item.span, "duplicate type")
             }
-            aliases.push(TypeAlias(declaration.id, child(parsed, item, offset + 1u32), visibility, AliasState.Unseen))
+            aliases.push(TypeAlias(declaration.id, child(parsed, item, alias_children - 1u32), visibility, AliasState.Unseen))
             continue
         }
         if item.kind.is(NodeKind.Product) {

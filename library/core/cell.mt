@@ -233,6 +233,14 @@ extend<T> core.cell.UnsafeCell<T> implements From<T> {
     }
 }
 
+extend<T> core.cell.UnsafeCell<T> {
+    // Views exclusively borrowed storage as a cell; `UnsafeCell<T>` has the layout of `T`. The
+    // result is backed by `value`, so the exclusive loan of `value` lasts as long as the view.
+    pub static fn from_mut(mut value: T): mut core.cell.UnsafeCell<T> from value {
+        unsafe { mut *core.ptr.from_mut(value).cast<core.cell.UnsafeCell<T>>() }
+    }
+}
+
 extend core.cell.BorrowError implements fmt.Debug {
     fn fmt(mut f: fmt.Formatter): Unit throws fmt.Error { try f.write_str("BorrowError") }
 }

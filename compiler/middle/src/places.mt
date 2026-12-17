@@ -432,8 +432,14 @@ pub parent fn storage_place<region r>(mut builder: Builder<region r>, read sourc
         }
     }
     while let present((owner, member, value, at)) = steps.pop() {
-        let base_val = builder.types.stored_type(value).or(value)
         let field_ft = checked[owner.module_index].products[owner.index].fields[member].field_type
+        var base_val = builder.types.stored_type(value).or(value)
+        // A region product stored by value in a region-product owner is addressed as its stored data.
+        if let present((nested, _)) = builder.types.region_product_of(base_val),
+            builder.types.field_region_product_of(field_ft).is_none(),
+            let present(stored) = builder.types.product_of(DataType.Store(field_ft.id())), stored.is(nested) {
+            base_val = builder.types.product_data(nested)
+        }
         if let present((target, 0usize, PointerAccess.Mut)) = builder.types.field_region_product_of(field_ft) {
             let result = if builder.types.is_read_place(address.value_type) { builder.types.place(Pointee.Product(target), PointerAccess.Read) } else { builder.types.place(Pointee.Product(target), PointerAccess.Mut) }
             builder.emit_value(Operation.LoadField(owner, member, address.slot), result, at)
@@ -704,6 +710,13 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
                     let loaded = try builder.load(address, span)
                     builder.values.push(loaded)
                 }
+            } else if let present((nested, _)) = builder.types.region_product_of(result),
+                builder.types.field_region_product_of(field).is_none(),
+                let present(stored) = builder.types.product_of(DataType.Store(field.id())), stored.is(nested) {
+                // A region product stored by value in a region-product owner (`self.inner` of
+                // `Holder<Src<region r>>`) projects as its stored data; a use as the owner's view
+                // (a return) coerces it to the region product.
+                builder.emit_value(Operation.Project(product, member, base.slot), builder.types.product_data(nested), span)
             } else { builder.emit_value(Operation.Project(product, member, base.slot), result, span) }
         },
         Work.SliceLength(span, empty) => {

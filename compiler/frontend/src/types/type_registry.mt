@@ -19,7 +19,7 @@ import super.super.{ CheckError, CheckPhase, Declarations, NominalType, SourceMo
 import super.super.resolution.imports.import_scope;
 import super.super.resolution.name_lookup.declared_module;
 import super.super.resolution.intrinsics.operator_span;
-import super.nominal_types.{ annotation_nominal, product_member };
+import super.nominal_types.{ annotation_nominal, generic_alias_parameters, product_member };
 
 // One generic environment: written names of type and const parameters with their store identities.
 pub type TypeScope { names: List<List<u8>>; types: List<TypeId>; bounds: List<(TypeId, interfaces.InterfaceId)> }
@@ -602,6 +602,7 @@ pub fn check_interface_arguments(read sources: List<SourceModule>, read declarat
             if !constant { throw bad_interface_arguments(span) }
             continue
         }
+        if !constant && !copy_bound { continue }
         let written = if argument.kind.is(NodeKind.TypeArgument) && argument.children.end > argument.children.begin {
             node(parsed, child(parsed, argument, argument.children.end - argument.children.begin - 1u32))
         } else { argument }
@@ -1047,6 +1048,32 @@ pub fn resolve_type(read sources: List<SourceModule>, read declarations: List<De
                     return try instantiate_nominal(sources, declarations, mounts, libraries, mut registry, origin.module_index, ty,
                         parameters, defaults, take written, item.span)
                 },
+                NominalType.Alias(alias_id) => {
+                    // A generic alias: its target with each type parameter bound to the written argument.
+                    let present(alias_parameters) = generic_alias_parameters(sources, declarations, alias_id) else { throw unsupported(item.span) }
+                    let no_params = List<TypeId>()
+                    let written = try argument_types(sources, declarations, mounts, libraries, mut registry, owner, scope, arguments, no_params.as_slice())
+                    let definition = source_file(sources, alias_id.module_index)
+                    let alias_parsed = read definition.syntax
+                    var alias_scope = TypeScope.empty()
+                    var position = 0usize
+                    for at in alias_parameters.children.begin..alias_parameters.children.end {
+                        let parameter = node(alias_parsed, alias_parsed.children[at as usize])
+                        if parameter.operation.is_present() { continue }
+                        if position >= written.len() {
+                            throw CheckError(CheckPhase.Type, item.span, "generic type argument count does not match")
+                        }
+                        let spelling = try name(definition.bytes.as_slice(), alias_parsed, node(alias_parsed, child(alias_parsed, parameter, 0u32)))
+                        let argument = written[position]
+                        alias_scope.bind(spelling.as_slice(), argument)
+                        position += 1usize
+                    }
+                    if position != written.len() {
+                        throw CheckError(CheckPhase.Type, item.span, "generic type argument count does not match")
+                    }
+                    let target_node = node(alias_parsed, declarations[alias_id.module_index].aliases[alias_id.index].target)
+                    return try resolve_type(sources, declarations, mounts, libraries, mut registry, alias_id.module_index, alias_scope, target_node)
+                },
                 _ => { throw unsupported(item.span) }
             }
         },
@@ -1099,6 +1126,9 @@ pub fn resolve_type(read sources: List<SourceModule>, read declarations: List<De
                         parameters, defaults, List<TypeId>(), item.span)
                 },
                 NominalType.Alias(alias_id) => {
+                    if generic_alias_parameters(sources, declarations, alias_id).is_present() {
+                        throw CheckError(CheckPhase.Type, item.span, "missing generic type argument")
+                    }
                     let definition = source_file(sources, alias_id.module_index)
                     let target_node = node(definition.syntax, declarations[alias_id.module_index].aliases[alias_id.index].target)
                     var alias_scope = TypeScope.empty()

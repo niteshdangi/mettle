@@ -117,7 +117,16 @@ fn deferred_constant_type<region r>(read context: Context<region r>, constant: C
             return ValueType.Array(arr)
         }
         let elem = node(parsed, child(parsed, ann, 0u32))
-        let count = try const_array_count(context, owner, node(parsed, child(parsed, ann, 1u32)))
+        let extent = node(parsed, child(parsed, ann, 1u32))
+        let count = match capture const_array_count(context, owner, extent) {
+            success(n) => n,
+            failure(error) => {
+                if let CheckPhase.Feature = error.phase {
+                    try require_acyclic_static_count(context, owner, ann, extent)
+                }
+                throw error
+            }
+        }
         if let success(sc) = capture scalar_type(bytes, elem) {
             let arr = mettle_types.ScalarArray(sc, count)
             return ValueType.Array(arr)
@@ -143,6 +152,77 @@ fn deferred_constant_type<region r>(read context: Context<region r>, constant: C
     let dt = try signature_type(context.types.store, context.sources, context.declarations, context.layouts,
         owner_mounts, context.libraries, owner, ann, true, true, false, true)
     ValueType.from_data(context.types.store, dt)
+}
+
+// A constant's array length that calls a const function which reads the constant itself (directly
+// or through the functions it calls) needs the constant's type to compute that type.
+fn require_acyclic_static_count<region r>(read context: Context<region r>, owner: usize, annotation: SyntaxNode,
+    extent: SyntaxNode): Unit throws CheckError {
+    let source = source_file(context.sources, owner)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    var found = false
+    var declaration = extent
+    for position in 0usize..parsed.nodes.len() {
+        let candidate = parsed.nodes[position]
+        if (candidate.kind.is(NodeKind.Constant) || candidate.kind.is(NodeKind.Static)) &&
+            candidate.span.begin <= annotation.span.begin && annotation.span.end <= candidate.span.end {
+            declaration = candidate
+            found = true
+        }
+    }
+    if !found { return }
+    var constant_name = List<u8>()
+    var named = false
+    for position in declaration.children.begin..declaration.children.end {
+        let part = node(parsed, parsed.children[position as usize])
+        if !named && part.kind.is(NodeKind.Name) {
+            constant_name = try name(bytes, parsed, part)
+            named = true
+        }
+    }
+    if !named { return }
+    var pending = List<Span>()
+    pending.push(extent.span)
+    var visited = List<List<u8>>()
+    while let present(area) = pending.pop() {
+        if visited.len() > 64usize { return }
+        for position in 0usize..parsed.nodes.len() {
+            let candidate = parsed.nodes[position]
+            if candidate.span.begin < area.begin || candidate.span.end > area.end { continue }
+            if candidate.kind.is(NodeKind.Name) && area.begin != extent.span.begin {
+                let spelling = try name(bytes, parsed, candidate)
+                if spelling.as_slice() == constant_name.as_slice() {
+                    throw CheckError(CheckPhase.Constant, declaration.span, "cycle in required static type")
+                }
+                continue
+            }
+            if !candidate.kind.is(NodeKind.Call) || candidate.children.end == candidate.children.begin { continue }
+            let callee = node(parsed, child(parsed, candidate, 0u32))
+            if !callee.kind.is(NodeKind.Name) { continue }
+            let callee_name = try name(bytes, parsed, callee)
+            var seen = false
+            for earlier in visited.as_slice() {
+                if earlier.as_slice() == callee_name.as_slice() { seen = true }
+            }
+            if seen { continue }
+            for at in 0usize..parsed.nodes.len() {
+                let function = parsed.nodes[at]
+                if !function.kind.is(NodeKind.Function) { continue }
+                var matches = false
+                for part_at in function.children.begin..function.children.end {
+                    let part = node(parsed, parsed.children[part_at as usize])
+                    if part.kind.is(NodeKind.Name) {
+                        let function_name = try name(bytes, parsed, part)
+                        matches = function_name.as_slice() == callee_name.as_slice()
+                        break
+                    }
+                }
+                if matches { pending.push(function.span) }
+            }
+            visited.push(callee_name)
+        }
+    }
 }
 
 internal fn value_expression<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode,
@@ -1715,6 +1795,13 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                     } else if let present((_, SliceBacking.Parameter(_))) = context.types.store.field_slice_of(field_type),
                         let present((element, _)) = value.slice() {
                         ValueType.TrackedSlice(element, backing)
+                    } else if let SliceBacking.Parameter(_) = backing, let ValueType.Product(nested) = value,
+                        context.types.store.field_region_product_of(field_type).is_none(),
+                        context.types.store.product_of(DataType.Store(ftid)).is_present(),
+                        context.layouts[nested.module_index][nested.index].region_field.is_present() {
+                        // A region product stored by value in a region-product parameter (`self.inner` of
+                        // `Holder<Src<region r>>`) views that parameter's region, as its text and slices do.
+                        ValueType.RegionProduct(nested, backing)
                     } else { value }
                 } else { value }
                 let result = present(value)

@@ -25,7 +25,7 @@ import super.super.resolution.intrinsics.macro_reference_scope;
 import super.applications.binary_product_key;
 import super.obligations.{ dependent_copy_product, dependent_enum_instance, dependent_product_instance, dependent_product2_instance,
     generic_obligations, has_resolved_obligations, nominal_bound, require_all_concrete_bounds, require_concrete_bounds, typed_bound_method };
-import super.super.checking.places.{ checked_place, ungroup };
+import super.super.checking.places.{ checked_fact, checked_place, ungroup };
 import super.super.checking.body_checking.expression;
 import super.super.checking.arguments.{ call_argument, call_argument_value, format_argument, optional_cell_argument, place_argument };
 import super.super.checking.store_support.{ copy_payload_to_store_id, generic_arg_erased, generic_arg_is_slice, generic_arg_is_text, generic_arg_optional_payload, generic_arg_pointee, generic_arg_product, generic_arg_scalar, generic_arg_slice_element, identity_to_generic_arg, scalar_to_store, slice_element_to_pointee, store_enum_id, store_product_id, store_scalar, value_type_to_store_id };
@@ -1765,6 +1765,35 @@ fn closure_env_from_value<region r>(read context: Context<region r>, value: Valu
     present((env_id, *invoke_fn))
 }
 
+// The local or parameter that a name in a local closure's body captured where the closure was defined.
+fn alias_capture_source(read body: Body, id: NodeId): (bool, usize)? {
+    let present(fact) = checked_fact(body, id) else { return none }
+    match fact.binding {
+        present(Binding.Local(index) | Binding.TakeLocal(index)) => present((false, index)),
+        present(Binding.Parameter(index)) => present((true, index)),
+        present(Binding.TakeOwned(parameter, index)) => present((parameter, index)),
+        _ => none
+    }
+}
+
+// A local closure's capture at an argument: its source, value and writability, when the name still
+// names that source here, or, for a `take fn` closure, the local it moved the capture into.
+fn alias_capture<region r>(read context: Context<region r>, read body: Body, read spelling: List<u8>, id: NodeId,
+    owning: bool): (bool, usize, ValueType?, bool)? {
+    let present((parameter, index)) = alias_capture_source(body, id) else { return none }
+    if let present(found) = context.resolve(body, spelling) {
+        let same = match found.binding {
+            Binding.Local(slot) => !parameter && slot == index,
+            Binding.Parameter(slot) => parameter && slot == index,
+            _ => false
+        }
+        if same { return present((parameter, index, found.scalar, found.writable)) }
+    }
+    if !owning { return none }
+    let present(fact) = checked_fact(body, id) else { return none }
+    present((parameter, index, fact.scalar, true))
+}
+
 fn resolve_deferred_callback_output<region r>(read context: Context<region r>, declaration: FunctionDeclaration,
     out_id: NodeId): DataType throws CheckError {
     let decl_module = declaration.module_index
@@ -1799,7 +1828,21 @@ fn direct_callback_argument<region r>(read context: Context<region r>, mut body:
     let decl_module = declaration.module_index
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
-    let operand = ungroup(parsed, id)
+    let argument_node = ungroup(parsed, id)
+    // A local closure passed by name (`let reader = fn(x: i32): i32 { value + x }`, `apply(reader, 1)`):
+    // its literal supplies the callback with the captures it resolved where it was defined, and its
+    // environment is built at the argument.
+    let alias_closure: NodeId? = if node(parsed, argument_node).kind.is(NodeKind.Name),
+        let success(alias_name) = take capture name(bytes, parsed, node(parsed, argument_node)),
+        let present(found) = context.resolve(body, alias_name),
+        let present(ValueType.Closure(literal)) = found.scalar {
+        if let present(literal_fact) = checked_fact(body, literal),
+            let present(Binding.Closure(true, _, _)) = literal_fact.binding, !found.writable {
+            throw CheckError(CheckPhase.Ownership, node(parsed, argument_node).span, "mut view requires a mutable place")
+        }
+        present(literal)
+    } else { none }
+    let operand = if let present(literal) = alias_closure { literal } else { argument_node }
     let item = node(parsed, operand)
     let owner = context.owner.module_index
     let taking = bound.taking
@@ -1932,10 +1975,15 @@ fn direct_callback_argument<region r>(read context: Context<region r>, mut body:
             if part.kind.is(NodeKind.Name),
                 let success(spelling) = take capture name(bytes, parsed, part),
                 !closure_locals.contains(spelling),
-                context.resolve(body, spelling).is_present(),
                 !seen_captures.contains(spelling) {
-                let _ = seen_captures.insert(spelling.as_slice().to_vec())
-                capture_nodes.push((spelling.as_slice().to_vec(), current))
+                // A local closure's body names what it captured by the bindings recorded where it
+                // was defined; a literal's by what its names resolve to here.
+                let captured_here = if alias_closure.is_present() { alias_capture_source(body, current).is_present() }
+                    else { context.resolve(body, spelling).is_present() }
+                if captured_here {
+                    let _ = seen_captures.insert(spelling.as_slice().to_vec())
+                    capture_nodes.push((spelling.as_slice().to_vec(), current))
+                }
             }
             var cpos = part.children.end
             while cpos > part.children.begin {
@@ -1947,30 +1995,49 @@ fn direct_callback_argument<region r>(read context: Context<region r>, mut body:
         if let present(env_entry) = context.declarations[owner].closure_envs.get((context.owner.index, operand.index)) {
             let env_id = env_entry.0
             let invoke_fn = env_entry.1
+            if alias_closure.is_present() {
+                // One local closure can be passed under several bounds; the environment built for
+                // the first must be passed the way this bound takes it.
+                let invoke = read context.declarations[invoke_fn.module_index].functions[invoke_fn.index]
+                let by_value = invoke.parameters.is_empty() || !context.types.store.is_place(invoke.parameters[0usize])
+                let copyable = context.layouts[env_id.module_index][env_id.index].value_eligible
+                if (taking && !by_value) || (!taking && by_value && !copyable) { throw unsupported(node(parsed, argument_node).span) }
+            }
             for ci in 0usize..capture_nodes.len() {
                 let cap_name = read capture_nodes[ci].0
                 let cap_node = capture_nodes[ci].1
-                let present(captured) = context.resolve(body, cap_name) else { continue }
-                let (is_param, src_slot) = match captured.binding {
-                    Binding.Local(idx) => (false, idx),
-                    Binding.Parameter(idx) => (true, idx),
-                    _ => { continue }
+                let (is_param, src_slot, cap_scalar) = if alias_closure.is_present() {
+                    let present((alias_param, alias_slot, alias_scalar, _)) = alias_capture(context, body, cap_name, cap_node, capture_taking) else {
+                        throw unsupported(node(parsed, argument_node).span)
+                    }
+                    (alias_param, alias_slot, alias_scalar)
+                } else {
+                    let present(captured) = context.resolve(body, cap_name) else { continue }
+                    match captured.binding {
+                        Binding.Local(idx) => (false, idx, captured.scalar),
+                        Binding.Parameter(idx) => (true, idx, captured.scalar),
+                        _ => { continue }
+                    }
                 }
-                let is_owned = context.owns_value(captured.scalar)
+                let is_owned = context.owns_value(cap_scalar)
                 if owned_capture_refused && is_owned {
                     throw CheckError(CheckPhase.Type, item.span, "callable does not satisfy its declared invocation mode")
                 }
                 let moved = capture_taking && is_owned
-                if moved {
+                if moved && alias_closure.is_present() {
+                    // A `take fn` local closure moved its captures into its own locals where it was
+                    // defined; passing it moves them on into the environment.
+                    let _ = body.taken_places.insert((is_param, src_slot + 0usize))
+                } else if moved {
                     let _ = try take_owned_place(context, mut body, cap_node, cap_node, true, true)
                 } else if !capture_taking && (is_owned || written_captures.contains(cap_name)) {
                     if is_param { let _ = body.addressed_parameters.insert(src_slot + 0usize) }
                     else { let _ = body.addressed_locals.insert(src_slot + 0usize) }
                 }
-                body.captures.push(ClosureCapture(operand, is_param, src_slot, ci, moved))
+                body.captures.push(ClosureCapture(argument_node, is_param, src_slot, ci, moved))
             }
-            body.record(operand, Fact(present(ValueType.Product(env_id)), present(Binding.ClosureConstruct(env_id)), none))
-            if id.index != operand.index {
+            body.record(argument_node, Fact(present(ValueType.Product(env_id)), present(Binding.ClosureConstruct(env_id)), none))
+            if id.index != argument_node.index {
                 body.record(id, Fact(present(ValueType.Product(env_id)), present(Binding.ClosureConstruct(env_id)), none))
             }
             return DirectCallbackTarget.ClosureEnv(env_id, invoke_fn, true)
@@ -1979,10 +2046,18 @@ fn direct_callback_argument<region r>(read context: Context<region r>, mut body:
         for ci in 0usize..capture_nodes.len() {
             let cap_name = read capture_nodes[ci].0
             let cap_node = capture_nodes[ci].1
-            let present(captured) = context.resolve(body, cap_name) else { continue }
-            let present(val) = captured.scalar else { throw unsupported(node(parsed, cap_node).span) }
+            let (cap_scalar, cap_source_writable) = if alias_closure.is_present() {
+                let present((_, _, alias_scalar, alias_writable)) = alias_capture(context, body, cap_name, cap_node, capture_taking) else {
+                    throw unsupported(node(parsed, argument_node).span)
+                }
+                (alias_scalar, alias_writable)
+            } else {
+                let present(captured) = context.resolve(body, cap_name) else { continue }
+                (captured.scalar, captured.writable)
+            }
+            let present(val) = cap_scalar else { throw unsupported(node(parsed, cap_node).span) }
             let present(base_dt) = capture_data_type(context, mut body, val) else { throw unsupported(node(parsed, cap_node).span) }
-            let is_owned = context.owns_value(captured.scalar)
+            let is_owned = context.owns_value(cap_scalar)
             if owned_capture_refused && is_owned {
                 throw CheckError(CheckPhase.Type, item.span, "callable does not satisfy its declared invocation mode")
             }
@@ -1991,14 +2066,14 @@ fn direct_callback_argument<region r>(read context: Context<region r>, mut body:
             // its place type, so it cannot tell). A writable binding is captured exclusively: the
             // body may mutate it through a method or `mut` argument, not only by assignment.
             let cap_dt = if !capture_taking && (is_owned || is_written) && !context.types.store.is_place(base_dt) {
-                let acc = if is_written || (captured.writable && context.types.store.enumeration_of(base_dt).is_none()) { PointerAccess.Mut } else { PointerAccess.Read }
+                let acc = if is_written || (cap_source_writable && context.types.store.enumeration_of(base_dt).is_none()) { PointerAccess.Mut } else { PointerAccess.Read }
                 if let present(sc) = base_dt.scalar() { context.types.store.place(Pointee.Scalar(sc), acc) }
                 else if let present(p) = context.types.store.product_of(base_dt) { context.types.store.place(Pointee.Product(p), acc) }
                 else if let present(e) = context.types.store.enumeration_of(base_dt) { context.types.store.place(Pointee.Enumeration(e), acc) }
                 else if let present(a) = context.types.store.array_of(base_dt) { context.types.store.place(Pointee.Array(a), acc) }
                 else { base_dt }
             } else { base_dt }
-            let cap_writable = captured.writable || capture_taking
+            let cap_writable = cap_source_writable || capture_taking
             capture_specs.push(ClosureCaptureSpec(cap_name.as_slice().to_vec(), cap_dt, cap_writable))
         }
         let result = if root_pos >= offset + 2u32 {
@@ -3592,6 +3667,7 @@ internal fn intern_specialization(mut store: mettle_types.TypeStore, take reques
             }
             parameters.push(recv)
         }
+        let receiver_offset = parameters.len()
         var format_parameters = List<usize>()
         var regional_slots = List<usize>()
         var product_index = 0usize
@@ -3771,7 +3847,7 @@ internal fn intern_specialization(mut store: mettle_types.TypeStore, take reques
                 parameters.push(sub_ty)
             }
             // A by-value region product (`take x: R` at `R = SliceReader<region r>`).
-            let value_index = value_slot - (header.method_receiver.is_present() as usize)
+            let value_index = value_slot - receiver_offset
             let owned_value = value_index < signature.takes.len() && signature.takes[value_index]
             if parameters.len() == value_slot + 1usize && by_value_generic_parameter(store, value, owned_value),
                 let present(value_product) = store.product_of(parameters[value_slot]),

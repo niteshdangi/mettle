@@ -13,8 +13,8 @@ import super.super.interface_solving.interfaces;
 import super.super.{ AliasId, AliasState, CheckError, Constant, ConstantType, Declarations, EnumApplication, EnumVariant, Enumeration,
     GenericType, ModuleVisibility, NominalType, ProductApplication, ProductApplications, ProductField, ProductHeader, ProductParameter,
     SourceModule, child, name, node, primitive_scalar, source_file, unsupported };
-import super.super.types.nominal_types.{ annotation_nominal, atomic_name, atomic_scalar_field, optional_cell_annotation, product_member,
-    product_pointee, ref_cell_application, sourced_borrow };
+import super.super.types.nominal_types.{ annotation_nominal, atomic_name, atomic_scalar_field, generic_alias_parameters, optional_cell_annotation,
+    product_member, product_pointee, ref_cell_application, sourced_borrow };
 import super.super.declaration.declaration_syntax.{ contains_generic_parameter, enumeration, parameter_annotation, scalar_array_annotation, thin_pointer_access };
 import super.generic_bodies.generic_type_argument;
 import super.super.resolution.name_lookup.{ declared_module, imported_module };
@@ -530,6 +530,7 @@ internal fn intern_ref_cell(read sources: List<SourceModule>, mut declarations: 
             if let present(s) = dt.scalar() { Pointee.Scalar(s) }
             else if let present(p) = registry.store.product_of(dt) { Pointee.Product(p) }
             else if let present(e) = registry.store.enumeration_of(dt) { Pointee.Enumeration(e) }
+            else if registry.store.array_parts(tid).is_present() { registry.store.pointee_form(tid) }
             else { payload }
         },
         _ => payload
@@ -1006,6 +1007,18 @@ internal fn collect_application_roots(read sources: List<SourceModule>, mut decl
             if base.kind.is(NodeKind.TypeName),
                 let present(target) = try annotation_nominal(sources, declarations, module_mounts,
                     libraries, owner, base) {
+                if let NominalType.Alias(alias_id) = target,
+                    generic_alias_parameters(sources, declarations, alias_id).is_present() {
+                    // A generic alias applied: its target with the arguments substituted.
+                    let resolved = try resolve_concrete_type(sources, mut declarations, mounts, libraries,
+                        mut registry, mut applications, empty, TypeWork.Target(owner, annotation, TypeBindings.Empty, 0usize, false))
+                    match resolved {
+                        Pointee.Product(id) => { let _ = uses.insert(annotation.span.begin, id) },
+                        Pointee.Enumeration(id) => { let _ = enum_uses.insert(annotation.span.begin, id) },
+                        _ => {}
+                    }
+                    continue
+                }
                 if let NominalType.Product(origin) = target,
                     !declarations[origin.module_index].products[origin.index].parameters.is_empty() {
                     let Pointee.Product(id) = try resolve_concrete_type(sources, mut declarations, mounts, libraries,
@@ -1138,6 +1151,8 @@ internal fn collect_product_applications(read sources: List<SourceModule>, mut d
     let empty = Map<List<u8>, TypeIdentity>()
     for owner in 0usize..declarations.len() {
         for index in 0usize..declarations[owner].aliases.len() {
+            // A generic alias resolves where it is applied, with its type arguments substituted.
+            if generic_alias_parameters(sources, declarations, AliasId(owner, index)).is_present() { continue }
             if let AliasState.Unseen = declarations[owner].aliases[index].state {
                 let _ = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry, mut applications,
                     empty, TypeWork.EnterAlias(AliasId(owner, index), 0usize))

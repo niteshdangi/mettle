@@ -51,7 +51,7 @@ import resolution.name_lookup.{ constant_target, constructor_target, declared_mo
 pub import resolution.name_lookup.shadows_library;
 import resolution.intrinsics.{ atomic_null_initializer, atomic_path, byte_pointer_intrinsic, caller_location, check_pointer_method,
     empty_cell_initializer, intrinsic_path, macro_reference_scope, operator_span, pointer_method, type_query, unshadowed_core };
-import generics.obligations.{ check_generic_extension_region_constraints, dependent_enum_instance, dependent_enum_type, dependent_product_instance, dependent_product_type,
+import generics.obligations.{ check_generic_alias_bounds, check_generic_extension_region_constraints, dependent_enum_instance, dependent_enum_type, dependent_product_instance, dependent_product_type,
     nominal_bound, require_nominal_argument_bounds,
     resolve_generic_obligations };
 import types.layout_queries.{ field_layout, object_layout };
@@ -2154,6 +2154,8 @@ fn ref_cell_payload(read store: mettle_types.TypeStore, read declarations: List<
         Pointee.Product(product)
     } else if let present(enumeration) = store.enumeration_of(dt) {
         Pointee.Enumeration(enumeration)
+    } else if store.array_parts(ftid).is_present() {
+        store.pointee_form(ftid)
     } else { return none }
     if let present(cell) = cells.get(payload.identity_key()), cell.is(id) { return present(payload) }
     if let present(cell) = cells.get(Pointee.Store(ftid).identity_key()), cell.is(id) { return present(payload) }
@@ -2839,6 +2841,18 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
             let contract = node(parsed, child(parsed, item, offset + 1u32))
             match capture check_interface_arguments(sources, declarations, package_mounts, libraries, mut registry,
                 owner, contract, item.span) {
+                success(_) => {},
+                failure(error) => {
+                    if !recover { throw error }
+                    record_error(mut reported, error, mut detail)
+                }
+            }
+        }
+    }
+    // Interface bounds of the generic types a generic alias applies, for every argument it admits.
+    for owner in 0usize..declarations.len() {
+        for alias_index in 0usize..declarations[owner].aliases.len() {
+            match capture check_generic_alias_bounds(sources, declarations, mounts, libraries, AliasId(owner, alias_index)) {
                 success(_) => {},
                 failure(error) => {
                     if !recover { throw error }

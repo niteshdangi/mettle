@@ -2148,6 +2148,7 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
     }
     var format_params = List<usize>()
     var member_region_source: usize? = none
+    var regional_slots = List<usize>()
     for parameter_index in 0usize..header.parameters.len() {
         let pid = header.parameters[parameter_index]
         let pnode = node(parsed, pid)
@@ -2248,9 +2249,15 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
                 continue
             }
         }
+        // A by-value region product (`take inner: R` at `R = Src<region r>`) of a static member.
+        if !is_constructor && header.method_receiver.is_none() && (acc == b"take" || acc == b""),
+            let present(value_product) = registry.store.product_of(pty),
+            layouts[value_product.module_index][value_product.index].region_field.is_present() {
+            regional_slots.push(params.len())
+        }
         params.push(pty)
     }
-    let res_ty = if is_constructor { registry.store.place(Pointee.Product(product), PointerAccess.Mut) }
+    let declared_result = if is_constructor { registry.store.place(Pointee.Product(product), PointerAccess.Mut) }
         else {
             let resolved = try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry, mut applications,
                 ext_owner, product, substitutions, node(parsed, header.result), b"", true)
@@ -2269,6 +2276,35 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
                 registry.store.byte_slice_pointer(PointerAccess.Mut)
             } else { resolved }
         }
+    // A region-product result of an application over a region product (`Holder<R>`, `R` at
+    // `R = Src<region r>`) views what it can borrow from: a static member's one by-value region-product
+    // parameter (`static fn new(take inner: R): Holder<R>`), passed as its region descriptor like a
+    // specialized free function's (`specialization.regional_by_value`), or the receiver. A `take`
+    // receiver of a region product (`take fn into_inner(): R`) is then passed as that descriptor too.
+    let regional_result: ProductId? = if is_constructor || member_region_source.is_present() { none }
+        else if let present((rp, SliceBacking.Parameter(_))) = registry.store.region_product_of(declared_result) { present(rp) }
+        else if let present(rp) = registry.store.product_of(declared_result),
+            layouts[rp.module_index][rp.index].region_field.is_present() { present(rp) }
+        else { none }
+    var res_ty = declared_result
+    if let present(result_product) = regional_result {
+        if let present(mr) = header.method_receiver {
+            if let interfaces.Receiver.Take = mr.access {
+                if layouts[product.module_index][product.index].region_field.is_present() {
+                    params[0usize] = registry.store.region_product(product, SliceBacking.Parameter(0usize))
+                    res_ty = registry.store.region_product(result_product, SliceBacking.Parameter(0usize))
+                }
+            } else if registry.store.mut_product_place(params[0usize]).is_present() || registry.store.is_receiver_borrow(params[0usize]) {
+                res_ty = registry.store.region_product(result_product, SliceBacking.Parameter(0usize))
+            }
+        } else if regional_slots.len() == 1usize {
+            let source_slot = regional_slots[0usize]
+            if let present(value_product) = registry.store.product_of(params[source_slot]) {
+                params[source_slot] = registry.store.region_product(value_product, SliceBacking.Parameter(source_slot))
+                res_ty = registry.store.region_product(result_product, SliceBacking.Parameter(source_slot))
+            }
+        }
+    }
     let err_ty = if let present(eid) = header.error {
         present(try resolve_substituted_type(sources, mut declarations, mut layouts, mounts, libraries, mut registry, mut applications,
             ext_owner, product, substitutions, node(parsed, eid), b"", true))

@@ -1,5 +1,6 @@
 import alloc.hash_map.Set
 import alloc.vec.{ List, with_capacity }
+import core.text.Text
 import mettle_foundation.{ Diagnostics, Span }
 import mettle_syntax.{ Kind, NodeId, NodeKind, Parsed, SyntaxNode, byte_string, character_value, text_literal }
 import mettle_types.{ EnumId, Scalar, TypeIdentity }
@@ -1943,6 +1944,118 @@ fn eval_special_call(read sources: List<SourceModule>, read declarations: List<C
     none
 }
 
+// The message for a float method (receiver_calls.float_method_opcode) that constant evaluation
+// does not compute.
+fn unavailable_float_method(op: u8): read Text from static {
+    if op == 0u8 {
+        "call to non-const or unavailable float method 'is_nan'"
+    } else if op == 1u8 {
+        "call to non-const or unavailable float method 'is_infinite'"
+    } else if op == 2u8 {
+        "call to non-const or unavailable float method 'is_finite'"
+    } else if op == 3u8 {
+        "call to non-const or unavailable float method 'is_subnormal'"
+    } else if op == 4u8 {
+        "call to non-const or unavailable float method 'is_normal'"
+    } else if op == 5u8 {
+        "call to non-const or unavailable float method 'is_sign_negative'"
+    } else if op == 6u8 {
+        "call to non-const or unavailable float method 'is_sign_positive'"
+    } else if op == 7u8 {
+        "call to non-const or unavailable float method 'abs'"
+    } else if op == 8u8 {
+        "call to non-const or unavailable float method 'sqrt'"
+    } else if op == 9u8 {
+        "call to non-const or unavailable float method 'floor'"
+    } else if op == 10u8 {
+        "call to non-const or unavailable float method 'ceil'"
+    } else if op == 11u8 {
+        "call to non-const or unavailable float method 'trunc'"
+    } else if op == 12u8 {
+        "call to non-const or unavailable float method 'round'"
+    } else if op == 13u8 {
+        "call to non-const or unavailable float method 'round_ties_even'"
+    } else if op == 14u8 {
+        "call to non-const or unavailable float method 'sin'"
+    } else if op == 15u8 {
+        "call to non-const or unavailable float method 'cos'"
+    } else if op == 16u8 {
+        "call to non-const or unavailable float method 'exp'"
+    } else if op == 17u8 {
+        "call to non-const or unavailable float method 'exp2'"
+    } else if op == 18u8 {
+        "call to non-const or unavailable float method 'ln'"
+    } else if op == 19u8 {
+        "call to non-const or unavailable float method 'log2'"
+    } else if op == 20u8 {
+        "call to non-const or unavailable float method 'log10'"
+    } else if op == 21u8 {
+        "call to non-const or unavailable float method 'tan'"
+    } else if op == 22u8 {
+        "call to non-const or unavailable float method 'asin'"
+    } else if op == 23u8 {
+        "call to non-const or unavailable float method 'acos'"
+    } else if op == 24u8 {
+        "call to non-const or unavailable float method 'atan'"
+    } else if op == 25u8 {
+        "call to non-const or unavailable float method 'sinh'"
+    } else if op == 26u8 {
+        "call to non-const or unavailable float method 'cosh'"
+    } else if op == 27u8 {
+        "call to non-const or unavailable float method 'tanh'"
+    } else if op == 28u8 {
+        "call to non-const or unavailable float method 'asinh'"
+    } else if op == 29u8 {
+        "call to non-const or unavailable float method 'acosh'"
+    } else if op == 30u8 {
+        "call to non-const or unavailable float method 'atanh'"
+    } else if op == 31u8 {
+        "call to non-const or unavailable float method 'exp_m1'"
+    } else if op == 32u8 {
+        "call to non-const or unavailable float method 'ln_1p'"
+    } else if op == 33u8 {
+        "call to non-const or unavailable float method 'cbrt'"
+    } else if op == 34u8 {
+        "call to non-const or unavailable float method 'fract'"
+    } else if op == 35u8 {
+        "call to non-const or unavailable float method 'recip'"
+    } else if op == 36u8 {
+        "call to non-const or unavailable float method 'signum'"
+    } else if op == 37u8 {
+        "call to non-const or unavailable float method 'to_degrees'"
+    } else if op == 38u8 {
+        "call to non-const or unavailable float method 'to_radians'"
+    } else if op == 39u8 {
+        "call to non-const or unavailable float method 'next_up'"
+    } else if op == 40u8 {
+        "call to non-const or unavailable float method 'next_down'"
+    } else if op == 41u8 {
+        "call to non-const or unavailable float method 'copysign'"
+    } else if op == 42u8 {
+        "call to non-const or unavailable float method 'powf'"
+    } else if op == 43u8 {
+        "call to non-const or unavailable float method 'log'"
+    } else if op == 44u8 {
+        "call to non-const or unavailable float method 'atan2'"
+    } else if op == 45u8 {
+        "call to non-const or unavailable float method 'hypot'"
+    } else if op == 46u8 {
+        "call to non-const or unavailable float method 'min'"
+    } else if op == 47u8 {
+        "call to non-const or unavailable float method 'max'"
+    } else if op == 48u8 {
+        "call to non-const or unavailable float method 'div_euclid'"
+    } else if op == 49u8 {
+        "call to non-const or unavailable float method 'rem_euclid'"
+    } else if op == 50u8 {
+        "call to non-const or unavailable float method 'midpoint'"
+    } else if op == 51u8 {
+        "call to non-const or unavailable float method 'powi'"
+    } else {
+        "call to non-const or unavailable float method"
+    }
+}
+
 fn eval_call(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
     mut state: EvalState, const_index: usize?, module_index: usize, id: NodeId,
     mut env: List<(List<u8>, EvalValue)>, mut returning: List<EvalValue>, depth: usize): EvalValue throws CheckError {
@@ -1980,6 +2093,35 @@ fn eval_call(read sources: List<SourceModule>, read declarations: List<Constant>
                 IntegerMethod.TrailingZeros => 0u128
             }
             return EvalValue.Bits(scalar, value & scalar.integer_mask())
+        }
+        // A float method on a float receiver (receiver_calls.float_method_opcode): `clamp` and
+        // `clone` evaluate; any other is not available in a constant.
+        if let present(Binding.Ext(44u8, op, recv_id, low_id, high_id)) = fact.binding {
+            let recv = try eval_node(sources, declarations, bodies, mut state,
+                const_index, module_index, recv_id, mut env, mut returning, depth)
+            let (scalar, value) = try eval_bits(read recv, item.span)
+            if scalar.is_float() {
+                if op == 56u8 { return EvalValue.Bits(scalar, value) }
+                if op != 52u8 { throw CheckError(CheckPhase.Constant, item.span, unavailable_float_method(op)) }
+                let low_value = try eval_node(sources, declarations, bodies, mut state,
+                    const_index, module_index, low_id, mut env, mut returning, depth)
+                let (_, low) = try eval_bits(read low_value, item.span)
+                let high_value = try eval_node(sources, declarations, bodies, mut state,
+                    const_index, module_index, high_id, mut env, mut returning, depth)
+                let (_, high) = try eval_bits(read high_value, item.span)
+                let single = scalar.is(Scalar.F32)
+                let ordered = if single { f32.from_bits(low as u32) <= f32.from_bits(high as u32) }
+                    else { f64.from_bits(low as u64) <= f64.from_bits(high as u64) }
+                if !ordered {
+                    throw CheckError(CheckPhase.Constant, item.span, "clamp bounds require non-NaN min <= max")
+                }
+                let below = if single { f32.from_bits(value as u32) < f32.from_bits(low as u32) }
+                    else { f64.from_bits(value as u64) < f64.from_bits(low as u64) }
+                let above = if single { f32.from_bits(value as u32) > f32.from_bits(high as u32) }
+                    else { f64.from_bits(value as u64) > f64.from_bits(high as u64) }
+                let clamped = if below { low } else if above { high } else { value }
+                return EvalValue.Bits(scalar, clamped)
+            }
         }
     }
     var arg_vals = with_capacity<EvalValue>((arguments.children.end - arguments.children.begin) as usize)

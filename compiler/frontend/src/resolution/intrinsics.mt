@@ -297,6 +297,17 @@ internal fn pointer_method<region r>(read context: Context<region r>, read body:
         else if !generic && spelling == b"add" { Binding.PointerAdd }
         else if !generic && spelling == b"read_unaligned" { Binding.PointerReadUnaligned }
         else { return none }
+    // A local whose type is a product (`NonNull<T>`) calls its own method, not the raw-pointer intrinsic.
+    let base_node = node(parsed, ungroup(parsed, base_id))
+    if base_node.kind.is(NodeKind.Name),
+        let present(found) = context.resolve(body, try name(context.source.bytes.as_slice(), parsed, base_node)) {
+        let product_base = match found.scalar {
+            present(ValueType.Product(_) | ValueType.ReadProduct(_)) => true,
+            present(ValueType.Store(tid)) => context.types.store.product_of(DataType.Store(tid)).is_present(),
+            _ => false
+        }
+        if product_base { return none }
+    }
     if try field_value_base(context, body, node(parsed, base_id)) { present(method) }
     else { none }
 }

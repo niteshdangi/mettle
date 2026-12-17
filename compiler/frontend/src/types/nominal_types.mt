@@ -8,7 +8,7 @@ import mettle_types.{ DataType, EffectPayload, FieldType, OutcomeType, Pointee, 
     SliceElement };
 import super.super.resolution.imports.import_scope;
 import super.super.interface_solving.interfaces;
-import super.super.{ ActiveItem, AliasState, CheckError, CheckPhase, Declarations, ModuleVisibility, NominalType, ProductHeader,
+import super.super.{ ActiveItem, AliasId, AliasState, CheckError, CheckPhase, Declarations, ModuleVisibility, NominalType, ProductHeader,
     ProductParameter, ProductState, SourceModule, child, has_byte_tail, name, node, owned_product_value, primitive_scalar, scalar_type,
     source_file, unsupported };
 import super.super.generics.applications.all_default_parameters;
@@ -187,6 +187,9 @@ internal fn product_pointee(read sources: List<SourceModule>, read declarations:
         throw CheckError(CheckPhase.Name, annotation.span, "unresolved or inaccessible type")
     }
     if let NominalType.Alias(id) = target {
+        if generic_alias_parameters(sources, declarations, id).is_present() {
+            throw CheckError(CheckPhase.Type, annotation.span, "missing generic type argument")
+        }
         return match declarations[id.module_index].aliases[id.index].state {
             AliasState.Resolved(pointee) => pointee,
             AliasState.ResolvedBorrow(_, _) => {
@@ -771,6 +774,58 @@ internal fn layout_representation(read bytes: [u8], read parsed: Parsed, item: S
         }
     }
     representation
+}
+
+// The generic parameter list of a generic alias (`alias Cow<region r, T> = Storage<region r, [T]>`):
+// present when the alias declares a type parameter. Its type arguments are substituted where the
+// alias is applied; an alias with region parameters alone is not generic.
+internal fn alias_type_parameters(read parsed: Parsed, declaration: SyntaxNode): SyntaxNode? {
+    for position in declaration.children.begin..declaration.children.end {
+        let part = node(parsed, parsed.children[position as usize])
+        if !part.kind.is(NodeKind.GenericParameters) { continue }
+        for at in part.children.begin..part.children.end {
+            if node(parsed, parsed.children[at as usize]).operation.is_none() { return present(part) }
+        }
+        return none
+    }
+    none
+}
+
+// The generic parameter list of alias `id` when it is a generic alias.
+internal fn generic_alias_parameters(read sources: List<SourceModule>, read declarations: List<Declarations>, id: AliasId): SyntaxNode? {
+    let parsed = read source_file(sources, id.module_index).syntax
+    alias_type_parameters(parsed, node(parsed, declarations[id.module_index].aliases[id.index].declaration))
+}
+
+// An alias's generic parameters: region parameters, and type parameters with bounds only (no
+// defaults); at least one type parameter.
+internal fn require_alias_parameters(read bytes: [u8], read parsed: Parsed, parameters: SyntaxNode, span: Span): Unit throws CheckError {
+    var type_count = 0usize
+    var names = List<List<u8>>()
+    for position in parameters.children.begin..parameters.children.end {
+        let parameter = node(parsed, parsed.children[position as usize])
+        if parameter.children.end == parameter.children.begin { throw unsupported(parameter.span) }
+        let spelling = try name(bytes, parsed, node(parsed, child(parsed, parameter, 0u32)))
+        for prior in names.as_slice() {
+            if prior.as_slice() == spelling.as_slice() {
+                throw CheckError(CheckPhase.Name, parameter.span, "duplicate type parameter")
+            }
+        }
+        names.push(take spelling)
+        if parameter.operation.is_present() {
+            let operation = try operator_span(parsed, parameter)
+            if read bytes[operation.begin as usize..operation.end as usize] != b"region" ||
+                parameter.children.end - parameter.children.begin != 1u32 {
+                throw unsupported(parameter.span)
+            }
+            continue
+        }
+        for at in parameter.children.begin + 1u32..parameter.children.end {
+            if !node(parsed, parsed.children[at as usize]).kind.is(NodeKind.Bounds) { throw unsupported(parameter.span) }
+        }
+        type_count += 1usize
+    }
+    if type_count == 0usize { throw unsupported(span) }
 }
 
 internal fn nominal_header(read bytes: [u8], read parsed: Parsed, item: SyntaxNode, start: u32,

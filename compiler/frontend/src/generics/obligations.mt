@@ -8,11 +8,11 @@ import mettle_types.TypeIdentity;
 import super.super.interface_solving.interface_conformance.{ require_interface_proof, require_text_interface_proof };
 import super.super.interface_solving.interface_signatures.typed_interface_signature;
 import super.super.interface_solving.interfaces;
-import super.super.{ ActiveItem, Body, CheckError, CheckPhase, Context, Declarations, FunctionDeclaration, GenericArgument, GenericBounds, GenericMoves, GenericObligations,
+import super.super.{ ActiveItem, AliasId, Body, CheckError, CheckPhase, Context, Declarations, FunctionDeclaration, GenericArgument, GenericBounds, GenericMoves, GenericObligations,
     GenericPayload, GenericSignature, GenericType, InterfaceRequirement, LayoutValue, NominalType, ProductDemand, ProductState, RegionalEquality, SourceModule, primitive_scalar,
     child, has_byte_tail, merge_generic_slots, name, node, scalar_type, source_file, unsupported };
 import super.super.resolution.name_lookup.same_type_identity;
-import super.super.types.nominal_types.{ annotation_nominal, product_pointee, signature_type, sourced_borrow };
+import super.super.types.nominal_types.{ annotation_nominal, generic_alias_parameters, product_pointee, signature_type, sourced_borrow };
 import super.super.declaration.declaration_syntax.{ generic_parameter, parameter_annotation };
 import super.super.checking.places.ungroup;
 import super.super.checking.arguments.format_literal_choice;
@@ -2139,3 +2139,177 @@ internal fn check_generic_extension_region_constraints(read sources: List<Source
     }
 }
 
+// A bound the alias bound checks skip: a marker property rather than an implemented interface.
+fn alias_marker_bound(read bytes: [u8], bound: SyntaxNode): bool {
+    let word = read bytes[bound.span.begin as usize..bound.span.end as usize]
+    word == b"unsized" || word == b"Sized" || word == b"Static" || word == b"Copy" ||
+        word == b"Transferable" || word == b"Shareable" || word == b"Thin" || word == b"Unpin" ||
+        word == b"core.marker.Unpin" || word == b"Freeze"
+}
+
+// The interface a written bound in `module_index` names, when it names one.
+fn alias_bound_interface(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>, module_index: usize,
+    bound: SyntaxNode): interfaces.InterfaceId? {
+    let parsed = read source_file(sources, module_index).syntax
+    let head = if bound.kind.is(NodeKind.TypeApply) && bound.children.end > bound.children.begin {
+        node(parsed, child(parsed, bound, 0u32))
+    } else { bound }
+    if !head.kind.is(NodeKind.TypeName) { return none }
+    let scope = read mounts[sources[module_index].package_index]
+    let success(present(NominalType.Interface(contract))) = capture annotation_nominal(sources, declarations, scope, libraries,
+        module_index, head) else { return none }
+    present(contract)
+}
+
+// Whether a type parameter of the alias in `owner` with `bounds` is known to implement `contract`:
+// it names the interface, or a bound with parent interfaces that may imply it.
+fn alias_parameter_implements(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>, owner: usize,
+    bounds: SyntaxNode?, contract: interfaces.InterfaceId): bool {
+    let present(list) = bounds else { return false }
+    let parsed = read source_file(sources, owner).syntax
+    for position in list.children.begin..list.children.end {
+        let bound = node(parsed, parsed.children[position as usize])
+        let present(named) = alias_bound_interface(sources, declarations, mounts, libraries, owner, bound) else { continue }
+        if named.module_index == contract.module_index && named.index == contract.index { return true }
+        if !declarations[named.module_index].interfaces.parents(named.index).is_empty() { return true }
+    }
+    false
+}
+
+// Whether a generic implementation of `contract` covers an alias type parameter with `bounds`
+// (`extend<X: ...> X implements I`) or a slice of it (`extend<X: ...> [X] implements I`): every
+// interface bound its binder parameter declares is one the alias parameter has.
+fn alias_parameter_covered(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>, owner: usize,
+    bounds: SyntaxNode?, contract: interfaces.InterfaceId, slice: bool): bool throws CheckError {
+    for module_index in 0usize..sources.len() {
+        let ext_source = source_file(sources, module_index)
+        let ext_parsed = read ext_source.syntax
+        let ext_bytes = ext_source.bytes.as_slice()
+        for position in 0usize..declarations[module_index].generic_extensions.len() {
+            let extension = declarations[module_index].generic_extensions[position]
+            let item = node(ext_parsed, extension.id)
+            if !item.kind.is(NodeKind.Extension) { continue }
+            let binder_index = extension.offset + (interfaces.unsafe_extension(ext_bytes, ext_parsed, extension) as u32)
+            let count = item.children.end - item.children.begin
+            if count < binder_index + 4u32 { continue }
+            let binder = node(ext_parsed, child(ext_parsed, item, binder_index))
+            if !binder.kind.is(NodeKind.GenericParameters) { continue }
+            let contract_node = node(ext_parsed, child(ext_parsed, item, binder_index + 2u32))
+            let present(implemented) = alias_bound_interface(sources, declarations, mounts, libraries, module_index, contract_node) else { continue }
+            if implemented.module_index != contract.module_index || implemented.index != contract.index { continue }
+            var subject = node(ext_parsed, child(ext_parsed, item, binder_index + 1u32))
+            while subject.kind.is(NodeKind.TypeGroup) && subject.children.end - subject.children.begin == 1u32 {
+                subject = node(ext_parsed, child(ext_parsed, subject, 0u32))
+            }
+            if slice {
+                if !subject.kind.is(NodeKind.TypeSlice) || subject.children.end - subject.children.begin != 1u32 { continue }
+                subject = node(ext_parsed, child(ext_parsed, subject, 0u32))
+            }
+            if !subject.kind.is(NodeKind.TypeName) || subject.children.end - subject.children.begin != 1u32 { continue }
+            let subject_name = try name(ext_bytes, ext_parsed, node(ext_parsed, child(ext_parsed, subject, 0u32)))
+            var found = false
+            var applies = true
+            for at in binder.children.begin..binder.children.end {
+                let parameter = node(ext_parsed, ext_parsed.children[at as usize])
+                if parameter.operation.is_present() || parameter.children.end == parameter.children.begin { continue }
+                let parameter_name = try name(ext_bytes, ext_parsed, node(ext_parsed, child(ext_parsed, parameter, 0u32)))
+                if parameter_name.as_slice() != subject_name.as_slice() { continue }
+                found = true
+                for part_at in parameter.children.begin + 1u32..parameter.children.end {
+                    let part = node(ext_parsed, ext_parsed.children[part_at as usize])
+                    if !part.kind.is(NodeKind.Bounds) { continue }
+                    for bound_at in part.children.begin..part.children.end {
+                        let required = node(ext_parsed, ext_parsed.children[bound_at as usize])
+                        if alias_marker_bound(ext_bytes, required) { continue }
+                        let present(needed) = alias_bound_interface(sources, declarations, mounts, libraries, module_index, required) else { continue }
+                        if !alias_parameter_implements(sources, declarations, mounts, libraries, owner, bounds, needed) { applies = false }
+                    }
+                }
+            }
+            if found && applies { return true }
+        }
+    }
+    false
+}
+
+// The interface bounds of the generic types a generic alias applies, checked against the alias's own
+// type parameters (`alias Cow<region r, T> = Storage<region r, [T]>` needs `[T]` to implement the
+// bound of `Storage`'s parameter for every `T` the alias admits). Reported at the alias.
+internal fn check_generic_alias_bounds(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>, id: AliasId): Unit throws CheckError {
+    let present(parameters) = generic_alias_parameters(sources, declarations, id) else { return }
+    let owner = id.module_index
+    let source = source_file(sources, owner)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    let module_mounts = read mounts[sources[owner].package_index]
+    let declaration_id = declarations[owner].aliases[id.index].declaration
+    let target_id = declarations[owner].aliases[id.index].target
+    let span = node(parsed, declaration_id).span
+    var names = List<List<u8>>()
+    var parameter_bounds = List<SyntaxNode?>()
+    for position in parameters.children.begin..parameters.children.end {
+        let parameter = node(parsed, parsed.children[position as usize])
+        if parameter.operation.is_present() { continue }
+        names.push(try name(bytes, parsed, node(parsed, child(parsed, parameter, 0u32))))
+        var written: SyntaxNode? = none
+        for at in parameter.children.begin + 1u32..parameter.children.end {
+            let part = node(parsed, parsed.children[at as usize])
+            if part.kind.is(NodeKind.Bounds) { written = present(part) }
+        }
+        parameter_bounds.push(written)
+    }
+    var pending = List<SyntaxNode>()
+    pending.push(node(parsed, target_id))
+    while let present(current) = pending.pop() {
+        for position in current.children.begin..current.children.end {
+            pending.push(node(parsed, parsed.children[position as usize]))
+        }
+        if !current.kind.is(NodeKind.TypeApply) || current.children.end - current.children.begin != 2u32 { continue }
+        let head = node(parsed, child(parsed, current, 0u32))
+        if !head.kind.is(NodeKind.TypeName) { continue }
+        let success(present(target)) = capture annotation_nominal(sources, declarations, module_mounts, libraries, owner, head) else { continue }
+        var declared = List<SyntaxNode?>()
+        var origin_module = 0usize
+        if let NominalType.Product(origin) = target {
+            origin_module = origin.module_index
+            for parameter in declarations[origin.module_index].products[origin.index].parameters.as_slice() {
+                declared.push(parameter.bound)
+            }
+        } else if let NominalType.Enumeration(origin) = target {
+            origin_module = origin.module_index
+            for parameter in declarations[origin.module_index].enumerations[origin.index].parameters.as_slice() {
+                declared.push(parameter.bound)
+            }
+        } else { continue }
+        let origin_source = source_file(sources, origin_module)
+        let origin_parsed = read origin_source.syntax
+        let origin_bytes = origin_source.bytes.as_slice()
+        let arguments = node(parsed, child(parsed, current, 1u32))
+        var slot = 0usize
+        for at in arguments.children.begin..arguments.children.end {
+            let written = node(parsed, parsed.children[at as usize])
+            if written.kind.is(NodeKind.TypeRegionArgument) { continue }
+            let index = slot
+            slot += 1usize
+            if index >= declared.len() { break }
+            let present(required) = declared[index] else { continue }
+            let success(actual) = capture generic_type_argument(parsed, parsed.children[at as usize]) else { continue }
+            let slice = actual.kind.is(NodeKind.TypeSlice) && actual.children.end - actual.children.begin == 1u32
+            let subject = if slice { node(parsed, child(parsed, actual, 0u32)) } else { actual }
+            let present(parameter_index) = try generic_parameter(bytes, parsed, subject, names) else { continue }
+            let alias_bounds = parameter_bounds[parameter_index]
+            for bound_at in required.children.begin..required.children.end {
+                let bound = node(origin_parsed, origin_parsed.children[bound_at as usize])
+                if alias_marker_bound(origin_bytes, bound) { continue }
+                let present(contract) = alias_bound_interface(sources, declarations, mounts, libraries, origin_module, bound) else { continue }
+                if !slice && alias_parameter_implements(sources, declarations, mounts, libraries, owner, alias_bounds, contract) { continue }
+                if try alias_parameter_covered(sources, declarations, mounts, libraries, owner, alias_bounds, contract, slice) { continue }
+                throw CheckError(CheckPhase.Type, span, "unsatisfied interface obligation: type does not implement this interface")
+            }
+        }
+    }
+}
