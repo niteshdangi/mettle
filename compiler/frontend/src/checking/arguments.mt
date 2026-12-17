@@ -354,6 +354,22 @@ internal fn place_argument<region r>(read context: Context<region r>, mut body: 
         let _ = body.mutable_arguments.insert(id.index, MutArgument.Projected(operand))
         return actual
     }
+    // `mut xs[i]` on a writable slice (`mut xs: [T]`, `list.as_mut_slice()`) lends the element in place, like an
+    // indexed assignment (the middle's `writable_slice_element`); a copy would lose the callee's write.
+    if !projecting && place.kind.is(NodeKind.Index), let present(fact) = checked_fact(body, operand), fact.binding.is_none() {
+        let base_id = ungroup(parsed, child(parsed, place, 0u32))
+        let base_value = if let present(base_fact) = checked_fact(body, base_id) { base_fact.scalar } else { none }
+        let element_slice = match base_value {
+            present(ValueType.TrackedSlice(SliceElement.Scalar(_), _) | ValueType.MutableBytes(_)) => true,
+            _ => false
+        }
+        if element_slice, let present(slice_value) = base_value,
+            super.store_support.is_mutable_slice_value(context, body, base_id, slice_value) {
+            body.record(operand, Fact(fact.scalar, present(Binding.ArrayIndex(true)), fact.integer))
+            let _ = body.mutable_arguments.insert(id.index, MutArgument.Projected(operand))
+            return actual
+        }
+    }
     let _ = body.mutable_arguments.insert(id.index, MutArgument.Temporary(operand))
     actual
 }

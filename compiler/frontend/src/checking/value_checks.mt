@@ -39,6 +39,15 @@ internal fn is_immutable_static_decl<region r>(read context: Context<region r>, 
     false
 }
 
+// The `core.ops.Index` interface, when the core library is loaded.
+fn core_index_interface<region r>(read context: Context<region r>): interfaces.InterfaceId? {
+    let present(core_root) = context.libraries.get(b"core".to_vec()) else { return none }
+    let present(ops_mod) = declared_module(context.sources, *core_root, b"ops".to_vec()) else { return none }
+    let present(nominal) = context.declarations[ops_mod.index].type_names.get(b"Index".to_vec()) else { return none }
+    let NominalType.Interface(contract) = *nominal else { return none }
+    present(contract)
+}
+
 // A unary operator on a product selects its core.ops overload (`Not.not` or `Neg.neg`).
 fn unary_operator_overload<region r>(read context: Context<region r>, value: ValueType, read iface_name: List<u8>,
     read method_name: List<u8>, at: Span): FunctionId? {
@@ -1435,6 +1444,37 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
                         }
                         if value.is_text() && scalar_index {
                             throw CheckError(CheckPhase.Type, subscript_node.span, "Text cannot be indexed by an integer")
+                        }
+                        // An integer literal subscript selects a `core.ops.Index` implementation by its type: a
+                        // suffix names it, an unsuffixed literal takes the only integer implementation and keeps
+                        // the default `i32` when several fit. The selected obligation must hold; lowering the
+                        // user `index` call is still missing.
+                        if subscript_node.kind.is(NodeKind.Integer) {
+                            if let present(contract) = core_index_interface(context) {
+                                let literal_span = subscript_node.span
+                                let (suffix, _) = try integer(read bytes[literal_span.begin as usize..literal_span.end as usize], literal_span)
+                                let table = read context.declarations[contract.module_index].interfaces
+                                let chosen = if let present(scalar) = suffix { scalar } else {
+                                    var only: Scalar? = none
+                                    var count = 0usize
+                                    let candidates = [Scalar.I8, Scalar.I16, Scalar.I32, Scalar.I64, Scalar.I128, Scalar.Isize,
+                                        Scalar.U8, Scalar.U16, Scalar.U32, Scalar.U64, Scalar.U128, Scalar.Usize]
+                                    for ci in 0usize..candidates.len() {
+                                        var supplied = List<Pointee>()
+                                        supplied.push(Pointee.Scalar(candidates[ci]))
+                                        if let success(_) = capture table.select(contract.index, interfaces.Target.Product(product),
+                                            take supplied, b"index".to_vec(), item.span) {
+                                            only = present(candidates[ci])
+                                            count += 1usize
+                                        }
+                                    }
+                                    if count == 1usize, let present(scalar) = only { scalar } else { Scalar.I32 }
+                                }
+                                var chosen_arguments = List<Pointee>()
+                                chosen_arguments.push(Pointee.Scalar(chosen))
+                                let _ = try table.select(contract.index, interfaces.Target.Product(product), take chosen_arguments,
+                                    b"index".to_vec(), item.span)
+                            }
                         }
                         throw unsupported(item.span)
                     }

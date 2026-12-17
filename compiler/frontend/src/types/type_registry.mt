@@ -571,6 +571,55 @@ fn check_associated_family_arguments(read sources: List<SourceModule>, read decl
     }
 }
 
+// The arguments of an implemented interface (`extend T implements I<A>`) against the kinds and
+// bounds `I` declares: a `const` parameter takes a constant, a type parameter a type, and a type
+// parameter with a `Copy` bound a Copy type. `contract` is the written interface application and
+// `span` the implementation the error is reported at.
+pub fn check_interface_arguments(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry, owner: usize,
+    contract: SyntaxNode, span: Span): Unit throws CheckError {
+    if !contract.kind.is(NodeKind.TypeApply) || contract.children.end - contract.children.begin != 2u32 { return }
+    let source = source_file(sources, owner)
+    let parsed = read source.syntax
+    let head = node(parsed, child(parsed, contract, 0u32))
+    let success(present(NominalType.Interface(iface_id))) = capture annotation_nominal(sources, declarations,
+        mounts, libraries, owner, head) else { return }
+    let count = declarations[iface_id.module_index].interfaces.parameter_count(iface_id.index)
+    let arguments = node(parsed, child(parsed, contract, 1u32))
+    let scope = TypeScope.empty()
+    var position = 0usize
+    for at in arguments.children.begin..arguments.children.end {
+        let argument = node(parsed, parsed.children[at as usize])
+        if argument.kind.is(NodeKind.TypeRegionArgument) { continue }
+        // An associated type equality names no parameter.
+        if argument.kind.is(NodeKind.TypeArgument) && argument.children.end - argument.children.begin == 2u32 { continue }
+        // A count mismatch is reported where the implementation is registered.
+        if position >= count { return }
+        let constant = declarations[iface_id.module_index].interfaces.constant_parameter(iface_id.index, position)
+        let copy_bound = declarations[iface_id.module_index].interfaces.copy_parameter(iface_id.index, position)
+        position += 1usize
+        if argument.kind.is(NodeKind.TypeConstArgument) {
+            if !constant { throw bad_interface_arguments(span) }
+            continue
+        }
+        let written = if argument.kind.is(NodeKind.TypeArgument) && argument.children.end > argument.children.begin {
+            node(parsed, child(parsed, argument, argument.children.end - argument.children.begin - 1u32))
+        } else { argument }
+        let actual_ty = match capture resolve_type(sources, declarations, mounts, libraries, mut registry, owner, scope, written) {
+            success(t) => t,
+            failure(_) => TypeId.unknown()
+        }
+        // A name that is no type (a named constant) is left to the constant's own checks.
+        if actual_ty.is_unknown() || registry.store.is_const_parameter(actual_ty) { continue }
+        if constant { throw bad_interface_arguments(span) }
+        if copy_bound && !registry.store.is_copy(actual_ty) { throw bad_interface_arguments(span) }
+    }
+}
+
+fn bad_interface_arguments(span: Span): CheckError {
+    CheckError(CheckPhase.Type, span, "interface arguments do not satisfy their declared constraints")
+}
+
 // `Unrelated.(Family).Item` names a projection whose concrete base must implement the interface.
 // Only a base and an interface of the checked package are decided here: their implementations
 // can only be written in that package.
@@ -1233,6 +1282,18 @@ pub fn identity_type(read sources: List<SourceModule>, read declarations: List<D
     present(tid)
 }
 
+// An application of a region-free template over a region product (`Holder<Src<region r>>`) may store
+// it by value and then carries its region (`finish_product_layouts` lifts it), so it interns region views too.
+fn region_arguments(read declarations: List<Declarations>, read registry: TypeRegistry, read arguments: [TypeId]): bool {
+    for index in 0usize..arguments.len() {
+        let present(found) = registry.store.product_of(DataType.Store(arguments[index])) else { continue }
+        if !declarations[found.module_index].products[found.index].regions.is_empty() { return true }
+        if let present(app) = declarations[found.module_index].products[found.index].application.as_view(),
+            !declarations[app.origin.module_index].products[app.origin.index].regions.is_empty() { return true }
+    }
+    false
+}
+
 // Names every interned generic application by the store instance of its origin. Applications may
 // take other applications as arguments, so linking repeats until no application advances.
 pub fn link_instances(read sources: List<SourceModule>, read declarations: List<Declarations>, read libraries: Map<List<u8>, usize>,
@@ -1254,9 +1315,10 @@ pub fn link_instances(read sources: List<SourceModule>, read declarations: List<
                     }
                 }
                 if !complete { waiting = true; continue }
+                let lifted = region_arguments(declarations, registry, arguments.as_slice())
                 let instance = registry.store.instantiate_product(origin, take arguments)
                 let has_region = !declarations[owner].products[index].regions.is_empty() ||
-                    !declarations[application.origin.module_index].products[application.origin.index].regions.is_empty()
+                    !declarations[application.origin.module_index].products[application.origin.index].regions.is_empty() || lifted
                 registry.store.register_native_product(ProductId(owner, index), { let copied0 = instance; copied0 }, has_region)
                 let _ = registry.products.insert((owner, index), instance)
                 advanced = true
@@ -1369,10 +1431,11 @@ pub fn register_application_product(read sources: List<SourceModule>, read decla
         let present(ty) = identity_type(sources, declarations, libraries, mut registry, argument) else { return }
         store_args.push(ty)
     }
+    let lifted = region_arguments(declarations, registry, store_args.as_slice())
     let instance = registry.store.instantiate_product(origin_ty, take store_args)
     let has_region = (id.index < declarations[id.module_index].products.len() &&
             !declarations[id.module_index].products[id.index].regions.is_empty()) ||
-        !declarations[origin.module_index].products[origin.index].regions.is_empty()
+        !declarations[origin.module_index].products[origin.index].regions.is_empty() || lifted
     registry.store.register_native_product(id, { let copied0 = instance; copied0 }, has_region)
     let _ = registry.products.insert((id.module_index, id.index), instance)
 }

@@ -1755,6 +1755,22 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                         }
                     }
                 }
+                // A `take` region product that is no plain owned value (see the `take` check below) is
+                // passed like an unmoded one, as its region descriptor; the declared mode makes the
+                // callee its owner (moves and drops).
+                if access == b"take" && !foreign && header.region_binder.is_present(),
+                    let present(descriptor) = try region_product_type_mut(mut store, sources, declarations, layouts, module_mounts,
+                        libraries, module_index, annotation, header.region_binder, present(parameters.len())),
+                    let present((taken_product, _)) = store.region_product_of(descriptor),
+                    !layouts[taken_product.module_index][taken_product.index].value_eligible &&
+                    !owned_product_value(store, declarations, layouts, taken_product) {
+                    if let present(index) = store.region_parameter_of(descriptor) {
+                        if region_source.is_present() { throw unsupported(annotation.span) }
+                        region_source = present(index)
+                    }
+                    parameters.push(descriptor)
+                    continue
+                }
                 if let present(binder_id) = header.region_binder, access == b"read" || access == b"" {
                     if let present(descriptor) = try region_product_type_mut(mut store, sources, declarations, layouts, module_mounts,
                         libraries, module_index, annotation, header.region_binder, present(parameters.len())) {

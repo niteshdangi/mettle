@@ -2841,7 +2841,7 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
     try super.obligations.check_composite_where_obligations(context, mut body, declaration, generic, actual_types, node(parsed, id).span)
     try require_all_concrete_bounds(context, generic, actual_types, arguments.span)
     var result_source: usize? = none
-    let (result_data, result_value): (DataType?, ValueType) = if let GenericType.ReadRefCell(slot, source) = generic.result {
+    let (result_data, computed_value): (DataType?, ValueType) = if let GenericType.ReadRefCell(slot, source) = generic.result {
         let returning_read = if let present(ValueType.ReadProduct(_)) = expected_value { true } else { false }
         if !projecting && !returning_read { throw unsupported(node(parsed, id).span) }
         let GenericType.RefCellParameter(owner, _) = generic.parameters[source] else { throw unsupported(arguments.span) }
@@ -2918,6 +2918,11 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
     } else {
         throw unsupported(arguments.span)
     }
+    // A region-product result views its by-value region-product argument.
+    let regional_value = if header.method_receiver.is_none(), let present(dt) = result_data {
+        try regional_generic_result(context, body, generic, arguments, dt, arguments.span)
+    } else { none }
+    let result_value = if let present(regional) = regional_value { regional } else { computed_value }
     let span = node(parsed, id).span
     let result_never = if let present(dt) = result_data { dt.is_scalar(Scalar.Never) } else { false }
     let result_eff_ok = if let present(dt) = result_data { context.types.store.is_effect_success(dt) }
@@ -3300,6 +3305,49 @@ internal fn enum_witness_method<region r>(read context: Context<region r>, targe
     none
 }
 
+// A by-value generic parameter (`take x: R`, `x: R`, `take h: Holder<R>`) whose substituted type
+// is a region product (`SliceReader<region r>`, or a region-free application that stores one).
+internal fn by_value_generic_parameter(read store: mettle_types.TypeStore, value: GenericType, owned: bool): bool {
+    if let GenericType.Store(tid) = value {
+        if store.generic_param_slot(tid).is_present() { return true }
+        return owned && tid.same(mettle_types.store.records.TypeId.unit())
+    }
+    owned && dependent_product_parts(value).is_present()
+}
+
+// Such a parameter carries its region as its own backing, like a format message parameter.
+fn regional_by_value(mut store: mettle_types.TypeStore, read layouts: List<List<ProductState>>, value: DataType, slot: usize): DataType? {
+    let present(product) = store.product_of(value) else { return none }
+    if layouts[product.module_index][product.index].region_field.is_none() { return none }
+    present(store.region_product(product, SliceBacking.Parameter(slot)))
+}
+
+// A specialized free function whose result is a region product views its one by-value region-product
+// parameter (`regional_by_value`), so the call's result takes that argument's backing.
+internal fn regional_generic_result<region r>(read context: Context<region r>, read body: Body,
+    read generic: GenericSignature, arguments: SyntaxNode, result: DataType, span: Span): ValueType? throws CheckError {
+    let present(product) = context.types.store.product_of(result) else { return none }
+    if context.layouts[product.module_index][product.index].region_field.is_none() { return none }
+    let parsed = read context.source.syntax
+    let supplied = (arguments.children.end - arguments.children.begin) as usize
+    var count = 0usize
+    var found = SliceBacking.Anonymous
+    for index in 0usize..supplied {
+        if index >= generic.parameters.len() { break }
+        let owned = index < generic.takes.len() && generic.takes[index]
+        if !by_value_generic_parameter(context.types.store, generic.parameters[index], owned) { continue }
+        let argument = child(parsed, arguments, index as u32)
+        if let present(fact) = body.expressions[argument.index as usize - body.first],
+            let present(ValueType.RegionProduct(_, backing)) = fact.scalar {
+            count += 1usize
+            found = backing
+        }
+    }
+    if count != 1usize { return none }
+    if let SliceBacking.Temporary(_) = found { throw unsupported(span) }
+    present(ValueType.RegionProduct(product, found))
+}
+
 fn value_to_data(mut store: mettle_types.TypeStore, value: ValueType): DataType {
     match value {
         ValueType.Concrete(scalar) => DataType.from_scalar(scalar),
@@ -3545,8 +3593,10 @@ internal fn intern_specialization(mut store: mettle_types.TypeStore, take reques
             parameters.push(recv)
         }
         var format_parameters = List<usize>()
+        var regional_slots = List<usize>()
         var product_index = 0usize
         for value in signature.parameters.as_slice() {
+            let value_slot = parameters.len()
             if let GenericType.ReadInterface(_) = value {
                 if product_index >= read_types.len() { throw unsupported(Span(0, 0, 0)) }
                 let rt = read_types[product_index]
@@ -3720,6 +3770,27 @@ internal fn intern_specialization(mut store: mettle_types.TypeStore, take reques
                 let present(sub_ty) = substitute_mut(mut store, value, arguments, layouts) else { throw unsupported(Span(0, 0, 0)) }
                 parameters.push(sub_ty)
             }
+            // A by-value region product (`take x: R` at `R = SliceReader<region r>`).
+            let value_index = value_slot - (header.method_receiver.is_present() as usize)
+            let owned_value = value_index < signature.takes.len() && signature.takes[value_index]
+            if parameters.len() == value_slot + 1usize && by_value_generic_parameter(store, value, owned_value),
+                let present(value_product) = store.product_of(parameters[value_slot]),
+                layouts[value_product.module_index][value_product.index].region_field.is_present() {
+                regional_slots.push(value_slot)
+            }
+        }
+        // A region-product result views the one by-value region-product parameter, which then carries
+        // its region as its own backing like a format message (`regional_generic_result`).
+        var specialized_result = result
+        if header.method_receiver.is_none() && regional_slots.len() == 1usize,
+            let present(result_product) = store.product_of(result),
+            layouts[result_product.module_index][result_product.index].region_field.is_present() {
+            let source_slot = regional_slots[0usize]
+            let current = parameters[source_slot]
+            if let present(regional) = regional_by_value(mut store, layouts, current, source_slot) {
+                parameters[source_slot] = regional
+                specialized_result = store.region_product(result_product, SliceBacking.Parameter(source_slot))
+            }
         }
         let parsed = read source_file(sources, owner).syntax
         let required = required_parameter_count(parsed, header.parameters)
@@ -3737,7 +3808,7 @@ internal fn intern_specialization(mut store: mettle_types.TypeStore, take reques
         }
         let defaults = if helpers.is_empty() { none }
             else { present(DefaultArguments(required + offset, declarations[owner].functions.len() + 1usize)) }
-        (Function(header.declaration, header.body, result, take parameters, false, 0usize,
+        (Function(header.declaration, header.body, specialized_result, take parameters, false, 0usize,
             header.inline_hint, header.unsafe_call, false, none, error, defaults, result_source, take format_parameters), take helpers)
     }
     let index = declarations[owner].functions.len()

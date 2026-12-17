@@ -951,8 +951,50 @@ fn contextual_interface_application<region r>(read context: Context<region r>, a
 
 // Binds the parameters of the generic product `target` from one of its field annotations written
 // as an application over them (`Shared<ResultSlot<T>>`) and the application `actual` the argument has.
+// The argument a constructor field's type is inferred from: the named argument for that field, else
+// the positional argument at the field's place; none when that place holds another field's named argument.
+fn constructor_inference_argument(read bytes: [u8], read parsed: Parsed, arguments: SyntaxNode, position: usize,
+    read field_name: List<u8>): NodeId? {
+    for pos in arguments.children.begin..arguments.children.end {
+        let raw = node(parsed, parsed.children[pos as usize])
+        if raw.kind.is(NodeKind.NamedArgument) && raw.children.end - raw.children.begin == 2u32 {
+            let argument_name = node(parsed, child(parsed, raw, 0u32))
+            let argument_text = read bytes[argument_name.span.begin as usize..argument_name.span.end as usize]
+            if argument_text == field_name.as_slice() { return present(child(parsed, raw, 1u32)) }
+        }
+    }
+    if position >= (arguments.children.end - arguments.children.begin) as usize { return none }
+    let positional = child(parsed, arguments, position as u32)
+    if node(parsed, positional).kind.is(NodeKind.NamedArgument) { return none }
+    present(positional)
+}
+
 fn bind_field_application<region r>(read context: Context<region r>, target: ProductId, annotation: SyntaxNode,
     actual: ProductId, mut inferred: List<TypeIdentity?>): Unit {
+    // An owner field (`heap T`) binds its payload parameter from the owner application's first argument.
+    if annotation.kind.is(NodeKind.TypeOwner) && annotation.children.end - annotation.children.begin == 1u32 {
+        let present(owned) = context.declarations[actual.module_index].products[actual.index].application.as_view() else { return }
+        if owned.arguments.is_empty() { return }
+        let owner_source = source_file(context.sources, target.module_index)
+        let success(owner) = capture super.super.types.type_resolution.owner_origin(context.sources, context.declarations,
+            context.libraries, owner_source.bytes.as_slice(), owner_source.syntax, annotation, false) else { return }
+        if !owned.origin.is(owner) { return }
+        let payload = node(owner_source.syntax, child(owner_source.syntax, annotation, 0u32))
+        let payload_identity = owned.arguments[0usize]
+        if payload.kind.is(NodeKind.TypeName) && payload.children.end - payload.children.begin == 1u32 {
+            let spelling = read owner_source.bytes.as_slice()[payload.span.begin as usize..payload.span.end as usize]
+            let parameters = read context.declarations[target.module_index].products[target.index].parameters
+            for index in 0usize..parameters.len() {
+                if parameters[index].name.as_slice() == spelling && inferred[index].is_none() {
+                    inferred[index] = present(payload_identity)
+                    break
+                }
+            }
+        } else if let present(inner) = context.types.store.product_of(DataType.Store(payload_identity.id())) {
+            bind_field_application(context, target, payload, inner, mut inferred)
+        }
+        return
+    }
     if !annotation.kind.is(NodeKind.TypeApply) || annotation.children.end - annotation.children.begin != 2u32 { return }
     let present(app) = context.declarations[actual.module_index].products[actual.index].application.as_view() else { return }
     let source = source_file(context.sources, target.module_index)
@@ -1671,7 +1713,8 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                     let field = node(source.syntax, source.syntax.children[field_pos as usize])
                     field_pos += 1u32
                     if !field.kind.is(NodeKind.FieldDeclaration) { continue }
-                    let (_, ann, _) = try product_member(source.bytes.as_slice(), source.syntax, field)
+                    let (field_name, ann, _) = try product_member(source.bytes.as_slice(), source.syntax, field)
+                    let field_argument = constructor_inference_argument(bytes, parsed, arguments, fi, field_name)
                     var matched_slot: usize? = none
                     var match_kind = 0u8
                     let ann_name = if ann.kind.is(NodeKind.TypeName) && ann.children.end - ann.children.begin == 1u32 {
@@ -1699,8 +1742,7 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                             }
                         }
                     }
-                    if let present(slot) = matched_slot, inferred[slot].is_none() {
-                        let arg_id = child(parsed, arguments, fi as u32)
+                    if let present(slot) = matched_slot, inferred[slot].is_none(), let present(arg_id) = field_argument {
                         let av = try expression(context, mut body, arg_id, reachable, false, false, none, false, false, true)
                         if let present(actual) = av {
                             let store = read context.types.store
@@ -1737,9 +1779,8 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                     }
                     // A field written over an application (`Shared<Slot<T>>`) binds the parameters
                     // from the argument's application before any same-named outer parameter can.
-                    if matched_slot.is_none() && ann.kind.is(NodeKind.TypeApply) {
-                        let arg_id = child(parsed, arguments, fi as u32)
-                        if !node(parsed, arg_id).kind.is(NodeKind.NamedArgument),
+                    if matched_slot.is_none() && (ann.kind.is(NodeKind.TypeApply) || ann.kind.is(NodeKind.TypeOwner)) {
+                        if let present(arg_id) = field_argument,
                             let success(present(actual)) = capture expression(context, mut body, arg_id, reachable, false, false, none, false, false, true) {
                             let applied = match actual {
                                 ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.RegionProduct(p, _) => present(p),
@@ -2733,7 +2774,7 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
         actual_types.push(actual)
     }
     try super.super.generics.obligations.check_thread_bounds(context, signature, actual_types, node(parsed, id).span)
-    let (result_data, result_value): (DataType?, ValueType) = if let GenericType.DependentProduct(origin, slot) = signature.result {
+    let (result_data, computed_value): (DataType?, ValueType) = if let GenericType.DependentProduct(origin, slot) = signature.result {
         let present(product) = dependent_product_instance(context.declarations, origin, actual_types[slot]) else {
             body.product_demand = present(ProductDemand.UnaryDefault(origin, actual_types[slot], arguments.span))
             throw unsupported(arguments.span)
@@ -2790,6 +2831,11 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
     } else {
         throw CheckError(CheckPhase.Feature, arguments.span, "native generic parameter results require scalar types")
     }
+    // A region-product result views its by-value region-product argument.
+    let regional_value = if header.method_receiver.is_none(), let present(dt) = result_data {
+        try super.super.generics.specialization.regional_generic_result(context, body, signature, arguments, dt, arguments.span)
+    } else { none }
+    let result_value = if let present(regional) = regional_value { regional } else { computed_value }
     let span = node(parsed, id).span
     let result_never = if let present(dt) = result_data { dt.is_scalar(Scalar.Never) } else { false }
     let (error, effect, value) = if let present(abstract) = signature.error {

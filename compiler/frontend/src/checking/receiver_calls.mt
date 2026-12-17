@@ -301,7 +301,7 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
     let integer_bytes = !body.required_constant && spelling == b"to_be_bytes"
     let is_local_receiver = try field_value_base(context, body, receiver_node)
     let atomic_method = spelling == b"load" || spelling == b"store" || spelling == b"swap" ||
-        spelling == b"fetch_add" || spelling == b"fetch_sub" ||
+        spelling == b"fetch_add" || spelling == b"fetch_sub" || spelling == b"fetch_not" ||
         spelling == b"compare_exchange" || spelling == b"compare_exchange_weak"
     let static_receiver = if !is_local_receiver && (spelling == b"load" || spelling == b"compare_exchange") && receiver_node.kind.is(NodeKind.Name) {
         if let present(constant) = try constant_target(context, context.owner.module_index,
@@ -736,6 +736,23 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
     let bytes = context.source.bytes.as_slice()
     let spelling = read bytes[member_span.begin as usize..member_span.end as usize]
     if let present(ValueType.AtomicPlace(pointee)) = input {
+        // Pointer mask operations take a usize mask and an ordering; their operands are checked
+        // before the missing lowering is reported.
+        if spelling == b"fetch_and" || spelling == b"fetch_or" || spelling == b"fetch_xor" {
+            if let present(LoanMode.Exclusive) = explicit {
+                throw CheckError(CheckPhase.Ownership, receiver_span, "atomic storage requires shared access")
+            }
+            if arguments.children.end - arguments.children.begin != 2u32 {
+                throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
+            }
+            let mask_id = child(parsed, arguments, 0u32)
+            let mask = try expression(context, mut body, mask_id, reachable, false, false, present(ValueType.Concrete(Scalar.Usize)))
+            try require_type(context.types.store, mut body, mask, ValueType.Concrete(Scalar.Usize), node(parsed, mask_id).span)
+            let order_id = child(parsed, arguments, 1u32)
+            let order = try expression(context, mut body, order_id, reachable && mask.is_present(), false, false, present(ValueType.AtomicOrdering))
+            try require_type(context.types.store, mut body, order, ValueType.AtomicOrdering, node(parsed, order_id).span)
+            throw unsupported(member_span)
+        }
         if spelling != b"load" && spelling != b"compare_exchange" { throw unsupported(member_span) }
         if let present(LoanMode.Exclusive) = explicit {
             throw CheckError(CheckPhase.Ownership, receiver_span, "atomic storage requires shared access")
@@ -817,6 +834,10 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
                 present(Binding.Parameter(idx)) => { let _ = body.addressed_parameters.insert(idx + 0usize) },
                 _ => {}
             }
+        }
+        // Only a boolean atomic has a logical complement.
+        if spelling == b"fetch_not" && !sc.is(Scalar.Bool) {
+            throw CheckError(CheckPhase.Type, node(parsed, id).span, "invalid primitive operation or operand types")
         }
         if spelling == b"load" {
             if arg_count != 1u32 {
@@ -2159,12 +2180,36 @@ internal fn deref_witness<region r>(read context: Context<region r>, product: Pr
     none
 }
 
+// The `deref` or `deref_mut` that a call through `Deref` projects with: the interface witness, or
+// the member of a generic extension (`extend<region r> Bytes<region r> implements Deref`), whose
+// specialization is demanded on first use and found among the product's methods afterwards.
+fn deref_projector<region r>(read context: Context<region r>, mut body: Body, product: ProductId,
+    read method: List<u8>, span: Span): FunctionId? throws CheckError {
+    if let present(found) = try deref_witness(context, product, method, span) { return present(found) }
+    if let present(d) = context.declarations[product.module_index].inherent_methods.get((0u8, product.index, method.as_slice().to_vec())),
+        let present(fi) = context.declarations[d.module_index].definition_ids[d.index] {
+        return present(FunctionId(d.module_index, fi))
+    }
+    if has_generic_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
+        context.libraries, product, method.as_slice().to_vec(), false) {
+        body.product_demand = present(ProductDemand.GenericMethod(product, method.as_slice().to_vec(), span))
+        throw unsupported(span)
+    }
+    none
+}
+
 // Writing an index of a product that reaches its target only through `Deref` needs `DerefMut`.
+// A regional product (`Bytes<region r>`) implements `Deref` through a generic extension whose
+// witness is only materialized on demand, so that extension's members count as well.
 internal fn require_index_deref_mut<region r>(read context: Context<region r>, product: ProductId, span: Span): Unit throws CheckError {
-    let reads = try deref_witness(context, product, b"deref".to_vec(), span)
-    if reads.is_none() { return }
-    let writes = try deref_witness(context, product, b"deref_mut".to_vec(), span)
-    if writes.is_none() {
+    let read_witness = try deref_witness(context, product, b"deref".to_vec(), span)
+    let reads = read_witness.is_present() || has_generic_extension_member(context.types.store, context.sources,
+        context.declarations, context.package_mounts, context.libraries, product, b"deref".to_vec(), false)
+    if !reads { return }
+    let write_witness = try deref_witness(context, product, b"deref_mut".to_vec(), span)
+    let writes = write_witness.is_present() || has_generic_extension_member(context.types.store, context.sources,
+        context.declarations, context.package_mounts, context.libraries, product, b"deref_mut".to_vec(), false)
+    if !writes {
         throw CheckError(CheckPhase.Ownership, span, "selected mutable receiver requires matching DerefMut")
     }
 }
@@ -2202,7 +2247,7 @@ fn deref_receiver_target<region r>(read context: Context<region r>, mut body: Bo
     if !callee.kind.is(NodeKind.Field) || body.required_constant { return none }
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
-    let present(deref_fn) = try deref_witness(context, product, b"deref".to_vec(), member.span) else { return none }
+    let present(deref_fn) = try deref_projector(context, mut body, product, b"deref".to_vec(), member.span) else { return none }
     let deref_result = context.declarations[deref_fn.module_index].functions[deref_fn.index].result
     let present(target_place) = context.types.store.product_place(deref_result) else { return none }
     let target_product = target_place.0
@@ -2223,7 +2268,7 @@ fn deref_receiver_target<region r>(read context: Context<region r>, mut body: Bo
     let mutable = context.types.store.mut_product_place(receiver_type).is_present()
     if !mutable && !context.types.store.is_receiver_borrow(receiver_type) { return none }
     let projector = if mutable {
-        let present(found) = try deref_witness(context, product, b"deref_mut".to_vec(), member.span) else {
+        let present(found) = try deref_projector(context, mut body, product, b"deref_mut".to_vec(), member.span) else {
             throw CheckError(CheckPhase.Ownership, callee.span, "selected mutable receiver requires matching DerefMut")
         }
         found

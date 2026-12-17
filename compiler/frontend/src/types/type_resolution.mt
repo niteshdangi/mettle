@@ -1145,7 +1145,12 @@ fn callable_signature(read store: mettle_types.TypeStore, read sources: List<Sou
         let parameter = node(parsed, parsed.children[index as usize])
         if !parameter.kind.is(NodeKind.TypeParameter) { return none }
         let annotation = node(parsed, child(parsed, parameter, 0u32))
-        let value = if let present(operation) = parameter.operation {
+        // `take` passes the value itself, as an unmarked parameter does (`fn(take i32): i32` is `fn(i32): i32`).
+        let taken = if let present(operation) = parameter.operation {
+            let taken_span = parsed.tokens[operation as usize].span
+            read bytes[taken_span.begin as usize..taken_span.end as usize] == b"take"
+        } else { false }
+        let value = if !taken, let present(operation) = parameter.operation {
             if !annotation.kind.is(NodeKind.TypeName) { return none }
             let span = parsed.tokens[operation as usize].span
             let mode = read bytes[span.begin as usize..span.end as usize]

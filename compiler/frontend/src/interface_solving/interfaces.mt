@@ -172,7 +172,9 @@ pub fn method_shape(read bytes: [u8], read parsed: Parsed, item: SyntaxNode): Me
         take parameters, result, error, constraints, body, take locals)
 }
 
-copy type InterfaceParameter { unsized_allowed: bool; self_default: bool }
+// `constant` marks a `const N: T` parameter, which takes a constant argument; `copy_bound` a
+// type parameter declared with a `Copy` bound.
+copy type InterfaceParameter { unsized_allowed: bool; self_default: bool; constant: bool; copy_bound: bool }
 pub type AbstractReadMethod { pub declaration: NodeId; pub shape: MethodShape; pub parameters: List<usize> }
 
 // Map iteration follows key hashes, which differ between the seed-built and the
@@ -512,7 +514,23 @@ extend Table {
                 let parameter = node(parsed, parsed.children[index as usize])
                 if let present(operation) = parameter.operation {
                     let marker = parsed.tokens[operation as usize].span
-                    if read bytes[marker.begin as usize..marker.end as usize] != b"region" {
+                    let word = read bytes[marker.begin as usize..marker.end as usize]
+                    if word == b"const" && parameter.children.end > parameter.children.begin {
+                        // A constant parameter takes an argument position of its own; arguments are
+                        // checked against its kind where implementations are checked.
+                        let constant_name = node(parsed, child(parsed, parameter, 0u32))
+                        let constant_spelling = try name(bytes, parsed, constant_name)
+                        let constant_position = generics.len()
+                        if constant_spelling.as_slice() == b"Self" || generics.insert(take constant_spelling, constant_position).is_present() {
+                            throw CheckError(CheckPhase.Name, constant_name.span, "duplicate interface type parameter")
+                        }
+                        if defaulted {
+                            throw CheckError(CheckPhase.Type, parameter.span, "required interface type parameter follows a defaulted parameter")
+                        }
+                        type_parameters.push(InterfaceParameter(false, false, true, false))
+                        continue
+                    }
+                    if word != b"region" {
                         throw unsupported(parameter.span)
                     }
                     continue
@@ -525,6 +543,7 @@ extend Table {
                 }
                 var unsized_allowed = false
                 var self_default = false
+                var copy_bound = false
                 for position in 1u32..parameter.children.end - parameter.children.begin {
                     let part = node(parsed, child(parsed, parameter, position))
                     if part.kind.is(NodeKind.Bounds) {
@@ -533,6 +552,8 @@ extend Table {
                             let word = read bytes[bound.span.begin as usize..bound.span.end as usize]
                             if word == b"unsized" {
                                 unsized_allowed = true
+                            } else if word == b"Copy" {
+                                copy_bound = true
                             } else if !bound.kind.is(NodeKind.TypeName) && !bound.kind.is(NodeKind.TypeApply) {
                                 throw unsupported(bound.span)
                             }
@@ -549,7 +570,7 @@ extend Table {
                 }
                 defaulted = self_default
                 abstract_parameters = abstract_parameters || unsized_allowed || self_default
-                type_parameters.push(InterfaceParameter(unsized_allowed, self_default))
+                type_parameters.push(InterfaceParameter(unsized_allowed, self_default, false, copy_bound))
             }
             offset += 1u32
         }
@@ -1527,6 +1548,16 @@ extend Table {
 
     pub fn accepts_unsized_argument(index: usize, position: usize): bool {
         self.declarations[index].parameters[position].unsized_allowed
+    }
+
+    pub fn parameter_count(index: usize): usize { self.declarations[index].parameters.len() }
+
+    pub fn constant_parameter(index: usize, position: usize): bool {
+        self.declarations[index].parameters[position].constant
+    }
+
+    pub fn copy_parameter(index: usize, position: usize): bool {
+        self.declarations[index].parameters[position].copy_bound
     }
 
     pub fn self_slot(index: usize): usize { self.declarations[index].parameters.len() }

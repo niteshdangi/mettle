@@ -10,7 +10,7 @@ import mettle_types.{ CallableSignature, CSymbol, DataType, EffectPayload, EnumI
     ObjectLayout, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement };
 import mettle_types.TypeIdentity;
 import mettle_types.store.records.TypeId;
-import types.type_registry.{ TypeRegistry, annotate_modules, declare_nominals, define_nominals, link_all };
+import types.type_registry.{ TypeRegistry, annotate_modules, check_interface_arguments, declare_nominals, define_nominals, link_all };
 
 module declaration;
 module checking;
@@ -2823,6 +2823,30 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
     link_all(sources, declarations, libraries, mut registry)
     try define_nominals(sources, declarations, mounts, libraries, mut registry)
     try annotate_modules(sources, declarations, mounts, libraries, mut registry)
+    // Interface arguments of each implementation against the interface's declared parameters; each
+    // implementation's error is its own, so the others are still checked.
+    for owner in 0usize..declarations.len() {
+        let source = source_file(sources, owner)
+        let parsed = read source.syntax
+        let bytes = source.bytes.as_slice()
+        let package_mounts = read mounts[sources[owner].package_index]
+        for implementation_index in 0usize..declarations[owner].nominal_implementations.len() {
+            let extension = declarations[owner].nominal_implementations[implementation_index]
+            let item = node(parsed, extension.id)
+            if !item.kind.is(NodeKind.Extension) { continue }
+            let offset = extension.offset + (interfaces.unsafe_extension(bytes, parsed, extension) as u32)
+            if offset + 1u32 >= item.children.end - item.children.begin { continue }
+            let contract = node(parsed, child(parsed, item, offset + 1u32))
+            match capture check_interface_arguments(sources, declarations, package_mounts, libraries, mut registry,
+                owner, contract, item.span) {
+                success(_) => {},
+                failure(error) => {
+                    if !recover { throw error }
+                    record_error(mut reported, error, mut detail)
+                }
+            }
+        }
+    }
     for shape in 0usize..declarations[0usize].erased_shapes.len() {
         let _ = registry.store.register_native_erased(shape)
     }

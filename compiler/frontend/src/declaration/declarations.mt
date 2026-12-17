@@ -606,6 +606,20 @@ internal fn resolve_defaults(mut store: mettle_types.TypeStore, read sources: Li
                         }
                     } else if store.mutable_bytes_of(data_type).is_present() || store.region_product_of(data_type).is_present() ||
                         store.exclusive_byte_descriptor_of(data_type).is_present() { required } else { required }
+                    if !supported && !required {
+                        // A borrowed slice default is a view the callee keeps: an array literal is a temporary.
+                        let slice_annotation = node(parsed, child(parsed, parameter, parameter_annotation(parsed, parameter)))
+                        var default_value = node(parsed, child(parsed, parameter, parameter_annotation(parsed, parameter) + 1u32))
+                        while (default_value.kind.is(NodeKind.DefaultValue) || default_value.kind.is(NodeKind.Group)) &&
+                            default_value.children.end > default_value.children.begin {
+                            default_value = node(parsed, child(parsed, default_value, 0u32))
+                        }
+                        if slice_annotation.kind.is(NodeKind.TypeSlice) &&
+                            (default_value.kind.is(NodeKind.Array) || default_value.kind.is(NodeKind.Repeat)) {
+                            throw CheckError(CheckPhase.Type, node(parsed, child(parsed, parameter, 0u32)).span,
+                                "default of a borrowed unsized parameter must be a literal or a view of static storage; an array literal is not static")
+                        }
+                    }
                     if !supported { throw unsupported(parameter.span) }
                 }
                 var first = true
