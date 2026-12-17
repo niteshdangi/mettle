@@ -549,6 +549,8 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
             present(ValueType.Store(tid)) => {
                 let (inner, _, _) = store_unwrap_view(context, tid)
                 if let present(product) = store_product_id(context, inner) { present((product, true)) }
+                // A region-generic nominal such as `SliceIter<region r, T>` returned by value.
+                else if let present((product, _)) = context.types.store.region_product_of(DataType.Store(inner)) { present((product, true)) }
                 else if !is_ptr_builtin, let present((pt_tid, _)) = context.types.store.pointee_of(inner),
                     let present(product) = store_product_id(context, pt_tid) { present((product, true)) }
                 else { none }
@@ -694,6 +696,10 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
 // The element type of a slice receiver value, for members of `extend<T> [T]`.
 fn slice_receiver_element<region r>(read context: Context<region r>, actual: ValueType): TypeId? {
     match actual {
+        ValueType.Array(array) => {
+            let present(identity) = context.types.store.find_identity_named(Pointee.Scalar(array.element)) else { return none }
+            present(identity.id())
+        },
         ValueType.TrackedSlice(element, _) => {
             let present(pointee) = slice_element_to_pointee(element) else { return none }
             let present(identity) = context.types.store.find_identity_named(pointee) else { return none }

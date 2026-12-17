@@ -1686,7 +1686,12 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
             },
             Operation.InitOwned(root, value) => {
                 let ty = try owned_root(function, root, span)
-                if value >= values.len() || !compatible_operand(program, ty, values[value]) {
+                if value >= values.len() || !(compatible_operand(program, ty, values[value]) ||
+                    // A region struct's slot is declared as the struct; its constructed value also names the backing.
+                    if let present((built, _)) = program.types.region_product_of(values[value]),
+                        let present(declared) = program.types.product_of(ty) { declared.is(built) }
+                    else if let present((rebuilt, _)) = program.types.region_product_of(values[value]),
+                        let present((rooted, _)) = program.types.region_product_of(ty) { rooted.is(rebuilt) } else { false }) {
                     throw InvalidIr(Violation.Ownership, span)
                 }
                 DataType.from_scalar(Scalar.Unit)

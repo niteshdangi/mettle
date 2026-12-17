@@ -1157,6 +1157,11 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                         }
                         return
                     }
+                    // The checker types a borrowing `.iter()` as its receiver, which a loop walks.
+                    if msp == b"iter" && arguments.children.end == arguments.children.begin {
+                        builder.work.push(Work.Evaluate(recv))
+                        return
+                    }
                 }
                 throw LoweringError.Inconsistent(span)
             }
