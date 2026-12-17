@@ -289,6 +289,9 @@ pub parent fn storage_place<region r>(mut builder: Builder<region r>, read sourc
                             builder.types.place(Pointee.Scalar(Scalar.U8), PointerAccess.Mut), item.span)
                         break try builder.pop_value(item.span)
                     }
+                    if let present(checked_place) = try writable_slice_element(mut builder, checked, slice_base, idx_val, elem_ty, item.span) {
+                        break checked_place
+                    }
                     let ptr_ty = builder.types.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, Pointee.Scalar(Scalar.U8)))
                     builder.emit_value(Operation.Ext(ExtOp.make(25u8, ptr_ty, slice_base.slot)), ptr_ty, item.span)
                     let base_ptr = try builder.pop_value(item.span)
@@ -544,6 +547,18 @@ pub parent fn cell_payload_place<region r>(mut builder: Builder<region r>, read 
     try builder.pop_value(at)
 }
 
+// The bounds-checked writable place of a tracked-slice element (`mut xs: [T]`, `list.as_mut_slice()`),
+// for an element with a place that the slice does not own; none leaves the caller's unchecked
+// byte-pointer addressing for other elements.
+fn writable_slice_element<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, slice: Value,
+    index: Value, element: DataType, span: Span): Value? throws LoweringError {
+    if builder.types.tracked_slice_of(slice.value_type).is_none() { return none }
+    if owns_value(checked, builder.types, element) { return none }
+    let present(place) = builder.types.as_place(element) else { return none }
+    builder.emit_value(Operation.SliceIndex(slice.slot, index.slot, try index.scalar(span), element, true), place, span)
+    present(try builder.pop_value(span))
+}
+
 pub parent fn lower_read_slice_element<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, base: Value,
     index: Value, element: DataType, span: Span): Unit throws LoweringError {
     if owns_value(checked, builder.types, element) {
@@ -744,6 +759,10 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
                 return
             }
             if !element.is_scalar(Scalar.U8) {
+                if let present(checked_place) = try writable_slice_element(mut builder, checked, base, index, element, span) {
+                    builder.values.push(checked_place)
+                    return
+                }
                 let ptr_ty = builder.types.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, Pointee.Scalar(Scalar.U8)))
                 builder.emit_value(Operation.Ext(ExtOp.make(25u8, ptr_ty, base.slot)), ptr_ty, span)
                 let base_ptr = try builder.pop_value(span)
@@ -797,6 +816,8 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
                 }
                 let result = if owns_value(checked, builder.types, elem_ty) { builder.types.borrowed_field(elem_ty) } else { elem_ty }
                 builder.emit_value(Operation.SliceIndex(slice_base.slot, subscript.slot, try subscript.scalar(at), result, false), result, at)
+            } else if let present(checked_place) = try writable_slice_element(mut builder, checked, slice_base, subscript, elem_ty, at) {
+                builder.values.push(checked_place)
             } else {
                 let ptr_ty = builder.types.thin_pointer(mettle_types.ThinPointer(mettle_types.PointerAccess.Mut, Pointee.Scalar(Scalar.U8)))
                 builder.emit_value(Operation.Ext(ExtOp.make(25u8, ptr_ty, slice_base.slot)), ptr_ty, at)

@@ -1557,6 +1557,15 @@ extend<region r> Context<region r> {
         false
     }
 
+    // A closure environment passed by value to a callback parameter (`read f: F`, `mut f: F`,
+    // `take f: F`) belongs to the callee, which borrows it exclusively to call a closure whose
+    // invoke function takes its environment as `mut`. The closure's own invoke function is excluded.
+    fn closure_env_parameter(parameter: DataType): bool {
+        if self.declarations[self.owner.module_index].closure_fn_envs.get(self.owner.index).is_present() { return false }
+        let present(env) = self.types.store.product_of(parameter) else { return false }
+        self.declarations[env.module_index].closure_product_fns.get(env.index).is_present()
+    }
+
     // Whether the parameter at `index` (the receiver first, if the function has one) is declared `mut`.
     fn declared_mut_parameter(index: usize): bool {
         let scope = read self.declarations[self.owner.module_index]
@@ -1655,7 +1664,7 @@ extend<region r> Context<region r> {
         // `mut xs: [T]` shares the tracked slice type of `read xs: [T]`; its declaration makes it writable.
         let mut_tracked_slice = self.types.store.tracked_slice_of(parameter).is_present() && self.declared_mut_parameter(index)
         present(Local(present(ValueType.from_data(self.types.store, parameter)), Binding.Parameter(index),
-            anon_mut_bytes || exclusive_descriptor || mut_tracked_slice ||
+            anon_mut_bytes || exclusive_descriptor || mut_tracked_slice || self.closure_env_parameter(parameter) ||
                 (self.types.store.stored_type(parameter).is_present() && !self.types.store.is_read_place(parameter))))
     }
 }

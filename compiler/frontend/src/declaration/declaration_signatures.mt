@@ -2150,6 +2150,19 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                     (try name(bytes, parsed, node(parsed, binder_id))).as_slice() { present(binder_id) } else { none }
                 try region_product_type_mut(mut store, sources, declarations, layouts, module_mounts, libraries, module_index,
                     annotation, binder, present(0usize), false, true)
+            } else if !foreign, let present(method) = header.method_receiver,
+                let InherentOwner.Product(_) = method.owner, let interfaces.Receiver.Mut = method.access,
+                let present(receiver_type) = method.annotation, let present(binder_id) = header.region_binder,
+                let receiver_annotation = node(parsed, receiver_type), receiver_annotation.kind.is(NodeKind.TypeSources),
+                (try name(bytes, parsed, node(parsed, child(parsed, receiver_annotation, 1u32)))).as_slice() ==
+                (try name(bytes, parsed, node(parsed, binder_id))).as_slice() {
+                // `receiver mut self: Formatter<region r> from b` returning `DebugStruct<region r, region b>`:
+                // the result views the receiver, like the read-receiver case above.
+                match capture region_product_type_mut(mut store, sources, declarations, layouts, module_mounts, libraries,
+                    module_index, annotation, present(binder_id), present(0usize), false, true) {
+                    success(found) => found,
+                    failure(_) => none
+                }
             } else { none }
             let result = if let present(product) = header.constructor { store.place(Pointee.Product(product), PointerAccess.Mut) }
                 else if annotation.kind.is(NodeKind.Block) { DataType.from_scalar(Scalar.Unit) }

@@ -2173,10 +2173,10 @@ internal fn require_index_deref_mut<region r>(read context: Context<region r>, p
 fn declared_const<region r>(read context: Context<region r>, function: FunctionId): bool? {
     if function.module_index >= context.declarations.len() || function.module_index >= context.sources.len() { return none }
     let scope = read context.declarations[function.module_index]
-    if function.index >= scope.parameter_owners.len() { return none }
-    let origin = scope.parameter_owners[function.index]
-    if origin >= scope.function_headers.len() { return none }
-    let declaration_id = scope.function_headers[origin].declaration
+    // The function's own declaration: an interface implementation method (`deref`) has no
+    // header of its own, so its parameter owner does not index the function headers.
+    if function.index >= scope.functions.len() { return none }
+    let declaration_id = scope.functions[function.index].declaration
     let source = source_file(context.sources, function.module_index)
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()

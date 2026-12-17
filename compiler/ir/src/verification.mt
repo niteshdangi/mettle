@@ -1573,6 +1573,9 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                         program.types.place(Pointee.Scalar(Scalar.U8), PointerAccess.Mut)
                     } else if program.types.mutable_bytes_of(values[base]).is_present() {
                         program.types.place(Pointee.Scalar(Scalar.U8), PointerAccess.Mut)
+                    } else if program.types.tracked_slice_of(values[base]).is_present(), let present(place) = program.types.as_place(element) {
+                        // A writable element of a `mut [T]` slice (`mut xs: [T]`, `list.as_mut_slice()`).
+                        place
                     } else { throw InvalidIr(Violation.Operand, span) }
                 } else { expected }
             },

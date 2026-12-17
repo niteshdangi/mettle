@@ -531,14 +531,23 @@ internal fn product_field_type(read store: mettle_types.TypeStore, read sources:
             let present(NominalType.Text) = try annotation_nominal(sources, declarations, mounts, libraries, from, pointee) {
             return FieldType.Store(store.byte_slice_pointer(PointerAccess.Mut).id())
         }
+        // A region-only application of a declared product (`mut Formatter<region s> from b`) views that product.
+        var region_applied = false
         if pointee.kind.is(NodeKind.TypeApply),
+            let success(Pointee.Product(_)) = capture product_pointee(sources, declarations, mounts, libraries, from, self_type, pointee) {
+            region_applied = true
+        }
+        if pointee.kind.is(NodeKind.TypeApply) && !region_applied,
             declarations[from].product_applications.get(pointee.span.begin).is_none() &&
             declarations[from].enum_applications.get(pointee.span.begin).is_none() {
             return store.field_thin_pointer(mettle_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(Scalar.U8)))
         }
         let target = try product_pointee(sources, declarations, mounts, libraries, from, self_type, pointee)
-        if let Pointee.Product(product) = target, header.regions.len() == 1usize && !header.c_layout {
-            if let present(ft) = store.find_field_region_product(product, *binder, PointerAccess.Mut) { return ft }
+        let sole = try sole_view_region(sources, declarations, owner)
+        let sole_match = if let present(view) = sole { view == *binder } else { false }
+        if let Pointee.Product(product) = target, (header.regions.len() == 1usize || sole_match) && !header.c_layout {
+            let slot = if sole_match { 0usize } else { *binder }
+            if let present(ft) = store.find_field_region_product(product, slot, PointerAccess.Mut) { return ft }
             throw unsupported(annotation.span)
         }
         return store.field_thin_pointer(mettle_types.ThinPointer(PointerAccess.Mut, target))
@@ -578,8 +587,10 @@ internal fn product_field_type(read store: mettle_types.TypeStore, read sources:
                 throw unsupported(annotation.span)
             }
             let resolved = try product_pointee(sources, declarations, mounts, libraries, from, self_type, pointee)
+            let read_sole = try sole_view_region(sources, declarations, owner)
+            let read_slot = if let present(view) = read_sole { if view == *binder { 0usize } else { *binder } } else { *binder }
             if let Pointee.Product(target) = resolved {
-                if let present(ft) = store.find_field_region_product(target, *binder, PointerAccess.Read) { return ft }
+                if let present(ft) = store.find_field_region_product(target, read_slot, PointerAccess.Read) { return ft }
                 throw unsupported(annotation.span)
             }
             return store.field_thin_pointer(mettle_types.ThinPointer(PointerAccess.Read, resolved))
@@ -701,13 +712,16 @@ internal fn ensure_field_type(mut store: mettle_types.TypeStore, read sources: L
         let present(owner) = self_type {
         let header = read declarations[owner.module_index].products[owner.index]
         if let present(binder) = header.regions.get(try name(bytes, parsed, origin)) {
+            let sole = try sole_view_region(sources, declarations, owner)
+            let sole_match = if let present(view) = sole { view == *binder } else { false }
+            let slot = if sole_match { 0usize } else { *binder }
             if pointee.kind.is(NodeKind.TypeErased), header.regions.len() == 1usize && !header.c_layout,
                 let present(found_sink) = declarations[from].type_names.get(b"Sink".to_vec()),
                 let NominalType.Product(sink_id) = *found_sink {
                 let _ = store.field_erased_mut_write(sink_id, *binder)
             } else if let success(Pointee.Product(product)) = capture product_pointee(sources, declarations, mounts, libraries, from, self_type, pointee),
-                header.regions.len() == 1usize && !header.c_layout {
-                let _ = store.field_region_product(product, *binder, PointerAccess.Mut)
+                (header.regions.len() == 1usize || sole_match) && !header.c_layout {
+                let _ = store.field_region_product(product, slot, PointerAccess.Mut)
             }
         }
     } else if let present((pointee, origin)) = try sourced_borrow(bytes, parsed, annotation, b"read"),
@@ -724,7 +738,9 @@ internal fn ensure_field_type(mut store: mettle_types.TypeStore, read sources: L
                 let success(present(NominalType.Text)) = capture annotation_nominal(sources, declarations, mounts, libraries, from, pointee) {
                 let _ = store.text_data(SliceBacking.Parameter(*binder))
             } else if let success(Pointee.Product(target)) = capture product_pointee(sources, declarations, mounts, libraries, from, self_type, pointee) {
-                let _ = store.field_region_product(target, *binder, PointerAccess.Read)
+                let read_sole = try sole_view_region(sources, declarations, owner)
+                let read_slot = if let present(view) = read_sole { if view == *binder { 0usize } else { *binder } } else { *binder }
+                let _ = store.field_region_product(target, read_slot, PointerAccess.Read)
             }
         }
     }
@@ -867,6 +883,38 @@ internal fn product_member(read bytes: [u8], read parsed: Parsed, field: SyntaxN
     (try name(bytes, parsed, identifier), node(parsed, child(parsed, field, name_index + 1u32)), exported)
 }
 
+// The one region named by every stored view of a multi-region product without a destructor, when
+// those views are product views (`read X from b`, `mut X from b`) and its other fields are plain
+// values: `DebugStruct<region s, region b>` stores `mut Formatter<region s> from b`, and the viewed
+// formatter carries `s` itself. Such a product is a region product of that region, laid out like a
+// single-region one (its views use region slot 0), and its type takes the backing of that argument.
+internal fn sole_view_region(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    owner: ProductId): usize? throws CheckError {
+    let header = read declarations[owner.module_index].products[owner.index]
+    if header.regions.len() < 2usize || header.c_layout || header.copyable || header.destructor.is_present() ||
+        !header.parameters.is_empty() || !header.members.kind.is(NodeKind.Members) { return none }
+    let source = source_file(sources, owner.module_index)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    var found: usize? = none
+    for index in header.members.children.begin..header.members.children.end {
+        let field = node(parsed, parsed.children[index as usize])
+        if !field.kind.is(NodeKind.FieldDeclaration) { continue }
+        let (_, annotation, _) = try product_member(bytes, parsed, field)
+        var viewed = try sourced_borrow(bytes, parsed, annotation, b"mut")
+        if viewed.is_none() { viewed = try sourced_borrow(bytes, parsed, annotation, b"read") }
+        if let present((pointee, origin)) = viewed {
+            if pointee.kind.is(NodeKind.TypeSlice) || pointee.kind.is(NodeKind.TypeErased) { return none }
+            let present(binder) = header.regions.get(try name(bytes, parsed, origin)) else { return none }
+            if let present(seen) = found, seen != *binder { return none }
+            found = present(*binder)
+        } else if !annotation.kind.is(NodeKind.TypeName) && !annotation.kind.is(NodeKind.TypeArray) {
+            return none
+        }
+    }
+    found
+}
+
 internal fn check_template_field(read sources: List<SourceModule>, read declarations: List<Declarations>,
     read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>, owner: ProductId,
     annotation: SyntaxNode): Unit throws CheckError {
@@ -950,12 +998,32 @@ fn resolve_region_product_backing(read store: mettle_types.TypeStore, read sourc
     let parsed = read file.syntax
     let bytes = file.bytes.as_slice()
     let arguments = node(parsed, child(parsed, annotation, 1u32))
-    if arguments.children.end - arguments.children.begin != 1u32 { return none }
-    let actual = node(parsed, child(parsed, arguments, 0u32))
-    if !actual.kind.is(NodeKind.TypeRegionArgument) || actual.children.end - actual.children.begin != 1u32 { return none }
+    let count = arguments.children.end - arguments.children.begin
+    if count == 0u32 { return none }
+    // A product with several regions whose views all come from one region (`DebugStruct<region s, region b>`)
+    // is backed by the argument for that region; the others only reach nested applications.
+    var chosen = 0u32
+    if count == 1u32 {
+        let single = node(parsed, child(parsed, arguments, 0u32))
+        if !single.kind.is(NodeKind.TypeRegionArgument) || single.children.end - single.children.begin != 1u32 { return none }
+    } else {
+        if exclusive { return none }
+        for position in 0u32..count {
+            let each = node(parsed, child(parsed, arguments, position))
+            if !each.kind.is(NodeKind.TypeRegionArgument) || each.children.end - each.children.begin != 1u32 { return none }
+        }
+    }
     let base = node(parsed, child(parsed, annotation, 0u32))
     let present(NominalType.Product(product)) = try annotation_nominal(sources, declarations,
         mounts, libraries, owner, base) else { return none }
+    if count > 1u32 {
+        let declared = declarations[product.module_index].products[product.index].regions.len()
+        if declared != count as usize { return none }
+        let present(view) = try sole_view_region(sources, declarations, product) else { return none }
+        chosen = view as u32
+    }
+    let actual = node(parsed, child(parsed, arguments, chosen))
+    if !actual.kind.is(NodeKind.TypeRegionArgument) || actual.children.end - actual.children.begin != 1u32 { return none }
     let state = read layouts[product.module_index][product.index]
     if exclusive {
         if state.fields.len() != 1usize { return none }

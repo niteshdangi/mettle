@@ -514,7 +514,15 @@ pub parent fn lower_assignment<region r>(mut builder: Builder<region r>, read so
         builder.emit_whole_assign(slot, at)
     }
     let value = if spelling == b"=" { right } else {
-        let left = try builder.load(destination, at)
+        // A destination the store below writes through a thin pointer (a tracked-slice element is
+        // addressed by an untyped byte pointer, see `Work.ArrayIndex`) is read through it too, as
+        // the element type, which the checker requires of the operand.
+        let element_pointer = destination.root.is_none() && position.is_none() && builder.types.pointer_of(destination.value_type).is_present()
+        let left = if element_pointer {
+            let element_type = if let present(st) = builder.types.stored_type(right.value_type) { st } else { right.value_type }
+            builder.emit_value(Operation.Ext(ExtOp.make(5u8, element_type, destination.slot)), element_type, at)
+            try builder.pop_value(at)
+        } else { try builder.load(destination, at) }
         let operation = try binary(builder.types, read spelling[0usize..spelling.len() - 1usize], left, right, at)
         builder.emit(take operation, try left.scalar(at), at)
         try builder.pop_value(at)

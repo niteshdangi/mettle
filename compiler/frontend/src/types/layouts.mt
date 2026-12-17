@@ -5,7 +5,7 @@ import mettle_syntax.{ NodeKind, Parsed, SyntaxNode }
 import mettle_types.{ DataType, EffectPayload, EnumId, FieldType, ObjectLayout, Pointee, PointerAccess, ProductId, ProductLayout, Scalar, SliceBacking, SliceElement }
 import mettle_types.TypeStore
 import super.super.{ CheckError, CheckPhase, Declarations, Enumeration, NominalType, ProductApplication, ProductField, ProductHeader, ProductState, SourceModule, annotation_nominal, child, check_template_field, field_layout, has_byte_tail, name, node, nominal_bound, product_field_type, product_member, product_pointee, source_file, sourced_borrow, thin_pointee, unsupported }
-import super.nominal_types.ensure_field_type
+import super.nominal_types.{ ensure_field_type, sole_view_region }
 import super.super.interface_solving.interfaces
 import super.type_resolution.{ effect_payload_read_eligible, effect_payload_value_eligible, store_type_copyable_resolved }
 
@@ -539,7 +539,13 @@ internal fn layout_products(read sources: List<SourceModule>, mut declarations: 
             if header.parameters.is_empty() {
                 product_starts.push((ProductId(module_index, index), node(parsed, header.declaration).span))
             }
-            var regional = header.regions.len() == 1usize && !header.c_layout && !fields.is_empty()
+            // Several regions whose views all come from one region lay out like a one-region product;
+            // the field types already name that view region as slot 0 (`sole_view_region`).
+            var sole_view = false
+            if header.regions.len() > 1usize {
+                sole_view = (try sole_view_region(sources, declarations, ProductId(module_index, index))).is_present()
+            }
+            var regional = (header.regions.len() == 1usize || sole_view) && !header.c_layout && !fields.is_empty()
             var exclusive = false
             if regional {
                 for field in fields.as_slice() {
@@ -913,10 +919,16 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                         declarations[id.module_index].products[id.index].copyable && !target_state.value_eligible {
                         throw unsupported(span)
                     }
+                    // An application of a region-free template (`Holder<Src<region r>>`) that stores a region
+                    // product by value carries that product's region, like a declared one-region holder.
+                    let lifted = if let present(app) = declarations[id.module_index].products[id.index].application.as_view() {
+                        declarations[id.module_index].products[id.index].regions.is_empty() &&
+                            declarations[app.origin.module_index].products[app.origin.index].regions.is_empty()
+                    } else { false }
                     if target_state.region_field.is_present(),
                         store.product_of(ft_dt).is_present(),
                         states[id.module_index][id.index].region_field.is_none(),
-                        declarations[id.module_index].products[id.index].regions.len() == 1usize {
+                        (declarations[id.module_index].products[id.index].regions.len() == 1usize || lifted) {
                         states[id.module_index][id.index].region_field = present(next)
                     }
                     if let present((_, 0usize)) = store.field_erased_mut_write_of(field_type),

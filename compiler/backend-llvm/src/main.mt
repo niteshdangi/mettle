@@ -1400,7 +1400,14 @@ fn storage_type(read program: Program, read function: Function, read block: Bloc
             let dt = ext.decode_type()
             if let present(st) = store_pointee_type(program, dt) { st } else { dt }
         },
-        _ => core.panic.panic("unsupported storage operation in storage_type")
+        _ => {
+            // Any other value that is itself a place (a pointer loaded from a closure
+            // environment field, a projected place, a loaded place) stores through its pointee.
+            let present(st) = store_pointee_type(program, slot_data_type(program, function, block, index)) else {
+                core.panic.panic("unsupported storage operation in storage_type")
+            }
+            st
+        }
     }
 }
 
