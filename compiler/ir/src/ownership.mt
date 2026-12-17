@@ -60,7 +60,10 @@ fn verify_owned_alias(read aliases: List<List<OwnedAlias>>, read state: List<u8>
     for index in 0usize..loans.len() {
         let loan = loans[index]
         if loan.root < state.len() {
-            try initialized(state, loan.root, span)
+            // A view joined from several paths may borrow a root that only its own path fills
+            // (`match read` of an owned outcome beside a parameter view): 2 is that merged state.
+            // A root vacant on every path is still a use after the value left.
+            if state[loan.root] == 0u8 { throw InvalidIr(Violation.Ownership, span) }
             if generations[loan.root] != loan.generation { throw InvalidIr(Violation.Ownership, span) }
         }
     }
