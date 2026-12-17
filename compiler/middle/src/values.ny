@@ -334,21 +334,28 @@ pub parent fn lower_assignment<region r>(mut builder: Builder<region r>, read so
     if let present(Binding.ListIndex(product)) = fact.binding {
         let idx_val = try builder.pop_value(at)
         let val = try builder.pop_value(at)
+        // Copied out: the popped value is a view of the stack that the lowering below writes.
+        let val_slot = val.slot
+        let val_type = val.value_type
+        let element_type = val.value_type
+        let val_root = val.root
         var target = child(parsed, item, 0usize)
         while parsed.nodes[target.index as usize].kind.is(NodeKind.Group) {
             target = child(parsed, parsed.nodes[target.index as usize], 0usize)
         }
         let base_id = child(parsed, parsed.nodes[target.index as usize], 0usize)
         let base = try storage_place(mut builder, source, parsed, checked, expressions, signature, base_id)
-        var raw_val = try builder.take_value(val, at)
+        // Indexing ends the block, so the value is moved out only afterwards: a moved owned value
+        // cannot stay live across blocks. It travels on the value stack meanwhile.
+        let raw_val_ty = if let present(stored) = builder.types.stored_type(element_type) { stored } else { element_type }
+        builder.values.push(Value(val_slot, val_type, val_root))
+        let (elem_ptr, _) = try super.emit_collection_index(mut builder, checked, product, base, true, idx_val, raw_val_ty, at)
+        let held = try builder.pop_value(at)
+        var raw_val = try builder.take_value(held, at)
         if let present(rst) = builder.types.stored_type(raw_val.value_type) {
             builder.emit_value(Operation.Ext(ExtOp.make(5u8, rst, raw_val.slot)), rst, at)
             raw_val = try builder.pop_value(at)
         }
-        let raw_val_ty = raw_val.value_type
-        builder.values.push(raw_val)
-        let (elem_ptr, _) = try super.emit_collection_index(mut builder, checked, product, base, true, idx_val, raw_val_ty, at)
-        raw_val = try builder.pop_value(at)
         if spelling != b"=" {
             builder.emit_value(Operation.Ext(ExtOp.make(5u8, raw_val.value_type, elem_ptr.slot)), raw_val.value_type, at)
             let cur_val = try builder.pop_value(at)
