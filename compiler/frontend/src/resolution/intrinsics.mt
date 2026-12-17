@@ -888,7 +888,7 @@ internal fn byte_pointer_intrinsic<region r>(read context: Context<region r>, mu
             spelling != b"from_raw_parts_mut" && spelling != b"assert_unchecked" &&
             spelling != b"unreachable_unchecked" && spelling != b"transmute_copy" &&
             spelling != b"data" && spelling != b"fence" && spelling != b"new" &&
-            spelling != b"new_unchecked" { return false }
+            spelling != b"new_unchecked" && spelling != b"cold_path" { return false }
     } else if !callee.kind.is(NodeKind.Name) ||
         (spelling != b"min" && spelling != b"max" && spelling != b"slice_ptr" && spelling != b"slice_ptr_mut") {
         return false

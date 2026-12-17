@@ -4441,6 +4441,10 @@ fn peek_static_arg_value<region r>(read context: Context<region r>, mut body: Bo
         }
         return none
     }
+    if item.kind.is(NodeKind.Integer) {
+        let raw = read bytes[item.span.begin as usize..item.span.end as usize]
+        return present(ValueType.Concrete(literal_suffix_scalar(raw)))
+    }
     if item.kind.is(NodeKind.Repeat) || item.kind.is(NodeKind.Array) {
         let repeat = item.kind.is(NodeKind.Repeat)
         let count = if repeat {
@@ -4451,17 +4455,26 @@ fn peek_static_arg_value<region r>(read context: Context<region r>, mut body: Bo
         let elem = node(parsed, child(parsed, item, 0u32))
         if elem.kind.is(NodeKind.Integer) {
             let raw = read bytes[elem.span.begin as usize..elem.span.end as usize]
-            let sc = if raw.len() >= 2usize && read raw[raw.len() - 2usize..raw.len()] == b"u8" { Scalar.U8 }
-                else if raw.len() >= 3usize && read raw[raw.len() - 3usize..raw.len()] == b"i32" { Scalar.I32 }
-                else if raw.len() >= 3usize && read raw[raw.len() - 3usize..raw.len()] == b"u32" { Scalar.U32 }
-                else if raw.len() >= 3usize && read raw[raw.len() - 3usize..raw.len()] == b"i64" { Scalar.I64 }
-                else if raw.len() >= 3usize && read raw[raw.len() - 3usize..raw.len()] == b"u64" { Scalar.U64 }
-                else if raw.len() >= 5usize && read raw[raw.len() - 5usize..raw.len()] == b"usize" { Scalar.Usize }
-                else { Scalar.I32 }
+            let sc = literal_suffix_scalar(raw)
             return present(ValueType.Array(mettle_types.ScalarArray(sc, count)))
         }
     }
     none
+}
+
+// The scalar an integer literal names by its suffix; `i32` without one.
+fn literal_suffix_scalar(read raw: [u8]): Scalar {
+    let len = raw.len()
+    if len >= 2usize && read raw[len - 2usize..len] == b"u8" { Scalar.U8 }
+    else if len >= 2usize && read raw[len - 2usize..len] == b"i8" { Scalar.I8 }
+    else if len >= 3usize && read raw[len - 3usize..len] == b"u16" { Scalar.U16 }
+    else if len >= 3usize && read raw[len - 3usize..len] == b"i16" { Scalar.I16 }
+    else if len >= 3usize && read raw[len - 3usize..len] == b"u32" { Scalar.U32 }
+    else if len >= 3usize && read raw[len - 3usize..len] == b"u64" { Scalar.U64 }
+    else if len >= 3usize && read raw[len - 3usize..len] == b"i64" { Scalar.I64 }
+    else if len >= 5usize && read raw[len - 5usize..len] == b"usize" { Scalar.Usize }
+    else if len >= 5usize && read raw[len - 5usize..len] == b"isize" { Scalar.Isize }
+    else { Scalar.I32 }
 }
 
 // `T.(AsRef<[E]>).as_ref(value)` and `T.(Borrow<[E]>).borrow(value)` over an array or slice `T` view the
