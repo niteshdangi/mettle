@@ -1987,8 +1987,11 @@ fn direct_callback_argument<region r>(read context: Context<region r>, mut body:
                 throw CheckError(CheckPhase.Type, item.span, "callable does not satisfy its declared invocation mode")
             }
             let is_written = written_captures.contains(cap_name)
-            let cap_dt = if !capture_taking && (is_owned || is_written) && context.types.store.as_place(base_dt).is_none() {
-                let acc = if is_written { PointerAccess.Mut } else { PointerAccess.Read }
+            // A view capture becomes a place unless it already is one (`as_place` maps a value to
+            // its place type, so it cannot tell). A writable binding is captured exclusively: the
+            // body may mutate it through a method or `mut` argument, not only by assignment.
+            let cap_dt = if !capture_taking && (is_owned || is_written) && !context.types.store.is_place(base_dt) {
+                let acc = if is_written || (captured.writable && context.types.store.enumeration_of(base_dt).is_none()) { PointerAccess.Mut } else { PointerAccess.Read }
                 if let present(sc) = base_dt.scalar() { context.types.store.place(Pointee.Scalar(sc), acc) }
                 else if let present(p) = context.types.store.product_of(base_dt) { context.types.store.place(Pointee.Product(p), acc) }
                 else if let present(e) = context.types.store.enumeration_of(base_dt) { context.types.store.place(Pointee.Enumeration(e), acc) }
@@ -4093,8 +4096,8 @@ internal fn specialize_consuming_method<region r>(read context: Context<region r
                 let present(base_dt) = capture_data_type(context, mut body, val) else { throw unsupported(node(parsed, cap_node).span) }
                 let is_owned = context.owns_value(captured.scalar)
                 let is_written = written_captures.contains(cap_name)
-                let cap_dt = if !mode_taking && (is_owned || is_written) && context.types.store.as_place(base_dt).is_none() {
-                    let acc = if is_written { PointerAccess.Mut } else { PointerAccess.Read }
+                let cap_dt = if !mode_taking && (is_owned || is_written) && !context.types.store.is_place(base_dt) {
+                    let acc = if is_written || (captured.writable && context.types.store.enumeration_of(base_dt).is_none()) { PointerAccess.Mut } else { PointerAccess.Read }
                     if let present(sc) = base_dt.scalar() { context.types.store.place(Pointee.Scalar(sc), acc) }
                     else if let present(p) = context.types.store.product_of(base_dt) { context.types.store.place(Pointee.Product(p), acc) }
                     else if let present(e) = context.types.store.enumeration_of(base_dt) { context.types.store.place(Pointee.Enumeration(e), acc) }

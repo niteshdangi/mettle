@@ -1216,10 +1216,12 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
         let inner = node(source.syntax, child(source.syntax, annotation, 0u32))
         if inner.kind.is(NodeKind.TypeSlice) {
             if !is_mut && byte_slice_annotation(bytes, source.syntax, inner) { return store.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous).or_panic() }
-            if !is_mut && inner.children.end - inner.children.begin == 1u32 {
+            // `mut [T]` of a non-byte element is the tracked `[T]` slice that `mut xs: [T]` parameters use.
+            if inner.children.end - inner.children.begin == 1u32 {
                 let elem = node(source.syntax, child(source.syntax, inner, 0u32))
                 if let success(resolved) = capture signature_type(store, sources, declarations, layouts, mounts, libraries,
                     module_index, elem, true, false, false, true),
+                    !is_mut || !resolved.is_scalar(Scalar.U8),
                     let present(se) = store.slice_element_from_data(resolved),
                     let present(dt) = find_anon_slice(store, se) {
                     return dt

@@ -974,7 +974,20 @@ fn eval_simple_index<region r>(mut builder: Builder<region r>, read source: Sour
             if callee.kind.is(NodeKind.Field) {
                 let recv_id = child(parsed, callee, 0usize)
                 let recv_p = try storage_place(mut builder, source, parsed, checked, expressions, signature, recv_id, false)
-                call_args.push(recv_p.slot)
+                // A method reached through `Deref`: its member records the projecting call.
+                let projector = if let present(member_fact) = expressions.expression(child(parsed, callee, 1usize)),
+                    let present(Binding.Function(found)) = member_fact.binding,
+                    checked[found.module_index].functions[found.index].parameters.len() == 1usize { present(found) } else { none }
+                if let present(projecting) = projector {
+                    let projected_ty = checked[projecting.module_index].functions[projecting.index].result
+                    var projector_args = List<usize>()
+                    projector_args.push(recv_p.slot)
+                    builder.emit_value(Operation.Call(FunctionId(projecting.module_index, projecting.index), take projector_args), projected_ty, span)
+                    let projected = try builder.pop_value(span)
+                    call_args.push(projected.slot)
+                } else {
+                    call_args.push(recv_p.slot)
+                }
             }
             for ai in args_node.children.begin..args_node.children.end {
                 let av = try eval_simple_index(mut builder, source, parsed, checked, expressions, signature, parsed.children[ai as usize])
@@ -1674,7 +1687,9 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                     } else if !env_fields.is_empty() {
                         builder.emit_value(Operation.Parameter(0usize), ty, span)
                         let env_val = try builder.pop_value(span)
-                        let env_place = if builder.types.as_place(ty).is_present() {
+                        // A `mut` environment arrives as its place; a copyable or taken one
+                        // arrives by value and is addressed so its fields can be loaded.
+                        let env_place = if builder.types.stored_type(ty).is_present() || builder.types.pointer_of(ty).is_present() {
                             env_val
                         } else {
                             try builder.address(env_val, span)

@@ -3905,6 +3905,27 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
                 context.declarations[product.module_index].products[product.index].destructor_function.is_none()
         } else { false }
         completes = (try call_argument(context, mut body, argument, reachable && completes, parameter, scoped_bytes, borrowed)) && completes
+        // `mut xs: [T]` shares the tracked slice type of `read xs: [T]`: only a mutable slice is passed to it.
+        if context.types.store.tracked_slice_of(parameter).is_present() &&
+            declared_mode(context, target, param_index + 0usize, b"mut") == present(true) {
+            let slice_operand = ungroup(parsed, argument)
+            if let present(fact) = checked_fact(body, slice_operand),
+                let present(ValueType.TrackedSlice(element, backing)) = fact.scalar,
+                !super.store_support.is_mutable_slice_value(context, body, slice_operand, ValueType.TrackedSlice(element, backing)) {
+                // `mut xs` passes the slice that `xs` names.
+                var inner_mutable = false
+                let outer_slice = node(parsed, slice_operand)
+                if outer_slice.kind.is(NodeKind.Unary),
+                    let success(op) = capture operator_span(parsed, outer_slice),
+                    read bytes[op.begin as usize..op.end as usize] == b"mut" {
+                    let inner_slice = ungroup(parsed, child(parsed, outer_slice, 0u32))
+                    inner_mutable = super.store_support.is_mutable_slice_value(context, body, inner_slice, ValueType.TrackedSlice(element, backing))
+                }
+                if !inner_mutable {
+                    throw CheckError(CheckPhase.Ownership, span, "a mut slice parameter requires a mutable slice")
+                }
+            }
+        }
         if context.types.store.is_receiver_borrow(parameter) && value_region_parameter(result_value) == present(param_index) {
             let backing = try read_argument_backing(context, body, argument, span)
             let present(resolved) = value_with_backing(result_value, backing) else { throw unsupported(span) }

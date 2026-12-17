@@ -1581,6 +1581,8 @@ fn check_body_impl<region r>(read context: Context<region r>, root: NodeId, expe
         for ci in 0usize..cap_list.len() {
             let slot = body.local_count
             body.local_count += 1usize
+            // A view capture arrives as a place: its uses load and store through it.
+            if context.types.store.is_place(cap_list[ci].ty) { let _ = body.addressed_locals.insert(slot + 0usize) }
             body.bind_local(cap_list[ci].name.as_slice().to_vec(),
                 Local(present(ValueType.from_data(context.types.store, cap_list[ci].ty)), Binding.Local(slot), cap_list[ci].writable))
         }

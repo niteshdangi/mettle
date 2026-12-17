@@ -4876,7 +4876,20 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
     }
     if k == 6u8 {
         let val_op = try builder.pop_value(span)
-        let ptr_op = try builder.pop_value(span)
+        var ptr_op = try builder.pop_value(span)
+        // `*b = v` through a `mut b: <scalar>` parameter: the name evaluated to its loaded
+        // value; store through the parameter's place instead.
+        if builder.types.scalar_place(ptr_op.value_type).is_none() && builder.types.pointer_of(ptr_op.value_type).is_none() {
+            var target_p = a
+            while parsed.nodes[target_p.index as usize].kind.is(NodeKind.Group) {
+                target_p = child(parsed, parsed.nodes[target_p.index as usize], 0usize)
+            }
+            if parsed.nodes[target_p.index as usize].kind.is(NodeKind.Name),
+                let present(pf) = expressions.expression(target_p), let present(Binding.Parameter(p_idx)) = pf.binding {
+                let pv = try parameter_value(mut builder, expressions, signature, p_idx, span)
+                if let present((_, PointerAccess.Mut)) = builder.types.scalar_place(pv.value_type) { ptr_op = pv }
+            }
+        }
         var raw_val = try builder.take_value(val_op, span)
         let item = parsed.nodes[id.index as usize]
         if item.kind.is(NodeKind.Assign) {

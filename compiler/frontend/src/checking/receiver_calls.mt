@@ -2125,6 +2125,11 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
             context.declarations[decl.module_index].function_headers[decl.index].method_receiver.is_none() {
             throw CheckError(CheckPhase.Type, callee.span, "static associated function requires a type-qualified call")
         }
+        if !returned_view,
+            let present(projected) = try deref_receiver_target(context, mut body, callee, member, base, receiver_node,
+                receiver_id, operand, placed, input, product, sized, explicit, reachable) {
+            return ReceiverCall.Resolve(present(projected), false)
+        }
         throw unsupported(callee.span)
     }
     let function = read context.declarations[target.module_index].functions[target.index]
@@ -2139,6 +2144,103 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
         value_receiver = true
     }
     ReceiverCall.Resolve(present(target), value_receiver)
+}
+
+// The concrete method that a product's interface implementation supplies under this name
+// (`deref`, `deref_mut`), searched in every module's interface table as receiver witnesses are.
+internal fn deref_witness<region r>(read context: Context<region r>, product: ProductId, read method: List<u8>,
+    span: Span): FunctionId? throws CheckError {
+    for module_index in 0usize..context.declarations.len() {
+        if let present(interfaces.InstanceMethod.Concrete(found)) = try context.declarations[module_index].interfaces.safe_instance_method(
+            product, method, span, true) {
+            return present(found)
+        }
+    }
+    none
+}
+
+// Writing an index of a product that reaches its target only through `Deref` needs `DerefMut`.
+internal fn require_index_deref_mut<region r>(read context: Context<region r>, product: ProductId, span: Span): Unit throws CheckError {
+    let reads = try deref_witness(context, product, b"deref".to_vec(), span)
+    if reads.is_none() { return }
+    let writes = try deref_witness(context, product, b"deref_mut".to_vec(), span)
+    if writes.is_none() {
+        throw CheckError(CheckPhase.Ownership, span, "selected mutable receiver requires matching DerefMut")
+    }
+}
+
+// Whether a function is declared `const`; none when its declaration is not a function node.
+fn declared_const<region r>(read context: Context<region r>, function: FunctionId): bool? {
+    if function.module_index >= context.declarations.len() { return none }
+    let scope = read context.declarations[function.module_index]
+    if function.index >= scope.parameter_owners.len() { return none }
+    let origin = scope.parameter_owners[function.index]
+    if origin >= scope.function_headers.len() { return none }
+    let declaration_id = scope.function_headers[origin].declaration
+    let source = source_file(context.sources, function.module_index)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    if declaration_id.index as usize >= parsed.nodes.len() { return none }
+    let declaration = node(parsed, declaration_id)
+    if !declaration.kind.is(NodeKind.Function) { return none }
+    for position in declaration.children.begin..declaration.children.end {
+        let part = node(parsed, parsed.children[position as usize])
+        if part.kind.is(NodeKind.Attribute) || part.kind.is(NodeKind.Visibility) { continue }
+        if !part.kind.is(NodeKind.Modifier) { break }
+        if read bytes[part.span.begin as usize..part.span.end as usize] == b"const" { return present(true) }
+    }
+    present(false)
+}
+
+// A method that only the `Deref` target of the receiver's product declares: the receiver is
+// loaned to `deref` (or `deref_mut` for a mutable method) as that call's `self`, the member node
+// records the projecting call for lowering, and the method is resolved on the target product.
+fn deref_receiver_target<region r>(read context: Context<region r>, mut body: Body, callee: SyntaxNode,
+    member: SyntaxNode, base: NodeId, receiver_node: SyntaxNode, receiver_id: NodeId, operand: NodeId,
+    read placed: CheckedPlace?, input: ValueType?, product: ProductId, sized: bool, explicit: LoanMode?,
+    reachable: bool): FunctionId? throws CheckError {
+    if !callee.kind.is(NodeKind.Field) || body.required_constant { return none }
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    let present(deref_fn) = try deref_witness(context, product, b"deref".to_vec(), member.span) else { return none }
+    let deref_result = context.declarations[deref_fn.module_index].functions[deref_fn.index].result
+    let present(target_place) = context.types.store.product_place(deref_result) else { return none }
+    let target_product = target_place.0
+    var selected_method = try inherent_instance_target(context, InherentOwner.Product(target_product), member)
+    if selected_method.is_none() {
+        let method_name = try name(bytes, parsed, member)
+        for module_index in 0usize..context.declarations.len() {
+            if let present(interfaces.InstanceMethod.Concrete(found)) = try context.declarations[module_index].interfaces.safe_instance_method(
+                target_product, method_name.as_slice().to_vec(), member.span, true) {
+                selected_method = present(found)
+                break
+            }
+        }
+    }
+    let present(target) = selected_method else { return none }
+    if context.declarations[target.module_index].functions[target.index].parameters.is_empty() { return none }
+    let receiver_type = context.declarations[target.module_index].functions[target.index].parameters[0usize]
+    let mutable = context.types.store.mut_product_place(receiver_type).is_present()
+    if !mutable && !context.types.store.is_receiver_borrow(receiver_type) { return none }
+    let projector = if mutable {
+        let present(found) = try deref_witness(context, product, b"deref_mut".to_vec(), member.span) else {
+            throw CheckError(CheckPhase.Ownership, callee.span, "selected mutable receiver requires matching DerefMut")
+        }
+        found
+    } else { deref_fn }
+    if context.declarations[projector.module_index].functions[projector.index].parameters.is_empty() { return none }
+    let owner_const = declared_const(context, context.owner)
+    let projector_const = declared_const(context, projector)
+    if owner_const == present(true) && projector_const == present(false) {
+        throw CheckError(CheckPhase.Constant, callee.span,
+            if mutable { "call to non-const function 'deref_mut' in a constant expression" } else { "call to non-const function 'deref' in a constant expression" })
+    }
+    let projector_self = context.declarations[projector.module_index].functions[projector.index].parameters[0usize]
+    let _ = try bind_method_receiver(context, mut body, base, receiver_node, receiver_id, operand, placed, input, sized,
+        explicit, reachable, projector_self)
+    let projected = ValueType.from_result(context.types.store, context.declarations[projector.module_index].functions[projector.index].result)
+    body.record(child(parsed, callee, 1u32), Fact(present(projected), present(Binding.Function(projector)), none))
+    present(target)
 }
 
 fn enum_witness_method_any<region r>(read context: Context<region r>, target: EnumId, read place: CheckedPlace?,

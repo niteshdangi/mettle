@@ -872,6 +872,8 @@ internal fn is_mutable_slice_value<region r>(read context: Context<region r>, re
                 match rf.binding {
                     present(Binding.Ext(39u8, _, _, _, _)) => true,
                     present(Binding.Local(slot)) => body.mut_slice_locals.contains(slot),
+                    // A `mut xs: [T]` parameter is typed as the tracked slice of `read xs: [T]`.
+                    present(Binding.Parameter(slot)) => !body.required_constant && context.declared_mut_parameter(slot),
                     _ => false
                 }
             } else { false }

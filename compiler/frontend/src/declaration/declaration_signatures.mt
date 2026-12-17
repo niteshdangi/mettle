@@ -1878,7 +1878,15 @@ internal fn resolve_signatures(mut store: mettle_types.TypeStore, read sources: 
                             parameters.push(store.backing_view(SliceBacking.Anonymous, se))
                         } else { parameters.push(store.byte_slice_pointer(PointerAccess.Read)) }
                     } else {
-                        parameters.push(store.byte_slice_pointer(PointerAccess.Mut))
+                        // `mut xs: [T]` of a non-byte element is the same tracked `[T]` slice as
+                        // `read xs: [T]`; the checker reads the declared `mut` for its writability.
+                        let element = node(parsed, child(parsed, annotation, 0u32))
+                        let resolved_elem = try signature_type(store, sources, declarations, layouts, module_mounts,
+                            libraries, module_index, element, true, false, false, true)
+                        let byte_element = if let present(Scalar.U8) = resolved_elem.scalar() { true } else { false }
+                        if !byte_element, let present(se) = store.slice_element_from_data(resolved_elem) {
+                            parameters.push(store.backing_view(SliceBacking.Anonymous, se))
+                        } else { parameters.push(store.byte_slice_pointer(PointerAccess.Mut)) }
                     }
                     continue
                 }

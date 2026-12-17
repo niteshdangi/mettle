@@ -10,6 +10,7 @@ import super.loans.{ LoanMode, PlacePath, PlaceRoot }
 import super.places.{ loan_place, safe_view_operand }
 import super.value_checks.is_immutable_static_decl
 import super.body_checking.export_body_detail
+import super.receiver_calls.require_index_deref_mut
 import super.super.assembly
 import super.erasure.{ erased_argument, store_erased_shape }
 import super.store_support.{ is_mutable_slice_value, require_value_type, store_deref_info, store_enum_id, store_index_info, store_is_bytes, store_product_id, store_scalar, store_to_data_type, store_tuple_components, store_unify, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar }
@@ -1106,6 +1107,18 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
             if let present(lt) = local_type, is_mutable_slice_value(context, body, init_cursor, lt) {
                 let _ = body.mut_slice_locals.insert(index + 0usize)
             }
+            // `let view: mut [T] = mut values[..]` views a writable array as a mutable slice.
+            if is_mut_ref, let present(ValueType.TrackedSlice(_, _)) = local_type, !body.mut_slice_locals.contains(index) {
+                var lender = ungroup(parsed, child(parsed, node(parsed, init_cursor), 0u32))
+                if node(parsed, lender).kind.is(NodeKind.Index) {
+                    lender = ungroup(parsed, child(parsed, node(parsed, lender), 0u32))
+                }
+                if let present(place) = try checked_place(context, mut body, lender),
+                    place.target.writable && !place.read_only,
+                    let present(ValueType.Array(_)) = place.target.scalar {
+                    let _ = body.mut_slice_locals.insert(index + 0usize)
+                }
+            }
             let declared_safe_view = if count == 3u32 {
                 var ann = node(parsed, child(parsed, item, 1u32))
                 while ann.kind.is(NodeKind.TypeSources) || ann.kind.is(NodeKind.TypeGroup) {
@@ -1293,7 +1306,14 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                         let oname = context.declarations[app.origin.module_index].products[app.origin.index].name.as_slice(),
                         oname == b"List" || oname == b"Deque" {
                         Binding.ListIndex(prod)
-                    } else { throw unsupported(target.span) }
+                    } else {
+                        try require_index_deref_mut(context, prod, target.span)
+                        throw unsupported(target.span)
+                    }
+                },
+                present(ValueType.RegionProduct(prod, _)) => {
+                    try require_index_deref_mut(context, prod, target.span)
+                    throw unsupported(target.span)
                 },
                 present(ValueType.TrackedSlice(SliceElement.Byte, _) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) =>
                     if can_write_field_slice { Binding.MutableSliceIndex }
@@ -1322,7 +1342,11 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                 if simple { expected } else { none })
             if let present(place) = place_opt.as_view() {
                 if place.read_only { throw CheckError(CheckPhase.Ownership, target.span, "cannot write through a read parameter") }
-                let is_mut_slice = if let Binding.MutableSliceIndex = indexed { true } else { false }
+                // A `let` binding of a mutable slice (`list.as_mut_slice()`, `mut values[..]`) writes through its view.
+                let is_mut_slice = if let Binding.MutableSliceIndex = indexed { true }
+                    else if root_base.index == base.index, !place.path.root.parameter, let present(ValueType.TrackedSlice(_, _)) = base_val {
+                        body.mut_slice_locals.contains(place.path.root.index)
+                    } else { false }
                 if !place.target.writable && !is_mut_slice {
                     throw CheckError(CheckPhase.Type, target.span, "cannot assign immutable binding more than once")
                 }

@@ -137,15 +137,24 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
             let value = if entry.owned {
                 let consumed = try builder.consume_local(source_slot, span)
                 try builder.take_value(consumed, span)
-            } else if builder.types.as_place(fty).is_present() {
+            } else if builder.types.is_place(fty) {
+                // A view capture: the field holds the source's place (`as_place` maps a value to
+                // its place type, so it cannot tell whether a type already is one).
                 let raw = if entry.parameter {
                     try parameter_value(mut builder, expressions, signature, entry.source, span)
                 } else {
                     let pos = try builder.local_position(source_slot, span)
-                    builder.locals[pos].value
+                    let held = builder.locals[pos].value
+                    if expressions.local_is_taken(source_slot) || held.root.is_present() {
+                        builder.blocks[builder.current].locals.push(LocalEvent.Read(source_slot, span))
+                    }
+                    held
                 }
-                if builder.types.as_place(raw.value_type).is_present() { raw }
-                else {
+                if builder.types.is_place(raw.value_type) { raw }
+                else if raw.root.is_present() {
+                    let writable = if let present((_, PointerAccess.Mut)) = builder.types.place_of(fty) { true } else { false }
+                    try builder.read_value(raw, span, writable)
+                } else {
                     try builder.address(raw, span)
                     try builder.pop_value(span)
                 }
@@ -1320,11 +1329,21 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
             }
             if let present(borrowed) = method_receiver {
                 let base = child(parsed, callee, 0usize)
-                let recv_writable = if let present(t) = call_sig_opt,
+                // A method reached through `Deref`/`DerefMut`: the member records the projecting call,
+                // which takes the borrowed receiver and yields the method's receiver.
+                let projector = if callee.kind.is(NodeKind.Field),
+                    let present(member_fact) = expressions.expression(child(parsed, callee, 1usize)),
+                    let present(Binding.Function(found)) = member_fact.binding,
+                    checked[found.module_index].functions[found.index].parameters.len() == 1usize { present(found) } else { none }
+                let recv_sig = if projector.is_present() { projector } else { call_sig_opt }
+                let recv_writable = if let present(t) = recv_sig,
                     !checked[t.module_index].functions[t.index].parameters.is_empty() {
                     let pty = checked[t.module_index].functions[t.index].parameters[0usize]
                     builder.types.stored_type(pty).is_present() && !builder.types.is_read_place(pty)
                 } else { false }
+                if projector.is_present() {
+                    builder.work.push(Work.Call(child(parsed, callee, 1usize), 1usize))
+                }
                 builder.work.push(Work.Borrow(borrowed, parsed.nodes[base.index as usize].span, recv_writable))
             } else if let present(base) = value_receiver { builder.work.push(Work.Evaluate(base)) }
             if let present(pointer) = raw_receiver { builder.work.push(Work.Evaluate(pointer)) }

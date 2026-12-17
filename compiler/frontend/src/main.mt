@@ -1557,6 +1557,29 @@ extend<region r> Context<region r> {
         false
     }
 
+    // Whether the parameter at `index` (the receiver first, if the function has one) is declared `mut`.
+    fn declared_mut_parameter(index: usize): bool {
+        let scope = read self.declarations[self.owner.module_index]
+        if self.owner.index >= scope.parameter_owners.len() { return false }
+        let origin = scope.parameter_owners[self.owner.index]
+        if origin >= scope.function_headers.len() { return false }
+        let header = read scope.function_headers[origin]
+        var position = index
+        if let present(mr) = header.method_receiver {
+            if index == 0usize {
+                return if let interfaces.Receiver.Mut = mr.access { true } else { false }
+            }
+            position = index - 1usize
+        }
+        if position >= header.parameters.len() { return false }
+        let parsed = read self.source.syntax
+        let parameter = node(parsed, header.parameters[position])
+        let present(operation) = parameter.operation else { return false }
+        let word = parsed.tokens[operation as usize].span
+        let bytes = self.source.bytes.as_slice()
+        read bytes[word.begin as usize..word.end as usize] == b"mut"
+    }
+
     fn declared_error(): DataType? {
         let scope = read self.declarations[self.owner.module_index]
         if let present(kind) = scope.async_functions.get(self.owner.index) {
@@ -1626,8 +1649,10 @@ extend<region r> Context<region r> {
         let exclusive_descriptor = self.types.store.exclusive_byte_descriptor_of(parameter).is_present()
         let anon_mut_bytes = self.types.store.mutable_bytes_of(parameter).is_present() ||
             (if let present(PointerAccess.Mut) = self.types.store.byte_slice_pointer_of(parameter) { true } else { false })
+        // `mut xs: [T]` shares the tracked slice type of `read xs: [T]`; its declaration makes it writable.
+        let mut_tracked_slice = self.types.store.tracked_slice_of(parameter).is_present() && self.declared_mut_parameter(index)
         present(Local(present(ValueType.from_data(self.types.store, parameter)), Binding.Parameter(index),
-            anon_mut_bytes || exclusive_descriptor ||
+            anon_mut_bytes || exclusive_descriptor || mut_tracked_slice ||
                 (self.types.store.stored_type(parameter).is_present() && !self.types.store.is_read_place(parameter))))
     }
 }
