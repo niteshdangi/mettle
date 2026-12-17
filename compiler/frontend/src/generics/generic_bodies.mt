@@ -213,7 +213,7 @@ internal fn generic_signature(mut store: mettle_types.TypeStore, read bytes: [u8
                 else if spelling == b"Transferable" { transferable = true }
                 else if spelling == b"Shareable" { shareable = true }
                 else if spelling == b"Thin" { thin = true }
-                else if spelling == b"Unpin" { unpin = true }
+                else if spelling == b"Unpin" || spelling == b"core.marker.Unpin" { unpin = true }
                 else if spelling == b"Freeze" { freeze = true }
                 else if spelling == b"Copy" { copyable = true; nominal.push(id) }
                 else { nominal.push(id) }
@@ -246,7 +246,7 @@ internal fn generic_signature(mut store: mettle_types.TypeStore, read bytes: [u8
                     else if spelling == b"Transferable" { bounds[slot].transferable = true }
                     else if spelling == b"Shareable" { bounds[slot].shareable = true }
                     else if spelling == b"Thin" { bounds[slot].thin = true }
-                    else if spelling == b"Unpin" { bounds[slot].unpin = true }
+                    else if spelling == b"Unpin" || spelling == b"core.marker.Unpin" { bounds[slot].unpin = true }
                     else if spelling == b"Freeze" { bounds[slot].freeze = true }
                     else {
                         if spelling == b"Copy" { bounds[slot].copyable = true }
@@ -2023,6 +2023,11 @@ fn check_generic_projection<region r>(read context: Context<region r>, read sign
             let regions = List<usize>()
             var equalities = Map<usize, Pointee>()
             try context.declarations[contract.module_index].interfaces.complete_bound_arguments(contract.index, slot + 0usize, mut positional, annotation.span)
+            // A defaulted `Rhs = Self` parameter names the projected type parameter itself.
+            for completed in supplied_generics.len()..positional.len() {
+                let default_slot = positional[completed]
+                supplied_generics.push(GenericType.Store(context.types.store.find_generic_param(default_slot).or_panic()))
+            }
             try require_abstract_interface(signature.bounds[slot],
                 super.super.InterfaceRequirement(slot + 0usize, contract, take positional, take concrete_positional,
                     take equalities, Map<usize, super.super.RegionalEquality>(), Map<usize, usize>()), regions.as_slice(), annotation.span)
@@ -2081,7 +2086,8 @@ fn check_generic_projection<region r>(read context: Context<region r>, read sign
                     let op_b = read source.bytes[op_span.begin as usize..op_span.end as usize]
                     (op_b == b"mut", op_b == b"read", op_b == b"take")
                 } else { (false, false, false) }
-                let required = if read source.bytes[formal_ann.span.begin as usize..formal_ann.span.end as usize] == b"Self" {
+                let self_formal = read source.bytes[formal_ann.span.begin as usize..formal_ann.span.end as usize] == b"Self"
+                let required = if self_formal {
                     GenericType.Store(context.types.store.find_generic_param(slot).or_panic())
                 } else if formal_ann.kind.is(NodeKind.TypeName) && formal_ann.children.end - formal_ann.children.begin == 1u32,
                     let present(param_slot) = table.parameter_slot(contract.index, try name(source.bytes.as_slice(), source.syntax, formal_ann)),
@@ -2111,7 +2117,15 @@ fn check_generic_projection<region r>(read context: Context<region r>, read sign
                 let operand = child(parsed, arguments, (position + arg_offset) as u32)
                 let actual = try check_generic_value(context, signature, parameters, mut moved, operand, false, taking_param,
                     if let present(scalar) = gt_scalar(required) { present(scalar) } else { none })
-                try require_generic_type(context.types.store, actual, required, node(parsed, operand).span)
+                // A `read other: Self` (or `mut`) parameter also takes the projected parameter's own view.
+                let accepted = if self_formal && is_read_param, let GenericType.Store(atid) = actual,
+                    let present(view_slot) = context.types.store.read_generic_param_slot(atid), view_slot == slot {
+                    actual
+                } else if self_formal && is_mut_param, let GenericType.Store(atid) = actual,
+                    let present(view_slot) = context.types.store.mut_generic_param_slot(atid), view_slot == slot {
+                    actual
+                } else { required }
+                try require_generic_type(context.types.store, actual, accepted, node(parsed, operand).span)
             }
             let result = node(source.syntax, shape.result)
             let ok_type = if read source.bytes[result.span.begin as usize..result.span.end as usize] == b"Self" {

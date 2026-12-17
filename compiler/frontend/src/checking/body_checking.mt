@@ -182,6 +182,15 @@ fn tuple_expression<region r>(read context: Context<region r>, mut body: Body, i
         return result
     }
     let existing_prod = context.declarations[context.owner.module_index].product_applications.get(item.span.begin)
+    // A tuple expression's span names the tuple of whichever specialization demanded it last, so a
+    // specialized body derives its tuple from the operands instead (`(guard, TimedOut(false))` per `T`).
+    // A `none` operand is typed only by a later join, which the span's tuple keeps.
+    var none_operand = false
+    for index in item.children.begin..item.children.end {
+        if node(parsed, parsed.children[index as usize]).kind.is(NodeKind.None) { none_operand = true }
+    }
+    let generic_context = !none_operand && (!context.type_arguments.is_empty() ||
+        context.declarations[context.owner.module_index].member_substitutions.contains_key(context.owner.index))
     let expected_prod = match expected_value {
         present(ValueType.Product(p)) => present(p),
         present(ValueType.Store(tid)) => store_product_id(context, tid),
@@ -197,7 +206,7 @@ fn tuple_expression<region r>(read context: Context<region r>, mut body: Body, i
             join_tuple_products(context, *existing, product).is_present() {
             present(*existing)
         } else { present(product) }
-    } else if let present(existing) = existing_prod {
+    } else if let present(existing) = existing_prod, !generic_context {
         present(*existing)
     } else { none }
     let present(product) = resolved_product else {
@@ -209,7 +218,11 @@ fn tuple_expression<region r>(read context: Context<region r>, mut body: Body, i
                 components.push(ValueType.Store(context.types.store.unresolved_none_id()))
                 continue
             }
-            let actual = try expression(context, mut body, operand, reachable && completes)
+            let actual = if generic_context {
+                try consuming_operand(context, mut body, operand, reachable && completes, none)
+            } else {
+                try expression(context, mut body, operand, reachable && completes)
+            }
             let present(val) = actual else { completes = false; continue }
             let comp = match val {
                 ValueType.Concrete(s) => present(ValueType.Concrete(s)),
@@ -233,6 +246,18 @@ fn tuple_expression<region r>(read context: Context<region r>, mut body: Body, i
             components.push(c)
         }
         if !completes { return none }
+        if generic_context, let present(key) = super.super.types.type_resolution.tuple_key_from_values(context.types.store, components.as_slice()),
+            let present(found) = context.tuples.get(key) {
+            let tuple_product = *found
+            let found_state = read context.layouts[tuple_product.module_index][tuple_product.index]
+            if !found_state.value_eligible && found_state.layout.is_none() &&
+                !owned_product_value(context.types.store, context.declarations, context.layouts, tuple_product) {
+                throw unsupported(item.span)
+            }
+            let result = present(ValueType.Product(tuple_product))
+            body.record(id, Fact(result, present(Binding.Construct(tuple_product)), none))
+            return result
+        }
         body.product_demand = present(ProductDemand.TupleExpr(context.owner.module_index, id, take components, item.span))
         throw unsupported(item.span)
     }

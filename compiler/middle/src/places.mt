@@ -697,6 +697,15 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
         Work.SliceIndex(span, writable) => {
             let index = try builder.pop_value(span)
             let base = try builder.pop_value(span)
+            // A slice binding initialized by borrowing an array still holds the array place: index it in place.
+            if !writable, let present((array, access)) = builder.types.array_place(base.value_type) {
+                let place = builder.types.place(Pointee.Scalar(array.element), access)
+                builder.emit_value(Operation.IndexArray(array, base.slot, index.slot, try index.scalar(span)), place, span)
+                let address = try builder.pop_value(span)
+                let value = try builder.load(address, span)
+                builder.values.push(value)
+                return
+            }
             let element = if let present(el) = builder.types.slice_element_of(base.value_type) { el }
                 else if builder.types.byte_slice_pointer_of(base.value_type).is_present() { DataType.from_scalar(Scalar.U8) }
                 else { throw LoweringError.Inconsistent(span) }

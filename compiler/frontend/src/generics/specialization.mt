@@ -1305,6 +1305,27 @@ internal fn require_generic_bounds(read bounds: GenericBounds, unsized: bool, is
     }
 }
 
+// A result whose application names the body's own parameters (`Wrap<(T, Flag)>`, `ExtractIf<region self, T, A, F>`)
+// is deferred as Unit in the template's signature; a specialized body expects that application of its arguments.
+internal fn specialized_body_result<region r>(read context: Context<region r>, declared: DataType): DataType {
+    if !declared.is_scalar(Scalar.Unit) { return declared }
+    let scope = read context.declarations[context.owner.module_index]
+    if context.type_arguments.is_empty() && !scope.member_substitutions.contains_key(context.owner.index) { return declared }
+    if context.owner.index >= scope.parameter_owners.len() { return declared }
+    let origin = scope.parameter_owners[context.owner.index]
+    if origin >= scope.function_headers.len() { return declared }
+    let parsed = read context.source.syntax
+    let annotation = node(parsed, scope.function_headers[origin].result)
+    if !annotation.kind.is(NodeKind.TypeApply) { return declared }
+    if let success(GenericArgument.Store(tid)) = capture generic_call_argument(context, annotation) {
+        let candidate = DataType.Store(tid)
+        // An application it cannot resolve comes back as a byte placeholder, which is no result.
+        if !candidate.is_scalar(Scalar.U8) && !candidate.is_scalar(Scalar.Unit) &&
+            context.types.store.product_of(candidate).is_present() { return candidate }
+    }
+    declared
+}
+
 internal fn generic_call_argument<region r>(read context: Context<region r>, annotation: SyntaxNode): GenericArgument throws CheckError {
     let owner = context.owner.module_index
     let parsed = read context.source.syntax
@@ -1316,6 +1337,12 @@ internal fn generic_call_argument<region r>(read context: Context<region r>, ann
             let present(signature) = scope.function_headers[origin].generics.as_view(),
             let present(index) = try generic_parameter(bytes, parsed, annotation, signature.names) {
             return context.type_arguments[index]
+        }
+        // `F.Assoc` or `F.(I).Assoc` over a generic parameter: the argument's associated type.
+        if origin < scope.function_headers.len(),
+            let present(signature) = scope.function_headers[origin].generics.as_view(),
+            let present(projected) = projection_unit_result(context, owner, signature, context.type_arguments, annotation) {
+            return GenericArgument.Store(projected.id())
         }
     }
     if annotation.kind.is(NodeKind.TypeName) && annotation.children.end - annotation.children.begin == 1u32,
@@ -1482,6 +1509,21 @@ internal fn generic_call_argument<region r>(read context: Context<region r>, ann
     }
     if annotation.kind.is(NodeKind.TypeGroup) {
         return try generic_call_argument(context, node(parsed, child(parsed, annotation, 0u32)))
+    }
+    // A tuple naming the body's parameters (`(T, Flag)`) is the tuple of its resolved components.
+    if annotation.kind.is(NodeKind.TypeTuple) && annotation.children.end > annotation.children.begin &&
+        (!context.type_arguments.is_empty() || context.declarations[owner].member_substitutions.contains_key(context.owner.index)) {
+        var components = List<ValueType>()
+        for ci in annotation.children.begin..annotation.children.end {
+            let component = try generic_call_argument(context, node(parsed, parsed.children[ci as usize]))
+            let GenericArgument.Store(ctid) = component else { throw unsupported(annotation.span) }
+            components.push(ValueType.from_data(context.types.store, DataType.Store(ctid)))
+        }
+        if let present(key) = tuple_key_from_values(context.types.store, components.as_slice()),
+            let present(found) = context.tuples.get(key) {
+            return GenericArgument.Store(context.types.store.product_data(*found).id())
+        }
+        throw unsupported(annotation.span)
     }
     if annotation.kind.is(NodeKind.TypeSources) || annotation.kind.is(NodeKind.TypeBorrow) {
         return GenericArgument.Store(context.types.store.thin_pointer_id(mettle_types.ThinPointer(PointerAccess.Read, Pointee.Scalar(Scalar.U8))))
@@ -1768,17 +1810,18 @@ fn direct_callback_argument<region r>(read context: Context<region r>, mut body:
         if arity < 2u32 || arity > 5u32 { throw unsupported(item.span) }
         let has_mode = node(parsed, child(parsed, item, 0u32)).kind.is(NodeKind.Modifier)
         let offset = has_mode as u32
-        var mode_taking = taking
+        let mode_taking = taking
+        var owned_capture_refused = false
         // Only an explicit `take fn` closure owns its captures; satisfying a `take fn`
         // bound alone consumes the environment, whose plain captures stay views.
         var capture_taking = false
         if has_mode {
             let mode = node(parsed, child(parsed, item, 0u32)).span
             let mode_sp = read bytes[mode.begin as usize..mode.end as usize]
-            if mode_sp == b"take" && !taking {
-                throw CheckError(CheckPhase.Type, item.span, "callable does not satisfy its declared invocation mode")
-            }
-            if mode_sp == b"take" { mode_taking = true; capture_taking = true }
+            // An owned-capture closure stays repeatedly callable when the bound does not consume
+            // it, as long as no capture is an owned value its body could consume (checked below).
+            if mode_sp == b"take" { capture_taking = true }
+            if mode_sp == b"take" && !taking { owned_capture_refused = true }
             if mode_sp != b"take" && mode_sp != b"mut" && mode_sp != b"read" && mode_sp != b"unsafe" {
                 throw unsupported(mode)
             }
@@ -1914,6 +1957,9 @@ fn direct_callback_argument<region r>(read context: Context<region r>, mut body:
                     _ => { continue }
                 }
                 let is_owned = context.owns_value(captured.scalar)
+                if owned_capture_refused && is_owned {
+                    throw CheckError(CheckPhase.Type, item.span, "callable does not satisfy its declared invocation mode")
+                }
                 let moved = capture_taking && is_owned
                 if moved {
                     let _ = try take_owned_place(context, mut body, cap_node, cap_node, true, true)
@@ -1937,6 +1983,9 @@ fn direct_callback_argument<region r>(read context: Context<region r>, mut body:
             let present(val) = captured.scalar else { throw unsupported(node(parsed, cap_node).span) }
             let present(base_dt) = capture_data_type(context, mut body, val) else { throw unsupported(node(parsed, cap_node).span) }
             let is_owned = context.owns_value(captured.scalar)
+            if owned_capture_refused && is_owned {
+                throw CheckError(CheckPhase.Type, item.span, "callable does not satisfy its declared invocation mode")
+            }
             let is_written = written_captures.contains(cap_name)
             let cap_dt = if !capture_taking && (is_owned || is_written) && context.types.store.as_place(base_dt).is_none() {
                 let acc = if is_written { PointerAccess.Mut } else { PointerAccess.Read }
@@ -2442,7 +2491,15 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
             },
             GenericType.DependentProduct(origin, slot) => {
                 if inferred[slot].is_none() {
-                    let actual = try expression(context, mut body, argument, reachable && completes)
+                    // A `read` parameter views a named place (`raw_waker_from_shared(handle)` inside a
+                    // `read handle` body); evaluating the name as a value would move out of it.
+                    let viewed_place = index < generic.takes.len() && !generic.takes[index] && {
+                        let kind = node(parsed, ungroup(parsed, argument)).kind
+                        kind.is(NodeKind.Name) || kind.is(NodeKind.Field)
+                    }
+                    let actual = if viewed_place {
+                        try place_argument(context, mut body, argument, reachable && completes, true)
+                    } else { try expression(context, mut body, argument, reachable && completes) }
                     let actual_prod: ProductId? = match actual {
                         present(ValueType.Product(prod)) | present(ValueType.ReadProduct(prod)) => present(prod),
                         present(ValueType.Store(tid)) => context.types.store.product_of(DataType.Store(tid)),
@@ -3072,6 +3129,18 @@ internal fn bound_instance_method<region r>(read context: Context<region r>, rea
         let witness = try table.read_instance(contract.index, product, member.span)
         return table.witness_method(witness, method)
     }
+    // A `read value: T` (or by-value) parameter calls the method of the bound that declares it, even when the
+    // concrete type has another interface method of the same name (`Debug.fmt` beside `Display.fmt`).
+    let shared_slot = if let GenericType.Store(p_tid) = parameter {
+        if let present(i) = context.types.store.read_generic_param_slot(p_tid) { present(i) }
+        else { context.types.store.generic_param_slot(p_tid) }
+    } else { none }
+    if let present(index) = shared_slot,
+        let present((contract, _)) = try typed_bound_method(context.declarations, signature.bounds[index], method, member.span),
+        let success(witness) = capture context.declarations[contract.module_index].interfaces.read_instance(contract.index, product, member.span),
+        let present(target) = context.declarations[contract.module_index].interfaces.witness_method(witness, method) {
+        return present(target)
+    }
     let GenericType.ReadInterface(bound) = parameter else { return none }
     let bound_table = read context.declarations[bound.module_index].interfaces
     if let success(witness) = capture bound_table.read_instance(bound.index, product, member.span),
@@ -3098,9 +3167,34 @@ internal fn default_witness_method<region r>(read context: Context<region r>, re
         if context.declarations[definition.module_index].interfaces.abstract_methods(definition.index).contains_key(method) {
             return none
         }
+        // A super-interface method the witness does not carry (a generic implementation's own method):
+        // resolve it like any other receiver call on `Self`.
+        if ancestor_declares_method(context.declarations, definition, method) { return none }
         throw CheckError(CheckPhase.Type, member.span, "method is not declared by this interface")
     }
     present(target)
+}
+
+fn ancestor_declares_method(read declarations: List<Declarations>, definition: interfaces.InterfaceId,
+    read method: List<u8>): bool {
+    var queue = List<(usize, usize)>()
+    for edge in declarations[definition.module_index].interfaces.parents(definition.index) {
+        queue.push((edge.contract.module_index, edge.contract.index))
+    }
+    var seen = Set<(usize, usize)>()
+    var cursor = 0usize
+    while cursor < queue.len() {
+        let (pm, pi) = queue[cursor]
+        cursor += 1usize
+        if !seen.insert((pm, pi)) { continue }
+        let table = read declarations[pm].interfaces
+        if let present(contracts) = table.typed_methods(pi), contracts.contains_key(method) { return true }
+        if table.abstract_methods(pi).contains_key(method) || table.read_contract(pi, method).is_present() { return true }
+        for edge in table.parents(pi) {
+            queue.push((edge.contract.module_index, edge.contract.index))
+        }
+    }
+    false
 }
 
 internal fn scalar_witness_method<region r>(read context: Context<region r>, scalar: Scalar, read place: CheckedPlace?,
@@ -3222,6 +3316,78 @@ fn value_to_data(mut store: mettle_types.TypeStore, value: ValueType): DataType 
         ValueType.RawBytePointer(id, _) => store.raw_byte_pointer(id),
         _ => panic("unsupported specialization result value")
     }
+}
+
+// The existing application a parameter annotation written over the generic parameters
+// (`Slot<T>`, nested as in `Shared<Slot<T>>`) names at one instance.
+fn unit_parameter_product(read store: mettle_types.TypeStore, read sources: List<SourceModule>,
+    read declarations: List<Declarations>, owner: usize, read names: List<List<u8>>,
+    read arguments: [GenericArgument], target: SyntaxNode): ProductId? {
+    if !target.kind.is(NodeKind.TypeApply) { return none }
+    let decl_src = source_file(sources, owner)
+    let decl_parsed = read decl_src.syntax
+    let decl_bytes = decl_src.bytes.as_slice()
+    let head = node(decl_parsed, child(decl_parsed, target, 0u32))
+    let head_name_node: SyntaxNode? = if head.kind.is(NodeKind.TypeName) && head.children.end - head.children.begin == 1u32 {
+        present(node(decl_parsed, child(decl_parsed, head, 0u32)))
+    } else if head.kind.is(NodeKind.Name) {
+        present(head)
+    } else { none }
+    let present(hn) = head_name_node else { return none }
+    let success(sp) = take capture name(decl_bytes, decl_parsed, hn) else { return none }
+    var origin_opt: ProductId? = none
+    if let present(found) = declarations[owner].type_names.get(sp), let NominalType.Product(p) = *found {
+        origin_opt = present(p)
+    } else if let present(imp) = declarations[owner].imports.get(sp), let present(NominalType.Product(p)) = imp.nominal {
+        origin_opt = present(p)
+    }
+    let present(origin) = origin_opt else { return none }
+    let res_args = node(decl_parsed, child(decl_parsed, target, 1u32))
+    var wanted = List<TypeIdentity>()
+    for pos in res_args.children.begin..res_args.children.end {
+        let raw = node(decl_parsed, decl_parsed.children[pos as usize])
+        if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
+        let success(arg_ann) = capture generic_type_argument(decl_parsed, decl_parsed.children[pos as usize]) else { return none }
+        var resolved_ti: TypeIdentity? = none
+        if arg_ann.kind.is(NodeKind.TypeApply) {
+            if let present(inner) = unit_parameter_product(store, sources, declarations, owner, names, arguments, arg_ann) {
+                resolved_ti = present(TypeIdentity.Store(store.product_data(inner).id()))
+            }
+        } else if arg_ann.kind.is(NodeKind.TypeName) && arg_ann.children.end - arg_ann.children.begin == 1u32,
+            let success(asp) = take capture name(decl_bytes, decl_parsed, node(decl_parsed, child(decl_parsed, arg_ann, 0u32))) {
+            for ni in 0usize..names.len() {
+                if names[ni].as_slice() == asp.as_slice() && ni < arguments.len() {
+                    resolved_ti = arguments[ni].find_identity(store)
+                    break
+                }
+            }
+            if resolved_ti.is_none(), let present(sc) = primitive_scalar(asp.as_slice()) {
+                resolved_ti = store.find_identity_named(Pointee.Scalar(sc))
+            }
+            if resolved_ti.is_none(), let present(found) = declarations[owner].type_names.get(asp) {
+                match *found {
+                    NominalType.Product(p) => { resolved_ti = store.find_identity_named(Pointee.Product(p)) },
+                    NominalType.Enumeration(e) => { resolved_ti = store.find_identity_named(Pointee.Enumeration(e)) },
+                    _ => {}
+                }
+            }
+        }
+        let present(ti) = resolved_ti else { return none }
+        wanted.push(ti)
+    }
+    if wanted.is_empty() { return none }
+    let candidates = read declarations[origin.module_index].products
+    for ci in 0usize..candidates.len() {
+        if let present(app) = candidates[ci].application.as_view(),
+            app.origin.is(origin) && app.arguments.len() >= wanted.len() {
+            var eq = true
+            for wi in 0usize..wanted.len() {
+                if !same_type_identity(app.arguments[wi], wanted[wi]) { eq = false; break }
+            }
+            if eq { return present(ProductId(origin.module_index, ci)) }
+        }
+    }
+    none
 }
 
 internal fn intern_specialization(mut store: mettle_types.TypeStore, take request: Specialization, read sources: List<SourceModule>,
@@ -3458,6 +3624,11 @@ internal fn intern_specialization(mut store: mettle_types.TypeStore, take reques
                                 if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
                                 let success(arg_ann) = capture generic_type_argument(decl_parsed, decl_parsed.children[pos as usize]) else { all_ok = false; break }
                                 var resolved_ti: TypeIdentity? = none
+                                // A nested application argument (`Shared<Slot<T>>`) names its existing instance.
+                                if arg_ann.kind.is(NodeKind.TypeApply),
+                                    let present(inner) = unit_parameter_product(store, sources, declarations, owner, signature.names, arguments, arg_ann) {
+                                    resolved_ti = present(TypeIdentity.Store(store.product_data(inner).id()))
+                                }
                                 if arg_ann.kind.is(NodeKind.TypeName) && arg_ann.children.end - arg_ann.children.begin == 1u32,
                                     let success(sp) = take capture name(decl_bytes, decl_parsed, node(decl_parsed, child(decl_parsed, arg_ann, 0u32))) {
                                     for ni in 0usize..signature.names.len() {

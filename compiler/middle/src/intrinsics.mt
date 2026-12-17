@@ -4832,6 +4832,19 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
             } else {
                 builder.emit(Operation.Ext(ExtOp.make(3u8, DataType.from_scalar(dst), operand.slot)), dst, span)
             }
+        } else if let present(fact_ty) = value_type(mut builder.types, fact), builder.types.callable_of(fact_ty).is_present(), !fact_ty.is(operand.value_type) {
+            // A transmute into a function pointer retypes its operand; an integer address becomes a pointer first.
+            if let present(src) = operand.value_type.scalar() {
+                let address = if src.is(Scalar.Usize) { operand } else {
+                    builder.emit(Operation.Ext(ExtOp.make(22u8, DataType.from_scalar(Scalar.Usize), operand.slot)), Scalar.Usize, span)
+                    try builder.pop_value(span)
+                }
+                builder.emit_value(Operation.Ext(ExtOp.make(0u8, fact_ty, address.slot)), fact_ty, span)
+            } else if builder.types.callable_of(operand.value_type).is_present() || builder.types.pointer_of(operand.value_type).is_present() {
+                builder.emit_value(Operation.Ext(ExtOp.make(3u8, fact_ty, operand.slot)), fact_ty, span)
+            } else {
+                builder.values.push(operand)
+            }
         } else {
             builder.values.push(operand)
         }

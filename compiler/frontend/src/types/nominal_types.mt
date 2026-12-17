@@ -1087,6 +1087,12 @@ internal fn signature_type(read store: mettle_types.TypeStore, read sources: Lis
         }
         let inner = try signature_type(store, sources, declarations, layouts, mounts, libraries, module_index, syntax, true, false, false, allow_owned)
         if let present(payload) = store.copy_payload(inner) { return try read_optional_data(store, declarations, module_index, annotation.span, payload) }
+        // An optional raw pointer (`ptr<mut u8>?`) is the optional of that pointer type, the same
+        // type a generic `T?` result over the pointer names (`Deque<ptr<mut u8>>.pop_front()`).
+        if store.is_thin_pointer(inner) {
+            if let present(optional) = store.find_optional_data(mettle_types.CopyPayload.Store(inner.id())) { return optional }
+            if let present(tid) = declarations[module_index].typed_annotations.get(annotation.span.begin) { return DataType.Store(*tid) }
+        }
         return store.byte_slice_pointer(PointerAccess.Read)
     }
     if permits_aggregate && annotation.kind.is(NodeKind.TypeOutcome) {

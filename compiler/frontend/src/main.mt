@@ -1342,7 +1342,7 @@ type Body {
     recovered: List<ReportedError>
 }
 
-type CheckedPlace { path: PlacePath; target: Local; read_only: bool; borrowed_field: bool }
+type CheckedPlace { path: PlacePath; target: Local; read_only: bool; borrowed_field: bool; view_field: bool }
 
 fn place_key(binding: Binding): PlaceRoot? {
     match binding {
@@ -3404,7 +3404,7 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                 } else {
                     let expected = if node(context.source.syntax, function.declaration).kind.is(NodeKind.Constructor) {
                         ValueType.Concrete(Scalar.Unit)
-                    } else { ValueType.body_result(registry.store, function.result) }
+                    } else { ValueType.body_result(registry.store, generics.specialization.specialized_body_result(context, function.result)) }
                     (expected, false)
                 }
                 var more = List<ReportedError>()

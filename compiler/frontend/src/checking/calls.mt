@@ -947,6 +947,48 @@ fn contextual_interface_application<region r>(read context: Context<region r>, a
     (contract, take supplied)
 }
 
+// Binds the parameters of the generic product `target` from one of its field annotations written
+// as an application over them (`Shared<ResultSlot<T>>`) and the application `actual` the argument has.
+fn bind_field_application<region r>(read context: Context<region r>, target: ProductId, annotation: SyntaxNode,
+    actual: ProductId, mut inferred: List<TypeIdentity?>): Unit {
+    if !annotation.kind.is(NodeKind.TypeApply) || annotation.children.end - annotation.children.begin != 2u32 { return }
+    let present(app) = context.declarations[actual.module_index].products[actual.index].application.as_view() else { return }
+    let source = source_file(context.sources, target.module_index)
+    let head = node(source.syntax, child(source.syntax, annotation, 0u32))
+    var origin_opt: ProductId? = none
+    if let success(present(NominalType.Product(found))) = capture annotation_nominal(context.sources, context.declarations,
+        context.package_mounts[context.sources[target.module_index].package_index], context.libraries, target.module_index, head) {
+        origin_opt = present(found)
+    }
+    let present(origin) = origin_opt else { return }
+    if !app.origin.is(origin) { return }
+    let args = node(source.syntax, child(source.syntax, annotation, 1u32))
+    var slot = 0usize
+    for pos in args.children.begin..args.children.end {
+        let raw = node(source.syntax, source.syntax.children[pos as usize])
+        if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
+        if raw.kind.is(NodeKind.TypeArgument) && raw.children.end - raw.children.begin == 2u32 { continue }
+        let argument = if raw.kind.is(NodeKind.TypeArgument) && raw.children.end - raw.children.begin == 1u32 {
+            node(source.syntax, child(source.syntax, raw, 0u32))
+        } else { raw }
+        if slot >= app.arguments.len() { return }
+        let identity = app.arguments[slot]
+        slot += 1usize
+        if argument.kind.is(NodeKind.TypeName) && argument.children.end - argument.children.begin == 1u32 {
+            let spelling = read source.bytes.as_slice()[argument.span.begin as usize..argument.span.end as usize]
+            let parameters = read context.declarations[target.module_index].products[target.index].parameters
+            for index in 0usize..parameters.len() {
+                if parameters[index].name.as_slice() == spelling && inferred[index].is_none() {
+                    inferred[index] = present(identity)
+                    break
+                }
+            }
+        } else if let present(inner) = context.types.store.product_of(DataType.Store(identity.id())) {
+            bind_field_application(context, target, argument, inner, mut inferred)
+        }
+    }
+}
+
 fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode,
     id: NodeId, callee: SyntaxNode, arguments: SyntaxNode, reachable: bool, 
     expected_value: ValueType?, capturing: bool, projecting: bool): DirectCallTarget throws CheckError {
@@ -1029,6 +1071,8 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                         body.record(id, Fact(av, present(Binding.Ext(3u8, 0u8, a0, NodeId(0u32), NodeId(0u32))), none))
                         return DirectCallTarget.Checked(av)
                     }
+                    let (handled, view) = try array_view_witness_call(context, mut body, id, arguments, inner, m_sp.as_slice(), reachable)
+                    if handled { return DirectCallTarget.Checked(view) }
                     throw CheckError(CheckPhase.Type, callee.span, "unresolved interface witness method")
                 }
         } else {
@@ -1109,6 +1153,8 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                             body.record(id, Fact(av, present(Binding.Ext(3u8, 0u8, a0, NodeId(0u32), NodeId(0u32))), none))
                             return DirectCallTarget.Checked(av)
                         }
+                        let (handled, view) = try array_view_witness_call(context, mut body, id, arguments, inner, m_sp.as_slice(), reachable)
+                        if handled { return DirectCallTarget.Checked(view) }
                         throw CheckError(CheckPhase.Type, callee.span, "unresolved interface witness method")
                     }
                 } else {
@@ -1604,6 +1650,12 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
             context.declarations[target.module_index].products[target.index].parameters.len() > 0usize {
             if let present(app_id) = context.declarations[context.owner.module_index].product_applications.get(callee.span.begin) {
                 present(*app_id)
+            } else if let present(ValueType.Product(exp) | ValueType.RegionProduct(exp, _)) = expected_value,
+                let present(app) = context.declarations[exp.module_index].products[exp.index].application.as_view(),
+                app.origin.is(target) {
+                // The expected application fixes the arguments; a same-named parameter of the
+                // enclosing generic body must not stand in for the product's own parameter.
+                present(exp)
             } else {
                 let header = read context.declarations[target.module_index].products[target.index]
                 let param_count = header.parameters.len()
@@ -1679,6 +1731,20 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                                 }
                             }
                             if ti.is_present() { inferred[slot] = ti }
+                        }
+                    }
+                    // A field written over an application (`Shared<Slot<T>>`) binds the parameters
+                    // from the argument's application before any same-named outer parameter can.
+                    if matched_slot.is_none() && ann.kind.is(NodeKind.TypeApply) {
+                        let arg_id = child(parsed, arguments, fi as u32)
+                        if !node(parsed, arg_id).kind.is(NodeKind.NamedArgument),
+                            let success(present(actual)) = capture expression(context, mut body, arg_id, reachable, false, false, none, false, false, true) {
+                            let applied = match actual {
+                                ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.RegionProduct(p, _) => present(p),
+                                ValueType.Store(tid) => store_product_id(context, tid),
+                                _ => none
+                            }
+                            if let present(p) = applied { bind_field_application(context, target, ann, p, mut inferred) }
                         }
                     }
                     fi += 1usize
@@ -4291,4 +4357,28 @@ fn peek_static_arg_value<region r>(read context: Context<region r>, mut body: Bo
         }
     }
     none
+}
+
+// `T.(AsRef<[E]>).as_ref(value)` and `T.(Borrow<[E]>).borrow(value)` over an array or slice `T` view the
+// operand as a slice, as `value.as_slice()` does (`extend<T, const N: usize> [T; N] implements AsRef<[T]>`).
+fn array_view_witness_call<region r>(read context: Context<region r>, mut body: Body, id: NodeId, arguments: SyntaxNode,
+    inner: mettle_types.TypeId, read method: [u8], reachable: bool): (bool, ValueType?) throws CheckError {
+    if arguments.children.end - arguments.children.begin != 1u32 { return (false, none) }
+    if method != b"as_ref" && method != b"borrow" { return (false, none) }
+    if context.types.store.array_parts(inner).is_none() && !context.types.store.is_slice(inner) { return (false, none) }
+    let parsed = read context.source.syntax
+    let a0 = child(parsed, arguments, 0u32)
+    let av = try expression(context, mut body, a0, reachable, false, false, none, false, false, true)
+    let byte_view = present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static))
+    let res = match av {
+        present(ValueType.ByteArray(_)) => byte_view,
+        present(ValueType.Array(a)) => if a.element.is(Scalar.U8) { byte_view } else { av },
+        present(ValueType.Store(tid)) => {
+            if let present((elem_tid, _)) = context.types.store.array_parts(store_unwrap_view(context, tid).0),
+                let present(Scalar.U8) = store_scalar(elem_tid) { byte_view } else { av }
+        },
+        _ => av
+    }
+    body.record(id, Fact(res, present(Binding.Ext(3u8, 0u8, a0, NodeId(0u32), NodeId(0u32))), none))
+    (true, res)
 }

@@ -1551,7 +1551,6 @@ pub parent fn lower_binary<region r>(mut builder: Builder<region r>, read source
     let right = try builder.pop_value(at)
     let left = try builder.pop_value(at)
     let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(at) }
-    let present(scalar) = fact.scalar else { throw LoweringError.Inconsistent(at) }
     let op = try operator(source, item)
     if let present(Binding.EnumComparison(target)) = fact.binding {
         let parameters = read checked[target.module_index].functions[target.index].parameters
@@ -1605,6 +1604,8 @@ pub parent fn lower_binary<region r>(mut builder: Builder<region r>, read source
         try finish_byte_comparison(mut builder, left, right, at)
         return
     }
+    // An overloaded operator above may yield a product, which has no scalar fact; every other binary does.
+    let present(scalar) = fact.scalar else { throw LoweringError.Inconsistent(at) }
     if (op == b"==" || op == b"!=") &&
         (builder.types.is_byte_view_data(left.value_type) || builder.types.is_text_data(left.value_type) || builder.types.is_byte_view_data(right.value_type) || builder.types.is_text_data(right.value_type)) {
         let present(lhs) = try comparison_bytes(mut builder, checked, left, at) else { throw LoweringError.Unsupported(at) }

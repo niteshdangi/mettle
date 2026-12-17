@@ -477,6 +477,33 @@ fn bind_scalar_alias<region r>(read context: Context<region r>, mut body: Body, 
     true
 }
 
+// A binding annotation in a specialized generic body may name the body's type parameters
+// (`let empty: T? = none`), which signature resolution alone cannot see.
+fn binding_annotation_type<region r>(read context: Context<region r>, syntax: SyntaxNode): DataType throws CheckError {
+    let resolved = capture signature_type(context.types.store, context.sources, context.declarations, context.layouts, context.mounts,
+        context.libraries, context.owner.module_index, syntax, true, false, false, true)
+    match resolved {
+        success(v) => v,
+        failure(error) => {
+            let has_generic_context = !context.type_arguments.is_empty() ||
+                context.declarations[context.owner.module_index].member_substitutions.contains_key(context.owner.index)
+            var generic_ty: DataType? = none
+            if has_generic_context,
+                let success(GenericArgument.Store(tid)) = capture super.super.generics.specialization.generic_call_argument(context, syntax) {
+                let candidate = ValueType.from_data(context.types.store, DataType.Store(tid))
+                let bogus_fallback = syntax.kind.is(NodeKind.TypeApply) &&
+                    if let ValueType.Concrete(Scalar.U8) = candidate { true } else { false }
+                if !bogus_fallback { generic_ty = present(DataType.Store(tid)) }
+            }
+            if let present(found) = generic_ty {
+                found
+            } else {
+                throw error
+            }
+        }
+    }
+}
+
 internal fn check_binding<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode, id: NodeId,
     reachable: bool, byte_view: bool, expected_value: ValueType?): ValueType? throws CheckError {
     let bytes = context.source.bytes.as_slice()
@@ -619,8 +646,7 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
             let initializer = child(parsed, item, count - 2u32)
             let annotation = if count == 4u32 {
                 let syntax = node(parsed, child(parsed, item, 1u32))
-                let value = try signature_type(context.types.store, context.sources, context.declarations, context.layouts, context.mounts,
-                    context.libraries, context.owner.module_index, syntax, true, false, false, true)
+                let value = try binding_annotation_type(context, syntax)
                 present(ValueType.from_data(context.types.store, value))
             } else { none }
             let view = if let present(expected) = annotation { expected.is_byte_view() } else { false }
@@ -864,8 +890,7 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                     }
                 }
             } else {
-                let value = try signature_type(context.types.store, context.sources, context.declarations, context.layouts, context.mounts,
-                    context.libraries, context.owner.module_index, syntax, true, false, false, true)
+                let value = try binding_annotation_type(context, syntax)
                 if let present(product) = context.types.store.product_of(value),
                     context.layouts[product.module_index][product.index].region_field.is_present() {
                     var backing = SliceBacking.Anonymous
@@ -1376,7 +1401,7 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
         }
         let actual = try expression(context, mut body, rhs, reachable, false, false,
             if simple { found.scalar } else { none })
-        if place.read_only {
+        if place.read_only && !(simple && place.view_field) {
             if simple && !place.path.root.parameter && place.path.fields.is_empty() && !found.writable &&
                 !body.delayed_locals.contains(place.path.root.index) {
                 throw CheckError(CheckPhase.Type, item.span, "cannot assign immutable binding more than once")
@@ -1465,7 +1490,7 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
             throw CheckError(CheckPhase.Type, item.span, "assignment requires a value of type Never")
         }
         let delayed_init = simple && !place.path.root.parameter && body.delayed_locals.contains(place.path.root.index)
-        if !found.writable && !delayed_init {
+        if !found.writable && !delayed_init && !(simple && place.view_field) {
             throw CheckError(CheckPhase.Type, item.span, "cannot assign immutable binding more than once")
         }
         if simple && place.path.fields.is_empty(), let Binding.Local(slot) = found.binding {

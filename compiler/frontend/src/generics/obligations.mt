@@ -43,7 +43,7 @@ internal fn require_nominal_argument_bounds(read store: mettle_types.TypeStore, 
         let word = read definition.bytes[bound.span.begin as usize..bound.span.end as usize]
         if word == b"unsized" || word == b"Sized" || word == b"Static" ||
             word == b"Transferable" || word == b"Shareable" ||
-            word == b"Thin" || word == b"Unpin" || word == b"Freeze" { continue }
+            word == b"Thin" || word == b"Unpin" || word == b"core.marker.Unpin" || word == b"Freeze" { continue }
         if word == b"Copy" {
             if store.identity_is_text(argument) || store.identity_slice_element(argument).is_present() || store.identity_is_erased(argument) {
                 throw CheckError(CheckPhase.Type, span, "generic argument does not satisfy Copy")
@@ -555,14 +555,43 @@ internal fn check_generic_format_argument<region r>(read context: Context<region
     }
 }
 
+// A bound's plain (contract) method has no typed entry: find its declaration by name, through super-interfaces too.
+fn contract_bound_method<region r>(read context: Context<region r>, read bounds: GenericBounds,
+    read name: List<u8>): (interfaces.InterfaceId, NodeId)? throws CheckError {
+    if !has_resolved_obligations(bounds) { return none }
+    for requirement in generic_obligations(bounds) {
+        if !requirement.read_equalities.is_empty() { continue }
+        var pending = List<interfaces.InterfaceId>()
+        pending.push(requirement.contract)
+        var visited = Set<(usize, usize)>()
+        while let present(bound) = pending.pop() {
+            if !visited.insert((bound.module_index, bound.index)) { continue }
+            let table = read context.declarations[bound.module_index].interfaces
+            if table.read_contract(bound.index, name).is_present() {
+                let source = source_file(context.sources, bound.module_index)
+                let members = table.method_declarations(bound.index)
+                for position in 0usize..members.len() {
+                    let declaration = members[position]
+                    let shape = try interfaces.method_shape(source.bytes.as_slice(), source.syntax, node(source.syntax, declaration))
+                    if shape.name.as_slice() == name.as_slice() { return present((bound, declaration)) }
+                }
+            }
+            for parent in table.parents(bound.index) { pending.push(parent.contract) }
+        }
+    }
+    none
+}
+
 internal fn check_generic_mut_method<region r>(read context: Context<region r>, read signature: GenericSignature,
     read parameters: Map<List<u8>, usize>, mut moved: GenericMoves, index: usize, method: SyntaxNode,
     arguments: SyntaxNode, capturing: Span?, declared: (interfaces.InterfaceId, NodeId)? = none,
     allow_mut: bool = true): GenericType throws CheckError {
     let parsed = read context.source.syntax
     let spelling = try name(context.source.bytes.as_slice(), parsed, method)
-    let resolution = if declared.is_present() { declared }
+    let typed = if declared.is_present() { declared }
         else { try typed_bound_method(context.declarations, signature.bounds[index], spelling, method.span) }
+    let resolution = if typed.is_present() { typed }
+        else { try contract_bound_method(context, signature.bounds[index], spelling) }
     let present((contract, declaration)) = resolution else {
         throw CheckError(CheckPhase.Type, method.span, "method is not declared by this type parameter's bounds")
     }

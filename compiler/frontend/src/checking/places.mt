@@ -337,6 +337,9 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
     var path = PlacePath(root, List<usize>())
     var target = if mut_byte_self { Local(found.scalar, found.binding, true) } else { found }
     var borrowed_field = false
+    // The place is a stored read view field of an otherwise writable place: reading through it is
+    // read-only, but the field itself may be assigned another view (`self.current = parent`).
+    var view_field = false
     body.record(cursor, Fact(target.scalar, present(target.binding), none))
     while let present(step) = steps.pop() {
         let projection = node(parsed, step)
@@ -344,6 +347,7 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
             body.record(step, Fact(target.scalar, none, none))
             continue
         }
+        view_field = false
         if let present(ValueType.ReadByteProduct(_) | ValueType.ExclusiveByteDescriptor(_, _)) = target.scalar {
             return none
         }
@@ -461,8 +465,12 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
         let field_type = context.layouts[owner.module_index][owner.index].fields[index].field_type
         let mutable_field = if let present((_, _, PointerAccess.Mut)) = context.types.store.field_region_product_of(field_type) { true } else { false }
         borrowed_field = borrowed_field || mutable_field
+        let open_owner = !read_only && target.writable
         if mutable_field && !target.writable { read_only = true }
-        if let ValueType.ReadProduct(_) = value { read_only = true }
+        if let ValueType.ReadProduct(_) = value {
+            view_field = open_owner
+            read_only = true
+        }
         let member = index
         path.fields.push(member)
         let static_bytes = if let ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) = value { true } else { false }
@@ -491,7 +499,7 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
         target = Local(present(selected), binding, writable)
         body.record(step, Fact(target.scalar, present(target.binding), none))
     }
-    present(CheckedPlace(take path, target, read_only, borrowed_field))
+    present(CheckedPlace(take path, target, read_only, borrowed_field, view_field))
 }
 
 internal fn field_value_base<region r>(read context: Context<region r>, read body: Body, base: SyntaxNode): bool throws CheckError {

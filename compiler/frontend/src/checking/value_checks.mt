@@ -430,6 +430,22 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
                 let actual = try generic_call_argument(context, ann)
                 actual_types.push(actual)
             }
+            // A function type with no native callable contract (an aggregate result, as in
+            // `unsafe fn(ptr<mut u8>): RawWaker`) is an opaque code address, as for a plain function name.
+            if !body.required_constant, let present(ValueType.Store(etid)) = expected_value,
+                let present(pt) = context.types.store.thin_pointer_parts(etid),
+                let PointerAccess.Read = pt.access, pt.is_scalar_pointee(Scalar.U8),
+                inferred_callable(context, generic, actual_types.as_slice(),
+                    context.declarations[declaration.module_index].function_headers[declaration.index].unsafe_call).is_none() {
+                let address_res = substitute(context.types.store, generic.result, actual_types.as_slice(), context.layouts)
+                let address_err = if let present(abstract_err) = generic.error {
+                    substitute(context.types.store, abstract_err, actual_types.as_slice(), context.layouts)
+                } else { none }
+                body.specializations.push(Specialization(id, declaration,
+                    SpecializationArguments.Explicit(take actual_types, address_res, address_err, none, none), SpecializedEffect.Plain))
+                body.record(id, Fact(expected_value, none, none))
+                return expected_value
+            }
             let res_vt = if let present(contract) = inferred_callable(context, generic, actual_types.as_slice(),
                 context.declarations[declaration.module_index].function_headers[declaration.index].unsafe_call) {
                 ValueType.Callable(contract)
@@ -683,6 +699,13 @@ fn check_read_operand<region r>(read context: Context<region r>, mut body: Body,
                 body.record(input, Fact(res, bind, none))
                 body.record(id, Fact(res, bind, none))
                 return res
+            }
+            // `read *view` over a read product view (`read *self.waker`) reborrows the same view.
+            if let present(ValueType.ReadProduct(_)) = value {
+                let bind = present(Binding.Ext(26u8, 0u8, operand, NodeId(0u32), NodeId(0u32)))
+                body.record(input, Fact(value, bind, none))
+                body.record(id, Fact(value, bind, none))
+                return value
             }
             if value.is_none() {
                 body.record(id, Fact(none, none, none))
