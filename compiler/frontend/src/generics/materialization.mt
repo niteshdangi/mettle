@@ -1627,7 +1627,11 @@ fn resolve_substituted_target_type(read sources: List<SourceModule>, mut declara
             } else {
                 registry.store.optional_data(mettle_types.CopyPayload.Scalar(s))
             }
-        } else if let present((p, _)) = registry.store.product_place(res) { registry.store.optional_data(mettle_types.CopyPayload.ReadProduct(p)) } else if let present((e, place_access)) = registry.store.enumeration_place(res), let PointerAccess.Read = place_access { if declarations[e.module_index].enumerations[e.index].copyable { registry.store.optional_data(mettle_types.CopyPayload.Enumeration(e)) }
+        } else if let present((p, product_access)) = registry.store.product_place(res) {
+            // `(mut V from self)?` keeps the exclusive place; only a shared one is a read payload.
+            if let PointerAccess.Mut = product_access { registry.store.optional_data(mettle_types.CopyPayload.Store(res.id())) }
+            else { registry.store.optional_data(mettle_types.CopyPayload.ReadProduct(p)) }
+        } else if let present((e, place_access)) = registry.store.enumeration_place(res), let PointerAccess.Read = place_access { if declarations[e.module_index].enumerations[e.index].copyable { registry.store.optional_data(mettle_types.CopyPayload.Enumeration(e)) }
                 else { registry.store.optional_data(mettle_types.CopyPayload.ReadEnumeration(e)) } } else if registry.store.is_text_data(res) { registry.store.optional_data(mettle_types.CopyPayload.Text) } else if registry.store.is_outcome(res.id()) || registry.store.is_tuple(res.id()) || registry.store.is_optional(res.id()) || registry.store.outcome_of(res).is_present() {
             registry.store.optional_data(mettle_types.CopyPayload.Store(res.id()))
         } else {
