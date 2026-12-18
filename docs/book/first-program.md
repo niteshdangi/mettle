@@ -45,6 +45,14 @@ Hello, world!
 
 Change the last expression in `main` from `0` to `1` and run both commands again. The greeting stays the same, but the shell now reports `1`. A script can use that status to decide whether to continue, even if it never reads the greeting.
 
+## Reading a compiler error
+
+Change `io.print` to `io.prnit`, save the file and run `nylon check hello.ny`. The import still identifies the right module. The problem is the spelling of the member after the dot. Look at the source location in the first diagnostic and compare the name there with `print`. Fix it and check again.
+
+A successful check won’t print the greeting. Checking stops before execution. If the check succeeds but running fails while linking, the spelling is no longer the place to look. Check that the runtime and toolchain from [Installation](installation.md) are available.
+
+A comment starts with `//` and runs to the end of the line. You can put `//` before the call to `io.print` to silence the greeting without changing the exit status. Inside quotation marks those same two characters are ordinary text.
+
 ## Keep the executable
 
 `nylon run` builds the program in a temporary directory. To keep a copy, use `build` and give the executable a name with `-o`.

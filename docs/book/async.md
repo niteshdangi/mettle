@@ -4,6 +4,7 @@ A network operation can spend most of its time waiting for a peer. An async func
 
 ```nylon
 import std.task
+import std.io
 
 async fn count(): i32 {
     await task.yield_now();
@@ -18,13 +19,14 @@ async fn total(): i32 {
 fn main(): i32 {
     let pending = total()
     let tickets = task.block_on(take pending)
-    tickets - 12
+    io.print(f"Tickets: {tickets}\n")
+    0
 }
 ```
 
 The call to `total()` creates a future. At this point `pending` describes unfinished work. `block_on` takes the future and drives it to completion, giving the synchronous caller an integer.
 
-Inside `total`, `await count()` lets the outer calculation suspend when the inner one yields. Once `count` produces seven, addition can proceed. The program exits with zero.
+Inside `total`, `await count()` lets the outer calculation suspend when the inner one yields. Once `count` produces seven, addition can proceed. The program prints `Tickets: 12`.
 
 ## Two awaits in a row
 
@@ -32,7 +34,29 @@ If you write `let a = await count()` followed by `let b = await count()`, the se
 
 The [async echo example](../../tests/library/std/async_net_echo.ny) awaits a socket read and then uses its result to decide how many bytes to send. That ordering is necessary. Independent requests can instead be scheduled as separate tasks.
 
-Reference · [Futures, polling and task scopes](../reference/async.md)
+## What happens during a suspension?
+
+Follow `total` through a call to `block_on`.
+
+1. The executor polls the outer future. It reaches `await count()` and polls the inner future.
+2. `yield_now` arranges another poll and returns pending. The suspended computation remembers where to continue. The addition hasn’t run yet.
+3. On the next poll the yield completes. The inner future returns seven and `total` can finish in the same poll.
+
+A socket read might wait much longer. The executor can poll other ready tasks while it waits for a wakeup. A wakeup means “try again”. Another poll may still find no bytes available. A loop that spends seconds calculating without yielding can delay every other task on that executor thread.
+
+## What survives an await?
+
+Suppose the desk has read half a request from a socket. It knows how many bytes it has and where to put the next ones. When the read suspends, that information still has to exist somewhere.
+
+| Point in the operation | State needed on resumption |
+| --- | --- |
+| Waiting for the first byte | Connection and empty buffer |
+| Waiting for the rest of a line | Connection, buffer and used length |
+| Waiting to send the decision | Connection and encoded reply |
+
+A future can retain the values it will need after suspension. A borrow used on both sides of an `await` therefore matters for the entire wait. If you hold a mutex guard while awaiting a reply, a slow peer could prevent every other desk from reserving a seat.
+
+Use a short block to decide the booking under the lock. Copy the decision into a result that owns its data, leave the block and then await the write. This releases the lock promptly. It also creates a new question. What if the write fails after the booking has already been recorded?
 
 ---
 

@@ -3,6 +3,8 @@
 A loop that prints seat numbers needs both a starting number and a stopping rule. Compare the two ranges below.
 
 ```nylon
+import std.io
+
 fn main(): i32 {
     var count = 0
     for seat in 1..5 {
@@ -12,32 +14,56 @@ fn main(): i32 {
     for seat in 1..=5 {
         total += seat
     }
-    if count == 4 && total == 15 { 0 } else { 1 }
+    io.print(f"Count: {count}, sum: {total}\n")
+    0
 }
 ```
 
-`1..5` stops before 5. `1..=5` includes it. For array positions, `0usize..values.len()` excludes the first position outside the array. A range such as `4..2` is empty. It won’t count backwards.
+The program prints `Count: 4, sum: 15`. `1..5` stops before 5. `1..=5` includes it. For array positions, `0usize..values.len()` excludes the first position outside the array. A range such as `4..2` is empty. It won’t count backwards.
 
 ## Pulling one item at a time
 
-The price example called `next` explicitly. Each call advances the iterator and returns an optional. A `for` loop handles that repeated request and stops at `none`.
-
-In this fragment from the [iterator tests](../../tests/library/core/iter.ny), the counter records how many inputs the transformation has seen.
+The loop asks for an item and stops at `none`. Here’s how to make those requests yourself.
 
 ```nylon
-let pulls = core.cell.Cell.new(0)
-var lazy = iter.range(0, 100).map(fn(take x: i32): i32 {
-    pulls.set(pulls.get() + 1)
-    x * 3
-}).take_n(5usize)
+import std.io
+import core.iter
+import core.iter.Iterator
+
+fn main(): i32 {
+    var seats = iter.range(7, 9)
+    loop {
+        match take seats.next() {
+            present(n) => io.print(f"Seat {n}\n"),
+            none => { break }
+        }
+    }
+    0
+}
 ```
 
-Creating `lazy` leaves the counter at zero. Calling `next` once raises it to one. Counting the rest returns four and leaves the counter at five. The other 95 inputs never reach the closure.
+The first two calls return 7 and 8 wrapped in `present`. The third returns `none`. The binding is mutable because each call changes the position. Change the end to 7 and the loop exits on its first request.
 
-[An inclusive range ending at the largest i32](../../tests/source/run/collections/inclusive-range-end-does-not-overflow.ny)
+## Stop as soon as the answer is known
 
-Reference · [Iteration and ranges](../reference/iterators.md)
+A room has a hundred numbered seats. Your customer wants the first seat in the second row, starting at seat 11. Replace the loop in the second program with this one and change the range to `iter.range(1, 101)`.
+
+```nylon
+    loop {
+        match take seats.next() {
+            present(n) => {
+                if n >= 11 {
+                    io.print(f"Offer seat {n}\n")
+                    break
+                }
+            },
+            none => { break }
+        }
+    }
+```
+
+The call returning 11 advances the iterator before the loop breaks. Ask for another item afterwards and the answer is 12. The remaining seats haven’t been visited. The [closure chapter](closures.md) uses this property to charge a fee only for the prices a caller actually requests.
 
 ---
 
-[← Closures and captures](closures.md) · [Contents](README.md) · [Modules and visibility →](modules.md)
+[← Arrays, slices and collections](collections.md) · [Contents](README.md) · [Closures and captures →](closures.md)

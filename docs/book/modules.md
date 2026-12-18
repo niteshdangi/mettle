@@ -15,12 +15,16 @@ pub fn admit(free: i32, group: i32): i32 {
 ```nylon
 module booking
 
+import std.io
+
 fn main(): i32 {
-    if booking.admit(4, 4) == 4 { 0 } else { 1 }
+    let admitted = booking.admit(4, 4)
+    io.print(f"Admitted: {admitted}\n")
+    0
 }
 ```
 
-Run `nylon run main.ny` from that directory. `module booking` declares a child module. The name before the dot in `booking.admit` tells you where to look for the function.
+Run `nylon run main.ny` from that directory. Expect `Admitted: 4`. `module booking` declares a child module. The name before the dot in `booking.admit` tells you where to look for the function.
 
 ## Which names cross the boundary?
 
@@ -30,8 +34,6 @@ A directory module gives you room for more files. Move `booking.ny` to `booking/
 
 The [next chapter](packages.md) makes the booking rule available to a second program with its own entry point.
 
-Reference · [Paths, imports and visibility](../reference/modules.md)
-
 ---
 
-[← Iterators and ranges](iteration.md) · [Contents](README.md) · [Packages and dependencies →](packages.md)
+[← Project · Manage a task list](queue.md) · [Contents](README.md) · [Packages and dependencies →](packages.md)

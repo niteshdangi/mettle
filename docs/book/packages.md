@@ -39,12 +39,16 @@ The dependency path starts at the directory containing the desk manifest. The tw
 ```nylon
 import booking
 
+import std.io
+
 fn main(): i32 {
-    if booking.admit(4, 4) == 4 { 0 } else { 1 }
+    let admitted = booking.admit(4, 4)
+    io.print(f"Admitted: {admitted}\n")
+    0
 }
 ```
 
-From `workshop/`, run `nylon check desk` and then `nylon run desk`. The call still reads `booking.admit`. The name now comes from the dependency instead of a local `module booking` declaration.
+From `workshop/`, run `nylon check desk` and then `nylon run desk`. You should see `Admitted: 4` again. The call still reads `booking.admit`. The name now comes from the dependency instead of a local `module booking` declaration.
 
 ## What belongs in the lockfile?
 
@@ -52,7 +56,11 @@ Edit `nylon.pkg` to change the dependency. The resolver records its selection an
 
 For a longer chain, follow [app](../../tests/packages/path-dependency/app/nylon.pkg) to [mathlib](../../tests/packages/path-dependency/mathlib/nylon.pkg) and then to [units](../../tests/packages/path-dependency/units/src/lib.ny). The final library supplies 21. The middle library doubles it.
 
-Reference · [Packages, manifests and dependencies](../reference/packages.md)
+## Check the boundary between the two packages
+
+Try changing the rule in `booking/src/lib.ny` to reject an exact fit. Run `nylon run desk` again. The displayed count should fall from four to zero even though the desk source hasn’t changed. Restore the original rule.
+
+Now rename the private local `admitted` in the desk program and update its use in the output. Nothing in the library needs to change. The dependency points in one direction. That gives you a place to test the rule without running a terminal session, and a place to change the report without touching the rule.
 
 ---
 

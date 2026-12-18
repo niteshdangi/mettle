@@ -1,7 +1,8 @@
 # Compiler, runtime and library architecture
 
-Normative component and phase contracts for the full language. Future components
-are responsibilities, not delivered features.
+This document defines the required behavior of each compiler phase. It includes
+planned capabilities. For implementation details, use the [component maps](../internals/README.md)
+and identify [which compiler stage](../internals/stages.md) produced the result.
 
 ## 1. Repository and component boundaries
 
@@ -11,10 +12,11 @@ compiled by nylon are not C++ compiler components. A separate repository is
 justified by an independently owned/released product, not by folder size.
 
 `bootstrap/` contains the C++ seed/reference compiler. `compiler/` contains the
-nylon implementation. Compiler packages use `src/main.ny` as their default
-entry, with imports loading supporting modules; no separate library aggregator
-is required. `kind: "library"` marks source packages that provide dependency APIs;
-entry maps can pair that library with named executables. The package planner
+nylon implementation. Executable packages such as the [driver](../../compiler/driver/nylon.pkg)
+default to `src/main.ny`. Packages with `kind: "library"`, such as the
+[type system](../../compiler/types/nylon.pkg), default to `src/lib.ny`.
+An explicit [entry map](../reference/packages.md#manifest) can pair a library
+with named executables. The package planner
 owns manifest/version/entry validation; the driver selects requested artifacts
 and publishes outputs; the LLVM adapter suppresses hosted entry wrappers for
 libraries. Runtime archives are position independent for native shared output.

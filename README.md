@@ -181,6 +181,12 @@ values. Use `let _ = expression` for intentional discards.
 
 ## Documentation
 
+Start with [the nylon Book](docs/book/README.md), browse [standalone examples](docs/examples/README.md)
+or follow a [practical guide](docs/guides/README.md). For specific rules and operations, see
+the [Language Reference](docs/reference/README.md) and [Library API](docs/api/README.md).
+
+### Specifications and implementation
+
 - [Architecture](docs/contributing/compiler-architecture.md) and [decisions](spec/decisions.md)
 - [Semantic rules](spec/semantic-rules.md)
 - [Grammar](spec/language-grammar.md)

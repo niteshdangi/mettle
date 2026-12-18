@@ -16,7 +16,8 @@ fn keep_groups_together(): Unit {
 }
 
 @test
-fn reject_negative_size(): Unit {
+fn reject_nonpositive_size(): Unit {
+    assert(admit(3, 0) == 0, "an empty group takes no seats")
     assert(admit(3, -1) == 0, "a negative request cannot free seats")
 }
 ```
@@ -25,14 +26,28 @@ From `workshop/` run `nylon test booking`. Each `@test` marks a function for the
 
 ## Check that the tests catch a mistake
 
-Change `group <= free` to `group < free` in `admit`. The first test should fail. The other two requests should still be rejected. Restore the original comparison and rerun the suite.
+Change `group <= free` to `group < free` in `admit`. The first test should fail. The other three requests should still be rejected. Restore the original comparison and rerun the suite.
 
 The first test uses the smallest positive exact fit. That keeps the cause of a failure easy to see. A test with 100 seats and a request for 40 would pass under either rule.
 
 `nylon test booking --doc` selects examples in documentation comments. It skips these three ordinary tests. See [Writing documentation](../contributing/writing.md) for the distinction.
 
-Reference · [Tests, benchmarks and doctests](../reference/testing.md)
+## Document the public rule
+
+Add a module comment at the top of `booking/src/lib.ny`. Put the item comment directly above `admit`, keeping the existing tests below it.
+
+```nylon
+//! Admission rules for the workshop.
+
+/// Returns the whole group size if it is positive and fits, or zero otherwise.
+/// A group that takes the last seat fits.
+pub fn admit(free: i32, group: i32): i32 {
+    if group > 0 && group <= free { group } else { 0 }
+}
+```
+
+Run `nylon doc booking` from `workshop/`. The `//!` line describes the module. The `///` lines describe the function. These comments contain prose only, so there’s still no example for `--doc` to run.
 
 ---
 
-[← Packages and dependencies](packages.md) · [Contents](README.md) · [Reading and writing files →](files.md)
+[← Packages and dependencies](packages.md) · [Contents](README.md) · [Checking and building a project →](tools.md)

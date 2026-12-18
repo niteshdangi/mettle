@@ -3,6 +3,8 @@
 A point is a useful candidate for copying. Moving a marker on a map shouldn’t move the point you saved as its starting position.
 
 ```nylon
+import std.io
+
 copy type Point {
     x: i32
     y: i32
@@ -12,7 +14,9 @@ fn main(): i32 {
     let start = Point(x: 2, y: 5)
     var marker = start
     marker.x += 1
-    if start.x == 2 && marker.x == 3 { 0 } else { 1 }
+    io.print(f"Start column: {start.x}\n")
+    io.print(f"Current column: {marker.x}\n")
+    0
 }
 ```
 
@@ -26,7 +30,11 @@ Explicit `take` still requests a move, even for a copyable value. A generic func
 
 [Another example using named fields](../../tests/conformance/core/values.ny)
 
-Reference · [Moves, copies and parameter modes](../reference/ownership.md)
+## A snapshot can go stale
+
+Return to the room in [Methods](methods.md). Save `let available = studio.free()` before the first reservation and print it after the loop. The saved count is four. The room now has zero seats left.
+
+That copy is exactly what you want for a receipt saying how many seats were available at opening time. Using it to authorize the next reservation would be a bug. Decide whether a caller needs a historical answer or access to the current room before deciding what to return.
 
 ---
 

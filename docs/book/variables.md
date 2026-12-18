@@ -72,7 +72,7 @@ fn main(): i32 {
     let group = 5
     let accepted: i32
 
-    if group <= capacity - booked {
+    if group > 0 && group <= capacity - booked {
         accepted = group
     } else {
         accepted = 0
@@ -85,17 +85,32 @@ fn main(): i32 {
 }
 ```
 
-The declaration `let accepted: i32` gives the name a type but leaves its value undecided. There are two assignments in the file, yet only one runs for any given group. With five people, the program accepts zero and keeps the booking count at eight.
+The condition uses `&&` to require both a positive group size and enough seats. The declaration `let accepted: i32` gives the name a type but leaves its value undecided. There are two assignments in the file, yet only one runs for any given group. With five people, the program accepts zero and keeps the booking count at eight.
 
 Remove the `else` branch and run `nylon check seats.ny` again. If the group is too large, execution reaches `booked += accepted` without ever assigning a value to `accepted`. Changing `let` to `var` would still leave that problem. Restore the `else` branch to specify what happens when a group doesn’t fit.
 
 When both branches simply choose a value, you can use `if` directly in the declaration. Replace everything from `let accepted: i32` through the end of the `else` block with one line.
 
 ```nylon
-    let accepted = if group <= capacity - booked { group } else { 0 }
+    let accepted = if group > 0 && group <= capacity - booked { group } else { 0 }
 ```
 
 Try a group of four. The room should fill exactly. Change `<=` to `<` and the program turns the group away, even though everyone would fit.
+
+## How long does a name last?
+
+A pair of braces introduces a block. In this alternative to the last calculation, the block itself supplies the value of `accepted`.
+
+```nylon
+    let accepted = {
+        let available = capacity - booked
+        if group > 0 && group <= available { group } else { 0 }
+    }
+```
+
+The name `available` ends at the closing brace. The integer computed by the block survives as `accepted`. A later attempt to print `available` would fail even though there’s still an integer of the same type nearby. The issue is which names are in scope.
+
+A new name can also hide an existing one. For example, after `import std.io`, a local `let io = 3` can shadow the imported module. Now `io.print` starts a lookup on an integer. Rename the local to `attempts` and the module is visible again. Shadowing changes what a name refers to. Assignment changes the value stored in an existing variable.
 
 ---
 

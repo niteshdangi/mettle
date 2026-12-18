@@ -2,11 +2,19 @@
 
 Start with [Installation](installation.md) if you need a compiler. If `nylon --version` already works, go straight to [Your first program](first-program.md).
 
-The early chapters follow a workshop booking desk from a few seat counts to a library with its own tests. Later chapters cover files, sockets, concurrent tasks and calls into C.
+A workshop has four seats left. Groups of three, two and one arrive in that order. Who gets in?
+
+You’ll write the rule as a [function](functions.md), give the room [methods](methods.md) and learn how [borrowing](borrowing.md) keeps two callers from changing the count at once. Then you’ll turn the rule into a [library](packages.md) and build a [booking desk](desk.md) that reads requests and prints a door list.
+
+The later chapters ask what changes when two workers share the last seat, when a request arrives in pieces over a network and when a library written in C needs access to your data.
 
 ## Running the examples
 
-For a complete program, save the code in a file such as `example.ny` and run `nylon run example.ny`. Unless a chapter asks you to edit an earlier program, use a fresh file. Many examples check their own results and print nothing. In Bash, run `echo "$?"` immediately afterwards. Zero means the check passed.
+For a complete program, save the code in a file such as `example.ny` and run `nylon run example.ny`. Unless a chapter asks you to edit an earlier program, use a fresh file. Some examples report their result through the exit status alone. In Bash, run `echo "$?"` immediately afterwards. Zero means the check passed.
+
+## Projects
+
+Start with a [number game](guess.md) to practice loops. Then use command-line arguments in a [calculator](calculator.md), store data in a [cache](cache.md) and a [task list](queue.md), and build a [word counter](words.md). Use the [booking desk](desk.md) to turn a file of requests into a CSV report. The [TCP project](echo.md) brings four clients and a server together in one process.
 
 ## Getting started
 
@@ -17,57 +25,67 @@ For a complete program, save the code in a file such as `example.ny` and run `ny
 
 3. [Variables and mutability](variables.md)
 4. [Data types](types.md)
-5. [Functions and return values](functions.md)
-6. [Control flow](control-flow.md)
-7. [User-defined types](user-types.md)
+5. [Expressions, tuples and arrays](expressions.md)
+6. [Functions and return values](functions.md)
+7. [Control flow](control-flow.md)
+8. [User-defined types](user-types.md)
 
 ## Ownership
 
-8. [Who owns the counter?](ownership.md)
-9. [Borrowing and mutation](borrowing.md)
-10. [Copying values](copy.md)
-11. [Lifetimes and regions](regions.md)
+9. [Who owns the counter?](ownership.md)
+10. [Methods and receivers](methods.md)
+11. [Borrowing and mutation](borrowing.md)
+12. [Copying values](copy.md)
+13. [Lifetimes and regions](regions.md)
 
 ## Working with data
 
-12. [Methods and receivers](methods.md)
-13. [Enums and pattern matching](matching.md)
-14. [Optional values](optionals.md)
-15. [Handling errors with outcomes](outcomes.md)
-16. [Strings and text](text.md)
-17. [Arrays, slices and collections](collections.md)
+14. [Enums and pattern matching](matching.md)
+15. [Optional values](optionals.md)
+16. [Handling errors with outcomes](outcomes.md)
+17. [Strings and text](text.md)
+18. [Project · Guess a number](guess.md)
+19. [Project · A command-line calculator](calculator.md)
 
-## Abstraction
+## Abstraction and storage
 
-18. [Generic functions and types](generics.md)
-19. [Interfaces and implementations](interfaces.md)
-20. [Closures and captures](closures.md)
-21. [Iterators and ranges](iteration.md)
+20. [Generic functions and types](generics.md)
+21. [Project · A one-entry cache](cache.md)
+22. [Interfaces and implementations](interfaces.md)
+23. [Owning a heap allocation](heap.md)
+24. [Arrays, slices and collections](collections.md)
+25. [Iterators and ranges](iteration.md)
+26. [Closures and captures](closures.md)
+27. [Project · Manage a task list](queue.md)
 
 ## Organizing a project
 
-22. [Modules and visibility](modules.md)
-23. [Packages and dependencies](packages.md)
-24. [Writing tests](tests.md)
+28. [Modules and visibility](modules.md)
+29. [Packages and dependencies](packages.md)
+30. [Writing tests](tests.md)
+31. [Checking and building a project](tools.md)
 
-## Library essentials
+## Files and networking
 
-25. [Reading and writing files](files.md)
-26. [Network connections](networking.md)
+32. [Reading and writing files](files.md)
+33. [Project · Count words in a file](words.md)
+34. [Project · Process a booking list](desk.md)
+35. [Network connections](networking.md)
 
 ## Concurrency
 
-27. [Threads and shared state](threads.md)
-28. [Async functions and futures](async.md)
-29. [Task scopes and cancellation](tasks.md)
+36. [Threads and shared state](threads.md)
+37. [Async functions and futures](async.md)
+38. [Task scopes and cancellation](tasks.md)
+39. [Project · Serve four TCP clients](echo.md)
 
 ## Advanced topics
 
-30. [Constant evaluation](constants.md)
-31. [Writing macros](macros.md)
-32. [Resource cleanup](cleanup.md)
-33. [Pinning values](pin.md)
-34. [Unsafe code and raw pointers](unsafe.md)
-35. [Calling foreign functions](ffi.md)
+40. [Constant evaluation](constants.md)
+41. [Writing macros](macros.md)
+42. [Resource cleanup](cleanup.md)
+43. [Unsafe code and raw pointers](unsafe.md)
+44. [Pinning values](pin.md)
+45. [Calling foreign functions](ffi.md)
 
 [nylon documentation](../README.md)
