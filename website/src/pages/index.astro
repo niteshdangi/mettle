@@ -1,4 +1,5 @@
 ---
+import PageHead from "../components/PageHead.astro";
 import Nav from "../components/Nav.astro";
 import Benchmarks from "../components/Benchmarks.astro";
 import "@fontsource-variable/geist/index.css";
@@ -12,154 +13,161 @@ const script = "const examples = " + JSON.stringify(examples) + ";\n" + demo;
 <!doctype html>
 <html lang="en">
     <head>
-        <meta charset="utf-8" />
-        <meta name="viewport" content="width=device-width, initial-scale=1" />
-        <title>nylon — Systems programming</title>
-        <link rel="icon" href="/mark.svg" />
+        <PageHead
+            title="nylon — Systems programming"
+            description="Explore nylon, a systems programming language with expressive syntax, compile-time memory safety, and incremental builds."
+        />
     </head>
     <body id="top">
         <Nav />
-        <main>
-            <header>
-                <h1>
-                    Simple. Safe.
-                    <br />
-                    <strong>Fast.</strong>
-                </h1>
-                <p>
-                    nylon is a systems programming language with expressive
-                    syntax, compile-time memory safety, and fast incremental
-                    builds.
-                </p>
-                <div class="actions">
-                    <a href="#install" class="btn primary">
-                        Get started <span>→</span>
-                    </a>
-                    <a class="btn" href="/playground/">
-                        Playground <span>→</span>
-                    </a>
-                </div>
-            </header>
-            <article id="demo">
-                <div class="bar">
-                    <button onclick="show(0)">Mutation</button>
-                    <button id="own" onclick="show(1)">
-                        Ownership
-                    </button>
-                    <button onclick="show(2)">Memory safety</button>
-                    <button class="run" onclick="runSample()">
-                        Run
-                    </button>
-                    <button onclick="copyCode(this)">Copy</button>
-                </div>
-                <div id="hint">
-                    Simulation · Edit the underlined numbers, then press Run.
-                </div>
-                <pre id="src"></pre>
-                <aside aria-live="polite">
-                    <span id="kind">Output</span>
-                    <div id="result"></div>
-                </aside>
-                <div id="repair" hidden>
-                    Ownership moved to <code>guest</code>. Read the seat from
-                    its new owner.{" "}
-                    <button onclick="fixTicket()">Use guest.seat →</button>
-                </div>
-            </article>
-        </main>
-        <section>
-            <div>
-                <h2>Simplicity</h2>
-                <p>
-                    Use an expression to choose a price. nylon infers the type
-                    of the result.
-                </p>
-                <pre><b>let</b> group = <em>6</em>
-<b>let</b> fee = <b>if</b> group &gt; <em>4</em> &#123; <em>8</em> &#125; <b>else</b> &#123; <em>10</em> &#125;</pre>
-                <a href="/docs/book/">Explore the language →</a>
+        <main class="home">
+            <div class="hero">
+                <header>
+                    <h1>
+                        Simple. Safe.
+                        <br />
+                        <strong>Fast.</strong>
+                    </h1>
+                    <p>
+                        nylon is a systems programming language with expressive
+                        syntax, compile-time memory safety, and fast incremental
+                        builds.
+                    </p>
+                    <div class="actions">
+                        <a href="#install" class="btn primary">
+                            Get started <span>→</span>
+                        </a>
+                        <a class="btn" href="/playground/">
+                            Playground <span>→</span>
+                        </a>
+                    </div>
+                </header>
+                <article id="demo">
+                    <div class="bar">
+                        <button onclick="show(0)">Mutation</button>
+                        <button id="own" onclick="show(1)">
+                            Ownership
+                        </button>
+                        <button onclick="show(2)">Memory safety</button>
+                        <button class="run" onclick="runSample()">
+                            Run
+                        </button>
+                        <button onclick="copyCode(this)">Copy</button>
+                    </div>
+                    <div id="hint">
+                        Simulation · Edit the underlined numbers, then press
+                        Run.
+                    </div>
+                    <pre id="src"></pre>
+                    <aside aria-live="polite">
+                        <span id="kind">Output</span>
+                        <div id="result"></div>
+                    </aside>
+                    <div id="repair" hidden>
+                        Ownership moved to <code>guest</code>. Read the seat
+                        from its new owner.{" "}
+                        <button onclick="fixTicket()">Use guest.seat →</button>
+                    </div>
+                </article>
             </div>
-            <div>
-                <h2>Memory safety</h2>
-                <p>
-                    Move a ticket to a new owner and nylon stops you from using
-                    the old one.
-                </p>
-                <pre><b>let</b> guest = <b>take</b> ticket
+            <section>
+                <div>
+                    <h2>Simplicity</h2>
+                    <p>
+                        Use an expression to choose a price. nylon infers the
+                        type of the result.
+                    </p>
+                    <pre><b>let</b> group = <em>6</em>
+<b>let</b> fee = <b>if</b> group &gt; <em>4</em> &#123; <em>8</em> &#125; <b>else</b> &#123; <em>10</em> &#125;</pre>
+                    <a href="/docs/book/">Explore the language →</a>
+                </div>
+                <div>
+                    <h2>Memory safety</h2>
+                    <p>
+                        Move a ticket to a new owner and nylon stops you from
+                        using the old one.
+                    </p>
+                    <pre><b>let</b> guest = <b>take</b> ticket
 <b>let</b> seat = ticket.seat
 <span class="err">error: use after move</span></pre>
-                <a href="#demo" onclick="show(2)">
-                    See the error and fix →
-                </a>
-            </div>
-            <div>
-                <h2>Speed</h2>
-                <p>
-                    Check edits without linking. Reuse previous build results
-                    when compiling native code.
-                </p>
-                <pre><i>nylon</i> check
-<i>nylon</i> build</pre>
-                <a href="/docs/reference/build/">Explore the toolchain →</a>
-            </div>
-        </section>
-        <div class="band" id="bench">
-            <Benchmarks />
-        </div>
-        <div class="wrap row start" id="install">
-            <div>
-                <h3>Install nylon</h3>
-                <p>
-                    Replace ARCHIVE with the downloaded filename. Compare the
-                    SHA-256 hash with the release checksum. Unpack only if they
-                    match.
-                </p>
-                <div class="actions">
-                    <a
-                        href="https://github.com/niteshdangi/mettle/releases"
-                        class="btn primary"
-                    >
-                        Downloads ↓
+                    <a href="#demo" onclick="show(2)">
+                        See the error and fix →
                     </a>
-                    <a href="/docs/book/installation/">Installation guide →</a>
+                </div>
+                <div>
+                    <h2>Speed</h2>
+                    <p>
+                        Check edits without linking. Reuse previous build
+                        results when compiling native code.
+                    </p>
+                    <pre><i>nylon</i> check
+<i>nylon</i> build</pre>
+                    <a href="/docs/reference/build/">Explore the toolchain →</a>
+                </div>
+            </section>
+            <div class="band" id="bench">
+                <Benchmarks />
+            </div>
+            <div class="wrap row start" id="install">
+                <div>
+                    <h3>Install nylon</h3>
+                    <p>
+                        Replace ARCHIVE with the downloaded filename. Compare
+                        the SHA-256 hash with the release checksum. Unpack only
+                        if they match.
+                    </p>
+                    <div class="actions">
+                        <a
+                            href="https://github.com/niteshdangi/mettle/releases"
+                            class="btn primary"
+                        >
+                            Downloads ↓
+                        </a>
+                        <a href="/docs/book/installation/">
+                            Installation guide →
+                        </a>
+                    </div>
+                </div>
+                <div class="term">
+                    <div id="tabs">
+                        <button>Linux</button>
+                        <button>macOS</button>
+                        <button>Windows</button>
+                    </div>
+                    <pre id="shell"></pre>
                 </div>
             </div>
-            <div class="term">
-                <div id="tabs">
-                    <button>Linux</button>
-                    <button>macOS</button>
-                    <button>Windows</button>
+            <div class="wrap explore" id="learn">
+                <div>
+                    <h3>Explore nylon</h3>
                 </div>
-                <pre id="shell"></pre>
+                <div>
+                    <a class="item" href="/docs/book/">
+                        The book
+                        <span>
+                            Build a booking system from your first function
+                            onward.
+                        </span>
+                        →
+                    </a>
+                    <a class="item" href="/docs/reference/">
+                        Language reference
+                        <span>
+                            Look up types, expressions, and ownership rules.
+                        </span>
+                        →
+                    </a>
+                    <a class="item" href="/docs/api/">
+                        Standard library
+                        <span>Find modules, functions, and examples.</span>→
+                    </a>
+                    <a class="item" href="/docs/guides/">
+                        Guides
+                        <span>Work through common programming tasks.</span>→
+                    </a>
+                </div>
             </div>
-        </div>
-        <div class="wrap explore" id="learn">
-            <div>
-                <h3>Explore nylon</h3>
-            </div>
-            <div>
-                <a class="item" href="/docs/book/">
-                    The book
-                    <span>
-                        Build a booking system from your first function onward.
-                    </span>
-                    →
-                </a>
-                <a class="item" href="/docs/reference/">
-                    Language reference
-                    <span>
-                        Look up types, expressions, and ownership rules.
-                    </span>
-                    →
-                </a>
-                <a class="item" href="/docs/api/">
-                    Standard library
-                    <span>Find modules, functions, and examples.</span>→
-                </a>
-                <a class="item" href="/docs/guides/">
-                    Guides<span>Work through common programming tasks.</span>→
-                </a>
-            </div>
-        </div>
+        </main>
         <footer id="community">
             <a href="#top" class="brand">
                 <img src="/mark.svg" width="31" height="31" alt="" />

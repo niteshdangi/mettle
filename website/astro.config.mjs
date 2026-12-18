@@ -1,3 +1,4 @@
+import sitemap from "@astrojs/sitemap";
 import { defineConfig } from "astro/config";
 import starlight from "@astrojs/starlight";
 import { prepareDocs, book, grammar } from "./docs.mjs";
@@ -11,7 +12,22 @@ export default defineConfig({
         : "./node_modules/.astro",
     site: "https://nylon-lang.org",
     integrations: [
+        sitemap({
+            filter: (page) =>
+                !/^\/(?:versions\/[^/]+\/)?benchmarks\/$/.test(
+                    new URL(page).pathname,
+                ),
+        }),
         starlight({
+            head: [
+                {
+                    tag: "meta",
+                    attrs: {
+                        property: "og:image",
+                        content: "https://nylon-lang.org/nylon.png",
+                    },
+                },
+            ],
             title: "nylon",
             components: { SiteTitle: "./src/SiteTitle.astro" },
             logo: { src: "./public/mark.svg" },

@@ -1,4 +1,5 @@
 ---
+import PageHead from "../components/PageHead.astro";
 import "@fontsource-variable/geist/index.css";
 import "@fontsource-variable/geist-mono/index.css";
 import "../home.css";
@@ -17,11 +18,11 @@ const checklist = [
 <!doctype html>
 <html lang="en">
     <head>
-        <meta charset="utf-8" />
-        <meta name="viewport" content="width=device-width, initial-scale=1" />
-        <meta name="robots" content="noindex" />
-        <title>Benchmarks · nylon</title>
-        <link rel="icon" href="/mark.svg" />
+        <PageHead
+            title="Benchmarks · nylon"
+            description="Explore the measurement protocol and simulated charts for runtime, clean builds, and incremental builds."
+            noindex
+        />
     </head>
     <body>
         <Nav />

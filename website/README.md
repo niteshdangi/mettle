@@ -48,3 +48,16 @@ Anyone with the link can read the code. Avoid sharing secrets.
 
 Run example simulates the bundled programs with edited numeric literals.
 For arbitrary code, download `main.ny` and use `nylon run main.ny`.
+
+## Cloudflare Pages
+
+Use `website` as the project root inside the language repository. After
+moving the site to its own repository, use the repository root and supply
+the language checkout described above. Install dependencies with `npm ci`,
+build with `npm run build`, and publish `dist`. The Node version is pinned
+in `.node-version`. Use the npm build command so the archive assembly step runs.
+
+For a private review, use a project protected by Cloudflare Access. The
+headers and robots directives control indexing and caching, not access.
+The canonical origin is `https://nylon-lang.org`. The simulated benchmarks
+page is excluded from the sitemap and carries a noindex directive.

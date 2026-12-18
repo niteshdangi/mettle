@@ -1,4 +1,5 @@
 ---
+import PageHead from "../components/PageHead.astro";
 import "@fontsource-variable/geist/index.css";
 import "@fontsource-variable/geist-mono/index.css";
 import "../playground.css";
@@ -7,10 +8,10 @@ import "../playground.css";
 <!doctype html>
 <html lang="en">
     <head>
-        <meta charset="utf-8" />
-        <meta name="viewport" content="width=device-width, initial-scale=1" />
-        <title>Playground · nylon</title>
-        <link rel="icon" href="/mark.svg" />
+        <PageHead
+            title="Playground · nylon"
+            description="Edit and share nylon examples, explore ownership errors, and download your source to run locally."
+        />
     </head>
     <body>
         <header>
@@ -21,7 +22,21 @@ import "../playground.css";
             <h1>Playground</h1>
             <a href="/docs/">Docs</a>
             <button id="theme" aria-label="Switch theme">
-                <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="8" fill="none" stroke="currentColor"/><path fill="currentColor" d="M10 2a8 8 0 0 1 0 16Z"/></svg>
+                <svg
+                    width="20"
+                    height="20"
+                    viewBox="0 0 20 20"
+                    aria-hidden="true"
+                >
+                    <circle
+                        cx="10"
+                        cy="10"
+                        r="8"
+                        fill="none"
+                        stroke="currentColor"
+                    />
+                    <path fill="currentColor" d="M10 2a8 8 0 0 1 0 16Z" />
+                </svg>
             </button>
         </header>
         <main>

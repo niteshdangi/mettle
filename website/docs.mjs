@@ -28,6 +28,29 @@ function link(file, href) {
     return anchor ? url + "#" + anchor : url;
 }
 
+function summary(raw, title) {
+    if (title === "nylon documentation")
+        return "Install nylon, learn the language, and browse the standard library, toolchain, examples, and diagnostics.";
+    if (["core", "alloc", "std"].includes(title))
+        return (
+            "Browse the module declarations and source files for nylon’s " +
+            title +
+            " library."
+        );
+    const intro = raw
+        .replace(/^`{3,}[^\n]*\n[\s\S]*?^`{3,}\s*$/gm, "")
+        .split(/\n\s*\n/)
+        .find((block) => /^(?:[A-Za-z]|`[^`])/.test(block));
+    const text = (intro || "")
+        .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+        .replace(/[`*]/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+    if (!text) return title + " in the nylon documentation.";
+    if (text.length <= 160) return text;
+    return text.slice(0, 157).replace(/\s+\S*$/, "") + "…";
+}
+
 export function prepareDocs() {
     const files = readdirSync(root, { recursive: true }).filter((f) =>
         f.endsWith(".md"),
@@ -53,7 +76,12 @@ export function prepareDocs() {
         mkdirSync(dirname(dest), { recursive: true });
         writeFileSync(
             dest,
-            "---\ntitle: " + JSON.stringify(title) + "\n---\n" + body,
+            "---\ntitle: " +
+                JSON.stringify(title) +
+                "\ndescription: " +
+                JSON.stringify(summary(raw, title)) +
+                "\n---\n" +
+                body,
         );
     }
 }

@@ -30,7 +30,7 @@ footer {
     font-weight: 500;
 }
 nav,
-main,
+.hero,
 footer {
     width: 1200px;
     margin: auto;
@@ -51,7 +51,7 @@ nav span {
 nav svg {
     width: 22px;
 }
-main {
+.hero {
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -240,7 +240,7 @@ footer .brand svg {
 .dark .bar path {
     fill: var(--blue);
 }
-main {
+.hero {
     padding: 56px 0;
 }
 h1 {
@@ -555,7 +555,7 @@ a.primary {
     gap: 28px;
 }
 nav,
-main,
+.hero,
 section,
 footer,
 .wrap {
@@ -712,7 +712,7 @@ footer .brand svg {
 }
 @media (max-width: 1190px) {
     nav,
-    main,
+    .hero,
     section,
     footer,
     .wrap {
@@ -758,7 +758,7 @@ footer .brand svg {
 }
 @media (max-width: 940px) {
     nav,
-    main,
+    .hero,
     section,
     footer,
     .wrap {
@@ -785,7 +785,7 @@ footer .brand svg {
         padding: 22px;
         border: 1px solid var(--line);
     }
-    main,
+    .hero,
     .start.row,
     .explore {
         display: block;
@@ -807,7 +807,7 @@ footer .brand svg {
         font-size: 19px;
         margin: 20px 0 24px;
     }
-    main,
+    .hero,
     .wrap,
     section {
         padding: 40px 0;
