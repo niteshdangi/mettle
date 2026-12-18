@@ -39,3 +39,12 @@ own Pagefind index under `/versions/<tag>/`. Use `npm run preview` to test
 version selection. The selector stays hidden when no snapshots are present.
 Switching preserves the page path and section when available, falling back
 to the target documentation index if the page is missing.
+
+## Playground
+
+The editor at `/playground/` keeps edits separately for each example while
+the page is open. Share copies a URL containing the source in its fragment.
+Anyone with the link can read the code. Avoid sharing secrets.
+
+Run example simulates the bundled programs with edited numeric literals.
+For arbitrary code, download `main.ny` and use `nylon run main.ny`.

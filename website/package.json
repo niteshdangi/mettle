@@ -12,8 +12,12 @@
     "dependencies": {
         "@astrojs/markdown-remark": "^7.4.0",
         "@astrojs/starlight": "^0.43.3",
+        "@codemirror/language": "^6.13.1",
+        "@codemirror/view": "^6.44.3",
         "@fontsource-variable/geist": "^5.3.1",
         "@fontsource-variable/geist-mono": "^5.3.1",
-        "astro": "^7.5.2"
+        "@lezer/highlight": "^1.2.5",
+        "astro": "^7.5.2",
+        "codemirror": "^6.0.2"
     }
 }

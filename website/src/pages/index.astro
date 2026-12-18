@@ -2,7 +2,9 @@
 import "@fontsource-variable/geist/index.css";
 import "@fontsource-variable/geist-mono/index.css";
 import "../home.css";
-import script from "../demo.js?raw";
+import demo from "../demo.js?raw";
+import { examples } from "../examples.js";
+const script = "const examples = " + JSON.stringify(examples) + ";\n" + demo;
 ---
 
 <!doctype html>
@@ -21,12 +23,7 @@ import script from "../demo.js?raw";
             </a>
             <div id="links">
                 <a href="/docs/">Docs</a>
-                <a
-                    href="#demo"
-                    onclick="setTimeout(()=>src.querySelector('input').select(),100)"
-                >
-                    Playground
-                </a>
+                <a href="/playground/">Playground</a>
                 <a href="#bench">Benchmarks</a>
                 <a href="#community">Community</a>
             </div>
@@ -69,12 +66,8 @@ import script from "../demo.js?raw";
                     <a href="#install" class="btn primary">
                         Get started <span>→</span>
                     </a>
-                    <a
-                        class="btn"
-                        href="#demo"
-                        onclick="setTimeout(()=>src.querySelector('input').select(),100)"
-                    >
-                        Playground <span>↓</span>
+                    <a class="btn" href="/playground/">
+                        Playground <span>→</span>
                     </a>
                 </div>
             </header>

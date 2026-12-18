@@ -1,0 +1,71 @@
+---
+import "@fontsource-variable/geist/index.css";
+import "@fontsource-variable/geist-mono/index.css";
+import "../playground.css";
+---
+
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>Playground · nylon</title>
+        <link rel="icon" href="/mark.svg" />
+    </head>
+    <body>
+        <header>
+            <a href="/" class="brand">
+                <img src="/mark.svg" alt="" width="32" />
+                nylon
+            </a>
+            <h1>Playground</h1>
+            <a href="/docs/">Docs</a>
+            <button id="theme" aria-label="Switch theme">
+                <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="8" fill="none" stroke="currentColor"/><path fill="currentColor" d="M10 2a8 8 0 0 1 0 16Z"/></svg>
+            </button>
+        </header>
+        <main>
+            <div class="tools">
+                <select aria-label="Example" id="example">
+                    <option>Mutation</option>
+                    <option>Ownership</option>
+                    <option>Memory safety</option>
+                </select>
+                <button id="reset">Reset</button>
+                <button id="download">Download</button>
+                <button id="share">Share</button>
+                <button id="run" title="Ctrl or Command + Enter">
+                    ▷ Run example
+                </button>
+            </div>
+            <p id="status" role="status"></p>
+            <div class="panels">
+                <section>
+                    <h2>
+                        main.ny <button id="copy">Copy</button>
+                    </h2>
+                    <div id="editor"></div>
+                </section>
+                <section>
+                    <h2>
+                        Output <span>Simulation</span>
+                    </h2>
+                    <div class="result" aria-live="polite">
+                        <pre id="output"></pre>
+                        <button hidden id="fix">
+                            Use guest.seat →
+                        </button>
+                    </div>
+                </section>
+            </div>
+            <footer>
+                Change the numbers in an example and press Ctrl / ⌘ + Enter. For
+                other edits, download the file and run{" "}
+                <code>nylon run main.ny</code> locally.
+            </footer>
+        </main>
+        <script>
+            import "../playground.js";
+        </script>
+    </body>
+</html>

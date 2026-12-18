@@ -35,7 +35,7 @@ if (process.argv[2] === "snapshot") {
             const file = join(temp, name);
             const html = readFileSync(file, "utf8")
                 .replaceAll(
-                    /href="\/(?=(docs|library)\/)/g,
+                    /href="\/(?=(docs|library|playground)\/)/g,
                     `href="/versions/${tag}/`,
                 )
                 .replaceAll(
