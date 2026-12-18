@@ -45,6 +45,8 @@ In-bounds arithmetic stays within the originating live allocation and may form a
 
 A pointer obtained before a list reallocates cannot access the new allocation through the old provenance. Recover access from the current owner. [Unsafe operations](ffi.md) remain subject to these rules.
 
+Calling an inherent instance method through a raw pointer to a nominal type requires an unsafe context. A shared method accepts `ptr<read T>` or `ptr<mut T>`; a mutable method requires `ptr<mut T>`. The call does not change pointer provenance or make an invalid pointer safe to dereference.
+
 ## Related material
 
 [`library/core/ptr.ny`](../../library/core/ptr.ny)

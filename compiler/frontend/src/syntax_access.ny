@@ -3,11 +3,11 @@ import core.text.{ FromStr, from_utf8_unchecked }
 import nylon_foundation.Span
 import nylon_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode }
 import nylon_types.{ Scalar }
-import super.{ CheckError, CheckPhase, ValueType }
+import super.{ CheckError, CheckPhase, CheckReason, ValueType }
 import super.integers.{ integer_type }
 
 internal fn unsupported(span: Span): CheckError {
-    CheckError(CheckPhase.Feature, span, "native semantic checking does not support this construct yet")
+    CheckError(CheckPhase.Feature, span, "native semantic checking does not support this construct yet", CheckReason.Unsupported)
 }
 
 internal fn node(read parsed: Parsed, id: NodeId): SyntaxNode {

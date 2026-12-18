@@ -24,6 +24,70 @@ fn origin_join_merges_interleaved_ids(): Unit {
         "removal must preserve sorted order")
 }
 
+fn borrow_function_for_gap_test(name: [u8], result: TypeId, take blocks: List<super.borrow_ir.BorrowBlock>,
+    values: usize, span: Span): super.borrow_ir.BorrowFunction {
+    var scopes = List<usize?>()
+    scopes.push(none)
+    super.borrow_ir.BorrowFunction(name.to_vec(), result, 0usize, List<super.borrow_ir.BorrowLocal>(), take blocks,
+        take scopes, List<usize>(), List<usize>(), List<super.borrow_ir.WithinFlow>(), false, false, false, false,
+        span, values, TypeId.unknown(), none, List<usize>(), false, List<TypeId>(), List<usize>(), false)
+}
+
+fn borrow_instruction_for_gap_test(op: super.borrow_ir.BorrowOp, id: usize, ty: TypeId, take operands: List<super.borrow_ir.BorrowValue>,
+    callee: usize?, span: Span): super.borrow_ir.BorrowInstruction {
+    super.borrow_ir.BorrowInstruction(op, super.borrow_ir.BorrowValue(present(id), ty, super.borrow_ir.ValueAccess.Owned),
+        take operands, none, callee, span, 0usize, List<usize>(), none, List<u8>(), 0i64, List<TypeId>(),
+        TypeId.unknown(), false, TypeId.unknown(), TypeId.unknown(), none)
+}
+
+@test
+fn catching_a_direct_call_keeps_its_view_result(): Unit throws super.borrow_origins.AnalysisLimit {
+    let span = Span(0u32, 1u32, 2u32)
+    var store = nylon_types.TypeStore.new()
+    let view = store.view_type(TypeId.i32(), nylon_types.store.records.ParameterMode.Read)
+    let callee = borrow_function_for_gap_test(b"callee", view, List<super.borrow_ir.BorrowBlock>(), 0usize, span)
+    var summaries = List<super.borrow_effects.FunctionEffects>()
+    summaries.push(super.borrow_effects.FunctionEffects.empty())
+    var instructions = List<super.borrow_ir.BorrowInstruction>()
+    instructions.push(borrow_instruction_for_gap_test(super.borrow_ir.BorrowOp.CatchCall, 0usize, view,
+        List<super.borrow_ir.BorrowValue>(), present(0usize), span))
+    var blocks = List<super.borrow_ir.BorrowBlock>()
+    blocks.push(super.borrow_ir.BorrowBlock(take instructions, super.borrow_ir.BorrowTerminator(
+        super.borrow_ir.BorrowExit.Return, present(super.borrow_ir.BorrowValue(present(0usize), view,
+        super.borrow_ir.ValueAccess.Owned)), 0usize, 0usize, span)))
+    let caller = borrow_function_for_gap_test(b"caller", view, take blocks, 1usize, span)
+    var functions = List<super.borrow_ir.BorrowFunction>()
+    functions.push(take callee)
+    functions.push(take caller)
+    let program = super.borrow_ir.BorrowProgram(take functions, List<super.borrow_ir.BorrowStatic>(),
+        List<super.borrow_ir.Destructor>(), none)
+    let facts = try super.borrow_origins.origins(program.functions[1usize], store, program, summaries)
+    assert(facts.facts.values[0usize].contains(1usize), "a catching call must carry its view result")
+    assert(facts.facts.points[0usize][0usize].defines.contains(1usize), "the view loan must be defined at the catching call")
+    assert(facts.facts.loans.find(1usize).is_present(), "the catching call must create a loan for its view path")
+}
+
+@test
+fn returned_loans_report_once_for_an_invalid_local_root(): Unit {
+    let span = Span(0u32, 1u32, 2u32)
+    var blocks = List<super.borrow_ir.BorrowBlock>()
+    blocks.push(super.borrow_ir.BorrowBlock(List<super.borrow_ir.BorrowInstruction>(),
+        super.borrow_ir.BorrowTerminator(super.borrow_ir.BorrowExit.Return, none, 0usize, 0usize, span)))
+    let function = borrow_function_for_gap_test(b"returned", TypeId.i32(), take blocks, 0usize, span)
+    var facts = super.borrow_check.OriginFacts.empty()
+    facts.points.push(List<super.borrow_check.Point>())
+    facts.returns.push(Origins.single(0usize))
+    facts.stored_in.push(Origins.empty())
+    facts.loans.ensure(0usize)
+    facts.loans.items[0usize].targets.push(super.borrow_flow.Target(super.borrow_ir.Place.at(99i64), Origins.empty()))
+    facts.loans.items[0usize].targets.push(super.borrow_flow.Target(super.borrow_ir.Place.at(100i64), Origins.empty()))
+    var errors = List<super.borrow_check.LoanError>()
+    super.borrow_check.check_loans(function, nylon_types.TypeStore.new(), facts, mut errors)
+    assert(errors.len() == 1usize, "one return must not report the same escaping loan for every target")
+    let super.borrow_check.LoanViolation.EscapingResult = errors[0usize].violation else { panic("an invalid local root must not pass as static storage") }
+    assert(errors[0usize].span.begin == span.begin, "an escaping return must retain its terminator span")
+}
+
 @test
 fn reject_forged_callable_targets(): Unit {
     let span = Span(1, 2, 3)
@@ -944,6 +1008,21 @@ fn reject_static_promotion_of_text_join(): Unit {
 }
 
 @test
+fn accept_outputless_assembly(): Unit throws InvalidIr {
+    let span = Span(1, 2, 3)
+    let assembly = Assembly(alloc.vec.from_array([AssemblyPiece.Byte(b'n')]),
+        List<(usize, Scalar, AssemblyRegister, usize?)>(), List<(Scalar, AssemblyRegister)>(),
+        AssemblyOptions(false, true, true, true, false, false, false))
+    let instructions = alloc.vec.from_array([Instruction(Operation.InlineAssembly(take assembly), span)])
+    let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(0usize), span)])
+    let function = Function(List<DataType>(), DataType.from_scalar(Scalar.Unit), take blocks, span,
+        InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())
+    let module_ir = Module(alloc.vec.from_array([take function]), List<Product?>(), List<Enumeration?>())
+    let _ = try verify(Program(alloc.vec.from_array([take module_ir]), none, List<nylon_types.CallableSignature>(),
+        List<StaticArray>(), List<StaticStorage>(), List<nylon_types.ErasedShape>(), nylon_types.TypeStore.new()))
+}
+
+@test
 fn reject_inconsistent_assembly_outputs(): Unit {
     let span = Span(1, 2, 3)
     let projection = Span(1, 4, 5)
@@ -956,7 +1035,7 @@ fn reject_inconsistent_assembly_outputs(): Unit {
             AssemblyPiece.Operand(AssemblyOperand.Output(0usize), b'e'),
             AssemblyPiece.Operand(AssemblyOperand.Output(1usize), b'e')
         ]), take inputs, alloc.vec.from_array([(Scalar.U32, general), (Scalar.I32, general)]),
-            AssemblyOptions(true, true, true, true))
+            AssemblyOptions(true, true, true, true, false, false, false))
         let instructions = alloc.vec.from_array([
             Instruction(Operation.Integer(Scalar.U32, 1u128), span),
             Instruction(Operation.InlineAssembly(take assembly), span),

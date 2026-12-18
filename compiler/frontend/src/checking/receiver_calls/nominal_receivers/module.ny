@@ -11,7 +11,7 @@ import super.sort_calls.{ can_inline_sort_closure, check_partition_call, check_r
 import nylon_types.{ EffectPayload, OutcomeType, Pointee, PointerAccess }
 import super.super.super.{ consuming_operand, dependent_product_instance, expression, inherent_method_declaration, ref_cell_payload, specialize_read_call, specialize_typed_call }
 import super.super.erasure.{ erased_call, erased_method, erased_owner }
-import super.super.store_support.{ identity_to_generic_arg, require_value_type, store_value_type }
+import super.super.store_support.{ identity_to_generic_arg, mode_is_mut, require_value_type, store_value_type }
 import super.super.super.types.nominal_types.{ read_product_type }
 import super.deref_support.{ deref_projector, deref_receiver_target }
 
@@ -24,6 +24,16 @@ pub parent fn check_nominal_receiver<region r>(read context: Context<region r>, 
     let bytes = context.source.bytes.as_slice()
     let parsed = read context.source.syntax
     let spelling = read bytes[member.span.begin as usize..member.span.end as usize]
+    let raw_receiver = match input {
+        present(ValueType.Store(tid)) => if context.types.store.is_pointer(store_unwrap_view(context, tid).0) {
+            present(context.types.store.pointer(store_unwrap_view(context, tid).0).mode)
+        } else { none },
+        _ => none
+    }
+    if let present(_) = raw_receiver, !body.unsafe_context,
+        (try inherent_instance_target(context, InherentOwner.Product(product), member)).is_present() {
+        throw CheckError(CheckPhase.Unsafe, receiver_node.span, "operation requires an unsafe block or unsafe function")
+    }
     if spelling == b"partition_point",
         let present(application) = context.declarations[product.module_index].products[product.index].application.as_view(),
         !application.arguments.is_empty(), let present(pointee) = context.types.store.identity_pointee(application.arguments[0usize]),
@@ -843,6 +853,15 @@ pub parent fn check_nominal_receiver<region r>(read context: Context<region r>, 
         throw unsupported(callee.span)
     }
     let function = read context.declarations[target.module_index].functions[target.index]
+    if let present(access) = raw_receiver {
+        if !body.unsafe_context {
+            throw CheckError(CheckPhase.Unsafe, receiver_node.span, "operation requires an unsafe block or unsafe function")
+        }
+        if !mode_is_mut(access) && !function.parameters.is_empty(),
+            context.types.store.mut_product_place(function.parameters[0usize]).is_present() {
+            throw CheckError(CheckPhase.Ownership, receiver_node.span, "mutable place required for mutable borrow or receiver")
+        }
+    }
     if returned_view && (function.result_source.is_present() || context.types.store.is_receiver_borrow(function.result) ||
         context.types.store.region_parameter_of(function.result).is_present() ||
         (if let present((SliceElement.Byte, SliceBacking.Anonymous)) = context.types.store.tracked_slice_of(function.result) { true } else { false })) {

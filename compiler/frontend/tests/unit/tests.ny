@@ -2,9 +2,11 @@ import alloc.hash_map.Map
 import alloc.string.String
 import alloc.vec.List
 import core.iter.Iterator
+import nylon_foundation.Span
 import nylon_syntax.{ Kind, NodeId, NodeKind, Parsed }
 import nylon_types.{ DataType, EnumRepresentation, FieldType, Pointee, PointerAccess, ProductId, Scalar }
-import super.{ ActiveItem, Binding, BodyFacts, CheckError, CheckPhase, CheckedModule, ModuleLink, ModuleVisibility, MutArgument, SourceFile, SourceModule, active_items, check_modules, child, expand_modules, name, node, prepare_test_functions, unsupported }
+import super.{ ActiveItem, Binding, BodyFacts, CheckError, CheckPhase, CheckReason, CheckedModule, ModuleLink, ModuleVisibility, MutArgument, SourceFile, SourceModule, active_items, check_modules, child, expand_modules, name, node, prepare_test_functions, unsupported }
+import super.error_reporting.{ record_error, same_error }
 
 fn check_test_source(read source: [u8]): (Parsed, CheckedModule) throws CheckError {
     let parsed = nylon_syntax.parse(source, 0u32)
@@ -18,6 +20,108 @@ fn check_test_source(read source: [u8]): (Parsed, CheckedModule) throws CheckErr
     let input = sources.pop().or_panic()
     let content = (take input.content).or_panic()
     (take content.syntax, checked.pop().or_panic())
+}
+
+fn check_import_source(read source: [u8], mode: u8): Unit throws CheckError {
+    let parsed = nylon_syntax.parse(source, 0u32)
+    let items = try active_items(source, parsed, List<String>())
+    var root_modules = Map<List<u8>, ModuleLink>()
+    var mounts = List<Map<List<u8>, usize>>()
+    var package_mounts = Map<List<u8>, usize>()
+    var libraries = Map<List<u8>, usize>()
+    var sources = List<SourceModule>()
+    if mode == 2u8 { let _ = package_mounts.insert(b"std".to_vec(), 1usize) }
+    if mode == 3u8 { let _ = root_modules.insert(b"std".to_vec(), ModuleLink(1usize, ModuleVisibility.Private)) }
+    sources.push(SourceModule(present(SourceFile(source.to_vec(), take parsed, List<(u32, usize)>())),
+        0usize, take root_modules, 0usize, none, take items))
+    mounts.push(take package_mounts)
+    if mode != 0u8 {
+        if mode == 1u8 { let _ = libraries.insert(b"std".to_vec(), 1usize) }
+        let root = b"pub module fs;\npub fn answer(): i32 { 42 }"
+        let file = b"pub fn answer(): i32 { 42 }"
+        let root_parsed = nylon_syntax.parse(root, 1u32)
+        let file_parsed = nylon_syntax.parse(file, 2u32)
+        let root_items = try active_items(root, root_parsed, List<String>())
+        let file_items = try active_items(file, file_parsed, List<String>())
+        var modules = Map<List<u8>, ModuleLink>()
+        let _ = modules.insert(b"fs".to_vec(), ModuleLink(2usize, ModuleVisibility.Public))
+        sources.push(SourceModule(present(SourceFile(root.to_vec(), take root_parsed, List<(u32, usize)>())),
+            1usize, take modules, 1usize, none, take root_items))
+        sources.push(SourceModule(present(SourceFile(file.to_vec(), take file_parsed, List<(u32, usize)>())),
+            2usize, Map<List<u8>, ModuleLink>(), 1usize, present(1usize), take file_items))
+        mounts.push(Map<List<u8>, usize>())
+    }
+    let _ = try check_modules(sources, mounts, false, libraries)
+}
+
+@test
+fn unmounted_standard_imports_report_the_unavailable_symbol(): Unit {
+    let absent = [
+        ("import std.fs as alias;", 0u32, "import std.fs as alias"),
+        ("import std.{fs as alias, answer};", 12u32, "fs"),
+        ("import alloc.{missing};", 14u32, "missing"),
+        ("import std;", 0u32, "import std"),
+        ("import std.*;", 0u32, "import std"),
+        ("import unknown;", 0u32, "import unknown")
+    ]
+    for (source, begin, lexeme) in read absent {
+        let failure(error) = capture check_import_source(source.as_bytes(), 0u8) else {
+            panic("accepted an unmounted standard library import")
+        }
+        let CheckPhase.Name = error.phase else { panic("unmounted import was a feature error") }
+        assert(error.message == "unresolved or inaccessible import" && error.span.begin == begin, "wrong unmounted import diagnostic")
+        let bytes = source.as_bytes()
+        assert(read bytes[begin as usize..begin as usize + lexeme.as_bytes().len()] == lexeme.as_bytes(),
+            "wrong unmounted import symbol")
+    }
+    for mode in [1u8, 2u8] {
+        let _ = (capture check_import_source(b"import std.{fs as alias, answer};\nfn main(): i32 { alias.answer() + answer() }", mode)).or_panic()
+        let _ = (capture check_import_source(b"import std.fs.answer;\nfn main(): i32 { answer() }", mode)).or_panic()
+        let failure(error) = capture check_import_source(b"import std.{fs, missing};", mode) else {
+            panic("accepted a missing symbol from a mounted standard library")
+        }
+        let CheckPhase.Name = error.phase else { panic("missing mounted import was not a name error") }
+        assert(error.span.begin == 16u32 && error.message == "unresolved or inaccessible import",
+            "wrong mounted import selector")
+    }
+    let _ = (capture check_import_source(b"module std;\nimport std.fs.answer;\nfn main(): i32 { answer() }", 3u8)).or_panic()
+}
+
+@test
+fn diagnostic_reasons_separate_recovery_from_unsupported(): Unit {
+    let span = nylon_foundation.Span(3u32, 10u32, 15u32)
+    let moved = nylon_foundation.Span(3u32, 20u32, 25u32)
+    let several = super.several_errors(span)
+    let fallback = super.error_reporting.unsupported_constant_expression(span)
+    let non_const = super.error_reporting.non_const_call_in_constant(span)
+    let unsupported = unsupported(span)
+    let feature = CheckError(CheckPhase.Feature, span, "unsupported operator in native required constant")
+    assert(several.reason.is(CheckReason.SeveralErrors) && super.is_several_errors(several), "missing several-errors reason")
+    assert(fallback.reason.is(CheckReason.UnsupportedConstantExpression) && super.error_reporting.is_constant_fallback(fallback), "missing constant fallback reason")
+    assert(non_const.reason.is(CheckReason.NonConstCall) && super.error_reporting.is_constant_fallback(non_const), "missing non-const fallback reason")
+    assert(unsupported.reason.is(CheckReason.Unsupported) && !super.error_reporting.is_constant_fallback(unsupported) &&
+        !super.is_several_errors(unsupported), "unsupported feature was classified as recovery")
+    assert(feature.reason.is(CheckReason.UnsupportedFeature) && !super.error_reporting.is_constant_fallback(feature),
+        "true unsupported operator was classified as recovery")
+    assert(!super.error_reporting.is_constant_fallback(several) && !super.is_several_errors(fallback), "recovery reasons overlap")
+    let legacy = CheckError(CheckPhase.Name, span, "ambiguous import")
+    assert(legacy.reason.is(CheckReason.AmbiguousImport), "legacy site did not acquire its migration reason")
+    assert(legacy.at(moved).reason.is(CheckReason.AmbiguousImport) && legacy.at(moved).span.begin == moved.begin, "relocating lost the reason")
+    let distinct = CheckError(CheckPhase.Feature, span, "several errors were reported", CheckReason.Unsupported)
+    assert(!super.is_several_errors(distinct), "diagnostic decisions still depend on message wording")
+    let same_message = CheckError(CheckPhase.Feature, span, unsupported.message, CheckReason.SeveralErrors)
+    assert(!super.error_reporting.same_error(unsupported, same_message), "distinct reasons with the same message were collapsed")
+}
+
+@test
+fn constant_recovery_keeps_its_diagnostic_reason(): Unit {
+    let valid = b"const fn value(): i32 { 42 }\nconst VALUE: i32 = value()"
+    let _ = (capture check_test_source(valid)).or_panic()
+    let failure(invalid) = take capture check_test_source(b"fn value(): i32 { 42 }\nconst VALUE: i32 = value()") else {
+        panic("accepted a non-const call in a constant initializer")
+    }
+    assert(invalid.reason.is(CheckReason.InvalidConstantInitializer), "invalid initializer lost its public reason")
+    assert(invalid.message.ends_with("requires a validated constant expression"), "invalid initializer diagnostic changed")
 }
 
 @test
@@ -418,6 +522,16 @@ fn dependent_pointer_specialization(): Unit {
             assert(error.message == "argument does not match the parameter type", "unexpected pointer mismatch diagnostic")
         }
     }
+}
+
+@test
+fn generic_call_failure_keeps_the_call_location(): Unit {
+    let source = b"unsafe fn forward<T>(value: T): T { value }\nfn run(): i32 { forward<i32>(42) }"
+    let failure(error) = take capture check_test_source(source) else { panic("accepted an unsafe generic call") }
+    let CheckPhase.Unsafe = error.phase else { core.panic.panic(error.message) }
+    let at = b"unsafe fn forward<T>(value: T): T { value }\nfn run(): i32 { ".len() as u32
+    assert(error.span.source == 0u32 && error.span.begin == at && error.span.end > at,
+        "unsafe specialization must report its call, not the declaration or a spanless fallback")
 }
 
 @test
@@ -856,6 +970,45 @@ fn generic_associated_type_obligations(): Unit {
 }
 
 @test
+fn generic_implementation_associated_bounds(): Unit {
+    let prefix = """
+        interface Source { type Item; }
+        interface Mark {}
+        copy type Good {}
+        copy type Wrong {}
+        type Box<T> { value: T }
+        type Linked<T, U> { value: T; item: U }
+        extend Good implements Source { type Item = i32 }
+        extend Wrong implements Source { type Item = bool }
+        extend<T: Source<Item = i32>> Box<T> implements Mark {}
+        extend<T: Source<Item = U>, U> Linked<T, U> implements Mark {}
+        fn marked<T: Mark>(read value: T): bool { true }
+        """
+    for (tail, valid) in [
+        ("\nfn run(): bool { marked(Box(Good())) && marked(Linked(Good(), 42)) }", true),
+        ("\nfn run(): bool { marked(Box(Wrong())) }", false),
+        ("\nfn run(): bool { marked(Linked(Good(), true)) }", false)
+    ] {
+        var source = prefix.as_bytes().to_vec()
+        source.extend_from_slice(tail.as_bytes())
+        let result = take capture check_test_source(source.as_slice())
+        if valid {
+            if let failure(error) = take result { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
+        } else {
+            let failure(error) = take result else { panic("accepted an implementation with an unsatisfied associated bound") }
+            let CheckPhase.Type = error.phase else { panic("expected a type diagnostic for an implementation bound") }
+            assert(error.message.contains("no implementation of") ||
+                error.message == "unsatisfied interface obligation: type does not implement this interface" ||
+                error.message == "type does not implement this interface", "wrong implementation bound diagnostic")
+        }
+    }
+    let direct = b"interface Source { type Item; }\ninterface Mark { fn accepts(): bool; }\ncopy type Wrong {}\ntype Box<T> { value: T }\nextend Wrong implements Source { type Item = bool }\nextend<T: Source<Item = i32>> Box<T> implements Mark { fn accepts(): bool { true } }\nfn run(): bool { Box(Wrong()).accepts() }"
+    let failure(error) = take capture check_test_source(direct) else { panic("accepted a method on an unsatisfied implementation") }
+    let CheckPhase.Name = error.phase else { panic("expected a name diagnostic for an unavailable method") }
+    assert(error.message == "unresolved or inaccessible function", "wrong unavailable method diagnostic")
+}
+
+@test
 fn bounded_associated_type_witnesses(): Unit {
     let prefix = """
         interface Iterator { type Item }
@@ -1285,6 +1438,27 @@ fn required_scalar_constant_diagnostics(): Unit {
 }
 
 @test
+fn required_constant_recovery_diagnostic_identity(): Unit {
+    let span = Span(3u32, 7u32, 12u32)
+    let first = CheckError(CheckPhase.Constant, span, "same diagnostic")
+    assert(same_error(first, first), "an identical diagnostic must be deduplicated")
+    assert(!same_error(first, CheckError(CheckPhase.Type, span, "same diagnostic")), "a diagnostic phase is part of its identity")
+    assert(!same_error(first, CheckError(CheckPhase.Constant, Span(4u32, 7u32, 12u32), "same diagnostic")), "a diagnostic source is part of its identity")
+    assert(!same_error(first, CheckError(CheckPhase.Constant, Span(3u32, 8u32, 12u32), "same diagnostic")), "a diagnostic start is part of its identity")
+    assert(!same_error(first, CheckError(CheckPhase.Constant, Span(3u32, 7u32, 13u32), "same diagnostic")), "a diagnostic end is part of its identity")
+    assert(!same_error(first, CheckError(CheckPhase.Constant, span, "another diagnostic")), "a diagnostic message is part of its identity")
+    var reported = List<super.ReportedError>()
+    var detail = alloc.string.from_text("first detail")
+    record_error(mut reported, first, mut detail)
+    detail.push_str("second detail")
+    record_error(mut reported, first, mut detail)
+    assert(reported.len() == 1usize && reported[0usize].detail.as_text() == "first detail", "duplicate diagnostics must retain the first detail")
+    detail.push_str("distinct phase")
+    record_error(mut reported, CheckError(CheckPhase.Type, span, "same diagnostic"), mut detail)
+    assert(reported.len() == 2usize && reported[1usize].detail.as_text() == "distinct phase", "distinct diagnostic phases must keep their detail")
+}
+
+@test
 fn c_product_field_layout(): Unit {
     let (_, checked) = (capture check_test_source(
         b"@layout( C )\npub copy type Packet { pub tag: u8; payload: ptr<mut Packet>; length: Length }\ncopy type Length { value: u32 }\ntype Empty {}"
@@ -1312,6 +1486,71 @@ fn c_product_field_layout(): Unit {
     let empty_layout = checked.products[2usize].layout
     let empty = empty_layout.or_panic()
     assert(empty.size == 0u64 && empty.alignment == 1u64, "empty product has nonempty storage")
+}
+
+@test
+fn union_field_layouts_overlap_in_concrete_and_generic_queries(): Unit {
+    let source = b"union Direct { byte: u8; wide: u64; small: u16 }\nunion Generic<T> { byte: u8; value: T }\nunion Zero { value: Unit }\nfn direct(value: Generic<u64>): Unit {}\nfn size(): usize { core.mem.size_of<Generic<u64>>() }\nfn small(): usize { core.mem.size_of<Generic<u32>>() }\nfn alignment(): usize { core.mem.align_of<Generic<u32>>() }"
+    let (_, checked) = match take capture check_test_source(source) {
+        success(result) => take result,
+        failure(error) => panic(error.message)
+    }
+    let direct = read checked.products[0usize]
+    let present(layout) = direct.layout else { panic("missing union layout") }
+    assert(layout.size == 8u64 && layout.alignment == 8u64 &&
+        direct.fields[0usize].offset == 0u64 && direct.fields[1usize].offset == 0u64 &&
+        direct.fields[2usize].offset == 0u64, "direct union fields must overlap at offset zero")
+    let present(zero) = checked.products[2usize].layout else { panic("missing zero-sized union field layout") }
+    assert(zero.size == 0u64 && zero.alignment == 1u64, "a zero-sized union field must not add storage")
+    var concrete = false
+    for index in 3usize..checked.products.len() {
+        let product = read checked.products[index]
+        if product.name.as_slice() != b"Generic" || product.fields.len() != 2usize { continue }
+        let present(layout) = product.layout else { panic("missing concrete generic union layout") }
+        let present(scalar) = DataType.Store(product.fields[1usize].field_type.id()).scalar() else { panic("missing concrete generic field") }
+        let expected = if scalar.is(Scalar.U64) { 8u64 } else if scalar.is(Scalar.U32) { 4u64 } else { panic("unexpected concrete generic field") }
+        assert(layout.size == expected && layout.alignment == expected &&
+            product.fields[0usize].offset == 0u64 && product.fields[1usize].offset == 0u64,
+            "concrete generic union fields must overlap")
+        if scalar.is(Scalar.U64) { concrete = true }
+    }
+    assert(concrete, "missing concrete generic union")
+    for index in 1usize..4usize {
+        let facts = read checked.bodies[index]
+        var found = false
+        for expression in facts.expressions.as_slice() {
+            if let present(fact) = expression, let present(value) = fact.integer {
+                let expected = if index == 1usize { 8u128 } else { 4u128 }
+                assert(value == expected, "generic union layout query must overlap fields")
+                found = true
+            }
+        }
+        assert(found, "missing generic union layout query result")
+    }
+}
+
+@test
+fn union_fields_reject_empty_and_unsized_storage(): Unit {
+    let cases = [
+        ("union Empty {}", "union Empty {}", "union must contain at least one field"),
+        ("union Empty<T> {}", "union Empty<T> {}", "union must contain at least one field"),
+        ("union Raw { bytes: [u8] }", "[u8]", "union field must have a sized type"),
+        ("union Raw { bytes: [i32] }", "[i32]", "union field must have a sized type"),
+        ("union Raw { bytes: ([u8]) }", "[u8]", "union field must have a sized type"),
+        ("union Generic<T: unsized> { value: T }", "T", "union field must have a sized type"),
+        ("union Generic<T: unsized> { value: T? }", "T", "union field must have a sized type"),
+        ("union Generic<T: unsized> { value: Outcome<T, u8> }", "T", "union field must have a sized type"),
+        ("type Tail { data: [u8] }\nunion Raw { value: Tail }", "value: Tail", "union field must have a sized type")
+    ]
+    for (source, spelling, reason) in cases {
+        let bytes = source.as_bytes()
+        let failure(error) = take capture check_test_source(bytes) else { panic("accepted an empty or unsized union field") }
+        let CheckPhase.Type = error.phase else { panic(error.message) }
+        assert(error.message == reason, "wrong union layout diagnostic")
+        assert(read bytes[error.span.begin as usize..error.span.end as usize] == spelling.as_bytes(),
+            "union layout diagnostic must identify its declaration or field")
+    }
+    let _ = (capture check_test_source(b"union Sized<T> { value: T }\nunion Pointers<T: unsized> { value: ptr<read T>; flags: u64 }")).or_panic()
 }
 
 @test

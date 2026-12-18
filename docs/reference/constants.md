@@ -29,6 +29,12 @@ const OUT_OF_RANGE: u8 = 255u8 + 1u8
 
 Folding an ordinary expression must preserve its runtime behavior. Release optimization cannot turn an invalid required constant into a wrapped result.
 
+In a `const fn`, a scalar match can use literal ranges and `name @ pattern`.
+`for` can iterate an array, a byte literal, or a concrete integer or character
+range. The exclusive upper bound is not visited; an inclusive upper bound is
+visited once, including at the maximum integer. Character ranges skip surrogate
+code points.
+
 ## Type identity
 
 Constant parameters contribute their evaluated values to type identity. Array counts are checked before internal narrowing. Integer and Boolean constants can also occur in [patterns](patterns.md). See [generic constraints](generics.md) and [numeric conversions](types.md).
@@ -42,6 +48,12 @@ constructed from other constants or returned by `const fn`. Named fields and
 field projections are checked normally; a scalar projection can itself be used
 in another required constant or as an array extent. Imports and forward
 references follow the same resolution and cycle checks as scalar constants.
+
+`static mut` permits unsafe access to mutable static storage. Reading a field
+of a mutable aggregate static is supported; writing through that field or
+replacing the aggregate is not currently implemented. Use supported scalar
+static storage or an explicit interior-mutable cell when mutable storage is
+required. An immutable aggregate static cannot be written through a field.
 
 ## In the book
 

@@ -489,7 +489,7 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
                 else if let present(SliceBacking.Static) = registry.store.text_backing_of(data_type) { data_type }
                 else { data_type }
             default_helpers.push(Function(default_node, default_node, helper_res, List<DataType>(), false, 0usize,
-                InlineHint.Default, false, false, none, none, none, none, List<usize>()))
+                InlineHint.Default, h_unsafe, false, none, err_ty, none, none, List<usize>()))
         }
     }
     let defaults = if default_helpers.is_empty() { none }

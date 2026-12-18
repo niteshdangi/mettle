@@ -334,14 +334,33 @@ extend<region r> Generator<region r> {
     }
 }
 
-fn mentions(read source: SourceFile, read shape_list: List<Shape>, spelling: Span): bool {
-    let parameter = token_text(source, spelling)
+fn mentions_type(read source: SourceFile, item: SyntaxNode, read parameter: [u8]): bool {
+    let parsed = read source.syntax
+    if item.kind.is(NodeKind.TypeName) {
+        if item.children.end - item.children.begin != 1u32 { return false }
+        let id = node(parsed, child(parsed, item, 0u32))
+        if !id.kind.is(NodeKind.Name) { return false }
+        let present(spelling) = parsed.tokens[id.tokens.begin as usize].identifier(source.bytes) else { return false }
+        return spelling.as_slice() == parameter
+    }
+    // The subject and interface of a projection are not the field type.
+    if item.kind.is(NodeKind.TypeProjection) {
+        for position in item.children.begin + 3u32..item.children.end {
+            if mentions_type(source, node(parsed, parsed.children[position as usize]), parameter) { return true }
+        }
+        return false
+    }
+    for position in item.children.begin..item.children.end {
+        if mentions_type(source, node(parsed, parsed.children[position as usize]), parameter) { return true }
+    }
+    false
+}
+
+fn mentions(read source: SourceFile, read shape_list: List<Shape>, id: SyntaxNode): bool {
+    let present(parameter) = source.syntax.tokens[id.tokens.begin as usize].identifier(source.bytes) else { return false }
     for shape in shape_list.as_slice() {
         for field in shape.fields.as_slice() {
-            for index in field.annotation.tokens.begin..field.annotation.tokens.end {
-                let token = source.syntax.tokens[index as usize]
-                if token.kind.is(Kind.Word) && token_text(source, token.span) == parameter { return true }
-            }
+            if mentions_type(source, field.annotation, parameter.as_slice()) { return true }
         }
     }
     false
@@ -387,7 +406,7 @@ extend<region r> Generator<region r> {
                     has_bound = true
                 }
                 self.source_text(Span(parameter.span.source, parameter.span.begin, end))
-                if parameter.operation.is_none() && mentions(self.source, shape_list, id.span) {
+                if parameter.operation.is_none() && mentions(self.source, shape_list, id) {
                     if has_bound { self.put(b" + ") } else { self.put(b": ") }
                     self.put(trait_kind.path().as_bytes())
                 }

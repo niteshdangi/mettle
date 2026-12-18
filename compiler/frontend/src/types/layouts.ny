@@ -9,6 +9,32 @@ import super.nominal_types.{ ensure_field_type, sole_view_region }
 import super.super.interface_solving.interfaces
 import super.type_resolution.{ effect_payload_read_eligible, effect_payload_value_eligible, store_type_copyable_resolved }
 
+fn unsized_union_field(read bytes: [u8], read parsed: Parsed, read header: ProductHeader,
+    annotation: SyntaxNode): SyntaxNode? throws CheckError {
+    if annotation.kind.is(NodeKind.TypeSlice) { return present(annotation) }
+    if annotation.kind.is(NodeKind.TypeName) && annotation.children.end - annotation.children.begin == 1u32 {
+        let spelling = try name(bytes, parsed, node(parsed, child(parsed, annotation, 0u32)))
+        for parameter in header.parameters.as_slice() {
+            if parameter.name.as_slice() == spelling.as_slice() && parameter.unsized { return present(annotation) }
+        }
+    } else if annotation.kind.is(NodeKind.TypeGroup) || annotation.kind.is(NodeKind.TypeOptional) ||
+        annotation.kind.is(NodeKind.TypeArgument) {
+        if annotation.children.end - annotation.children.begin == 1u32 {
+            return try unsized_union_field(bytes, parsed, header, node(parsed, child(parsed, annotation, 0u32)))
+        }
+    } else if annotation.kind.is(NodeKind.TypeTuple) || annotation.kind.is(NodeKind.TypeOutcome) ||
+        annotation.kind.is(NodeKind.TypeArguments) {
+        let arguments = if annotation.kind.is(NodeKind.TypeOutcome) && annotation.children.end - annotation.children.begin == 2u32 {
+            node(parsed, child(parsed, annotation, 1u32))
+        } else { annotation }
+        for index in arguments.children.begin..arguments.children.end {
+            let argument = node(parsed, parsed.children[index as usize])
+            if let present(unsized) = try unsized_union_field(bytes, parsed, header, argument) { return present(unsized) }
+        }
+    }
+    none
+}
+
 fn product_fields(mut store: TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>,
     owner: ProductId): List<ProductField> throws CheckError {
@@ -18,6 +44,7 @@ fn product_fields(mut store: TypeStore, read sources: List<SourceModule>, read d
     let header = read declarations[owner.module_index].products[owner.index]
     let members = header.members
     if members.kind.is(NodeKind.Module) { return List<ProductField>() }
+    let union_type = node(parsed, header.declaration).kind.is(NodeKind.Union)
     let template = !header.parameters.is_empty()
     var names = Set<List<u8>>()
     var fields = List<ProductField>()
@@ -34,6 +61,9 @@ fn product_fields(mut store: TypeStore, read sources: List<SourceModule>, read d
         let (spelling, annotation, exported) = try product_member(bytes, parsed, field)
         if !names.insert(spelling.as_slice().to_vec()) {
             throw CheckError(CheckPhase.Name, field.span, "duplicate field")
+        }
+        if union_type, let present(unsized) = try unsized_union_field(bytes, parsed, header, annotation) {
+            throw CheckError(CheckPhase.Type, unsized.span, "union field must have a sized type")
         }
         if template {
             if !header.regions.is_empty(), let present((pointee, origin)) = try sourced_borrow(bytes, parsed, annotation, b"mut") {
@@ -903,7 +933,12 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                 } else { none }
                 if let present(target) = dependency {
                     let target_state = read states[target.module_index][target.index]
-                    if has_byte_tail(store, target_state) { throw unsupported(span) }
+                    if has_byte_tail(store, target_state) {
+                        let union_type = node(source_file(sources, id.module_index).syntax,
+                            declarations[id.module_index].products[id.index].declaration).kind.is(NodeKind.Union)
+                        if union_type { throw CheckError(CheckPhase.Type, span, "union field must have a sized type") }
+                        throw unsupported(span)
+                    }
                     if target_state.layout.is_none() {
                         work.push(LayoutWork.Product(frame))
                         work.push(LayoutWork.StartProduct(target, span))

@@ -1,15 +1,44 @@
 import alloc.vec.{ List, with_capacity }
 import core.text.Text
+import nylon_foundation.Span
 import nylon_frontend.{ Binding, BodyFacts, CheckedModule, SourceFile }
 import nylon_frontend as frontend
-import nylon_ir.{ Comparison, Function, FunctionId, Operation }
+import nylon_ir.{ Comparison, ExtOp, Function, FunctionId, Operation }
 import nylon_syntax.{ NodeId, NodeKind, Parsed }
-import nylon_types.{ CopyPayload, DataType, Scalar, TypeIdentity }
+import nylon_types.{ CopyPayload, DataType, Pointee, PointerAccess, Scalar, SliceBacking, TypeId, TypeIdentity }
 import super.places.{ storage_place }
 import super.{ Builder, LoweringError, Value, Work }
-import super.operand_helpers.{ binary, operator, parameter_value }
+import super.operand_helpers.{ Operator, binary, operator, parameter_value }
 import super.program_lowering.{ lower }
-import super.value_helpers.{ child }
+import super.value_helpers.{ address_value, child }
+
+internal fn stored_array_parts(read types: nylon_types.TypeStore, ty: DataType): (TypeId, u64)? {
+    let DataType.Store(id) = ty else { return none }
+    if let present(parts) = types.array_parts(id) { return present(parts) }
+    if let present(pointer) = types.pointer_of(ty), let Pointee.Store(inner) = pointer.pointee {
+        return types.array_parts(inner)
+    }
+    none
+}
+
+internal fn stored_array_index<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>,
+    base: Value, index: Value, element: TypeId, count: u64, writable: bool, span: Span): Value throws LoweringError {
+    let address = if builder.types.pointer_of(base.value_type).is_present() || builder.types.stored_type(base.value_type).is_present() {
+        base
+    } else { try address_value(mut builder, checked, base, span) }
+    let elem_ty = if let present(scalar) = nylon_types.id_scalar(element) { DataType.from_scalar(scalar) }
+        else { DataType.Store(element) }
+    let present(slice_element) = builder.types.slice_element_from_data(elem_ty) else { throw LoweringError.Inconsistent(span) }
+    let slice = builder.types.tracked_slice(slice_element, SliceBacking.Anonymous)
+    builder.emit(Operation.Integer(Scalar.Usize, count as u128), Scalar.Usize, span)
+    let length = try builder.pop_value(span)
+    builder.emit_value(Operation.Ext(ExtOp.make(8u8, slice, address.slot, length.slot)), slice, span)
+    let view = try builder.pop_value(span)
+    let result = if writable { builder.types.as_place(elem_ty).or(elem_ty) }
+        else { builder.types.as_read_place(elem_ty).or(elem_ty) }
+    builder.emit_value(Operation.SliceIndex(view.slot, index.slot, try index.scalar(span), result, writable), result, span)
+    try builder.pop_value(span)
+}
 
 internal fn eval_simple_index<region r>(mut builder: Builder<region r>, read source: SourceFile, read parsed: Parsed, read checked: List<CheckedModule>,
     read expressions: BodyFacts, read signature: frontend.Function, idx_id: NodeId): Value throws LoweringError {
@@ -34,7 +63,7 @@ internal fn eval_simple_index<region r>(mut builder: Builder<region r>, read sou
         }
         return inner
     }
-    if idx_node.kind.is(NodeKind.Unary), try operator(source, idx_node) == b"*" {
+    if idx_node.kind.is(NodeKind.Unary), (try operator(source, idx_node)).is(Operator.Dereference) {
         let inner = try eval_simple_index(mut builder, source, parsed, checked, expressions, signature, child(parsed, idx_node, 0usize))
         return try builder.load(inner, span)
     }
@@ -153,7 +182,11 @@ internal fn schedule_array_index<region r>(mut builder: Builder<region r>, read 
             let place = try storage_place(mut builder, source, parsed, checked, expressions, signature, operand)
             builder.values.push(place)
         } else {
-            builder.work.push(Work.BorrowTemporary(item.span))
+            let general_array = if let present(fact) = expressions.expression(operand),
+                let present(ty) = super.value_helpers.value_type(mut builder.types, fact) {
+                stored_array_parts(builder.types, ty).is_present()
+            } else { false }
+            if !general_array { builder.work.push(Work.BorrowTemporary(item.span)) }
             builder.work.push(Work.Evaluate(operand))
         }
     }

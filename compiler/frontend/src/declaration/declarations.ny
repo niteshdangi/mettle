@@ -14,12 +14,12 @@ import super.super.interface_solving.interfaces;
 import super.super.{ ActiveItem, AliasId, AliasState, AsyncKind, CheckError, CheckPhase, Constant, ConstantArrayElements, ConstantType,
     Declarations, DefaultArguments, Enumeration, Function, FunctionDeclaration, FunctionHeader, FunctionId, ImportItem, Imported,
     MacroId, ModuleVisibility, NominalType, ProductField, ProductHeader, ProductParameter, SourceModule, TypeAlias, child, integer,
-    library_root, name, node, primitive_scalar, root_node, scalar_type, source_file, unsupported };
+    name, node, primitive_scalar, root_node, scalar_type, source_file, unsupported };
 import super.super.types.nominal_types.{ atomic_annotation, atomic_name, nominal_header, optional_cell_annotation, product_header, require_alias_parameters,
     static_read_pointee };
 import super.declaration_syntax.{ enumeration, foreign_functions, item_visibility, parameter_annotation, signature_header };
 import super.super.generics.generic_bodies.body_helpers.{ generic_type_argument }
-import super.super.resolution.name_lookup.{ declared_module, mounted_module };
+import super.super.resolution.name_lookup.{ declared_module };
 import super.super.BinaryProductKey;
 
 fn scalar_atomic_annotation(read sources: List<SourceModule>, read mounts: Map<List<u8>, usize>,
@@ -221,12 +221,6 @@ internal fn collect(mut store: nylon_types.TypeStore, read sources: List<SourceM
                     (!selection.kind.is(NodeKind.ImportGroup) || selection.children.begin == selection.children.end) {
                     throw unsupported(item.span)
                 }
-            }
-            let head = node(parsed, child(parsed, path, 0))
-            let spelling = try name(bytes, parsed, head)
-            if library_root(spelling.as_slice()).is_present() && !scope.modules.contains_key(spelling) &&
-                mounted_module(sources, index, mounts, libraries, spelling).is_none() {
-                throw CheckError(CheckPhase.Feature, head.span, "native semantic checking has not mounted this standard library namespace")
             }
             imports.push(ImportItem(declaration.id, offset, exported))
             continue
@@ -666,7 +660,7 @@ internal fn resolve_defaults(mut store: nylon_types.TypeStore, read sources: Lis
                         else if let present((SliceElement.Byte, SliceBacking.Anonymous)) = store.tracked_slice_of(data_type) { store.tracked_slice(SliceElement.Byte, SliceBacking.Static) }
                         else { data_type }
                     helpers.push((Function(default_node, default_node, result,
-                        take earlier, false, 0usize, InlineHint.Default, false, false, none, none, none, none, List<usize>()), index))
+                        take earlier, false, 0usize, InlineHint.Default, header.unsafe_call, false, none, function.error, none, none, List<usize>()), index))
                 }
             }
             (take plans, take helpers)

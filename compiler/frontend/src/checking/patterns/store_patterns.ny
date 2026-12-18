@@ -229,13 +229,16 @@ internal fn pattern_variant<region r>(read context: Context<region r>, mut body:
                 throw CheckError(CheckPhase.Name, node(parsed, fname_id).span, "unknown field in struct variant pattern")
             }
             let ty = fields[fi]
-            let value = present(ValueType.from_data(context.types.store, ty))
+            let value = if read_payload && !context.types.store.is_copy(ty.id()),
+                let present(product) = store_product_id(context, ty.id()) {
+                ValueType.ReadProduct(product)
+            } else { ValueType.from_data(context.types.store, ty) }
             let has_sub = fchild.children.end - fchild.children.begin == 2u32
             let sub_id = if has_sub { child(parsed, fchild, 1u32) } else { fname_id }
             let sub_node = node(parsed, sub_id)
             if sub_node.kind.is(NodeKind.PatternWildcard) { continue }
             if !sub_node.kind.is(NodeKind.Name) {
-                let _ = try check_subpattern(context, mut body, sub_id, ValueType.from_data(context.types.store, ty), bind_payload && !read_payload, register_bindings)
+                let _ = try check_subpattern(context, mut body, sub_id, value, bind_payload && !read_payload, register_bindings, writable)
                 continue
             }
             let spelling_b = try name(bytes, parsed, sub_node)
@@ -245,7 +248,11 @@ internal fn pattern_variant<region r>(read context: Context<region r>, mut body:
             let slot = if register_bindings {
                 let b = Binding.Local(body.local_count)
                 body.local_count += 1usize
-                body.bind_local(take spelling_b, Local(value, b, false))
+                body.bind_local(take spelling_b, Local(present(value), b, writable))
+                if read_payload, let ValueType.Enumeration(nested) = value,
+                    !context.declarations[nested.module_index].enumerations[nested.index].copyable {
+                    let _ = body.read_enum_bindings.insert(body.local_count - 1usize)
+                }
                 b
             } else {
                 let present(existing) = context.resolve(body, spelling_b) else {
@@ -253,7 +260,8 @@ internal fn pattern_variant<region r>(read context: Context<region r>, mut body:
                 }
                 existing.binding
             }
-            body.record(sub_id, Fact(value, present(slot), none))
+            body.record(sub_id, Fact(present(value), present(slot), none))
+            if !has_sub { body.record(fchild_id, Fact(present(value), present(slot), none)) }
         }
         body.record(id, Fact(present(ValueType.Enumeration(owner)), present(Binding.PayloadPattern(ordinal, position)), none))
         return present(ordinal)

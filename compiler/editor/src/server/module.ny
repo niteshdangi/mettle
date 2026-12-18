@@ -75,7 +75,7 @@ enum Receiver {
     Unknown
 }
 
-copy enum CalleeMatch { Yes, No, Ambiguous }
+enum CalleeMatch { Yes, No, Ambiguous(List<Target>) }
 
 extend LspSession {
     pub fn finished(): bool { self.exited }

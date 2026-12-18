@@ -16,6 +16,7 @@ import super.super.generics.specialization.call_arguments.{ generic_call_argumen
 import super.super.checking.places.{ cell_payload, checked_fact, checked_place, field_value_base, indexed_loan_base, loan_place, ungroup };
 import super.super.checking.loans.LoanMode;
 import super.super.checking.body_checking.{ check_body, expression };
+import super.super.declaration.constants.eval_nodes.scalar_expression;
 
 internal fn operator_span(read parsed: Parsed, item: SyntaxNode): Span throws CheckError {
     let present(operation) = item.operation else { throw unsupported(item.span) }
@@ -102,7 +103,7 @@ internal fn core_ptr_fn<region r>(read context: Context<region r>, path: SyntaxN
     unshadowed_core_module(context, context.owner.module_index, root)
 }
 
-internal fn atomic_null_initializer<region r>(read context: Context<region r>, id: NodeId, expected: Scalar): Unit throws CheckError {
+internal fn atomic_pointer_initializer<region r>(read context: Context<region r>, id: NodeId, expected: Scalar): nylon_types.StaticInitializer throws CheckError {
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
     let item = node(parsed, ungroup(parsed, id))
@@ -136,7 +137,7 @@ internal fn atomic_null_initializer<region r>(read context: Context<region r>, i
                 if !actual.is(pointee) || !actual.is(expected) {
                     throw CheckError(CheckPhase.Type, arg.span, "atomic pointer initializer does not match the declared pointee")
                 }
-                return
+                return nylon_types.StaticInitializer.AtomicNull(expected)
             }
             let is_wp = (try core_ptr_fn(context, path, b"without_provenance_mut")) || (try core_ptr_fn(context, path, b"without_provenance"))
             if is_wp {
@@ -145,44 +146,58 @@ internal fn atomic_null_initializer<region r>(read context: Context<region r>, i
                 if !actual.is(pointee) || !actual.is(expected) {
                     throw CheckError(CheckPhase.Type, arg.span, "atomic pointer initializer does not match the declared pointee")
                 }
-                let _ = try check_body(context, child(parsed, args, 0u32), ValueType.Concrete(Scalar.Usize), true, true)
-                return
+                let bits = try scalar_expression(context, child(parsed, args, 0u32), Scalar.Usize)
+                if bits == 0u128 { return nylon_types.StaticInitializer.AtomicNull(expected) }
+                return nylon_types.StaticInitializer.AtomicAddress(expected, bits)
             }
         }
     }
-    if try atomic_cast_initializer(context, arg, pointee, expected) { return }
-    try atomic_pointer_expression(context, arg_id, expected)
+    if let present(bits) = try atomic_cast_initializer(context, arg, pointee, expected) {
+        if bits == 0u128 { return nylon_types.StaticInitializer.AtomicNull(expected) }
+        return nylon_types.StaticInitializer.AtomicAddress(expected, bits)
+    }
+    let bits = try atomic_pointer_expression(context, arg_id, expected)
+    if bits == 0u128 { nylon_types.StaticInitializer.AtomicNull(expected) }
+    else { nylon_types.StaticInitializer.AtomicAddress(expected, bits) }
 }
 
-// `expr as *T`: checks the pointee and the integer operand; false for other casts.
+// `expr as *T`: checks the pointee and evaluates the integer operand; absent for other casts.
 fn atomic_cast_initializer<region r>(read context: Context<region r>, arg: SyntaxNode, pointee: Scalar,
-    expected: Scalar): bool throws CheckError {
-    if !arg.kind.is(NodeKind.Cast) { return false }
+    expected: Scalar): u128? throws CheckError {
+    if !arg.kind.is(NodeKind.Cast) { return none }
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
     let target_ann = node(parsed, child(parsed, arg, 1u32))
-    if !target_ann.kind.is(NodeKind.TypePointer) { return false }
+    if !target_ann.kind.is(NodeKind.TypePointer) { return none }
     let actual = try scalar_type(bytes, node(parsed, child(parsed, target_ann, 0u32)))
     if !actual.is(pointee) || !actual.is(expected) {
         throw CheckError(CheckPhase.Type, arg.span, "atomic pointer initializer does not match the declared pointee")
     }
-    let _ = try check_body(context, child(parsed, arg, 0u32), ValueType.Concrete(Scalar.Usize), true, true)
-    true
+    present(try scalar_expression(context, child(parsed, arg, 0u32), Scalar.Usize))
 }
 
 // Any other initializer: a mutable or read pointer expression, else an integer address.
-fn atomic_pointer_expression<region r>(read context: Context<region r>, arg_id: NodeId, expected: Scalar): Unit throws CheckError {
+fn atomic_pointer_expression<region r>(read context: Context<region r>, arg_id: NodeId, expected: Scalar): u128 throws CheckError {
+    let span = node(context.source.syntax, arg_id).span
+    let parsed = read context.source.syntax
+    let arg = node(parsed, ungroup(parsed, arg_id))
+    if arg.kind.is(NodeKind.Call) {
+        let callee = node(parsed, child(parsed, arg, 0u32))
+        if (try core_ptr_fn(context, callee, b"from_ref")) || (try core_ptr_fn(context, callee, b"from_mut")) {
+            throw CheckError(CheckPhase.Feature, span, "atomic static pointer relocation is not implemented")
+        }
+    }
     let ptr_expected = ValueType.Store(context.types.store.thin_pointer_id(nylon_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(expected))))
     match capture check_body(context, arg_id, ptr_expected, true, true) {
-        success(_) => { return },
+        success(_) => { throw CheckError(CheckPhase.Feature, span, "atomic static pointer relocation is not implemented") },
         failure(_) => {}
     }
     let read_ptr_expected = ValueType.Store(context.types.store.thin_pointer_id(nylon_types.ThinPointer(PointerAccess.Read, Pointee.Scalar(expected))))
     match capture check_body(context, arg_id, read_ptr_expected, true, true) {
-        success(_) => { return },
+        success(_) => { throw CheckError(CheckPhase.Feature, span, "atomic static pointer relocation is not implemented") },
         failure(_) => {}
     }
-    let _ = try check_body(context, arg_id, ValueType.Concrete(Scalar.Usize), true, true)
+    try scalar_expression(context, arg_id, Scalar.Usize)
 }
 
 internal fn unsafe_cell_new_call<region r>(read context: Context<region r>, callee: SyntaxNode): bool throws CheckError {

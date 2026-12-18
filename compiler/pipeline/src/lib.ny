@@ -2,10 +2,10 @@ import alloc.hash_map.Map
 import alloc.vec.List
 import nylon_ir.VerifiedProgram
 import nylon_frontend as frontend
-import nylon_middle.{ BorrowSummaryCache, borrow_message, check_initialization, check_initialization_with_queries, lower }
+import nylon_middle.{ BorrowSummaryCache, borrow_message, check_initialization, check_initialization_reporting, check_initialization_with_queries, lower }
 
 pub import nylon_frontend.{ CheckError, CheckPhase, ReportedError, is_several_errors, LibraryRoot, ModuleLink, ModuleVisibility, QueryStats, SourceFile, SourceModule, TestFunction, source_file, active_items, expand_modules, imported_module_candidates, module_declarations, library_references, prepare_test_functions, refresh_inline_items, shadows_library }
-pub import nylon_middle.LoweringError
+pub import nylon_middle.{ BorrowGap, BorrowGapKind, LoweringError }
 
 pub type QueryCache {
     frontend: frontend.QueryCache
@@ -44,6 +44,25 @@ fn lowering_error(error: LoweringError): CompileError {
     } else { CompileError.Lower(error) }
 }
 
+fn lowering_report(error: LoweringError): ReportedError {
+    let check = match lowering_error(error) {
+        CompileError.Check(check) => check,
+        CompileError.Lower(LoweringError.BorrowGap(gap)) => CheckError(CheckPhase.Feature, gap.span, "borrow checker cannot translate this construct yet"),
+        CompileError.Lower(LoweringError.Unsupported(span, reason)) => CheckError(CheckPhase.Feature, span, reason.message()),
+        CompileError.Lower(LoweringError.Inconsistent(span)) => CheckError(CheckPhase.Feature, span, "internal compiler error: inconsistent lowering facts"),
+        CompileError.Lower(LoweringError.Invalid(issue)) => CheckError(CheckPhase.Feature, issue.span, "internal compiler error: invalid IR"),
+        CompileError.Lower(LoweringError.SummaryRemapMiss) => CheckError(CheckPhase.Feature, nylon_foundation.Span(0, 0, 0),
+            "internal compiler error: cached borrow summaries no longer match the program"),
+        CompileError.Lower(LoweringError.Borrow(span, violation)) => CheckError(CheckPhase.Ownership, span, borrow_message(violation)),
+        CompileError.Lower(LoweringError.DelayedBinding(span, repeated)) => {
+            if repeated { CheckError(CheckPhase.Type, span, "cannot assign immutable binding more than once") }
+            else { CheckError(CheckPhase.Type, span, "binding may be uninitialized") }
+        },
+        CompileError.Lower(LoweringError.Uninitialized(span)) => CheckError(CheckPhase.Ownership, span, "binding may have been moved")
+    }
+    ReportedError(check, alloc.string.from_text(""))
+}
+
 pub fn check_modules(read sources: List<SourceModule>, read mounts: List<Map<List<u8>, usize>>,
     executable: bool, read libraries: Map<List<u8>, usize>): Unit throws CompileError {
     var detail = alloc.string.from_text("")
@@ -59,16 +78,24 @@ pub fn check_modules_with_detail(read sources: List<SourceModule>, read mounts: 
     if let failure(error) = take capture check_initialization(sources, mut checked) { throw lowering_error(error) }
 }
 
-// As check_modules_with_detail, going on past independent semantic errors: when several were found,
-// CompileError.Check(several_errors()) is thrown and each error, with its detail, is left in `extra`.
+// As check_modules_with_detail, going on past independent semantic errors. `report_gaps` also
+// continues through independent lowering and borrow failures; each report is left in `extra`.
 pub fn check_modules_reporting(read sources: List<SourceModule>, read mounts: List<Map<List<u8>, usize>>,
     executable: bool, mut detail: alloc.string.String, mut extra: List<ReportedError>,
-    read libraries: Map<List<u8>, usize>): Unit throws CompileError {
+    read libraries: Map<List<u8>, usize>, report_gaps: bool = false): Unit throws CompileError {
     var checked = match take capture frontend.check_modules_reporting(sources, mounts, executable, mut detail, mut extra, libraries) {
         success(checked) => checked,
         failure(error) => throw CompileError.Check(error)
     }
-    if let failure(error) = take capture check_initialization(sources, mut checked) { throw lowering_error(error) }
+    if report_gaps {
+        var reported = List<LoweringError>()
+        if let failure(error) = take capture check_initialization_reporting(sources, mut checked, mut reported) {
+            if reported.is_empty() { throw lowering_error(error) }
+            let start = extra.len()
+            for index in 0usize..reported.len() { extra.push(lowering_report(reported[index])) }
+            throw CompileError.Check(frontend.several_errors(extra[start].error.span))
+        }
+    } else if let failure(error) = take capture check_initialization(sources, mut checked) { throw lowering_error(error) }
 }
 
 pub fn check_modules_with_queries(read sources: List<SourceModule>, read mounts: List<Map<List<u8>, usize>>,

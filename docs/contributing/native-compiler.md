@@ -26,6 +26,26 @@ queries and code-generation batches within those boundaries.
 
 Package manifests declare direct dependencies. The graph is acyclic. The driver supplies filesystem, process and macro-host services to the pipeline. Editor requests and command-line builds share the same analysis.
 
+### Current-host package tools
+
+The native driver’s `host_tools` module plans build scripts and procedural
+macros from the resolved package graph. It preserves dependency-first script
+order, keeps host dependency aliases separate from target dependencies, and
+derives work directories and host-program paths without invoking a process.
+It also parses build-script stdout, parses macro stdout, and encodes API 1.0
+macro requests. The parsers preserve directive order, reject malformed lines,
+and do not execute or mount anything. Generated module paths are lexically
+normalized relative to the script’s output directory; filesystem and symlink
+containment, module collisions and reproducibility records remain runner
+responsibilities.
+
+Native package loading still rejects graphs with build scripts or procedural
+macros. The remaining work is to compile and run these programs for the current
+host, apply script results to the source graph, and connect macro requests and
+responses to expansion. Cross-target host tools are outside this scope. The
+[build-script](../reference/build.md) and [macro](../reference/macros.md)
+contracts remain the behavior to match.
+
 ## Native compilation
 
 Follow a call from source to machine code by tracking the resolved declaration, the places used for arguments and the control-flow edges leaving the call. Each representation answers a different question.
@@ -33,6 +53,11 @@ Follow a call from source to machine code by tracking the resolved declaration, 
 ### Which declaration does the call select?
 
 The [frontend](../../compiler/frontend) resolves names in their lexical scopes, checks argument modes and determines generic substitutions. For a method, start with the receiver type. Check its bounds and the visible implementations before inspecting the body of any candidate. The selected signature determines which arguments transfer ownership and where a returned view can originate.
+
+An import from an unmounted standard-library namespace is an ordinary name-resolution
+failure for the requested symbol, not an unsupported declaration. Grouped imports report
+the failing selector and its qualified path; mounted imports and local shadows use the
+same lookup rules.
 
 Generic checking uses the bounds declared on the function. During specialization, substitute concrete type identities through the [type store](../internals/type-store.md). Equal sizes alone do not justify substituting one type for another.
 
@@ -62,6 +87,8 @@ Resolve nominal defaults in declaration order. Substitute earlier parameters thr
 
 The evaluator memoizes checked product constants. A field projection can supply a scalar constant or an array length. Runtime uses materialize the product through a checked initializer. See [constant evaluation](../reference/constants.md).
 
+Fixed array literals with concrete nominal product elements infer a fixed array value when no slice is expected. An explicitly expected array retains its element identity and length; a contextual slice remains a view. Native lowering preserves that stored type and indexes it through a length-bearing view. This does not extend to generic or region-dependent elements.
+
 Each `T?` has a presence tag. For `a ?? b`, check `b` against the payload type but evaluate it only when `a` is absent. Taking an owned payload moves it out of the optional. For `a?.member`, skip the access if an outer or inner base is absent. Preserve a nested optional field’s own tag. A read-only payload permits copying a field but forbids moving an owned field out of it.
 
 For `throws Never`, propagation and capture use an empty private failure representation. No value of type `Never` is stored.
@@ -71,6 +98,12 @@ For `throws Never`, propagation and capture use an empty private failure represe
 On Linux x86-64, C parameters and results of type `i128` and `u128` use the unextended 128-bit ABI for C `__int128` and `unsigned __int128`. A `char` crosses the boundary as an unsigned 32-bit value. Foreign producers must supply valid Unicode scalars.
 
 Preserve ABI and safety qualifiers on function pointers passed as callbacks. Ordinary `C` definitions prevent unwinding across the boundary. Compatible `C-unwind` definitions run owned cleanup before propagating an unwind. Check variadic cursor liveness through body checking, lowering and IR verification.
+On the hosted x86-64 baseline, C aggregates larger than 16 bytes pass by
+address (`byval` for parameters and `sret` for results) while logical calls
+retain their value representation. A copied variadic cursor is mutable only
+when bound with `var`; `copy` itself only reads the original cursor.
+Inline assembly without outputs is valid when it is not `pure`; a
+`noreturn` assembly ends its control-flow path.
 
 ## Incremental compilation
 

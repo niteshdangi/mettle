@@ -609,6 +609,7 @@ pub parent fn eval_while(read sources: List<SourceModule>, read declarations: Li
         if bits == 0u128 { break }
         let _ = try eval_node(sources, declarations, bodies, mut state,
             const_index, module_index, body_id, mut env, mut returning, depth)
+        if returning.len() == 4usize { returning.clear(); continue }
         if !returning.is_empty() { break }
     }
     EvalValue.Unit
@@ -628,6 +629,7 @@ pub parent fn eval_loop(read sources: List<SourceModule>, read declarations: Lis
             let _ = returning.pop()
             return returning.pop().or(EvalValue.Unit)
         }
+        if returning.len() == 4usize { returning.clear(); continue }
         if !returning.is_empty() { break }
     }
     EvalValue.Unit
@@ -639,9 +641,15 @@ pub parent fn eval_for(read sources: List<SourceModule>, read declarations: List
     let source = source_file(sources, module_index)
     let parsed = read source.syntax
     let item = node(parsed, id)
-    let pat_id = child(parsed, item, 0u32)
-    let iter_id = child(parsed, item, 1u32)
-    let body_id = child(parsed, item, 2u32)
+    let offset = if node(parsed, child(parsed, item, 0u32)).kind.is(NodeKind.Label) { 1u32 } else { 0u32 }
+    let pat_id = child(parsed, item, offset)
+    let iter_id = child(parsed, item, offset + 1u32)
+    let body_id = child(parsed, item, offset + 2u32)
+    let iterable = node(parsed, iter_id)
+    if iterable.kind.is(NodeKind.Range) {
+        return try eval_for_range(sources, declarations, bodies, mut state, const_index, module_index,
+            iterable, pat_id, body_id, mut env, mut returning, depth)
+    }
     let iter_val = try eval_node(sources, declarations, bodies, mut state,
         const_index, module_index, iter_id, mut env, mut returning, depth)
     if !returning.is_empty() { return EvalValue.Unit }
@@ -659,12 +667,89 @@ pub parent fn eval_for(read sources: List<SourceModule>, read declarations: List
                     let _ = returning.pop()
                     return returning.pop().or(EvalValue.Unit)
                 }
+                if returning.len() == 4usize { returning.clear(); continue }
                 if !returning.is_empty() { break }
             }
             EvalValue.Unit
         },
-        _ => throw CheckError(CheckPhase.Feature, item.span, "unsupported for iterable in native required constant")
+        EvalValue.Bytes(elems) => {
+            for byte in elems.as_slice() {
+                let mark = env.len()
+                let value = EvalValue.Bits(Scalar.U8, byte as u128)
+                if try match_eval_pattern(sources, source, module_index, pat_id, read value, mut env) {
+                    let _ = try eval_node(sources, declarations, bodies, mut state,
+                        const_index, module_index, body_id, mut env, mut returning, depth)
+                }
+                env.truncate(mark)
+                if returning.len() == 3usize {
+                    let _ = returning.pop()
+                    let _ = returning.pop()
+                    return returning.pop().or(EvalValue.Unit)
+                }
+                if returning.len() == 4usize { returning.clear(); continue }
+                if !returning.is_empty() { break }
+            }
+            EvalValue.Unit
+        },
+        _ => throw CheckError(CheckPhase.Feature, iterable.span, "unsupported for iterable in native required constant")
     }
+}
+
+fn eval_for_range(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
+    mut state: EvalState, const_index: usize?, module_index: usize, iterable: SyntaxNode, pat_id: NodeId, body_id: NodeId,
+    mut env: List<(List<u8>, EvalValue)>, mut returning: List<EvalValue>, depth: usize): EvalValue throws CheckError {
+    let source = source_file(sources, module_index)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    if iterable.children.end - iterable.children.begin != 2u32 {
+        throw CheckError(CheckPhase.Type, iterable.span, "for requires a concrete range or array")
+    }
+    let lo_id = child(parsed, iterable, 0u32)
+    let hi_id = child(parsed, iterable, 1u32)
+    let low = try eval_node(sources, declarations, bodies, mut state, const_index, module_index, lo_id, mut env, mut returning, depth)
+    if !returning.is_empty() { return EvalValue.Unit }
+    let high = try eval_node(sources, declarations, bodies, mut state, const_index, module_index, hi_id, mut env, mut returning, depth)
+    if !returning.is_empty() { return EvalValue.Unit }
+    let (low_scalar, low_bits) = try super.eval_values.eval_bits(read low, node(parsed, lo_id).span)
+    let (scalar, high_bits) = try super.eval_values.eval_bits(read high, node(parsed, hi_id).span)
+    let low_open = if let EvalValue.OpenInt(_) = low { true } else { false }
+    let open = if let EvalValue.OpenInt(_) = high { true } else { false }
+    let scalar = if open && !low_open { low_scalar } else if open { Scalar.I32 } else { scalar }
+    if scalar.integer_width() == 0u32 && !scalar.is(Scalar.Char) { throw CheckError(CheckPhase.Type, iterable.span, "range bounds must be integers") }
+    let operation = try operator_span(parsed, iterable)
+    let inclusive = read bytes[operation.begin as usize..operation.end as usize] == b"..="
+    var cursor = low_bits
+    if !open && !low_scalar.is(scalar) && !low_open {
+        throw CheckError(CheckPhase.Type, iterable.span, "scalar type does not match")
+    }
+    loop {
+        let active = if scalar.is_signed() {
+            let current = signed_number(scalar, cursor)
+            let end = signed_number(scalar, high_bits)
+            current < end || (inclusive && current == end)
+        } else { cursor < high_bits || (inclusive && cursor == high_bits) }
+        if !active { break }
+        if state.steps == 0usize { throw CheckError(CheckPhase.Limit, iterable.span, "constant evaluation exceeded the step budget") }
+        state.steps -= 1usize
+        let mark = env.len()
+        let value = EvalValue.Bits(scalar, cursor)
+        if try match_eval_pattern(sources, source, module_index, pat_id, read value, mut env) {
+            let _ = try eval_node(sources, declarations, bodies, mut state, const_index, module_index, body_id, mut env, mut returning, depth)
+        }
+        env.truncate(mark)
+        if returning.len() == 3usize {
+            let _ = returning.pop()
+            let _ = returning.pop()
+            return returning.pop().or(EvalValue.Unit)
+        }
+        if returning.len() == 4usize { returning.clear() }
+        if !returning.is_empty() { break }
+        if cursor == high_bits { break }
+        if scalar.is(Scalar.Char) {
+            cursor = if cursor == 0xd7ffu128 { 0xe000u128 } else { cursor + 1u128 }
+        } else { cursor = cursor.wrapping_add(1u128) & scalar.integer_mask() }
+    }
+    EvalValue.Unit
 }
 
 pub parent fn eval_if(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,

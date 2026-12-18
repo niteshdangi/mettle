@@ -241,6 +241,9 @@ internal fn store_value_type<region r>(read context: Context<region r>, tid: Typ
     if let present((id, backing)) = store.exclusive_byte_descriptor_of(dt) { return ValueType.ExclusiveByteDescriptor(id, backing) }
     if let present((id, backing)) = store.region_product_of(dt) { return ValueType.RegionProduct(id, backing) }
     if let present((element, backing)) = store.tracked_slice_of(dt) { return ValueType.TrackedSlice(element, backing) }
+    if let present(element) = store.slice_element(tid), let present(slice_element) = store.slice_element_from_data(DataType.Store(element)) {
+        return ValueType.TrackedSlice(slice_element, SliceBacking.Anonymous)
+    }
     if let present(backing) = store.text_backing_of(dt) {
         return if let SliceBacking.Temporary(_) = backing { ValueType.Text(SliceBacking.Anonymous) } else { ValueType.Text(backing) }
     }
@@ -850,6 +853,15 @@ internal fn store_cast_allowed<region r>(read context: Context<region r>, source
         }
     }
     false
+}
+
+internal fn store_pointer_cast_allowed<region r>(read context: Context<region r>, source: TypeId, target: TypeId): bool {
+    let store = read context.types.store
+    if !store.is_pointer(source) || !store.is_pointer(target) { return false }
+    let source_metadata = store.pointer_metadata(store.pointer(source).payload)
+    let target_metadata = store.pointer_metadata(store.pointer(target).payload)
+    let target_thin = if let nylon_types.store.records.PointerMetadata.None = target_metadata { true } else { false }
+    target_thin || source_metadata as u32 == target_metadata as u32
 }
 
 internal fn store_generic_arg<region r>(read context: Context<region r>, tid: TypeId): GenericArgument {

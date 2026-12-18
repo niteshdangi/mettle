@@ -4,7 +4,9 @@ import nylon_frontend.{ Binding, BodyFacts, CheckedModule, IntegerMethod, Source
 import nylon_ir.{ Arithmetic, ArrayArgument, Bitwise, Comparison, ExtOp, FunctionId, Operation, Terminator }
 import nylon_syntax.{ NodeKind, Parsed }
 import nylon_types.{ CopyPayload, DataType, Pointee, PointerAccess, Scalar, ScalarArray, SliceBacking, SliceElement }
-import super.{ Builder, LoweringError, Value, Work, child, coerce_call_arg, owns_value, value_type }
+import super.{ Builder, LoweringError, UnsupportedReason, Value, Work, child, coerce_call_arg, owns_value, value_type }
+import super.value_helpers.{ emit_zero_array_place, store_backing_array }
+import super.indexing.{ stored_array_parts }
 import super.patterns.{ field_data_type }
 import binary_ops.{ comparison_operand, drop_unbound_operand, lower_binary, operator_borrows }
 import call_lowering.{ lower_call }
@@ -165,7 +167,7 @@ pub parent fn lower_value_work<region r>(mut builder: Builder<region r>, task: W
             let arr_ty = builder.types.array_data(array)
             builder.emit_value(Operation.IntegerBigEndianBytes(scalar, value.slot), arr_ty, span)
         },
-        _ => { throw LoweringError.Inconsistent(Span(0, 0, 0)) }
+        _ => { throw LoweringError.Inconsistent(builder.current_span()) }
     }
 }
 
@@ -191,6 +193,47 @@ pub parent fn lower_aggregate_work<region r>(mut builder: Builder<region r>, tas
                 }
                 let arr_ty = builder.types.array_data(array)
                 builder.emit_value(take op, arr_ty, item.span)
+            } else if let present(vty) = arr_vt, let present((element, count)) = stored_array_parts(builder.types, vty) {
+                let present(layout) = nylon_types.store.layout.object_layout(builder.types, vty.id()) else {
+                    throw LoweringError.Unsupported(item.span, UnsupportedReason.LayoutUnavailable)
+                }
+                let backing = store_backing_array(layout.size, layout.alignment)
+                let place = try emit_zero_array_place(mut builder, backing, item.span)
+                let element_type = if let present(scalar) = nylon_types.id_scalar(element) { DataType.from_scalar(scalar) }
+                    else { DataType.Store(element) }
+                let pointer = builder.types.ensure_thin_pointer(nylon_types.ThinPointer(PointerAccess.Mut, Pointee.Store(element)))
+                if item.kind.is(NodeKind.Repeat) {
+                    let raw = try builder.pop_value(item.span)
+                    let value = if raw.root.is_present() { try builder.take_value(raw, item.span) } else { raw }
+                    for position in 0u64..count {
+                        builder.emit(Operation.Integer(Scalar.Usize, position as u128), Scalar.Usize, item.span)
+                        let index = try builder.pop_value(item.span)
+                        builder.emit_value(Operation.Ext(ExtOp.make(4u8, element_type, place.slot, index.slot)), place.value_type, item.span)
+                        let destination = try builder.pop_value(item.span)
+                        builder.emit_value(Operation.Ext(ExtOp.make(3u8, pointer, destination.slot)), pointer, item.span)
+                        let typed = try builder.pop_value(item.span)
+                        builder.emit(Operation.Ext(ExtOp.make(6u8, element_type, typed.slot, value.slot)), Scalar.Unit, item.span)
+                        let _ = try builder.pop_value(item.span)
+                    }
+                } else {
+                    var elements = with_capacity<Value>(count as usize)
+                    for _ in 0u64..count { elements.push(try builder.pop_value(item.span)) }
+                    elements.reverse()
+                    for position in 0u64..count {
+                        let raw = elements[position as usize]
+                        let value = if raw.root.is_present() { try builder.take_value(raw, item.span) } else { raw }
+                        builder.emit(Operation.Integer(Scalar.Usize, position as u128), Scalar.Usize, item.span)
+                        let index = try builder.pop_value(item.span)
+                        builder.emit_value(Operation.Ext(ExtOp.make(4u8, element_type, place.slot, index.slot)), place.value_type, item.span)
+                        let destination = try builder.pop_value(item.span)
+                        builder.emit_value(Operation.Ext(ExtOp.make(3u8, pointer, destination.slot)), pointer, item.span)
+                        let typed = try builder.pop_value(item.span)
+                        builder.emit(Operation.Ext(ExtOp.make(6u8, element_type, typed.slot, value.slot)), Scalar.Unit, item.span)
+                        let _ = try builder.pop_value(item.span)
+                    }
+                }
+                builder.emit_value(Operation.Ext(ExtOp.make(5u8, vty, place.slot)), vty, item.span)
+                if owns_value(checked, builder.types, vty) { try builder.protect(vty, item.span) }
             } else if let present(vty) = arr_vt, let present((se, _)) = builder.types.slice_of(vty) {
                 if item.kind.is(NodeKind.Repeat) {
                     let raw_elem = try builder.pop_value(item.span)
@@ -328,6 +371,6 @@ pub parent fn lower_aggregate_work<region r>(mut builder: Builder<region r>, tas
             builder.close(Terminator.Jump(take some_join))
             builder.enter(done)
         },
-        _ => { throw LoweringError.Inconsistent(Span(0, 0, 0)) }
+        _ => { throw LoweringError.Inconsistent(builder.current_span()) }
     }
 }

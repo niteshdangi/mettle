@@ -147,7 +147,7 @@ fn loans_overlap(read first: Loan, read second: Loan): bool {
 }
 
 fn static_root(read function: BorrowFunction, root: i64): bool {
-    root >= 0i64 && function.locals[root as usize].static_storage
+    root >= 0i64 && (root as usize) < function.locals.len() && function.locals[root as usize].static_storage
 }
 
 fn dynamic_payload(read facts: OriginFacts, read sources: Origins): bool {
@@ -742,6 +742,7 @@ fn check_returned(read function: BorrowFunction, read types: TypeStore, read fac
             if !declared {
                 note_escape(function, types, root)
                 errors.push(LoanError(LoanViolation.EscapingResult, function.blocks[block].exit.span))
+                return
             }
         }
     }

@@ -24,6 +24,7 @@ from package_support import (build_and_run, edit, exit_code, explained, invoke,
                              invoke_json, invoke_result, lock_of, packages, reset)
 
 from driver_cases import (
+    check_report_gaps_continues_through_borrow_failures,
     fmt_normalizes_layout_only,
     lint_reports_semantic_findings,
     lint_reports_implicit_argument_access,
@@ -219,6 +220,83 @@ def nylon_version():
 def consumer_link_flags():
     """A sanitized compiler's archives need the sanitizer runtime at link."""
     return os.environ.get("NYLON_CONSUMER_LINK_FLAGS", "").split()
+
+
+def standalone_entryless():
+    directory = support.evidence / "entryless"
+    directory.mkdir()
+    source = directory / "helpers.ny"
+    source.write_text("module nested {\n    pub fn main(): i32 { 7 }\n}\n"
+                      "pub fn helper(): i32 { nested.main() }\n")
+    invoke(["check", source, "--standalone"])
+    invoke(["check", source, "--entryless"])
+    invoke(["check", source, "--no-entry"])
+    for artifact, suffix in (("llvm", ".ll"), ("ir", ".ir"), ("object", ".o")):
+        output = directory / (artifact + suffix)
+        invoke(["build", source, "--standalone", "--emit", artifact, "-o", output])
+        assert output.is_file(), output
+        if artifact == "llvm":
+            assert "define i32 @main(" not in output.read_text()
+        elif artifact == "ir":
+            assert not re.search(r"^entry ", output.read_text(), re.M)
+        else:
+            assert output.read_bytes()[:4] in (b"\x7fELF", b"\xcf\xfa\xed\xfe",
+                                                b"\xce\xfa\xed\xfe")
+    output = directory / "helpers.a"
+    invoke(["build", source, "--entryless", "--emit", "static", "-o", output])
+    assert output.read_bytes()[:8] == b"!<arch>\n"
+    output = directory / "executable"
+    output.write_text("preserved")
+    invoke(["build", source, "--standalone", "-o", output], 1,
+           "missing entry function 'main'")
+    assert output.read_text() == "preserved"
+    invoke(["run", source], 1, "missing entry function 'main'")
+    invoke(["build", source, "--emit", "executable", "--entryless", "-o", output],
+           1, "cannot emit an executable")
+    assert output.read_text() == "preserved"
+    source.write_text("fn main(): i32 { 42 }\n")
+    invoke(["check", source])
+    for artifact, suffix in (("llvm", ".ll"), ("ir", ".ir"), ("object", ".o")):
+        output = directory / ("present-" + artifact + suffix)
+        invoke(["build", source, "--emit", artifact, "-o", output])
+        if artifact == "llvm":
+            assert "define i32 @main(" in output.read_text()
+        elif artifact == "ir":
+            assert re.search(r"^entry ", output.read_text(), re.M)
+        suppressed = directory / ("suppressed-" + artifact + suffix)
+        invoke(["build", source, "--entryless", "--emit", artifact, "-o", suppressed])
+        if artifact == "llvm":
+            assert "define i32 @main(" not in suppressed.read_text()
+        elif artifact == "ir":
+            assert not re.search(r"^entry ", suppressed.read_text(), re.M)
+    source.write_text("fn main(value: i32): i32 { value }\n")
+    invoke(["check", source], 1, "entry function must have no parameters and return i32")
+    invoke(["check", source, "--entryless"])
+    for artifact in ("llvm", "ir", "object"):
+        output = directory / ("invalid-" + artifact)
+        invoke(["build", source, "--emit", artifact, "-o", output], 1,
+               "entry function must have no parameters and return i32")
+        assert not output.exists()
+    source.write_text("macro define_main { () => { fn main(): i32 { 42 } }; }\n"
+                      "define_main!{}\n")
+    invoke(["check", source])
+    output = directory / "macro.ll"
+    invoke(["build", source, "--emit", "llvm", "-o", output])
+    assert "define i32 @main(" in output.read_text()
+    source.write_text("@cfg(feature = \"unused\")\nfn main(): i32 { 42 }\n"
+                      "pub fn helper(): i32 { 7 }\n")
+    invoke(["check", source])
+    invoke(["check", source, "--features", "unused"])
+    output = directory / "conditional.ll"
+    invoke(["build", source, "--emit", "llvm", "-o", output])
+    assert "define i32 @main(" not in output.read_text()
+    invoke(["build", source, "--features", "unused", "--emit", "llvm", "-o", output])
+    assert "define i32 @main(" in output.read_text()
+    app = packages("path-dependency/app")
+    invoke(["check", app, "--entryless"], 2, "only supported for standalone source files")
+    invoke(["build", app, "--entryless"], 2, "only supported for standalone source files")
+    (app / "src/main.ny").write_text("pub fn helper(): i32 { 7 }\n")
+    invoke(["check", app], 1, "missing entry function 'main'")
 
 
 def library_entries():
@@ -2186,7 +2264,8 @@ def package_ownership():
 
 
 
-CASES = [driver_output_preserves_imports, driver_panic_rejects_other_signals,
+CASES = [check_report_gaps_continues_through_borrow_failures,
+         driver_output_preserves_imports, driver_panic_rejects_other_signals,
          driver_resident_commands, driver_resident_context,
          driver_resident_cancellation,
          driver_compile_fail_requires_checking, driver_feature_backtracks,
@@ -2201,7 +2280,7 @@ CASES = [driver_output_preserves_imports, driver_panic_rejects_other_signals,
          cyclic_module_macro_definition,
          path_dependency, restricted_dependency_visibility, nested_dependency_imports,
          package_name_roots_own_modules, configured_entry, nylon_version,
-         library_entries, multi_output_objects, development_dependencies,
+         standalone_entryless, library_entries, multi_output_objects, development_dependencies,
          missing_lock_locked, lock_corruption,
          registry_resolution, version_conflict, wildcard_version_bounds,
          backtracking, cycle_backtracking, lock_publication_isolated, offline, features,

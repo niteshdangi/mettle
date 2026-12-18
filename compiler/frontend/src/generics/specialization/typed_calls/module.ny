@@ -96,8 +96,9 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
                     success(bits) => bits,
                     failure(error) => {
                         // An explicit const argument of another scalar type is reported at the call.
-                        if let CheckPhase.Type = error.phase, error.message == "scalar type does not match the expected type" {
-                            throw CheckError(CheckPhase.Type, node(parsed, id).span, "const argument does not match its declared type")
+                        if error.reason.is(super.super.super.CheckReason.ScalarMismatch) {
+                            throw CheckError(CheckPhase.Type, node(parsed, id).span, "const argument does not match its declared type",
+                                super.super.super.CheckReason.ScalarMismatch)
                         }
                         throw error
                     }
@@ -805,14 +806,15 @@ internal fn specialize_typed_call<region r>(read context: Context<region r>, mut
             actual_types.push(actual)
         } else if let present(parameter) = generic.const_parameters.get(i), let present(initializer) = parameter.default_value {
             let owner = declaration.module_index
-            let empty = List<GenericArgument>()
             let definition = Context(source_file(context.sources, owner), context.sources, FunctionId(owner, declaration.index), context.declarations,
                 context.layouts, context.constants, read context.package_mounts[context.sources[owner].package_index],
-                context.package_mounts, context.libraries, empty.as_slice(), context.tuples, context.types)
+                context.package_mounts, context.libraries, actual_types.as_slice(), context.tuples, context.types)
             let bits = try super.super.super.declaration.constants.eval_nodes.scalar_expression(definition, initializer, parameter.scalar)
             actual_types.push(GenericArgument.Constant(parameter.scalar, bits))
         } else {
-            throw CheckError(CheckPhase.Type, arguments.span, "cannot infer generic type argument")
+            let message = if generic.const_parameters.contains_key(i) { "cannot infer generic const argument" }
+                else { "cannot infer generic type argument" }
+            throw CheckError(CheckPhase.Type, arguments.span, message)
         }
     }
     try super.super.obligations.check_thread_bounds(context, generic, actual_types, node(parsed, id).span)

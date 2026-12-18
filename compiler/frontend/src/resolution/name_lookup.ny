@@ -168,7 +168,7 @@ internal fn function_target<region r>(read context: Context<region r>, scope: us
     if let present(imported) = declarations.imports.get(spelling) {
         if let present(target) = imported.function {
             if imported.function_origin == 4294967295u32 {
-                throw CheckError(CheckPhase.Name, span, "ambiguous import")
+                throw CheckError(CheckPhase.Name, span, "ambiguous import", super.super.CheckReason.AmbiguousImport)
             }
             if !imported.function_exported && !inside_module(context.sources, from, scope) {
                 throw CheckError(CheckPhase.Name, span, "import is private")
@@ -200,7 +200,7 @@ internal fn constant_target<region r>(read context: Context<region r>, scope: us
     }
     if let present(imported) = declarations.imports.get(spelling), let present(index) = imported.constant {
         if imported.constant_origin == 4294967295u32 {
-            throw CheckError(CheckPhase.Name, span, "ambiguous import")
+            throw CheckError(CheckPhase.Name, span, "ambiguous import", super.super.CheckReason.AmbiguousImport)
         }
         if !imported.constant_exported && !inside_module(context.sources, from, scope) {
             throw CheckError(CheckPhase.Name, span, "import is private")
@@ -221,7 +221,7 @@ internal fn visible_nominal<region r>(read context: Context<region r>, scope: us
         }
         if let present(binding) = ref_owner.imports.get(spelling), binding.nominal.is_present() {
             if binding.nominal_origin == 4294967295u32 {
-                throw CheckError(CheckPhase.Name, span, "ambiguous import")
+                throw CheckError(CheckPhase.Name, span, "ambiguous import", super.super.CheckReason.AmbiguousImport)
             }
             return binding.nominal
         }
@@ -235,7 +235,7 @@ internal fn visible_nominal<region r>(read context: Context<region r>, scope: us
         present(*declared)
     } else if let present(binding) = owner.imports.get(spelling) {
         if binding.nominal.is_present() && binding.nominal_origin == 4294967295u32 {
-            throw CheckError(CheckPhase.Name, span, "ambiguous import")
+            throw CheckError(CheckPhase.Name, span, "ambiguous import", super.super.CheckReason.AmbiguousImport)
         }
         if binding.nominal.is_present() && !accessible && !binding.nominal_exported {
             throw CheckError(CheckPhase.Name, span, "type import is private")
@@ -601,8 +601,8 @@ internal fn visible_inherent_method(read sources: List<SourceModule>, read decla
     let header = read declarations[method.module_index].function_headers[method.index]
     if instance && header.method_receiver.is_none() { return none }
     if !visible_at(sources, method.module_index, from, header.visibility) {
-        throw CheckError(CheckPhase.Name, member.span,
-            if instance { "inherent instance method is private" } else { "inherent static method is private" })
+        if instance { throw CheckError(CheckPhase.Name, member.span, "inherent instance method is private") }
+        throw CheckError(CheckPhase.Name, member.span, "inherent static method is private")
     }
     present(*method)
 }

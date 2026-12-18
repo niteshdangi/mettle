@@ -146,16 +146,16 @@ internal fn require_type(read store: nylon_types.TypeStore, mut body: Body, valu
     if let ValueType.VaList = actual { throw CheckError(CheckPhase.Ownership, span, "a variadic cursor cannot escape its invocation") }
     if let present(exp_scalar) = body.integers.known_or_default(expected), let present(got_scalar) = body.integers.known_or_default(actual) {
         record_type_mismatch(mut body, ValueType.Concrete(exp_scalar), ValueType.Concrete(got_scalar), span)
-        let message = match (exp_scalar, got_scalar) {
-            (Scalar.I32, Scalar.Bool) => "expected i32, found bool",
-            (Scalar.I32, Scalar.Unit) => "expected i32, found Unit",
-            (Scalar.Bool, Scalar.I32) => "expected bool, found i32",
-            (Scalar.Bool, Scalar.Unit) => "expected bool, found Unit",
-            (Scalar.Unit, Scalar.I32) => "expected Unit, found i32",
-            (Scalar.Unit, Scalar.Bool) => "expected Unit, found bool",
-            _ => "scalar type does not match the expected type"
+        let (message, reason) = match (exp_scalar, got_scalar) {
+            (Scalar.I32, Scalar.Bool) => ("expected i32, found bool", super.CheckReason.Legacy),
+            (Scalar.I32, Scalar.Unit) => ("expected i32, found Unit", super.CheckReason.Legacy),
+            (Scalar.Bool, Scalar.I32) => ("expected bool, found i32", super.CheckReason.Legacy),
+            (Scalar.Bool, Scalar.Unit) => ("expected bool, found Unit", super.CheckReason.Legacy),
+            (Scalar.Unit, Scalar.I32) => ("expected Unit, found i32", super.CheckReason.Legacy),
+            (Scalar.Unit, Scalar.Bool) => ("expected Unit, found bool", super.CheckReason.Legacy),
+            _ => ("scalar type does not match the expected type", super.CheckReason.ScalarMismatch)
         }
-        throw CheckError(CheckPhase.Type, span, message)
+        throw CheckError(CheckPhase.Type, span, message, reason)
     }
     record_type_mismatch(mut body, expected, actual, span)
     throw CheckError(CheckPhase.Type, span, "value does not match the expected type")

@@ -73,6 +73,17 @@ internal fn infer_from_expected_result<region r>(read context: Context<region r>
                         }
                     }
                 }
+            } else if let present(slot) = context.types.store.optional_generic_param_slot(tid) {
+                if hints[slot].is_none() {
+                    let payload = match expected {
+                        ValueType.Optional(cp) => copy_payload_to_store_id(context.types.store, cp),
+                        ValueType.Store(etid) => context.types.store.optional_payload(etid),
+                        _ => none
+                    }
+                    if let present(ptid) = payload {
+                        hints[slot] = present(store_generic_arg(context, ptid))
+                    }
+                }
             } else if tid.same(nylon_types.store.records.TypeId.unit()) {
                 // A multi-argument product result (`SortedMap<K, V, A>`) is kept as Unit in the signature.
                 try infer_from_result_annotation(context, mut body, declaration, signature, expected, mut hints)
@@ -642,7 +653,9 @@ pub parent fn infer_generic_call<region r>(read context: Context<region r>, mut 
     var actual_types = with_capacity<GenericArgument>(inferred.len())
     for i in 0usize..inferred.len() {
         let present(actual) = inferred[i] else {
-            throw CheckError(CheckPhase.Type, arguments.span, "cannot infer generic type argument")
+            let message = if signature.const_parameters.contains_key(i) { "cannot infer generic const argument" }
+                else { "cannot infer generic type argument" }
+            throw CheckError(CheckPhase.Type, arguments.span, message)
         }
         actual_types.push(actual)
     }
@@ -687,14 +700,14 @@ pub parent fn infer_generic_call<region r>(read context: Context<region r>, mut 
                     ValueType.Product(p) => nylon_types.CopyPayload.Product(p),
                     ValueType.Enumeration(e) => nylon_types.CopyPayload.Enumeration(e),
                     ValueType.Store(tid) => nylon_types.CopyPayload.Store(tid),
-                    _ => throw CheckError(CheckPhase.Feature, arguments.span, "native generic parameter results require scalar types")
+                    _ => throw CheckError(CheckPhase.Feature, arguments.span, "cannot resolve generic optional result type")
                 }
                 (context.types.store.find_optional_data(cp), ValueType.Optional(cp))
             } else {
-                throw CheckError(CheckPhase.Feature, arguments.span, "native generic parameter results require scalar types")
+                throw CheckError(CheckPhase.Feature, arguments.span, "cannot resolve generic optional result type")
             }
         } else {
-            throw CheckError(CheckPhase.Feature, arguments.span, "native generic parameter results require scalar types")
+            throw CheckError(CheckPhase.Feature, arguments.span, "cannot resolve generic function result type")
         }
     } else if let GenericType.Store(tid) = signature.result, tid.same(nylon_types.store.records.TypeId.unit()),
         let present(ValueType.Product(exp)) = expected_value,
@@ -702,7 +715,7 @@ pub parent fn infer_generic_call<region r>(read context: Context<region r>, mut 
         let dt = context.types.store.product_data(exp)
         (present(dt), ValueType.from_result(context.types.store, dt))
     } else {
-        throw CheckError(CheckPhase.Feature, arguments.span, "native generic parameter results require scalar types")
+        throw CheckError(CheckPhase.Feature, arguments.span, "cannot resolve generic function result type")
     }
     // A region-product result views its by-value region-product argument.
     let regional_value = if header.method_receiver.is_none(), let present(dt) = result_data {

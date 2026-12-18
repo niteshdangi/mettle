@@ -7,11 +7,24 @@ An attribute attaches metadata or a processing instruction to a declaration. A d
 | Form | Effect |
 | --- | --- |
 | `@cfg(false)` | Exclude the annotated declaration from the selected configuration |
+| `@derive(Clone, Default)` | Generate Clone and Default from field implementations |
 | `@test` | Register a test function for the test runner |
 | `@link("m")` | Request a library for a foreign declaration |
 | `///` and `//!` | Attach item and module documentation respectively |
 
 A configuration predicate determines which declarations exist. A runtime `if` selects a path within an already checked body. A reference to an excluded item still needs an available declaration in the selected configuration.
+
+## Clone and Default derives
+
+`@derive(Clone)` calls each field's `Clone` implementation in declaration order;
+it preserves the original and does not require `Copy`. For an enum it clones the
+selected variant's fields. `@derive(Default)` constructs a product from each
+field's `Default` implementation in declaration order; enums require a manual
+implementation to choose the default variant. The generated calls select the
+field type's interface explicitly, rather than an inherent method of the same
+name. A field without the required implementation is rejected. A generic field
+of type `T` requires `T` to implement the interface; an associated field such as
+`I.(Source).Item` instead requires a witness for that projected field type.
 
 ## Declarative expansion
 

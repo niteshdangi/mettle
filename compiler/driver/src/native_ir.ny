@@ -884,6 +884,10 @@ pub parent fn format_native_ir(read verified: VerifiedProgram): String {
                 let s = sc.spelling()
                 append_format(mut out, f"atomic {s} = null")
             },
+            StaticInitializer.AtomicAddress(sc, bits) => {
+                let s = sc.spelling()
+                append_format(mut out, f"atomic {s} = {bits}")
+            },
             StaticInitializer.EmptyOptionalCell(id) => {
                 out.push_str("cell ")
                 append_product_id(mut out, id)

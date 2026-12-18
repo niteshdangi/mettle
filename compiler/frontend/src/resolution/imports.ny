@@ -415,7 +415,10 @@ fn resolve_imports(read sources: List<SourceModule>, mut declarations: List<Decl
             }
             if selection.kind.is(NodeKind.ImportGroup) {
                 let present(scope) = try import_scope(sources, declarations, mounts, libraries, from, path, path.children.end, macro_paths) else {
-                    if unresolved.is_none() { unresolved = present(item.span) }
+                    if unresolved.is_none() {
+                        let entry = node(parsed, parsed.children[selection.children.begin as usize])
+                        unresolved = present(node(parsed, child(parsed, entry, 0u32)).span)
+                    }
                     continue
                 }
                 for index in selection.children.begin..selection.children.end {
@@ -426,7 +429,7 @@ fn resolve_imports(read sources: List<SourceModule>, mut declarations: List<Decl
                     let (found, added) = try import_binding(sources, mut declarations, constants, mounts, libraries, from, scope, false,
                         node(parsed, child(parsed, entry, 0)), renamed, declaration.exported, item.span.begin, entry.span)
                     changed = changed || added
-                    if !found && unresolved.is_none() { unresolved = present(entry.span) }
+                    if !found && unresolved.is_none() { unresolved = present(node(parsed, child(parsed, entry, 0u32)).span) }
                 }
                 continue
             }

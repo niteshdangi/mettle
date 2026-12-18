@@ -12,6 +12,9 @@ extend according to the source width and signedness; equal-width casts preserve 
 `caller_spans` identifies the positions the driver must resolve against original
 sources for caller tracking. The emitted private location records have static
 lifetime and are passed only to tracked functions.
+`EmitError` preserves the failing source span. `emit_error_span` and
+`emit_error_message` expose it and the reason to diagnostic consumers; failures
+do not publish partially emitted IR.
 
 With `OverflowChecks.Off`, add, subtract, multiply and signed negation wrap at the operand width.
 With `OverflowChecks.On`, signed and unsigned overflow panics. Division and

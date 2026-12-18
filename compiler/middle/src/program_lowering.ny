@@ -12,8 +12,24 @@ import super.function_lowering.{ lower_function }
 import super.initialization_checks.{ private_error, report_borrows, report_lowering_error, report_lowering_issue, static_array_ids }
 import super.value_helpers.{ owns_value }
 
+fn module_span(read sources: List<SourceModule>, index: usize): Span {
+    if index >= sources.len() { return Span(0u32, 0u32, 0u32) }
+    let file = sources[index].file
+    if file < sources.len(), let present(source) = sources[file].content.as_view() {
+        let parsed = read source.syntax
+        if let present(root) = parsed.root, (root.index as usize) < parsed.nodes.len() {
+            return parsed.nodes[root.index as usize].span
+        }
+    }
+    Span(file as u32, 0u32, 0u32)
+}
+
+fn declaration_span(read source: nylon_frontend.SourceFile, id: usize, fallback: Span): Span {
+    if id < source.syntax.nodes.len() { source.syntax.nodes[id].span } else { fallback }
+}
+
 pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>): VerifiedProgram throws LoweringError {
-    if sources.len() != checked.len() { throw LoweringError.Inconsistent(Span(0, 0, 0)) }
+    if sources.len() != checked.len() { throw LoweringError.Inconsistent(module_span(sources, 0usize)) }
     try report_borrows(sources, mut checked)
     var modules = List<Module>()
     var optional_products = List<(usize, usize)>()
@@ -25,12 +41,18 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
     for index in 0usize..sources.len() {
         let source = source_file(sources, index)
         let facts = read checked[index]
+        let module_at = module_span(sources, index)
         if facts.bodies.len() != facts.functions.len() {
-            throw LoweringError.Inconsistent(Span(0, 0, 0))
+            throw LoweringError.Inconsistent(module_at)
         }
 
         if let present(selected) = facts.entry {
-            if entry.is_present() { throw LoweringError.Inconsistent(Span(0, 0, 0)) }
+            if entry.is_present() {
+                let at = if selected < facts.functions.len() {
+                    declaration_span(source, facts.functions[selected].declaration.index as usize, module_at)
+                } else { module_at }
+                throw LoweringError.Inconsistent(at)
+            }
             entry = present(FunctionId(index, selected))
         }
         var coro_plans = Map<usize, CoroutinePlan>()
@@ -41,7 +63,7 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
                 match kind {
                     AsyncKind.Poll(coro_id, _, _, body_params, _) => {
                         let plan_node = facts.functions[function].declaration.index as usize
-                        let plan_span = if plan_node < source.syntax.nodes.len() { source.syntax.nodes[plan_node].span } else { Span(0, 0, 0) }
+                        let plan_span = declaration_span(source, plan_node, module_at)
                         let plan = try plan_coroutine_product(source.syntax, facts.bodies[function], checked, mut store, body_params, plan_span)
                         var copied_fields = with_capacity<DataType>(plan.fields.len())
                         for f in plan.fields.as_slice() { copied_fields.push(f) }
@@ -76,7 +98,7 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
             let signature = read facts.functions[function]
             if signature.is_c_import(), let present(symbol) = signature.c_symbol.as_view() {
                 let declaration = signature.declaration.index as usize
-                if declaration >= source.syntax.nodes.len() { throw LoweringError.Inconsistent(Span(0, 0, 0)) }
+                if declaration >= source.syntax.nodes.len() { throw LoweringError.Inconsistent(module_at) }
                 var parameters = with_capacity<DataType>(signature.parameters.len())
                 for parameter in signature.parameters.as_slice() { parameters.push(parameter) }
                 functions.push(Function(take parameters, signature.result, List<Block>(),
@@ -86,7 +108,7 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
             }
             let body_index = signature.body.index as usize
             if body_index >= source.syntax.nodes.len() {
-                throw LoweringError.Inconsistent(Span(0, 0, 0))
+                throw LoweringError.Inconsistent(declaration_span(source, signature.declaration.index as usize, module_at))
             }
             if let present(kind) = facts.async_functions.get(function) {
                 match kind {
@@ -96,7 +118,7 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
                             none => {
                                 // Unreached constructor (its poll body was never checked): keep a bodiless declaration.
                                 let declaration = signature.declaration.index as usize
-                                let decl_span = if declaration < source.syntax.nodes.len() { source.syntax.nodes[declaration].span } else { Span(0, 0, 0) }
+                                let decl_span = declaration_span(source, declaration, module_at)
                                 var parameters = with_capacity<DataType>(signature.parameters.len())
                                 for parameter in signature.parameters.as_slice() { parameters.push(parameter) }
                                 functions.push(Function(take parameters, signature.result, List<Block>(),
@@ -109,7 +131,7 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
                         if facts.bodies[function].expression_count() == 0usize {
                             // Unreached poll (never checked): keep a bodiless declaration, as for any unreached function.
                             let declaration = signature.declaration.index as usize
-                            let decl_span = if declaration < source.syntax.nodes.len() { source.syntax.nodes[declaration].span } else { Span(0, 0, 0) }
+                            let decl_span = declaration_span(source, declaration, module_at)
                             var parameters = with_capacity<DataType>(signature.parameters.len())
                             for parameter in signature.parameters.as_slice() { parameters.push(parameter) }
                             functions.push(Function(take parameters, signature.result, List<Block>(),
@@ -130,7 +152,7 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
             }
             if facts.bodies[function].expression_count() == 0usize {
                 let declaration = signature.declaration.index as usize
-                let decl_span = if declaration < source.syntax.nodes.len() { source.syntax.nodes[declaration].span } else { Span(0, 0, 0) }
+                let decl_span = declaration_span(source, declaration, module_at)
                 var parameters = with_capacity<DataType>(signature.parameters.len())
                 for parameter in signature.parameters.as_slice() { parameters.push(parameter) }
                 functions.push(Function(take parameters, signature.result, List<Block>(),
@@ -146,7 +168,7 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
                     report_lowering_error(sources, error)
                     if first_error.is_none() { first_error = present(error) }
                     functions.push(Function(List<DataType>(), signature.result, List<Block>(),
-                        Span(0, 0, 0), signature.inline_hint, signature.track_caller, signature.unsafe_call,
+                        declaration_span(source, signature.declaration.index as usize, module_at), signature.inline_hint, signature.track_caller, signature.unsafe_call,
                         none, private_error(signature.error), signature.result_source, List<nylon_ir.OwnedRoot>()))
                 }
             }

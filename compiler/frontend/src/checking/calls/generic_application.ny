@@ -238,7 +238,6 @@ pub parent fn generic_application_call<region r>(read context: Context<region r>
         }
     }
     if !body.required_constant && try intrinsic_path(context, body, path, b"caller_location", definition_scope) {
-        if body.default_argument { throw unsupported(callee.span) }
         let scope = if let present(definition) = definition_scope { definition } else { context.owner.module_index }
         let target = try caller_location(context, callee, arguments, scope)
         let result = present(ValueType.Product(target))

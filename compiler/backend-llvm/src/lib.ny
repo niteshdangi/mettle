@@ -17,7 +17,7 @@ module edges
 import instructions.{ append_instructions }
 import terminators.append_terminator
 import edges.{ append_phis, plan_blocks }
-import calls.{ append_c_declaration, append_c_parameter, append_c_result, append_c_symbol, append_definition, append_product_array_type }
+import calls.{ append_c_declaration, append_c_parameter, append_c_result, append_c_symbol, append_definition, append_product_array_type, c_indirect_aggregate, c_indirect_parameters }
 
 import cleanup.{ append_cell_replace, append_drop_address, append_enum_drop, append_optional_drop, append_outcome_drop_helper, append_owned_wrapper, append_product_drop, append_root_addresses, append_root_drop, append_store_drop, collect_store_drops }
 pub import link.{ LinkError, OptLevel, compile_object, compile_shared_library, compile_static_library, link_executable }
@@ -29,6 +29,22 @@ pub copy enum EmitError {
     CheckedOverflow(Arithmetic, Span),
     UnsupportedArithmetic(Arithmetic, Span),
     InvalidIr(Span)
+}
+
+pub fn emit_error_span(error: EmitError): Span {
+    match error {
+        EmitError.MissingCallerSite(at) | EmitError.InvalidIr(at) => at,
+        EmitError.CheckedOverflow(_, at) | EmitError.UnsupportedArithmetic(_, at) => at
+    }
+}
+
+pub fn emit_error_message(error: EmitError): read Text from static {
+    match error {
+        EmitError.MissingCallerSite(_) => "cannot resolve caller location in the original source",
+        EmitError.CheckedOverflow(_, _) => "checked arithmetic overflow in verified IR",
+        EmitError.UnsupportedArithmetic(_, _) => "unsupported arithmetic in verified IR",
+        EmitError.InvalidIr(_) => "cannot emit invalid verified IR as hosted LLVM IR"
+    }
 }
 
 pub copy type CallerSite { pub span: Span; pub line: usize; pub column: usize }
@@ -71,6 +87,38 @@ fn require_product_field_type(read program: Program, id: ProductId, member: usiz
     let present(item) = nylon_ir.nominal_product(program, id) else { throw EmitError.InvalidIr(span) }
     if member >= item.fields.len() { throw EmitError.InvalidIr(span) }
     item.fields[member]
+}
+
+fn validate_emit_fields(read program: Program): Unit throws EmitError {
+    for module_ir in program.modules.as_slice() {
+        for function in module_ir.functions.as_slice() {
+            let reachable = reachable_blocks(function)
+            for block_id in 0usize..function.blocks.len() {
+                if !reachable[block_id] { continue }
+                let block = read function.blocks[block_id]
+                for instruction in block.instructions.as_slice() {
+                    match read instruction.operation {
+                        Operation.ProjectStorage(id, member, _) | Operation.LoadField(id, member, _) => {
+                            let _ = try require_product_field_type(program, id, member, instruction.span)
+                        },
+                        Operation.Project(id, member, _) | Operation.ReadResultField(id, member) => {
+                            let _ = try require_product_field_type(program, id, member, instruction.span)
+                        },
+                        Operation.InitializeResultField(id, member, _) => {
+                            let _ = try require_product_field_type(program, id, member, instruction.span)
+                        },
+                        Operation.BorrowOptionalField(id, member, _) => {
+                            let field = try require_product_field_type(program, id, member, instruction.span)
+                            let present(nylon_types.CopyPayload.Product(_)) = program.types.optional_payload_of(field) else {
+                                throw EmitError.InvalidIr(instruction.span)
+                            }
+                        },
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn array_byte_size(array: nylon_types.ScalarArray, span: Span): u64 throws EmitError {
@@ -1081,7 +1129,7 @@ fn slot_data_type(read program: Program, read function: Function, read block: Bl
                 if id.index >= program.statics.len() { core.panic.panic("invalid static id in slot_data_type") }
                 return match program.statics[id.index].initializer {
                     nylon_types.StaticInitializer.Scalar(scalar, _) | nylon_types.StaticInitializer.MutableScalar(scalar, _) => program.types.place(Pointee.Scalar(scalar), PointerAccess.Read),
-                    nylon_types.StaticInitializer.AtomicNull(scalar) => program.types.read_atomic_pointer(scalar),
+                    nylon_types.StaticInitializer.AtomicNull(scalar) | nylon_types.StaticInitializer.AtomicAddress(scalar, _) => program.types.read_atomic_pointer(scalar),
                     nylon_types.StaticInitializer.EmptyOptionalCell(payload) => program.types.optional_cell(payload, PointerAccess.Read)
                 }
             },
@@ -1389,7 +1437,7 @@ fn storage_type(read program: Program, read function: Function, read block: Bloc
             match program.statics[id.index].initializer {
                 nylon_types.StaticInitializer.Scalar(scalar, _) | nylon_types.StaticInitializer.MutableScalar(scalar, _) => DataType.from_scalar(scalar),
                 nylon_types.StaticInitializer.EmptyOptionalCell(id) => program.types.find_optional_data(nylon_types.CopyPayload.Product(id)).or_panic(),
-                nylon_types.StaticInitializer.AtomicNull(_) => core.panic.panic("atomic static in storage_type")
+                nylon_types.StaticInitializer.AtomicNull(_) | nylon_types.StaticInitializer.AtomicAddress(_, _) => core.panic.panic("atomic static in storage_type")
             }
         },
         Operation.ProjectStorage(id, member, _) => product_field_type(program, id, member),
@@ -1428,7 +1476,12 @@ fn append_result_slot(mut out: String, id: ProductId): Unit {
 
 fn append_native_parameters(mut out: String, read program: Program, read function: Function, foreign: bool = false): bool {
     var first = true
-    if let present(id) = function.constructed_result(program.types) {
+    let c_result = if foreign { c_indirect_aggregate(program, function.result) } else { none }
+    if let present(id) = c_result {
+        append_result_slot(mut out, id)
+        out.push_str("%result.slot")
+        first = false
+    } else if let present(id) = function.constructed_result(program.types) {
         append_result_slot(mut out, id)
         out.push_str("%result.slot")
         first = false
@@ -1443,6 +1496,7 @@ fn append_native_parameters(mut out: String, read program: Program, read functio
         append_format(mut out, f" %p{index}")
         // Array values are addresses inside a body; the by-value argument is spilled at entry.
         if !foreign && program.types.array_of(parameter).is_present() { out.push_str(".val") }
+        else if foreign && c_indirect_aggregate(program, parameter).is_present() { out.push_str(".val") }
     }
     if foreign, let present(symbol) = function.c_symbol.as_view(), symbol.variadic {
         if !first { out.push_str(", ") }
@@ -1815,7 +1869,9 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
             }
         }
     }
-    let owned = !function.owned.is_empty() || foreign_boundary(function)
+    let c_aggregate = function.c_symbol.is_present() &&
+        (c_indirect_aggregate(program, function.result).is_present() || c_indirect_parameters(program, function))
+    let owned = !function.owned.is_empty() || foreign_boundary(function) || c_aggregate
     if owned { append_owned_wrapper(mut out, program, id, function) }
     let first = append_definition(mut out, program, id, function, owned)
     if owned {
@@ -1975,6 +2031,7 @@ fn append_hex_byte(mut out: String, byte: u8): Unit {
 
 fn append_assembly_type(mut out: String, read assembly: Assembly): Unit {
     let count = assembly.outputs.len()
+    if count == 0usize { out.push_str("void"); return }
     if count != 1usize { out.push_str("{ ") }
     for output in 0usize..count {
         if output != 0usize { out.push_str(", ") }
@@ -1986,26 +2043,35 @@ fn append_assembly_type(mut out: String, read assembly: Assembly): Unit {
 fn append_assembly(mut out: String, read program: Program, read block: Block, block_id: usize, base: usize, index: usize,
     read assembly: Assembly): Unit {
     let count = assembly.outputs.len()
-    append_format(mut out, f"  %v{index} = call ")
+    if count == 0usize { out.push_str("  call ") }
+    else { append_format(mut out, f"  %v{index} = call ") }
     append_assembly_type(mut out, assembly)
     out.push_str(" asm ")
     if !assembly.options.pure { out.push_str("sideeffect ") }
     if !assembly.options.nostack { out.push_str("alignstack ") }
-    out.push_str("inteldialect \"")
+    if !assembly.options.att_syntax { out.push_str("inteldialect ") }
+    out.push_str("\"")
     for piece in assembly.template.as_slice() {
         match piece {
             AssemblyPiece.Byte(byte) => {
                 if byte == b'$' { out.push_str("$$") } else { append_hex_byte(mut out, byte) }
             },
             AssemblyPiece.Operand(operand, modifier) => {
-                let (constraint, vector) = match operand {
-                    AssemblyOperand.Input(input) => (count + input, assembly.inputs[input].2.is_vector()),
-                    AssemblyOperand.Output(output) => (output, assembly.outputs[output].1.is_vector())
+                let (constraint, vector, scalar) = match operand {
+                    AssemblyOperand.Input(input) => (count + input, assembly.inputs[input].2.is_vector(), assembly.inputs[input].1),
+                    AssemblyOperand.Output(output) => (output, assembly.outputs[output].1.is_vector(), assembly.outputs[output].0)
                 }
                 out.push_str("${")
                 append_format(mut out, f"{constraint}")
                 if vector { out.push_str(":x}") }
                 else if modifier == b'e' { out.push_str(":k}") }
+                else if modifier != 0u8 {
+                    out.push(':')
+                    out.push(modifier as char)
+                    out.push('}')
+                } else if scalar.integer_width() == 8u32 || scalar.is(Scalar.Bool) { out.push_str(":b}") }
+                else if scalar.integer_width() == 16u32 { out.push_str(":w}") }
+                else if scalar.integer_width() == 32u32 || scalar.is(Scalar.Char) { out.push_str(":k}") }
                 else { out.push_str(":q}") }
             }
         }
@@ -2022,13 +2088,22 @@ fn append_assembly(mut out: String, read program: Program, read block: Block, bl
         if early[output] { out.push('&') }
         out.push(if assembly.outputs[output].1.is_vector() { 'x' } else { 'r' })
     }
+    var constrained = count != 0usize
     for (_, _, register, target) in assembly.inputs.as_slice() {
-        out.push(',')
+        if constrained { out.push(',') }
+        constrained = true
         if let present(output) = target { append_format(mut out, f"{output}") }
         else { out.push(if register.is_vector() { 'x' } else { 'r' }) }
     }
-    if !assembly.options.preserves_flags { out.push_str(",~{dirflag},~{fpsr},~{flags}") }
-    if !assembly.options.nomem { out.push_str(",~{memory}") }
+    if !assembly.options.preserves_flags {
+        if constrained { out.push(',') }
+        out.push_str("~{dirflag},~{fpsr},~{flags}")
+        constrained = true
+    }
+    if !assembly.options.nomem {
+        if constrained { out.push(',') }
+        out.push_str("~{memory}")
+    }
     out.push_str("\"(")
     for input in 0usize..assembly.inputs.len() {
         let (slot, scalar, _, _) = assembly.inputs[input]
@@ -2037,8 +2112,10 @@ fn append_assembly(mut out: String, read program: Program, read block: Block, bl
         out.push(' ')
         append_value(mut out, value_at(program, block, block_id, base, slot))
     }
-    out.push_str(") nounwind")
+    out.push_str(")")
+    if assembly.options.noreturn { out.push_str(" noreturn nounwind") } else { out.push_str(" nounwind") }
     if assembly.options.nomem { out.push_str(" memory(none)") }
+    else if assembly.options.readonly { out.push_str(" memory(read)") }
     out.push('\n')
 }
 
@@ -2199,24 +2276,15 @@ fn append_atomic_compare_exchange(mut out: String): Unit {
 fn report_emit_error(module_index: usize, index: usize, error: EmitError): Unit {
     // Opt-in, so ordinary diagnostics stay unchanged: set NYLON_LOWERING_NOTES.
     if std.env.var_os(std.ffi.os_str_from_text("NYLON_LOWERING_NOTES")).is_none() { return }
-    let span = match error {
-        EmitError.MissingCallerSite(at) => at,
-        EmitError.CheckedOverflow(_, at) => at,
-        EmitError.UnsupportedArithmetic(_, at) => at,
-        EmitError.InvalidIr(at) => at
-    }
-    let kind = match error {
-        EmitError.MissingCallerSite(_) => "missing caller site",
-        EmitError.CheckedOverflow(_, _) => "checked overflow",
-        EmitError.UnsupportedArithmetic(_, _) => "unsupported arithmetic",
-        EmitError.InvalidIr(_) => "invalid IR"
-    }
+    let span = emit_error_span(error)
+    let kind = emit_error_message(error)
     std.io.eprint(f"nylon: note: code generation {kind} in function {module_index}.{index} at source {span.source}:{span.begin}..{span.end}\n")
 }
 
 pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
     read paths: List<List<u8>>, read sites: List<CallerSite>): String throws EmitError {
     let program = verified.program()
+    try validate_emit_fields(program)
     var out = new()
     var callers = CallerArguments(sites.as_slice(), 0usize)
     out.push_str("%nylon.caller.location = type { ptr, i64, i64, i64 }\n")
@@ -2295,6 +2363,8 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
             },
             nylon_types.StaticInitializer.AtomicNull(_) =>
                 append_format(mut out, f"@nylon.static.{index} = private global ptr null, align 8\n"),
+            nylon_types.StaticInitializer.AtomicAddress(_, bits) =>
+                append_format(mut out, f"@nylon.static.{index} = private global ptr inttoptr (i64 {bits} to ptr), align 8\n"),
             nylon_types.StaticInitializer.EmptyOptionalCell(id) => {
                 append_format(mut out, f"@nylon.static.{index} = private global ")
                 append_data_type(mut out, program, program.types.find_optional_data(nylon_types.CopyPayload.Product(id)).or_panic())
@@ -2448,7 +2518,7 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
                     }
                 }
                 let eid = EnumId(owner, index)
-                try append_enum_drop(mut out, program, eid)
+                try append_enum_drop(mut out, program, eid, item.span)
                 if opt_drops.contains((1u8, owner, index)) {
                     append_format(mut out, f"define internal void @nylon.drop.opt.enum.{owner}.{index}(ptr %object, i32 %unwinding) uwtable {{\nentry:\n")
                     append_optional_drop(mut out, program, nylon_types.CopyPayload.Enumeration(eid), 0usize)
@@ -2463,7 +2533,10 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
     }
     for tid in store_drops.as_slice() {
         has_drop_glue = true
-        try append_store_drop(mut out, program, tid)
+        let at = if let present(entry) = program.entry, let present(function) = lookup_function(program, entry) { function.span }
+            else if !program.modules.is_empty() && !program.modules[0usize].functions.is_empty() { program.modules[0usize].functions[0usize].span }
+            else { Span(0u32, 0u32, 0u32) }
+        try append_store_drop(mut out, program, tid, at)
         if opt_drops.contains((2u8, 0usize, tid.index as usize)) {
             let idx = tid.index
             append_format(mut out, f"define internal void @nylon.drop.opt.store.0.{idx}(ptr %object, i32 %unwinding) uwtable {{\nentry:\n")
@@ -2587,7 +2660,11 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
     let module_index = entry.module_index
     let function_index = entry.index
     let present(entry_function) = lookup_function(program, entry) else {
-        throw EmitError.InvalidIr(Span(0, 0, 0))
+        let at = if entry.module_index < program.modules.len() {
+            let module_ir = read program.modules[entry.module_index]
+            if !module_ir.functions.is_empty() { module_ir.functions[0usize].span } else { Span(entry.module_index as u32, 0u32, 0u32) }
+        } else { Span(0u32, 0u32, 0u32) }
+        throw EmitError.InvalidIr(at)
     }
     var argument = new()
     if entry_function.track_caller {

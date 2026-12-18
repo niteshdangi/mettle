@@ -13,7 +13,7 @@ import nylon_frontend.{ MutArgument, source_file }
 import nylon_ir.{ ExtOp, FunctionId, StaticId }
 import nylon_syntax.{ text_literal }
 import nylon_types.{ CopyPayload, DataType, Pointee, PointerAccess, SliceBacking }
-import super.{ LocalEvent, operator, owns_value, type_name_bytes }
+import super.{ LocalEvent, Operator, operator, owns_value, type_name_bytes }
 import super.places.{ storage_place }
 import super.intrinsics.{ schedule_ptr_intrinsic }
 import super.match_arms.{ optional_cell_address }
@@ -68,24 +68,24 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
         }
         if item.kind.is(NodeKind.Unary) {
             let sp = try operator(source, item)
-            if sp == b"mut" || sp == b"read" || sp == b"take" || sp == b"*" {
+            if sp.is(Operator.Mut) || sp.is(Operator.Read) || sp.is(Operator.Take) || sp.is(Operator.Dereference) {
                 let inner = child(parsed, item, 0)
-                if (sp == b"mut" || sp == b"read"), parsed.nodes[inner.index as usize].kind.is(NodeKind.Name),
+                if (sp.is(Operator.Mut) || sp.is(Operator.Read)), parsed.nodes[inner.index as usize].kind.is(NodeKind.Name),
                     let present(inf) = expressions.expression(inner),
                     let present(Binding.TakeOwned(a_param, a_idx)) = inf.binding {
                     let slot_id = if a_param { signature.local_count + a_idx } else { a_idx }
-                    builder.work.push(Work.Borrow(if a_param { MutArgument.Parameter(a_idx) } else { MutArgument.Local(slot_id, parsed.nodes[inner.index as usize].span) }, parsed.nodes[inner.index as usize].span, sp == b"mut"))
+                    builder.work.push(Work.Borrow(if a_param { MutArgument.Parameter(a_idx) } else { MutArgument.Local(slot_id, parsed.nodes[inner.index as usize].span) }, parsed.nodes[inner.index as usize].span, sp.is(Operator.Mut)))
                     return
                 }
-                if (sp == b"mut" || sp == b"read"), parsed.nodes[inner.index as usize].kind.is(NodeKind.Index),
+                if (sp.is(Operator.Mut) || sp.is(Operator.Read)), parsed.nodes[inner.index as usize].kind.is(NodeKind.Index),
                     let present(inf) = expressions.expression(inner), inf.binding.is_none() {
                     let idx_node = parsed.nodes[inner.index as usize]
-                    builder.work.push(Work.SliceIndex(idx_node.span, sp == b"mut"))
+                    builder.work.push(Work.SliceIndex(idx_node.span, sp.is(Operator.Mut)))
                     builder.work.push(Work.Evaluate(child(parsed, idx_node, 1usize)))
                     builder.work.push(Work.Evaluate(child(parsed, idx_node, 0usize)))
                     return
                 }
-                if sp == b"take", parsed.nodes[inner.index as usize].kind.is(NodeKind.Field),
+                if sp.is(Operator.Take), parsed.nodes[inner.index as usize].kind.is(NodeKind.Field),
                     let present(ff) = expressions.expression(inner),
                     let present(Binding.ProjectPlace(owner, member) | Binding.Project(owner, member) | Binding.LoadField(owner, member)) = ff.binding {
                     var base_id = child(parsed, parsed.nodes[inner.index as usize], 0usize)
@@ -121,7 +121,7 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                         }
                     }
                 }
-                if sp == b"*" { builder.work.push(Work.LoadView(span)) }
+                if sp.is(Operator.Dereference) { builder.work.push(Work.LoadView(span)) }
                 builder.work.push(Work.Evaluate(inner))
                 return
             }
@@ -213,10 +213,9 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
     }
     if let present(Binding.TakeOwned(parameter, index)) = fact.binding {
         let slot_id = if parameter { signature.local_count + index } else { index }
-        let unary_op: (bool, bool, bool) = if item.kind.is(NodeKind.Unary), let present(tok) = item.operation {
-            let sp = parsed.tokens[tok as usize].span
-            let bytes = read source.bytes.as_slice()[sp.begin as usize..sp.end as usize]
-            (bytes == b"take", bytes == b"mut", bytes == b"read")
+        let unary_op: (bool, bool, bool) = if item.kind.is(NodeKind.Unary), item.operation.is_present() {
+            let kind = try operator(source, item)
+            (kind.is(Operator.Take), kind.is(Operator.Mut), kind.is(Operator.Read))
         } else { (false, false, false) }
         let explicit_take = unary_op.0
         let position = try builder.local_position(slot_id, span)
@@ -613,11 +612,11 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
             let spelling = try operator(source, item)
             let left = child(parsed, item, 0)
             let right = child(parsed, item, 1)
-            if spelling == b"&&" || spelling == b"||" {
-                builder.work.push(Work.SelectShort(id, spelling == b"&&"))
+            if spelling.is(Operator.ShortAnd) || spelling.is(Operator.ShortOr) {
+                builder.work.push(Work.SelectShort(id, spelling.is(Operator.ShortAnd)))
                 builder.work.push(Work.Evaluate(left))
             } else {
-                let is_cmp = spelling == b"==" || spelling == b"!=" || spelling == b"<" || spelling == b"<=" || spelling == b">" || spelling == b">="
+                let is_cmp = spelling.comparison()
                 builder.work.push(Work.Binary(id))
                 if is_cmp, parsed.nodes[right.index as usize].kind.is(NodeKind.Name),
                     let present(rf) = expressions.expression(right),

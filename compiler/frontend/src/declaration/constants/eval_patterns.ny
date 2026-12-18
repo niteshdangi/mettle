@@ -1,9 +1,12 @@
 import alloc.vec.{ List }
 import nylon_foundation.{ Diagnostics }
 import nylon_syntax.{ Kind, NodeId, NodeKind, character_value }
+import nylon_types.{ Scalar }
 import super.super.super.{ CheckError, CheckPhase, SourceFile, SourceModule, child, integer, name, node, unsupported }
 import super.{ EvalValue }
 import super.eval_values.{ clone_eval }
+import super.super.super.resolution.intrinsics.operator_span
+import super.arithmetic.signed_number
 
 pub parent fn bind_eval_pattern(read source: SourceFile, pat_id: NodeId, read value: EvalValue, mut env: List<(List<u8>, EvalValue)>): Unit throws CheckError {
     let parsed = read source.syntax
@@ -39,6 +42,34 @@ pub parent fn match_eval_pattern(read sources: List<SourceModule>, read source: 
     if pat.kind.is(NodeKind.Name) {
         env.push((try name(bytes, parsed, pat), clone_eval(value)))
         return true
+    }
+    if pat.kind.is(NodeKind.PatternAt) {
+        let identifier = child(parsed, pat, 0u32)
+        let mark = env.len()
+        let matched = try match_eval_pattern(sources, source, module_index, child(parsed, pat, 1u32), value, mut env)
+        if !matched { env.truncate(mark); return false }
+        env.push((try name(bytes, parsed, node(parsed, identifier)), clone_eval(value)))
+        return true
+    }
+    if pat.kind.is(NodeKind.PatternRange) {
+        let low = child(parsed, pat, 0u32)
+        let high = child(parsed, pat, 1u32)
+        let (scalar, bits) = match read value {
+            EvalValue.Bits(sc, bits) => (sc, bits),
+            EvalValue.OpenInt(bits) => (Scalar.I32, bits),
+            _ => { return false }
+        }
+        let present(lower) = try literal_pattern_bits(source, low) else { return false }
+        let present(upper) = try literal_pattern_bits(source, high) else { return false }
+        let op = try operator_span(parsed, pat)
+        let inclusive = read bytes[op.begin as usize..op.end as usize] == b"..="
+        if scalar.is_signed() {
+            let lower = signed_number(scalar, lower)
+            let upper = signed_number(scalar, upper)
+            let actual = signed_number(scalar, bits)
+            return actual >= lower && (actual < upper || (inclusive && actual == upper))
+        }
+        return bits >= lower && (bits < upper || (inclusive && bits == upper))
     }
     if pat.kind.is(NodeKind.PatternOr) {
         for ci in pat.children.begin..pat.children.end {
@@ -197,6 +228,31 @@ fn match_literal_node(read sources: List<SourceModule>, read source: SourceFile,
             lit.kind.is(NodeKind.Byte), lit.span, mut diagnostics) else { return false }
         return match read value { EvalValue.Bits(_, b) => b == code as u128, _ => false }
     }
+    if lit.kind.is(NodeKind.PatternLiteral) && lit.children.begin < lit.children.end {
+        return try match_literal_node(sources, source, child(parsed, lit, 0u32), value)
+    }
+    if lit.kind.is(NodeKind.PatternLiteral) {
+        let token = parsed.tokens[(lit.tokens.end - 1u32) as usize]
+        let spelling = read bytes[token.span.begin as usize..token.span.end as usize]
+        if spelling == b"true" || spelling == b"false" {
+            return match read value { EvalValue.Bits(_, b) => (b != 0u128) == (spelling == b"true"), _ => false }
+        }
+        if token.kind.is(Kind.Character) || token.kind.is(Kind.Byte) {
+            var diagnostics = Diagnostics()
+            let present(code) = character_value(spelling, token.kind.is(Kind.Byte), token.span, mut diagnostics) else { return false }
+            return match read value { EvalValue.Bits(_, b) => b == code as u128, _ => false }
+        }
+        if token.kind.is(Kind.Integer) {
+            let (_, magnitude) = try integer(spelling, token.span)
+            let negative = lit.tokens.end - lit.tokens.begin == 2u32
+            return match read value {
+                EvalValue.Bits(sc, b) => b == (if negative && magnitude != 0u128 { sc.integer_mask() - magnitude + 1u128 } else { magnitude }),
+                EvalValue.OpenInt(b) => b == (if negative && magnitude != 0u128 { 0u128.wrapping_sub(magnitude) } else { magnitude }),
+                _ => false
+            }
+        }
+        return false
+    }
     if lit.kind.is(NodeKind.Integer) || lit.kind.is(NodeKind.Unary) {
         var negative = false
         var cur = lit
@@ -215,4 +271,22 @@ fn match_literal_node(read sources: List<SourceModule>, read source: SourceFile,
         }
     }
     false
+}
+
+fn literal_pattern_bits(read source: SourceFile, id: NodeId): u128? throws CheckError {
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    let pattern = node(parsed, id)
+    let token = parsed.tokens[(pattern.tokens.end - 1u32) as usize]
+    if token.kind.is(Kind.Character) || token.kind.is(Kind.Byte) {
+        var diagnostics = Diagnostics()
+        let spelling = read bytes[token.span.begin as usize..token.span.end as usize]
+        let present(code) = character_value(spelling, token.kind.is(Kind.Byte), token.span, mut diagnostics) else { return none }
+        return present(code as u128)
+    }
+    if !token.kind.is(Kind.Integer) { return none }
+    let spelling = read bytes[token.span.begin as usize..token.span.end as usize]
+    let (_, magnitude) = try integer(spelling, token.span)
+    if pattern.tokens.end - pattern.tokens.begin == 2u32 { present(0u128.wrapping_sub(magnitude)) }
+    else { present(magnitude) }
 }

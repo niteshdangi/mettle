@@ -67,6 +67,35 @@ DOC_SOURCE = (
     "fn private_helper(): i32 { 1 }\n")
 
 
+def check_report_gaps_continues_through_borrow_failures():
+    source = support.evidence / "report-gaps.ny"
+    invalid = (
+        "copy type R<region r> { value: read i32 from r }\n"
+        "fn first(mut target: R) { let owned = 42; target.value = read owned }\n"
+        "fn second(mut target: R) { let owned = 43; target.value = read owned }\n"
+        "fn main() { 0 }\n")
+    source.write_text(invalid)
+    ordinary = invoke(["check", source], 1, "error[ownership]")
+    assert ordinary.count("error[ownership]") == 1, ordinary
+    assert "report-gaps.ny:2:" in ordinary and "report-gaps.ny:3:" not in ordinary, ordinary
+    assert "nylon: note:" not in ordinary, ordinary
+    reported = invoke(["check", source, "--report-gaps"], 1, "error[ownership]")
+    assert reported.count("error[ownership]") == 2, reported
+    assert "report-gaps.ny:2:" in reported and "report-gaps.ny:3:" in reported, reported
+    assert reported.count("caller-owned storage") == 2, reported
+    assert "several errors were reported" not in reported and "nylon: note:" not in reported, reported
+    source.write_text("fn main(): i32 { 0 }\n")
+    assert not invoke(["check", source, "--report-gaps"])
+    invoke(["check", source, "--report-gaps", "--report-gaps"], 2, "--report-gaps")
+    package = support.evidence / "report-gaps-package"
+    (package / "src").mkdir(parents=True)
+    (package / "nylon.pkg").write_text('name: "report-gaps"\nversion: "0.1.0"\n')
+    (package / "src/main.ny").write_text(invalid)
+    package_report = invoke(["check", package, "--report-gaps"], 1, "error[ownership]")
+    assert package_report.count("error[ownership]") == 2, package_report
+    assert "main.ny:2:" in package_report and "main.ny:3:" in package_report, package_report
+
+
 def fmt_normalizes_layout_only():
     # Indentation, spacing, trailing whitespace and blank runs change; the
     # comments, the multi-line text block and the line structure do not.

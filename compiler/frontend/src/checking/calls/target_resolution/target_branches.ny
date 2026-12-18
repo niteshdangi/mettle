@@ -1177,7 +1177,8 @@ pub parent fn resolve_target_default<region r>(read context: Context<region r>, 
             body.record(id, Fact(value, none, none))
             return DirectCallTarget.Checked(value)
         }
-        throw CheckError(CheckPhase.Feature, callee.span, "native generic calls require explicit scalar type arguments")
+        throw CheckError(CheckPhase.Feature, callee.span, "native generic calls require explicit scalar type arguments",
+            super.super.super.super.CheckReason.UnsupportedFeature)
     }
     DirectCallTarget.Resolved(FunctionId(declaration.module_index, index))
 }

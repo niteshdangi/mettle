@@ -496,7 +496,7 @@ pub parent fn verify_block(read program: Program, read layouts: List<List<Layout
                 match program.statics[id.index].initializer {
                     nylon_types.StaticInitializer.Scalar(scalar, _) => program.types.place(Pointee.Scalar(scalar), PointerAccess.Read),
                     nylon_types.StaticInitializer.MutableScalar(scalar, _) => program.types.place(Pointee.Scalar(scalar), PointerAccess.Mut),
-                    nylon_types.StaticInitializer.AtomicNull(scalar) => program.types.read_atomic_pointer(scalar),
+                    nylon_types.StaticInitializer.AtomicNull(scalar) | nylon_types.StaticInitializer.AtomicAddress(scalar, _) => program.types.read_atomic_pointer(scalar),
                     nylon_types.StaticInitializer.EmptyOptionalCell(payload) => program.types.optional_cell(payload, PointerAccess.Read)
                 }
             },

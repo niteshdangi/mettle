@@ -389,8 +389,8 @@ internal fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read s
         var raw_val = try builder.take_value(val_op, span)
         let item = parsed.nodes[id.index as usize]
         if item.kind.is(NodeKind.Assign) {
-            let spelling = try operator(source, item)
-            if spelling != b"=" {
+            let op = try operator(source, item)
+            if let present(kind) = op.assignment_binary() {
                 let current = if builder.types.scalar_place(ptr_op.value_type).is_present() {
                     builder.emit_value(Operation.LoadStorage(ptr_op.slot), raw_val.value_type, span)
                     try builder.pop_value(span)
@@ -398,7 +398,7 @@ internal fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read s
                     builder.emit_value(Operation.Ext(ExtOp.make(5u8, raw_val.value_type, ptr_op.slot)), raw_val.value_type, span)
                     try builder.pop_value(span)
                 }
-                let operation = try binary(builder.types, read spelling[0usize..spelling.len() - 1usize], current, raw_val, span)
+                let operation = try binary(builder.types, kind, current, raw_val, span)
                 builder.emit(take operation, try current.scalar(span), span)
                 raw_val = try builder.pop_value(span)
             }

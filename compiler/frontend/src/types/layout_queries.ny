@@ -89,6 +89,7 @@ fn generic_layout_value<region r>(read context: Context<region r>, mut instances
         instances.values.push(none)
         let layout = {
             var layout = ProductLayout.new()
+            let union_type = node(defined.syntax, header.declaration).kind.is(NodeKind.Union)
             let members = header.members
             for position in members.children.begin..members.children.end {
                 let id = defined.syntax.children[position as usize]
@@ -107,8 +108,18 @@ fn generic_layout_value<region r>(read context: Context<region r>, mut instances
                 if header.copyable && !copyable {
                     throw unsupported(field.span)
                 }
-                let present(_) = layout.append(size) else {
-                    throw CheckError(CheckPhase.Type, field.span, "product size exceeds target address space")
+                if union_type {
+                    let prior = layout.finish()
+                    let widest = if prior.size > size.size { prior.size } else { size.size }
+                    let alignment = if prior.alignment > size.alignment { prior.alignment } else { size.alignment }
+                    layout = ProductLayout.new()
+                    let present(_) = layout.append(ObjectLayout(widest, alignment)) else {
+                        throw CheckError(CheckPhase.Type, field.span, "product size exceeds target address space")
+                    }
+                } else {
+                    let present(_) = layout.append(size) else {
+                        throw CheckError(CheckPhase.Type, field.span, "product size exceeds target address space")
+                    }
                 }
             }
             layout.finish()

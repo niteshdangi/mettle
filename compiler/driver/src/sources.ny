@@ -11,6 +11,7 @@ import nylon_pipeline.{ CheckError, CheckPhase, LibraryRoot, ModuleLink, ModuleV
 import nylon_syntax.{ NodeKind, parse, parse_expanded }
 import nylon_syntax.macros.Origin
 import super.{ MacroSource, load_source, report_check_error, report_module_error, report_read_error, report_source }
+import super.host_tools.plan_host_tools
 
 fn load_module(read source: path.Path, index: usize, package_index: usize, parent: usize?,
     read features: List<String>, debug_assertions: bool,
@@ -132,7 +133,8 @@ pub parent type PackageSources {
 
 pub parent fn load_graph(read graph: PackageGraph, read library_dir: path.Path, debug_assertions: bool,
     harness_build: bool = false, quiet: bool = false): PackageSources? throws io.Error {
-    if !graph.build_scripts.is_empty() || !graph.macros.is_empty() {
+    let host_tools = plan_host_tools(graph)
+    if !host_tools.scripts.is_empty() || !host_tools.macros.is_empty() {
         if !quiet { io.eprint("nylon: error[feature]: native compilation does not execute build scripts or procedural macros yet\n") }
         return none
     }

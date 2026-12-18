@@ -41,8 +41,25 @@ fn coro_optional_type(read checked: List<CheckedModule>, mut types: nylon_types.
     if !owns_value(checked, types, ty) { return present(ty) }
     if types.optional_payload_of(ty).is_present() { return present(ty) }
     if let present(cp) = types.copy_payload(ty) { return present(types.optional_data(cp)) }
-    if let present((p, _)) = types.region_product_of(ty) { return present(types.optional_data(CopyPayload.Product(p))) }
+    if types.region_product_of(ty).is_present() || types.outcome_of(ty).is_present() {
+        return present(types.optional_data(CopyPayload.Store(ty.id())))
+    }
     none
+}
+
+fn append_coro_argument_types(read parsed: Parsed, read expressions: BodyFacts, mut types: nylon_types.TypeStore,
+    parent: nylon_syntax.SyntaxNode, child_id: NodeId, mut stack: List<DataType>): Unit {
+    for ci in parent.children.begin..parent.children.end {
+        let ch = parsed.children[ci as usize]
+        if ch.index == child_id.index { break }
+        let arg = parsed.nodes[ch.index as usize]
+        let actual = if arg.kind.is(NodeKind.NamedArgument) && arg.children.end - arg.children.begin >= 2u32 {
+            parsed.children[(arg.children.begin + 1u32) as usize]
+        } else { ch }
+        if let present(fact) = expressions.expression(actual), let present(ty) = value_type(mut types, fact) {
+            stack.push(ty)
+        }
+    }
 }
 
 fn append_coro_field_types(read parsed: Parsed, read expressions: BodyFacts, read checked: List<CheckedModule>,
@@ -104,35 +121,6 @@ fn append_coro_field_types(read parsed: Parsed, read expressions: BodyFacts, rea
                         if child_id.index == args_id.index && has_recv {
                             let p0 = sig.parameters[0usize]
                             stack.push(p0)
-                        } else if child_id.index != callee_id.index {
-                            if has_recv {
-                                let p0 = sig.parameters[0usize]
-                                stack.push(p0)
-                            }
-                            for ci in args.children.begin..args.children.end {
-                                let ch = parsed.children[ci as usize]
-                                if ch.index == child_id.index { break }
-                                let actual_arg = if parsed.nodes[ch.index as usize].kind.is(NodeKind.NamedArgument) {
-                                    parsed.children[(parsed.nodes[ch.index as usize].children.begin + 1u32) as usize]
-                                } else { ch }
-                                if let present(af) = expressions.expression(actual_arg), let present(at) = value_type(mut types, af) {
-                                    stack.push(at)
-                                }
-                            }
-                        }
-                    },
-                    present(Binding.Construct(_) | Binding.ConstructVariant(_)) => {
-                        if child_id.index != callee_id.index {
-                            for ci in args.children.begin..args.children.end {
-                                let ch = parsed.children[ci as usize]
-                                if ch.index == child_id.index { break }
-                                let actual_arg = if parsed.nodes[ch.index as usize].kind.is(NodeKind.NamedArgument) {
-                                    parsed.children[(parsed.nodes[ch.index as usize].children.begin + 1u32) as usize]
-                                } else { ch }
-                                if let present(af) = expressions.expression(actual_arg), let present(at) = value_type(mut types, af) {
-                                    stack.push(at)
-                                }
-                            }
                         }
                     },
                     present(Binding.IntegerMethod(_)) => {
@@ -154,6 +142,9 @@ fn append_coro_field_types(read parsed: Parsed, read expressions: BodyFacts, rea
                     _ => {}
                 }
             }
+        },
+        NodeKind.Arguments => {
+            append_coro_argument_types(parsed, expressions, mut types, pnode, child_id, mut stack)
         },
         NodeKind.For => {
             if pnode.children.end > pnode.children.begin && child_id.index == parsed.children[(pnode.children.end - 1u32) as usize].index {
@@ -478,7 +469,13 @@ fn restore_owned_from_coro<region r>(mut builder: Builder<region r>, coro_id: Pr
     let self_v = try builder.pop_value(at)
     if field_ty.is(val_ty) {
         builder.emit_value(Operation.LoadField(coro_id, field, self_v.slot), field_ty, at)
-        let loaded = try builder.pop_value(at)
+        var loaded = try builder.pop_value(at)
+        if let present(CopyPayload.Product(_)) = builder.types.optional_payload_of(field_ty) {
+            // LoadField yields the optional cell for an owned product; the root needs the
+            // complete optional value, including its tag, rather than the cell itself.
+            builder.emit_value(Operation.Ext(ExtOp.make(5u8, field_ty, loaded.slot)), field_ty, at)
+            loaded = try builder.pop_value(at)
+        }
         builder.blocks[builder.current].instructions.push(Instruction(Operation.InitOwned(root, loaded.slot), at))
         builder.blocks[builder.current].instructions.push(Instruction(
             Operation.StoreOptionalField(coro_id, field, self_v.slot, none), at))

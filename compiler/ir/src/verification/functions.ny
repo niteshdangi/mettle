@@ -434,6 +434,7 @@ internal fn check_program(read program: Program, mut issues: List<InvalidIr>): U
                 else if scalar.is_float() { scalar.is(Scalar.F64) || bits <= 0xffffffffu128 }
                 else { bits <= (if scalar.is(Scalar.Bool) { 1u128 } else { scalar.integer_mask() }) },
             nylon_types.StaticInitializer.AtomicNull(pointee) => pointee.has_scalar_storage(),
+            nylon_types.StaticInitializer.AtomicAddress(pointee, bits) => pointee.has_scalar_storage() && bits <= Scalar.U64.integer_mask(),
             nylon_types.StaticInitializer.EmptyOptionalCell(payload) =>
                 product(program, payload).is_none() || is_owned(program, program.types.product_data(payload))
         }

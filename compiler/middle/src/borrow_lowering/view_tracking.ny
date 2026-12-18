@@ -5,12 +5,12 @@ import nylon_ir.borrow_views.{ static_view }
 import nylon_syntax.{ NodeId, NodeKind }
 import nylon_types.{ DataType }
 import nylon_types.store.records.{ AggregateKind, ParameterMode, TypeId }
-import super.super.{ child }
+import super.super.{ Operator, child, optional_operator }
 import super.{ Context, Lowering, Unsupported }
 import super.dispatch_lowering.{ expression }
 import super.loop_lowering.{ aggregate }
 import super.place_lowering.{ binding_of, fact_type, lower_place }
-import super.signature_building.{ arity, fat_pair, lowered_view, node, operator_text, reference, seen_type }
+import super.signature_building.{ arity, fat_pair, lowered_view, node, reference, seen_type }
 
 // The operand under `read`, `mut` and parentheses.
 // Whether every view `ty` holds is spelled with the static region (a diagnostic's
@@ -69,7 +69,7 @@ pub parent fn consuming_sequence(read source: SourceFile, start: NodeId): bool {
         let item = node(source, id)
         if arity(item) != 1usize { return false }
         if item.kind.is(NodeKind.Group) { id = child(source.syntax, item, 0usize); continue }
-        return item.kind.is(NodeKind.Unary) && operator_text(source, item).as_slice() == b"take"
+        return item.kind.is(NodeKind.Unary) && (if let present(Operator.Take) = optional_operator(source, item) { true } else { false })
     }
 }
 
@@ -110,8 +110,8 @@ pub parent fn borrowed_operand(read source: SourceFile, start: NodeId): NodeId {
             continue
         }
         if !item.kind.is(NodeKind.Unary) { return id }
-        let spelled = operator_text(source, item)
-        if spelled.as_slice() != b"read" && spelled.as_slice() != b"mut" { return id }
+        let spelled = optional_operator(source, item)
+        if let present(Operator.Read | Operator.Mut) = spelled {} else { return id }
         id = child(source.syntax, item, 0usize)
     }
 }

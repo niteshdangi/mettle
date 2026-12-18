@@ -5,7 +5,7 @@ import nylon_ir.borrow_ir.{ BorrowExit, BorrowOp, BorrowValue, Place, Projection
 import nylon_syntax.{ NodeId, NodeKind }
 import nylon_types.{ DataType }
 import nylon_types.store.records.{ AggregateKind, ParameterMode, TypeId }
-import super.super.{ child }
+import super.super.{ Operator, child }
 import super.{ Context, DEPTH_LIMIT, Lowering, Unsupported }
 import super.builtin_calls.{ optional_member, unwrap_or }
 import super.closure_lowering.{ closure }
@@ -72,7 +72,7 @@ fn dispatch(mut state: Lowering, read source: SourceFile, read facts: BodyFacts,
                 let ty = fact_type(mut types, facts, id).or(TypeId.unknown())
                 var operands = List<BorrowValue>()
                 if !ty.is_unknown() && types.is_product(ty) {
-                    let taking = declared_with(source, item, b"take")
+                    let taking = declared_with(source, item, Operator.Take)
                     let fcount = types.product(ty).fields.len()
                     for fi in 0usize..fcount {
                         let fname = types.product(ty).fields[fi].name.as_slice().to_vec()

@@ -6,7 +6,7 @@ import nylon_frontend as frontend
 import nylon_ir.{ Assembly, ExtOp, Operation, StaticId }
 import nylon_syntax.{ NodeId, NodeKind, Parsed }
 import nylon_types.{ DataType, Pointee, PointerAccess, ProductId, Scalar }
-import super.{ Builder, LocalEvent, LoweringError, UnsupportedReason, Value, Work, address_value, child, eval_simple_index, owns_value, parameter_value, value_type }
+import super.{ Builder, LocalEvent, LoweringError, Operator, UnsupportedReason, Value, Work, address_value, child, eval_simple_index, optional_operator, owns_value, parameter_value, value_type }
 import super.patterns.{ field_data_type }
 import super.unions.{ is_union, union_place }
 import place_projection.{ place_work_project }
@@ -82,9 +82,8 @@ fn is_field_only_use(read source: SourceFile, read parsed: Parsed, read expressi
                     }
                 }
             }
-            if item.kind.is(NodeKind.Unary) && is_base, let present(operator) = item.operation {
-                let span = parsed.tokens[operator as usize].span
-                if read source.bytes.as_slice()[span.begin as usize..span.end as usize] == b"mut" { return false }
+            if item.kind.is(NodeKind.Unary) && is_base, let present(Operator.Mut) = optional_operator(source, item) {
+                return false
             }
         } else if item.kind.is(NodeKind.Field) && is_base, let present(fact) = expressions.expression(NodeId(parent as u32)),
             let present(Binding.Project(_, _) | Binding.ProjectPlace(_, _) | Binding.LoadField(_, _) | Binding.TakeProductField(_, _, _, _)) = fact.binding {
@@ -94,9 +93,8 @@ fn is_field_only_use(read source: SourceFile, read parsed: Parsed, read expressi
             previous = parent
             parent = parents[previous - first]
             continue
-        } else if item.kind.is(NodeKind.Binding) && is_base, let present(operator) = item.operation {
-            let span = parsed.tokens[operator as usize].span
-            return read source.bytes.as_slice()[span.begin as usize..span.end as usize] == b"let"
+        } else if item.kind.is(NodeKind.Binding) && is_base, let present(op) = optional_operator(source, item) {
+            return op.is(Operator.Let)
         } else if !item.kind.is(NodeKind.Group) { return false }
         if projected && !item.kind.is(NodeKind.Field) && !item.kind.is(NodeKind.Group) && !item.kind.is(NodeKind.Index) { return true }
         previous = parent
@@ -281,6 +279,9 @@ pub parent fn storage_place<region r>(mut builder: Builder<region r>, read sourc
                 let idx_id = child(parsed, item, 1usize)
                 let idx_val = try eval_simple_index(mut builder, source, parsed, checked, expressions, signature, idx_id)
                 let base_place = try storage_place(mut builder, source, parsed, checked, expressions, signature, base_id, writable)
+                if let present((element, count)) = super.indexing.stored_array_parts(builder.types, base_place.value_type) {
+                    break try super.indexing.stored_array_index(mut builder, checked, base_place, idx_val, element, count, writable, item.span)
+                }
                 if let present(st) = builder.types.stored_type(base_place.value_type), let present(array) = builder.types.array_of(st) {
                     let place = if builder.types.is_read_place(base_place.value_type) || !writable {
                         builder.types.place(Pointee.Scalar(array.element), PointerAccess.Read)
@@ -673,6 +674,14 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
             let operand = child(parsed, item, 0usize)
             let base = if load { try builder.pop_value(at) }
                 else { try storage_place(mut builder, source, parsed, checked, expressions, signature, operand, true) }
+            if let present((element, count)) = super.indexing.stored_array_parts(builder.types, base.value_type) {
+                let place = try super.indexing.stored_array_index(mut builder, checked, base, subscript, element, count, !load, at)
+                if load {
+                    let value = try builder.load(place, at)
+                    builder.values.push(value)
+                } else { builder.values.push(place) }
+                return
+            }
             if let present(st_arr) = builder.types.stored_type(base.value_type),
                 let present(array) = builder.types.array_of(st_arr) {
                 let place = if builder.types.is_read_place(base.value_type) { builder.types.place(Pointee.Scalar(array.element), PointerAccess.Read) }
@@ -711,6 +720,6 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
         Work.Assembly(id) => { try place_work_assembly(mut builder, source, parsed, expressions, checked, id) },
         Work.BytePointer(id) => { try place_work_byte_pointer(mut builder, source, parsed, expressions, checked, signature, id) },
         Work.SliceRange(has_lower, has_upper, inclusive, base_last, span) => { try place_work_slice_range(mut builder, checked, has_lower, has_upper, inclusive, base_last, span) },
-        _ => { throw LoweringError.Inconsistent(Span(0, 0, 0)) }
+        _ => { throw LoweringError.Inconsistent(builder.current_span()) }
     }
 }

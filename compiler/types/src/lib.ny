@@ -33,12 +33,16 @@ pub copy enum AssemblyRegister { General, Vector }
 extend AssemblyRegister {
     pub fn accepts(scalar: Scalar): bool {
         let width = scalar.integer_width()
-        width == 32u32 || (self.is_vector() && width == 128u32)
+        if scalar.is(Scalar.Bool) || scalar.is(Scalar.Char) { return true }
+        if scalar.is_float() { return scalar.is(Scalar.F32) || scalar.is(Scalar.F64) }
+        if self.is_vector() { return width == 32u32 || width == 64u32 || width == 128u32 }
+        width == 8u32 || width == 16u32 || width == 32u32 || width == 64u32
     }
 
     pub fn accepts_modifier(modifier: u8): bool {
         modifier == 0u8 || match self {
-            AssemblyRegister.General => modifier == b'e',
+            AssemblyRegister.General => modifier == b'b' || modifier == b'c' || modifier == b'e' || modifier == b'h' ||
+                modifier == b'k' || modifier == b'l' || modifier == b'q' || modifier == b'r' || modifier == b'w' || modifier == b'x',
             AssemblyRegister.Vector => modifier == b'x'
         }
     }
@@ -52,6 +56,9 @@ pub copy type AssemblyOptions {
     pub nomem: bool
     pub nostack: bool
     pub preserves_flags: bool
+    pub readonly: bool
+    pub noreturn: bool
+    pub att_syntax: bool
 }
 pub copy enum InlineHint { Default, Hint, Always, Never }
 
@@ -173,7 +180,7 @@ extend Scalar {
 pub copy enum PointerAccess { Read, Mut }
 
 pub copy enum AtomicOrdering { Relaxed, Release, Acquire, AcqRel, SeqCst }
-pub copy enum StaticInitializer { Scalar(Scalar, u128), MutableScalar(Scalar, u128), AtomicNull(Scalar), EmptyOptionalCell(ProductId) }
+pub copy enum StaticInitializer { Scalar(Scalar, u128), MutableScalar(Scalar, u128), AtomicNull(Scalar), AtomicAddress(Scalar, u128), EmptyOptionalCell(ProductId) }
 
 pub copy type ProductId { pub module_index: usize; pub index: usize }
 

@@ -4,7 +4,7 @@ import nylon_frontend.{ Binding, BodyFacts, CheckedModule, SourceFile }
 import nylon_ir.{ Arithmetic, Bitwise, Comparison, ExtOp, FunctionId, Operation, Terminator }
 import nylon_syntax.{ NodeId, Parsed }
 import nylon_types.{ DataType, FieldType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement }
-import super.super.{ Builder, LoweringError, UnsupportedReason, Value, binary, lower_bytes_eq, operator, owns_value, value_type }
+import super.super.{ Builder, LoweringError, Operator, UnsupportedReason, Value, binary, lower_bytes_eq, operator, owns_value, value_type }
 import super.super.intrinsics.comparisons.{ lower_mixed_sequence_eq, lower_structural_order }
 import super.super.patterns.{ field_data_type }
 import super.equality.{ comparison_bytes, finish_byte_comparison, lower_value_eq }
@@ -42,6 +42,9 @@ internal fn lower_binary<region r>(mut builder: Builder<region r>, read source: 
     let left = try builder.pop_value(at)
     let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(at) }
     let op = try operator(source, item)
+    let equality = op.equality()
+    let ordering = op.ordering()
+    let want_eq = op.is(Operator.Equal)
     if let present(Binding.EnumComparison(target)) = fact.binding {
         let parameters = read checked[target.module_index].functions[target.index].parameters
         let ret = checked[target.module_index].functions[target.index].result
@@ -52,7 +55,7 @@ internal fn lower_binary<region r>(mut builder: Builder<region r>, read source: 
             try finish_byte_comparison(mut builder, left, right, at)
             return
         }
-        if op != b"==" && op != b"!=" && op != b"<" && op != b"<=" && op != b">" && op != b">=" {
+        if !op.comparison() {
             // An arithmetic or bitwise operator on a product calls its overload; the result is the method's Output.
             builder.emit_value(Operation.Call(FunctionId(target.module_index, target.index), alloc.vec.from_array([l.slot, r.slot])), ret, at)
             if owns_value(checked, builder.types, ret) { try builder.protect(ret, at) }
@@ -81,8 +84,7 @@ internal fn lower_binary<region r>(mut builder: Builder<region r>, read source: 
         let ord_tag = try builder.pop_value(at)
         builder.emit(Operation.Integer(tag_sc, 0u128), tag_sc, at)
         let zero = try builder.pop_value(at)
-        let cmp = if op == b"<" { Comparison.Less } else if op == b"<=" { Comparison.LessEqual }
-            else if op == b">" { Comparison.Greater } else { Comparison.GreaterEqual }
+        let present(cmp) = op.ordering_comparison() else { throw LoweringError.Inconsistent(at) }
         builder.emit(Operation.Compare(cmp, tag_sc, ord_tag.slot, zero.slot), Scalar.Bool, at)
         let yes_edge = builder.edge(joined)
         builder.close(Terminator.Jump(take yes_edge))
@@ -96,15 +98,15 @@ internal fn lower_binary<region r>(mut builder: Builder<region r>, read source: 
     }
     // An overloaded operator above may yield a product, which has no scalar fact; every other binary does.
     let present(scalar) = fact.scalar else { throw LoweringError.Inconsistent(at) }
-    if (op == b"==" || op == b"!=") &&
+    if equality &&
         (builder.types.is_byte_view_data(left.value_type) || builder.types.is_text_data(left.value_type) || builder.types.is_byte_view_data(right.value_type) || builder.types.is_text_data(right.value_type)) {
         let present(lhs) = try comparison_bytes(mut builder, checked, left, at) else { throw LoweringError.Unsupported(at, UnsupportedReason.ComparisonOperand) }
         let present(rhs) = try comparison_bytes(mut builder, checked, right, at) else { throw LoweringError.Unsupported(at, UnsupportedReason.ComparisonOperand) }
-        try lower_bytes_eq(mut builder, lhs, rhs, op == b"==", at)
+        try lower_bytes_eq(mut builder, lhs, rhs, want_eq, at)
         try finish_byte_comparison(mut builder, left, right, at)
         return
     }
-    if (op == b"<" || op == b"<=" || op == b">" || op == b">=") && (builder.types.is_byte_view_data(left.value_type) || builder.types.is_text_data(left.value_type)) {
+    if ordering && (builder.types.is_byte_view_data(left.value_type) || builder.types.is_text_data(left.value_type)) {
         let lhs = if builder.types.is_text_data(left.value_type) {
             let anon_bytes = builder.types.tracked_slice(SliceElement.Byte, SliceBacking.Anonymous)
             builder.emit_value(Operation.TextBytes(left.slot), anon_bytes, at)
@@ -115,8 +117,8 @@ internal fn lower_binary<region r>(mut builder: Builder<region r>, read source: 
             builder.emit_value(Operation.TextBytes(right.slot), anon_bytes, at)
             try builder.pop_value(at)
         } else { right }
-        let cmp_op = if op == b"<" { Comparison.Less } else if op == b"<=" { Comparison.LessEqual } else if op == b">" { Comparison.Greater } else { Comparison.GreaterEqual }
-        let strict_cmp = if op == b"<" || op == b"<=" { Comparison.Less } else { Comparison.Greater }
+        let present(cmp_op) = op.ordering_comparison() else { throw LoweringError.Inconsistent(at) }
+        let strict_cmp = if op.is(Operator.Less) || op.is(Operator.LessEqual) { Comparison.Less } else { Comparison.Greater }
         builder.emit(Operation.SliceLength(lhs.slot), Scalar.Usize, at)
         let llen = try builder.pop_value(at)
         builder.emit(Operation.SliceLength(rhs.slot), Scalar.Usize, at)
@@ -187,18 +189,17 @@ internal fn lower_binary<region r>(mut builder: Builder<region r>, read source: 
         builder.enter(done)
         return
     }
-    if (op == b"==" || op == b"!="), let present(lp) = builder.types.read_byte_product_of(left.value_type),
+    if equality, let present(lp) = builder.types.read_byte_product_of(left.value_type),
         let present(rp) = builder.types.read_byte_product_of(right.value_type) {
         let anon_bytes = builder.types.tracked_slice(SliceElement.Byte, SliceBacking.Anonymous)
         builder.emit_value(Operation.ProjectByteTail(lp, left.slot), anon_bytes, at)
         let lb = try builder.pop_value(at)
         builder.emit_value(Operation.ProjectByteTail(rp, right.slot), anon_bytes, at)
         let rb = try builder.pop_value(at)
-        try lower_bytes_eq(mut builder, lb, rb, op == b"==", at)
+        try lower_bytes_eq(mut builder, lb, rb, want_eq, at)
         return
     }
-    if (op == b"==" || op == b"!="), let present(elem_dt) = builder.types.slice_element_of(left.value_type), let present(sc) = elem_dt.scalar() {
-        let want_eq = op == b"=="
+    if equality, let present(elem_dt) = builder.types.slice_element_of(left.value_type), let present(sc) = elem_dt.scalar() {
         builder.emit(Operation.SliceLength(left.slot), Scalar.Usize, at)
         let llen = try builder.pop_value(at)
         builder.emit(Operation.SliceLength(right.slot), Scalar.Usize, at)
@@ -263,8 +264,7 @@ internal fn lower_binary<region r>(mut builder: Builder<region r>, read source: 
         builder.enter(done)
         return
     }
-    if (op == b"==" || op == b"!="), let present(elem_dt) = builder.types.slice_element_of(left.value_type), let present(elem_p) = builder.types.product_of(elem_dt) {
-        let want_eq = op == b"=="
+    if equality, let present(elem_dt) = builder.types.slice_element_of(left.value_type), let present(elem_p) = builder.types.product_of(elem_dt) {
         builder.emit(Operation.SliceLength(left.slot), Scalar.Usize, at)
         let llen = try builder.pop_value(at)
         builder.emit(Operation.SliceLength(right.slot), Scalar.Usize, at)
@@ -374,11 +374,11 @@ internal fn lower_binary<region r>(mut builder: Builder<region r>, read source: 
         builder.enter(done)
         return
     }
-    if (op == b"==" || op == b"!="),
-        try lower_mixed_sequence_eq(mut builder, checked, left, right, op == b"==", at) {
+    if equality,
+        try lower_mixed_sequence_eq(mut builder, checked, left, right, want_eq, at) {
         return
     }
-    if (op == b"<" || op == b"<=" || op == b">" || op == b">="),
+    if ordering,
         !builder.types.is_text_data(left.value_type) && !builder.types.is_byte_view_data(left.value_type) &&
         left.value_type.scalar().is_none() &&
         (builder.types.optional_payload_of(left.value_type).is_present() || builder.types.array_of(left.value_type).is_present() ||
@@ -386,8 +386,7 @@ internal fn lower_binary<region r>(mut builder: Builder<region r>, read source: 
         try lower_structural_order(mut builder, checked, op, left, right, at)
         return
     }
-    if (op == b"==" || op == b"!="), let present(p) = builder.types.product_or_place(left.value_type) {
-        let want_eq = op == b"=="
+    if equality, let present(p) = builder.types.product_or_place(left.value_type) {
         let fields = read checked[p.module_index].products[p.index].fields
         if let present(lbytes) = try comparison_bytes(mut builder, checked, left, at) {
             let present(rbytes) = try comparison_bytes(mut builder, checked, right, at) else { throw LoweringError.Unsupported(at, UnsupportedReason.ComparisonOperand) }
@@ -433,12 +432,12 @@ internal fn lower_binary<region r>(mut builder: Builder<region r>, read source: 
         try lower_value_eq(mut builder, checked, left, right, want_eq, at)
         return
     }
-    if (op == b"==" || op == b"!="),
+    if equality,
         (if let present(_) = builder.types.enumeration_or_read_place(left.value_type) { true } else { false }) {
-        try lower_value_eq(mut builder, checked, left, right, op == b"==", at)
+        try lower_value_eq(mut builder, checked, left, right, want_eq, at)
         return
     }
-    if (op == b"==" || op == b"!="),
+    if equality,
         (builder.types.array_place(left.value_type).is_present() || builder.types.byte_slice_pointer_of(left.value_type).is_present() ||
             (if let present((_, acc)) = builder.types.optional_cell_of(left.value_type), let PointerAccess.Mut = acc { true } else { false }) ||
             (!builder.types.is_ordering(left.value_type) && builder.types.read_atomic_of(left.value_type).is_none() &&
@@ -450,7 +449,7 @@ internal fn lower_binary<region r>(mut builder: Builder<region r>, read source: 
             builder.types.exclusive_byte_descriptor_of(left.value_type).is_none() &&
             (builder.types.optional_payload_of(left.value_type).is_present() || builder.types.outcome_of(left.value_type).is_present() || builder.types.array_of(left.value_type).is_present() ||
              (if let DataType.Store(_) = left.value_type { true } else { false })))) {
-        try lower_value_eq(mut builder, checked, left, right, op == b"==", at)
+        try lower_value_eq(mut builder, checked, left, right, want_eq, at)
         return
     }
     let operation = try binary(builder.types, op, left, right, at)

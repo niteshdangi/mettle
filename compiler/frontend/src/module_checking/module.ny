@@ -17,7 +17,7 @@ import super.types.nominal_types.{ annotation_nominal }
 import super.generics.applications.{ collect_product_applications }
 import super.generics.generic_bodies.body_checks.{ check_generic_product_and_extension_methods }
 import super.resolution.name_lookup.{ declared_module }
-import super.resolution.intrinsics.{ atomic_null_initializer, empty_cell_initializer }
+import super.resolution.intrinsics.{ atomic_pointer_initializer, empty_cell_initializer }
 import super.generics.obligations.{ check_generic_alias_bounds, check_generic_extension_region_constraints }
 import super.checking.places.{ cell_payload }
 import super.checking.body_checking.{ expression }
@@ -444,14 +444,18 @@ internal fn check_modules_impl(read sources: List<SourceModule>, read mounts: Li
                         detail = alloc.string.from_text("")
                         if !recover {
                             if constant.is_static {
-                                throw CheckError(CheckPhase.Constant, error.span, "static initializer requires a validated constant expression")
+                                throw CheckError(CheckPhase.Constant, error.span, "static initializer requires a validated constant expression",
+                                    super.CheckReason.InvalidConstantInitializer)
                             }
-                            throw CheckError(CheckPhase.Constant, error.span, "constant initializer requires a validated constant expression")
+                            throw CheckError(CheckPhase.Constant, error.span, "constant initializer requires a validated constant expression",
+                                super.CheckReason.InvalidConstantInitializer)
                         }
                         let shown = if constant.is_static {
-                            CheckError(CheckPhase.Constant, error.span, "static initializer requires a validated constant expression")
+                            CheckError(CheckPhase.Constant, error.span, "static initializer requires a validated constant expression",
+                                super.CheckReason.InvalidConstantInitializer)
                         } else {
-                            CheckError(CheckPhase.Constant, error.span, "constant initializer requires a validated constant expression")
+                            CheckError(CheckPhase.Constant, error.span, "constant initializer requires a validated constant expression",
+                                super.CheckReason.InvalidConstantInitializer)
                         }
                         record_error(mut reported, shown, mut detail)
                     } else {
@@ -1046,7 +1050,7 @@ internal fn check_modules_impl(read sources: List<SourceModule>, read mounts: Li
             let known_functions = declarations[generic_module].functions.len()
             let prev_reused_len = reused_spec_keys.len()
             let target = try intern_specialization(mut registry.store, take request, sources, product_states,
-                mut declarations, mut instances, mut pending, record_queries, reusable_instances, mut reused_spec_keys, mut new_instance_keys)
+                mut declarations, mut instances, mut pending, record_queries, reusable_instances, mut reused_spec_keys, mut new_instance_keys, owner)
             if target.module_index == generic_module && target.index >= known_functions {
                 // A specialization that pairs its own type argument doubles the type's name at every
                 // step, long before the nesting limit is reached.
@@ -1285,8 +1289,8 @@ internal fn check_modules_impl(read sources: List<SourceModule>, read mounts: Li
             let context = Context(source_file(sources, owner), read sources, FunctionId(owner, 0usize), read declarations,
                 read product_states, read constant_items, read mounts[sources[owner].package_index], read mounts, read libraries,
                 no_type_arguments.as_slice(), read applications.tuples, read registry)
-            try atomic_null_initializer(context, constant.initializer, scalar)
-            statics.push((nylon_types.StaticInitializer.AtomicNull(scalar), node(context.source.syntax, constant.initializer).span))
+            let initializer = try atomic_pointer_initializer(context, constant.initializer, scalar)
+            statics.push((initializer, node(context.source.syntax, constant.initializer).span))
         }
         if let ConstantType.StaticOptionalCell(annotation, _) = constant.ty {
             let owner = constant.module_index

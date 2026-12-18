@@ -4,11 +4,12 @@
 
 Use an [installed nylon toolchain](../book/installation.md) that can build the revision you checked out. Run the commands below from the repository root on Linux x86-64. The [driver package](../../compiler/driver/nylon.pkg) brings in the compiler packages through its dependencies.
 
-Check the compiler version and locate Clang and the LLVM linker before building. The toolchain must include the runtime archive for the target.
+Check the compiler version and locate Clang, the LLVM assembler and the LLVM linker before building. The toolchain must include the runtime archive for the target.
 
 ```sh
 nylon --version
 command -v clang
+command -v llvm-as
 command -v ld.lld
 ```
 
@@ -21,6 +22,13 @@ nylon build compiler/driver --frozen --standalone \
     --library-dir "$PWD/library" --cc "$(command -v clang)" \
     -o build/compiler/nylon
 ```
+
+The driver resolves `llvm-as` separately from `--cc`: it must be on `PATH` for
+hosted LLVM IR, object, package and library/executable emission. It checks generated
+IR with `llvm-as --disable-output` before publishing an artifact or invoking the
+selected compiler. `--emit ir` instead publishes native IR and does not require
+`llvm-as`, `--cc` or the runtime archive. A missing or failing verifier is a
+backend diagnostic; it does not replace an existing output.
 
 ## Contributor checks
 

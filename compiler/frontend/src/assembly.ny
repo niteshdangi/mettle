@@ -42,7 +42,8 @@ extend RegisterClass {
 
     pub fn to_piece_modifier(modifier: u8): u8 {
         match self.to_assembly_register() {
-            AssemblyRegister.General => if modifier == b'e' { b'e' } else { 0u8 },
+            AssemblyRegister.General => if modifier == b'l' || modifier == b'c' { b'b' } else if modifier == b'x' { b'w' }
+                else if modifier == b'r' { b'q' } else { modifier },
             AssemblyRegister.Vector => if modifier == b'x' { b'x' } else { 0u8 }
         }
     }
@@ -479,7 +480,7 @@ fn describe_with(read source: SourceFile, item: SyntaxNode, global_mode: bool, v
     var symbols = List<NodeId>()
     var clobber_abis = List<Span>()
     var auto_used = List<bool>()
-    var options = AssemblyOptions(false, false, false, false)
+    var options = AssemblyOptions(false, false, false, false, false, false, false)
     var readonly = false
     var noreturn = false
     var att_syntax = false
@@ -692,6 +693,9 @@ fn describe_with(read source: SourceFile, item: SyntaxNode, global_mode: bool, v
     for used_operand in used.as_slice() {
         if !used_operand { throw CheckError(CheckPhase.Type, item.span, "unused assembly operand") }
     }
+    options.readonly = readonly
+    options.noreturn = noreturn
+    options.att_syntax = att_syntax
     Assembly(take pieces, take inputs, take outputs, options, readonly, noreturn, att_syntax, raw, naked,
         take constants, take symbols, take input_classes, take output_classes, take clobber_abis)
 }

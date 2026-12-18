@@ -41,7 +41,7 @@ import resolution.name_lookup.{ constant_target, constructor_target, declared_mo
     module_target, mounted_module, parent_scope, ref_cell_new_root, static_method_path, visible_at, visible_inherent_method,
     visible_nominal };
 pub import resolution.name_lookup.shadows_library;
-import resolution.intrinsics.{ atomic_null_initializer, atomic_path, byte_pointer_intrinsic, caller_location, check_pointer_method,
+import resolution.intrinsics.{ atomic_pointer_initializer, atomic_path, byte_pointer_intrinsic, caller_location, check_pointer_method,
     empty_cell_initializer, intrinsic_path, macro_reference_scope, operator_span, pointer_method, type_query, unshadowed_core };
 import generics.obligations.{ check_generic_alias_bounds, check_generic_extension_region_constraints, dependent_enum_instance, dependent_enum_type, dependent_product_instance, dependent_product_type,
     nominal_bound, require_nominal_argument_bounds,
@@ -111,10 +111,36 @@ pub module generics;
 
 pub copy enum CheckPhase { CapturedFormat, Feature, Lex, Name, Type, Signature, Attribute, Macro, Constant, Parse, Limit, Unsafe, Ownership, Effects, Region, Assembly, Alignment }
 
+pub copy enum CheckReason {
+    Legacy, Unsupported, UnsupportedFeature, SeveralErrors, UnsupportedConstantExpression, NonConstCall,
+    AmbiguousImport, UnsatisfiedInterface, ArraySize, UnsizedValue, ScalarMismatch,
+    ConstantOverflow, RequiredConstantOverflow, GenericPrecheck, InvalidConstantInitializer
+}
+
+extend CheckReason {
+    pub fn is(other: CheckReason): bool { (self as u32) == (other as u32) }
+}
+
 pub copy type CheckError {
     pub phase: CheckPhase
     pub span: Span
     pub message: read Text from static
+    pub reason: CheckReason
+}
+
+extend CheckError {
+    // The default keeps all existing three-argument sites working while they migrate to explicit
+    // reasons. Known message-based decisions are centralized until their producers are converted.
+    pub init(phase: CheckPhase, span: Span, read message: Text from static, reason: CheckReason = CheckReason.Legacy) {
+        self.phase = phase
+        self.span = span
+        self.reason = if reason.is(CheckReason.Legacy) { error_reporting.legacy_reason(phase, message) } else { reason }
+        self.message = unsafe { read *core.ptr.from_ref(message) }
+    }
+
+    pub fn at(span: Span): CheckError {
+        CheckError(self.phase, span, unsafe { read *core.ptr.from_ref(self.message) }, self.reason)
+    }
 }
 
 // An error reported beside others: checking goes on past an error in one independent item

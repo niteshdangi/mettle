@@ -8,7 +8,7 @@ import nylon_ir.borrow_ir.{ BorrowFunction, BorrowOp, BorrowProgram, BorrowStati
 import nylon_syntax.{ NodeKind }
 import nylon_types.{ DataType, ProductId }
 import nylon_types.store.records.{ AggregateKind, ParameterMode, TypeField, TypeId }
-import super.super.{ child }
+import super.super.{ BorrowGap, BorrowGapKind, child }
 import super.{ Context, LoopTargets, Lowering, Named, Parameter, Signature, Unsupported }
 import super.closure_lowering.{ drain, finish_blocks }
 import super.dispatch_lowering.{ expression }
@@ -149,14 +149,14 @@ pub fn restore_async_coro_fields(take saved: List<(TypeId, List<TypeField>)>, mu
 
 // One borrow IR function per checked function, in module then function order.
 pub fn lower_borrow_program(read sources: List<SourceModule>, read checked: List<CheckedModule>,
-    mut types: nylon_types.TypeStore, mut gaps: List<Span>): BorrowProgram {
+    mut types: nylon_types.TypeStore, mut gaps: List<BorrowGap>): BorrowProgram {
     let no_reused = Set<(usize, usize)>()
     var unused_offsets = List<usize>()
     lower_borrow_program_with_reused(sources, checked, mut types, mut gaps, no_reused, mut unused_offsets)
 }
 
 pub fn lower_borrow_program_with_reused(read sources: List<SourceModule>, read checked: List<CheckedModule>,
-    mut types: nylon_types.TypeStore, mut gaps: List<Span>, read reused_functions: Set<(usize, usize)>,
+    mut types: nylon_types.TypeStore, mut gaps: List<BorrowGap>, read reused_functions: Set<(usize, usize)>,
     mut out_offsets: List<usize>): BorrowProgram {
     let literal_static = if checked.is_empty() { 0usize } else { checked[0usize].statics.len() }
     var cell_remap = Map<u32, TypeId>()
@@ -303,11 +303,16 @@ pub fn lower_borrow_program_with_reused(read sources: List<SourceModule>, read c
                         !signature.is_c_import() {
                         match take capture lower_body(source, facts.bodies[function], context, signature, index, mut types, mut closures) {
                             success(body) => { lowered = present(take body) },
-                            failure(gap) => { let at = gap.span; gaps.push(at); note_gap(gap, source) }
+                            failure(gap) => {
+                                let recorded = BorrowGap(gap.span, BorrowGapKind.Unsupported(gap.code), module_index, function)
+                                note_gap(recorded, source)
+                                gaps.push(recorded)
+                            }
                         }
                     } else if has_source_body && !is_async_ctor {
-                        let gap_span = span
-                        gaps.push(gap_span)
+                        let recorded = BorrowGap(span, BorrowGapKind.MissingBody, module_index, function)
+                        note_gap(recorded, source)
+                        gaps.push(recorded)
                     }
                 },
                 FunctionBodyState.Cached | FunctionBodyState.Deferred | FunctionBodyState.DeclarationOnly => {}
@@ -340,7 +345,7 @@ pub fn lower_borrow_program_with_reused(read sources: List<SourceModule>, read c
             let (sty, smut) = match static_init {
                 nylon_types.StaticInitializer.Scalar(sc, _) => (type_id(DataType.from_scalar(sc)), false),
                 nylon_types.StaticInitializer.MutableScalar(sc, _) => (type_id(DataType.from_scalar(sc)), true),
-                nylon_types.StaticInitializer.AtomicNull(sc) => (type_id(DataType.from_scalar(sc)), false),
+                nylon_types.StaticInitializer.AtomicNull(sc) | nylon_types.StaticInitializer.AtomicAddress(sc, _) => (type_id(DataType.from_scalar(sc)), false),
                 nylon_types.StaticInitializer.EmptyOptionalCell(pid) => (type_id(types.product_data(pid)), false)
             }
             borrow_statics.push(BorrowStatic(List<u8>(), sty, smut, static_span, none))
@@ -367,9 +372,8 @@ pub parent fn note_type(read what: [u8], read types: nylon_types.TypeStore, ty: 
     std.io.eprint(f"nylon: note: {a} type {b}\n")
 }
 
-// With NYLON_LOWERING_NOTES set, names the lowering step that could not translate a body
-// (code is its line in borrow_lowering.ny when the codes were assigned).
-fn note_gap(gap: Unsupported, read source: SourceFile): Unit {
+// With NYLON_LOWERING_NOTES set, names the identity of a gap and its source line.
+fn note_gap(gap: BorrowGap, read source: SourceFile): Unit {
     if std.env.var_os(std.ffi.os_str_from_text("NYLON_LOWERING_NOTES")).is_none() { return }
     // The source line holding the gap, so the note can be found without the module table.
     let bytes = source.bytes.as_slice()
@@ -382,5 +386,8 @@ fn note_gap(gap: Unsupported, read source: SourceFile): Unit {
     for at in 0usize..first { if bytes[at] == b'\n' { line += 1usize } }
     let shown = String.from_utf8_lossy(bytes[first..last])
     let text = shown.as_text()
-    std.io.eprint(f"nylon: note: borrow gap code {gap.code} at source {gap.span.source}:{gap.span.begin} line {line}: {text}\n")
+    let kind = String.from_utf8_lossy(gap.message())
+    let reason = kind.as_text()
+    let code = gap.code()
+    std.io.eprint(f"nylon: note: borrow gap code {code} ({reason}) in function {gap.module_index}:{gap.function_index} at source {gap.span.source}:{gap.span.begin} line {line}: {text}\n")
 }

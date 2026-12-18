@@ -293,7 +293,8 @@ pub parent fn check_generic_field<region r>(read context: Context<region r>, rea
                             }
                         }
                         if generic_owner {
-                            throw CheckError(CheckPhase.Feature, item.span, "generic nominal associated constant requires a concrete owner type")
+                            throw CheckError(CheckPhase.Feature, item.span, "generic nominal associated constant requires a concrete owner type",
+                                super.super.super.CheckReason.GenericPrecheck)
                         }
                     }
                 }

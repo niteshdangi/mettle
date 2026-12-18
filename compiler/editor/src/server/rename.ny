@@ -2,7 +2,7 @@ import std.{ fs, path }
 import alloc.vec.{ List }
 import super.super.doctest.decimal
 import super.super.html.json_string
-import super.super.symbols.{ LocalRenameError, NamedArgSite, SymbolKind, SymbolRole, named_argument_sites, valid_rename_identifier }
+import super.super.symbols.{ LocalRenameError, NamedArgSite, SymbolIndex, SymbolKind, SymbolRole, named_argument_sites, valid_rename_identifier }
 import super.super.text.{ LineIndex, Position, TextRange }
 import super.{ CalleeMatch, LspSession, Receiver, Site, Target, Workspace }
 import super.completion_signature.{ single_doc_session, target_list_contains, workspace_item_count }
@@ -11,6 +11,32 @@ import super.navigation.{ references_at, resolve_targets_at }
 import super.paths.{ fs_path_from_uri, normalize_path_key }
 import super.protocol_replies.{ failure_reply, owned, position, range, result }
 import super.receiver_resolution.{ resolve_receiver_at }
+
+enum ParameterRenameError { Unsupported, Ambiguous(Site, List<Target>) }
+
+const MAX_CALLEE_CANDIDATES: usize = 8
+
+fn nested_callee_targets(read idx: SymbolIndex, file: usize, offset: usize, read name: [u8]): List<Target> {
+    var out = List<Target>()
+    var scope: usize? = none
+    var scope_begin = 0usize
+    let present(candidates) = idx.symbols_named(name) else { return out }
+    for id in candidates.as_slice() {
+        let sym = read idx.symbols[id]
+        if (sym.kind as u32) != (SymbolKind.Function as u32) { continue }
+        let present(parent) = sym.parent else { continue }
+        let parent_sym = read idx.symbols[parent]
+        if (parent_sym.kind as u32) != (SymbolKind.Function as u32) ||
+            offset < parent_sym.begin || offset >= parent_sym.end { continue }
+        if !scope.is_present() || parent_sym.begin > scope_begin {
+            out = List<Target>()
+            scope = present(parent)
+            scope_begin = parent_sym.begin
+        }
+        if scope == present(parent) { out.push(Target(file, id)) }
+    }
+    out
+}
 
 fn resolve_callee_targets(read session: LspSession, read space: Workspace, file: usize, offset: usize): List<Target> {
     var out = List<Target>()
@@ -25,6 +51,8 @@ fn resolve_callee_targets(read session: LspSession, read space: Workspace, file:
             return out
         }
         let name = read bytes[use.begin..use.end]
+        let nested = nested_callee_targets(idx, file, use.begin, name)
+        if !nested.is_empty() { return nested }
         return resolve_lexical_nonscoped(session, space, file, use.begin, name)
     }
     if let SymbolRole.Member = use.role {
@@ -65,15 +93,11 @@ fn match_callee_target(read session: LspSession, read space: Workspace, file: us
             if let SymbolRole.Lexical = occ.role {
                 if occ.target.is_present() { return CalleeMatch.No }
                 if (read f_bytes[occ.begin..occ.end]) != owner_sym.name.as_slice() { return CalleeMatch.No }
-                var sibling_count = 0usize
-                for s in owner_idx.symbols.as_slice() {
-                    if s.parent == present(parent_id) && (s.kind as u32) == (SymbolKind.Function as u32) &&
-                        s.name.as_slice() == owner_sym.name.as_slice() {
-                        sibling_count += 1
-                    }
+                let siblings = nested_callee_targets(f_idx, file, site.callee_name_begin, owner_sym.name.as_slice())
+                if siblings.len() == 1 && target_list_contains(siblings.as_slice(), owner_target) { return CalleeMatch.Yes }
+                if siblings.len() > 1 && target_list_contains(siblings.as_slice(), owner_target) {
+                    return CalleeMatch.Ambiguous(take siblings)
                 }
-                if sibling_count == 1 { return CalleeMatch.Yes }
-                return CalleeMatch.Ambiguous
             }
             return CalleeMatch.No
         }
@@ -83,27 +107,118 @@ fn match_callee_target(read session: LspSession, read space: Workspace, file: us
         return CalleeMatch.Yes
     }
     if resolved.len() > 1 && target_list_contains(resolved.as_slice(), owner_target) {
-        return CalleeMatch.Ambiguous
+        return CalleeMatch.Ambiguous(take resolved)
     }
     CalleeMatch.No
 }
 
 fn collect_parameter_argument_sites(read session: LspSession, read space: Workspace, owner_target: Target,
-    read param_name: [u8], mut sites: List<Site>): Unit throws LocalRenameError {
+    read param_name: [u8], mut sites: List<Site>): Unit throws ParameterRenameError {
+    var ambiguity: Site? = none
+    var ambiguity_targets = List<Target>()
+    var unsupported = false
     for f in 0usize..space.files.len() {
         let f_ref = read space.files[f]
         let f_idx = session.file_index(f_ref)
         let f_bytes = session.file_lines(f_ref).contents()
         if !f_idx.has_named_label(f_bytes, param_name) { continue }
-        let arg_sites = try named_argument_sites(f_bytes, param_name)
+        let arg_sites = match take capture named_argument_sites(f_bytes, param_name) {
+            success(found) => take found,
+            failure(_) => { unsupported = true; continue }
+        }
         for site in arg_sites.as_slice() {
-            match match_callee_target(session, space, f, site, owner_target) {
+            match take match_callee_target(session, space, f, site, owner_target) {
                 CalleeMatch.Yes => sites.push(Site(f, site.label_begin, site.label_end)),
-                CalleeMatch.Ambiguous => throw LocalRenameError.Unsupported,
+                CalleeMatch.Ambiguous(targets) => {
+                    let call = Site(f, site.callee_name_begin, site.callee_name_end)
+                    var replace = true
+                    if let present(prior) = ambiguity { replace = site_before(space, call, prior) }
+                    if replace {
+                        ambiguity = present(call)
+                        ambiguity_targets = take targets
+                    }
+                },
                 CalleeMatch.No => ()
             }
         }
     }
+    if let present(site) = ambiguity { throw ParameterRenameError.Ambiguous(site, take ambiguity_targets) }
+    if unsupported { throw ParameterRenameError.Unsupported }
+}
+
+fn uri_before(read a: [u8], read b: [u8]): bool {
+    var i = 0usize
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] { return a[i] < b[i] }
+        i += 1
+    }
+    a.len() < b.len()
+}
+
+fn site_before(read space: Workspace, a: Site, b: Site): bool {
+    let a_uri = space.files[a.file].uri.as_slice()
+    let b_uri = space.files[b.file].uri.as_slice()
+    if a_uri != b_uri { return uri_before(a_uri, b_uri) }
+    a.begin < b.begin
+}
+
+fn target_before(read session: LspSession, read space: Workspace, a: Target, b: Target): bool {
+    let a_uri = space.files[a.file].uri.as_slice()
+    let b_uri = space.files[b.file].uri.as_slice()
+    if a_uri != b_uri { return uri_before(a_uri, b_uri) }
+    let a_sym = read session.file_index(space.files[a.file]).symbols[a.symbol]
+    let b_sym = read session.file_index(space.files[b.file]).symbols[b.symbol]
+    if a_sym.name_begin != b_sym.name_begin { return a_sym.name_begin < b_sym.name_begin }
+    a.symbol < b.symbol
+}
+
+fn location_in_message(mut message: List<u8>, read session: LspSession, read space: Workspace, file: usize, offset: usize): Unit {
+    let ref = read space.files[file]
+    let pos = session.file_lines(ref).position(offset)
+    message.extend_from_slice(ref.uri.as_slice())
+    message.push(b':')
+    decimal(mut message, pos.line + 1)
+    message.push(b':')
+    decimal(mut message, pos.character + 1)
+}
+
+fn ambiguous_callee_message(read session: LspSession, read space: Workspace, site: Site,
+    read targets: [Target], read param_name: [u8]): List<u8> {
+    var ordered = List<Target>()
+    for target in targets {
+        var i = 0usize
+        while i < ordered.len() && !target_before(session, space, target, ordered[i]) { i += 1 }
+        if i >= MAX_CALLEE_CANDIDATES { continue }
+        if ordered.len() == MAX_CALLEE_CANDIDATES { let _ = ordered.pop() }
+        ordered.insert(i, target)
+    }
+    let ref = read space.files[site.file]
+    let bytes = session.file_lines(ref).contents()
+    var message = owned("ambiguous callee '".as_bytes())
+    message.extend_from_slice(read bytes[site.begin..site.end])
+    message.extend_from_slice("' at ".as_bytes())
+    location_in_message(mut message, session, space, site.file, site.begin)
+    message.extend_from_slice(" (".as_bytes())
+    decimal(mut message, targets.len())
+    message.extend_from_slice(" declarations): ".as_bytes())
+    for i in 0usize..ordered.len() {
+        if i != 0 { message.extend_from_slice(", ".as_bytes()) }
+        let target = ordered[i]
+        let symbol = read session.file_index(space.files[target.file]).symbols[target.symbol]
+        location_in_message(mut message, session, space, target.file, symbol.name_begin)
+        message.extend_from_slice(" (".as_bytes())
+        message.extend_from_slice(symbol.name.as_slice())
+        message.push(b')')
+    }
+    if targets.len() > ordered.len() {
+        message.extend_from_slice(", and ".as_bytes())
+        decimal(mut message, targets.len() - ordered.len())
+        message.extend_from_slice(" more".as_bytes())
+    }
+    message.extend_from_slice("; rename of parameter '".as_bytes())
+    message.extend_from_slice(param_name)
+    message.extend_from_slice("' requires checked binding information".as_bytes())
+    message
 }
 
 fn sort_and_dedup_sites(read raw: [Site]): List<Site> {
@@ -214,11 +329,19 @@ pub parent fn workspace_rename_reply(read session: LspSession, read space: Works
         }
         if (item.kind as u32) == (SymbolKind.Parameter as u32) {
             if let present(owner) = item.parent {
-                match capture collect_parameter_argument_sites(session, space, Target(target.file, owner),
+                match take capture collect_parameter_argument_sites(session, space, Target(target.file, owner),
                     item.name.as_slice(), mut sites) {
                     success(_) => (),
-                    failure(_) => {
-                        return failure_reply(id, 32803usize, "this symbol requires checked binding information to rename".as_bytes())
+                    failure(error) => {
+                        match take error {
+                            ParameterRenameError.Unsupported => {
+                                return failure_reply(id, 32803usize, "this symbol requires checked binding information to rename".as_bytes())
+                            },
+                            ParameterRenameError.Ambiguous(site, targets) => {
+                                let message = ambiguous_callee_message(session, space, site, targets.as_slice(), item.name.as_slice())
+                                return failure_reply(id, 32803usize, message.as_slice())
+                            }
+                        }
                     }
                 }
             }

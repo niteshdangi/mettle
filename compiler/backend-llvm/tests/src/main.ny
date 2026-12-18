@@ -1,5 +1,5 @@
 import alloc.vec.{ List, from_array }
-import nylon_backend_llvm.{ CallerSite, LinkError, OverflowChecks, emit_ir, link_executable }
+import nylon_backend_llvm.{ CallerSite, EmitError, LinkError, OverflowChecks, caller_spans, emit_error_message, emit_error_span, emit_ir, link_executable }
 import nylon_foundation.Span
 import nylon_ir.{ Arithmetic, Block, Comparison, Edge, Enumeration, Function, FunctionId, Instruction, Module, Product,
     Operation, Program, Terminator, verify }
@@ -48,7 +48,29 @@ fn main(): i32 {
     if case.same(os_str_from_text("cfg")) { return guarded_join(checks) }
     if case.same(os_str_from_text("product-storage")) { return product_storage(checks) }
     if case.same(os_str_from_text("foreign-callback")) { return foreign_callback(checks) }
+    if case.same(os_str_from_text("diagnostics")) { return diagnostics(checks) }
     1
+}
+
+fn diagnostics(checks: OverflowChecks): i32 {
+    let at = Span(3u32, 17u32, 23u32)
+    var function = straight_line(List<Scalar>(), Scalar.I32, from_array([Instruction(Operation.Integer(Scalar.I32, 0u128), at)]), 0usize, at)
+    function.track_caller = true
+    let input = Program(from_array([Module(from_array([take function]), List<Product?>(), List<Enumeration?>())]),
+        present(FunctionId(0usize, 0usize)), List<nylon_types.CallableSignature>(), List<nylon_ir.StaticArray>(),
+        List<nylon_ir.StaticStorage>(), List<nylon_types.ErasedShape>(), nylon_types.TypeStore.new())
+    let verified = (capture verify(take input)).or_panic()
+    let spans = caller_spans(verified)
+    assert(spans.len() == 1usize && spans[0usize].begin == at.begin && spans[0usize].end == at.end,
+        "entry caller must preserve its function span")
+    let failure(error) = take capture emit_ir(verified, checks, List<List<u8>>(), List<CallerSite>()) else {
+        core.panic.panic("accepted missing caller site")
+    }
+    let EmitError.MissingCallerSite(found) = error else { core.panic.panic("wrong emission error") }
+    assert(found.source == at.source && found.begin == at.begin && found.end == at.end, "emission lost the caller span")
+    assert(emit_error_span(error).begin == at.begin && emit_error_message(error) == "cannot resolve caller location in the original source",
+        "emission diagnostic lost its location or message")
+    0
 }
 
 fn cross_module(): i32 { emit_cross_module(2147483647, -40, OverflowChecks.Off) }

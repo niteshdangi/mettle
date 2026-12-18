@@ -9,7 +9,7 @@ unsafe extern "C" fn first(count: i32, args: ...): i32 {
 unsafe extern "C" fn pair(count: i32, args: ...): i32 {
     if count == 0 { return 0 }
     let first = args.arg<i32>()
-    let copied = args.copy()
+    var copied = args.copy()
     let second = copied.arg<i32>()
     first + second
 }

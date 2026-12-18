@@ -2,9 +2,56 @@ import alloc.hash_map.Map
 import alloc.vec.List
 import nylon_frontend.{ ModuleLink, SourceFile, SourceModule }
 import nylon_frontend as frontend
+import nylon_foundation.Span
 import nylon_ir.{ Arithmetic, Instruction, Operation, Terminator, VerifiedProgram }
 import nylon_types.{ DataType, EffectPayload, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement }
-import super.{ LoweringError, lower }
+import super.{ BorrowGap, BorrowGapKind, LoweringError, lower }
+import super.initialization_checks.{ check_initialization_reporting, record_gap }
+import super.operand_helpers.{ Operator, optional_operator, parse_operator }
+
+@test
+fn borrow_gaps_keep_typed_identity(): Unit {
+    let span = nylon_foundation.Span(3u32, 7u32, 12u32)
+    let missing = BorrowGap(span, BorrowGapKind.MissingBody, 2usize, 5usize)
+    let unsupported = BorrowGap(span, BorrowGapKind.Unsupported(2363u32), 2usize, 5usize)
+    assert(missing.code() == 0u32 && unsupported.code() == 2363u32, "gap codes must survive lowering")
+    assert(missing.message() == b"checked function has no borrow lowering body" &&
+        unsupported.message() == b"borrow lowering does not support this construct",
+        "the two recording sites must identify their own reason")
+    assert(missing.module_index == 2usize && missing.function_index == 5usize &&
+        unsupported.span.source == 3u32 && unsupported.span.begin == 7u32 && unsupported.span.end == 12u32,
+        "a gap must retain its source span and checked function identity")
+    let error = LoweringError.BorrowGap(unsupported)
+    if let LoweringError.BorrowGap(recorded) = error {
+        if let BorrowGapKind.Unsupported(code) = recorded.kind {
+            assert(code == 2363u32 && recorded.function_index == 5usize, "error payload must retain the typed gap")
+        } else { panic("borrow error lost its unsupported gap kind") }
+    } else { panic("borrow error lost its gap payload") }
+}
+
+@test
+fn borrow_gap_records_checked_function_without_body(): Unit {
+    let sources = alloc.vec.from_array([mounted_test_source(b"fn main(): i32 { 0 }", 0usize)])
+    let mounts = alloc.vec.from_array([alloc.hash_map.Map<List<u8>, usize>()])
+    var checked = match take capture frontend.check_modules(sources, mounts, true) {
+        success(found) => found,
+        failure(error) => core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}")
+    }
+    checked[0usize].bodies[0usize] = nylon_frontend.BodyFacts.empty()
+    checked[0usize].body_states[0usize] = nylon_frontend.FunctionBodyState.Checked
+    let failure(error) = take capture super.check_initialization(sources, mut checked) else {
+        panic("a checked function without a borrow body must not pass silently")
+    }
+    let LoweringError.BorrowGap(gap) = error else { panic("expected a typed borrow gap") }
+    assert(gap.module_index == 0usize && gap.function_index == 0usize && gap.code() == 0u32,
+        "the missing-body recording site must retain the checked function and gap identity")
+    let BorrowGapKind.MissingBody = gap.kind else { panic("expected the missing-body recording site") }
+    assert(gap.span.source == 0u32 && gap.span.begin < gap.span.end, "the gap must retain its body span")
+    checked[0usize].body_states[0usize] = nylon_frontend.FunctionBodyState.Cached
+    let success(_) = take capture super.check_initialization(sources, mut checked) else {
+        panic("a cached declaration must not be recorded as a missing checked body")
+    }
+}
 
 fn mounted_test_source(read bytes: [u8], index: usize): SourceModule {
     let syntax = nylon_syntax.parse(bytes, index as u32)
@@ -29,6 +76,147 @@ fn lower_mounted_test(read app: [u8], read library: [u8]): VerifiedProgram throw
         failure(error) => { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
     }
     try lower(sources, mut checked)
+}
+
+@test
+fn lowering_mismatched_sources_keeps_a_module_location(): Unit {
+    let source = b"fn main(): i32 { 0 }"
+    let sources = alloc.vec.from_array([mounted_test_source(source, 0usize)])
+    var checked = List<frontend.CheckedModule>()
+    let failure(error) = take capture lower(sources, mut checked) else {
+        core.panic.panic("accepted mismatched lowering inputs")
+    }
+    let LoweringError.Inconsistent(at) = error else { core.panic.panic("wrong lowering error") }
+    assert(at.source == 0u32 && at.begin == 0u32 && at.end > at.begin,
+        "module-level inconsistency must retain its source span")
+}
+
+@test
+fn reporting_keeps_independent_borrow_failures(): Unit {
+    let app = b"copy type R<region r> { value: read i32 from r }\nfn first(mut target: R) { let owned = 42; target.value = read owned }\nfn second(mut target: R) { let owned = 43; target.value = read owned }\nfn main() { 0 }"
+    var sources = List<SourceModule>()
+    sources.push(mounted_test_source(app, 0usize))
+    var mounts = List<Map<List<u8>, usize>>()
+    mounts.push(Map<List<u8>, usize>())
+    var checked = match take capture frontend.check_modules(sources, mounts, true) {
+        success(checked) => checked,
+        failure(error) => core.panic.panic(error.message)
+    }
+    var reported = List<LoweringError>()
+    let failure(LoweringError.Borrow(first, _)) = capture check_initialization_reporting(sources, mut checked, mut reported) else {
+        core.panic.panic("expected the first borrow rejection")
+    }
+    assert(reported.len() == 2usize, "independent borrow rejections must both be reported")
+    let LoweringError.Borrow(recorded, _) = reported[0usize] else { core.panic.panic("first report must be the primary rejection") }
+    let LoweringError.Borrow(second, _) = reported[1usize] else { core.panic.panic("second report must be a borrow rejection") }
+    assert(first.source == recorded.source && first.begin == recorded.begin && first.end == recorded.end,
+        "the first report must retain the primary failure")
+    assert(second.source == first.source && second.begin > first.begin, "the second report must retain its own source location")
+}
+
+@test
+fn reporting_deduplicates_equal_gaps_only(): Unit {
+    var reported = List<LoweringError>()
+    record_gap(mut reported, BorrowGap(Span(1, 2, 3), BorrowGapKind.MissingBody, 0usize, 0usize))
+    record_gap(mut reported, BorrowGap(Span(1, 2, 3), BorrowGapKind.MissingBody, 0usize, 0usize))
+    record_gap(mut reported, BorrowGap(Span(2, 2, 3), BorrowGapKind.MissingBody, 0usize, 0usize))
+    record_gap(mut reported, BorrowGap(Span(1, 3, 4), BorrowGapKind.MissingBody, 0usize, 0usize))
+    assert(reported.len() == 3usize, "equal gaps must be suppressed without hiding distinct locations")
+}
+
+@test
+fn coroutine_await_plans_only_preceding_arguments(): Unit throws LoweringError {
+    let verified = try lower_mounted_test(
+        b"fn combine(first: bool, second: i32, third: u8): i32 { if first { second + third as i32 } else { second } }\nasync fn later(): i32 { 1 }\nasync fn call(): i32 { combine(true, await later(), 3u8) }\nfn main(): i32 { let _ = call(); 0 }", b"")
+    let program = verified.program()
+    var found = false
+    for index in 0usize..program.modules[0usize].products.len() {
+        let present(item) = program.modules[0usize].products[index].as_view() else { continue }
+        if item.fields.len() != 3usize || !item.fields[0usize].is_scalar(Scalar.I32) ||
+            !item.fields[2usize].is_scalar(Scalar.Bool) { continue }
+        let present(nylon_types.CopyPayload.Product(_)) = program.types.optional_payload_of(item.fields[1usize]) else { continue }
+        found = true
+    }
+    assert(found, "an await must store the preceding argument, not its own output or the later argument")
+}
+
+@test
+fn parses_operator_spellings_and_compound_kinds(): Unit {
+    let cases = [
+        ("+", Operator.Add), ("-", Operator.Subtract), ("*", Operator.Multiply), ("/", Operator.Divide), ("%", Operator.Remainder),
+        ("&", Operator.BitAnd), ("|", Operator.BitOr), ("^", Operator.BitXor), ("<<", Operator.ShiftLeft), (">>", Operator.ShiftRight),
+        ("==", Operator.Equal), ("!=", Operator.NotEqual), ("<", Operator.Less), ("<=", Operator.LessEqual), (">", Operator.Greater), (">=", Operator.GreaterEqual),
+        ("&&", Operator.ShortAnd), ("||", Operator.ShortOr), ("??", Operator.Coalesce),
+        ("=", Operator.Assign), ("+=", Operator.AddAssign), ("-=", Operator.SubtractAssign), ("*=", Operator.MultiplyAssign), ("/=", Operator.DivideAssign),
+        ("%=", Operator.RemainderAssign), ("&=", Operator.BitAndAssign), ("|=", Operator.BitOrAssign), ("^=", Operator.BitXorAssign),
+        ("<<=", Operator.ShiftLeftAssign), (">>=", Operator.ShiftRightAssign),
+        ("!", Operator.Complement), ("take", Operator.Take), ("read", Operator.Read), ("mut", Operator.Mut),
+        ("let", Operator.Let), ("var", Operator.Var), ("..", Operator.Range), ("..=", Operator.InclusiveRange), ("as", Operator.As)
+    ]
+    for (spelling, expected) in cases {
+        let present(kind) = parse_operator(spelling.as_bytes()) else { core.panic.panic(spelling) }
+        assert(kind.is(expected), spelling)
+    }
+    for spelling in ["", "===", "&&=", "+==", ">>==", "<<<", "mutate", "letdown", " ..."] {
+        assert(parse_operator(spelling.as_bytes()).is_none(), spelling)
+    }
+    let compounds = [
+        (Operator.AddAssign, Operator.Add), (Operator.SubtractAssign, Operator.Subtract),
+        (Operator.MultiplyAssign, Operator.Multiply), (Operator.DivideAssign, Operator.Divide),
+        (Operator.RemainderAssign, Operator.Remainder), (Operator.BitAndAssign, Operator.BitAnd),
+        (Operator.BitOrAssign, Operator.BitOr), (Operator.BitXorAssign, Operator.BitXor),
+        (Operator.ShiftLeftAssign, Operator.ShiftLeft), (Operator.ShiftRightAssign, Operator.ShiftRight)
+    ]
+    for (compound, expected) in compounds {
+        let present(kind) = compound.assignment_binary() else { core.panic.panic("missing compound binary") }
+        assert(kind.is(expected) && !compound.comparison() && !compound.equality() && !compound.ordering(),
+            "compound and ordinary operators must stay distinct")
+    }
+    assert(Operator.Assign.assignment_binary().is_none() && Operator.Add.assignment_binary().is_none(),
+        "plain assignment and ordinary binary operators cannot read the destination")
+    assert(Operator.Equal.equality() && Operator.NotEqual.equality() && !Operator.Less.equality() &&
+        Operator.Less.ordering() && Operator.LessEqual.ordering() && Operator.Greater.ordering() &&
+        Operator.GreaterEqual.ordering() && !Operator.Add.ordering() && Operator.Equal.comparison(),
+        "comparison classification must include only the expected operators")
+    let source = mounted_test_source(b"fn main(): i32 { var x = 1i32; let p = mut x as ptr<mut i32>; unsafe { -*p + 2 } }", 0usize)
+    let present(file) = source.content.as_view() else { core.panic.panic("missing operator syntax") }
+    var negated = false
+    var dereferenced = false
+    var added = false
+    for item in file.syntax.nodes.as_slice() {
+        if let present(Operator.Negate) = optional_operator(file, item) { negated = true }
+        if let present(Operator.Dereference) = optional_operator(file, item) { dereferenced = true }
+        if let present(Operator.Add) = optional_operator(file, item) { added = true }
+    }
+    assert(negated && dereferenced && added, "unary and binary uses of the same token must stay distinct")
+}
+
+@test
+fn lowers_operator_assignment_and_indexing(): Unit throws LoweringError {
+    let app = """
+        fn indexed(mut values: [i32], index: usize): i32 {
+            values[index + 1usize] += 3
+            values[index] = 4
+            values[index] - 1
+        }
+        fn main(): i32 {
+            var values = [1i32, 2i32]
+            if indexed(mut values[..], 0usize) == 3 && values[1usize] == 5 { 0 } else { 1 }
+        }
+        """
+    let verified = try lower_mounted_test(app.as_bytes(), b"")
+    let function = read verified.program().modules[0usize].functions[0usize]
+    var added = false
+    var subtracted = false
+    var stored = false
+    for block in function.blocks.as_slice() {
+        for instruction in block.instructions.as_slice() {
+            if let Operation.Arithmetic(Arithmetic.Add, Scalar.I32, _, _) = instruction.operation { added = true }
+            if let Operation.Arithmetic(Arithmetic.Subtract, Scalar.I32, _, _) = instruction.operation { subtracted = true }
+            if let Operation.Ext(op) = instruction.operation, op.kind == 6u8 { stored = true }
+        }
+    }
+    assert(added && subtracted && stored, "indexed compound assignment and ordinary binary must lower distinctly")
 }
 
 @test
@@ -143,7 +331,7 @@ fn lower_partition_point_with_capture(): Unit {
         failure(LoweringError.Uninitialized(span)) => core.panic.panic_fmt(f"uninitialized partition value at {span.begin}"),
         failure(LoweringError.Unsupported(span, reason)) => core.panic.panic_fmt(f"unsupported partition lowering at {span.begin}"),
         failure(LoweringError.Borrow(span, _)) => core.panic.panic_fmt(f"unexpected borrow error at {span.begin}"),
-        failure(LoweringError.BorrowGap(span)) => core.panic.panic_fmt(f"borrow lowering gap at {span.begin}"),
+        failure(LoweringError.BorrowGap(gap)) => core.panic.panic_fmt(f"borrow lowering gap at {gap.span.begin}"),
         failure(LoweringError.SummaryRemapMiss) => core.panic.panic("borrow summary remap miss")
     }
     let program = verified.program()

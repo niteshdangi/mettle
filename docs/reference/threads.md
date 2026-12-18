@@ -50,6 +50,11 @@ Success performs a read-modify-write. Failure performs only a load and cannot us
 
 Atomicity of individual operations does not combine a separate check and update into a transaction. Use one critical section or a conditional update that retries against the observed state.
 
+An `AtomicPtr<T>` static can initialize its storage to null or to a required
+`usize` address (including `core.ptr.without_provenance_mut<T>`). An address
+does not grant access to its pointee. Relocations from other static storage
+are not currently implemented for `AtomicPtr<T>` static initialization.
+
 ## Related material
 
 [`library/core/sync.ny`](../../library/core/sync.ny)

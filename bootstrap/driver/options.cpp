@@ -26,6 +26,8 @@ void usage() {
 
 INPUT defaults to the current package. Use --cache-dir DIR with clean
 to explicitly clear a cache. Use --version to print the compiler version.
+Use --entryless (or --no-entry) with standalone check or non-executable build
+to suppress entry selection.
 )";
 }
 std::optional<Options> options(int argc, char **argv) {
@@ -126,6 +128,13 @@ std::optional<Options> options(int argc, char **argv) {
     if (arg == "--standalone" &&
         (result.command == "check" || result.command == "build")) {
       result.standalone = true;
+      continue;
+    }
+    if (arg == "--entryless" || arg == "--no-entry") {
+      if (result.entryless || (result.command != "check" &&
+                               result.command != "build"))
+        return std::nullopt;
+      result.entryless = true;
       continue;
     }
     if (arg == "--no-cache" || arg == "--explain" || arg == "--dry-run") {

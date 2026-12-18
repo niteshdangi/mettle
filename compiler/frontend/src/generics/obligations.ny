@@ -976,7 +976,7 @@ fn structural_outcome_bound(read declarations: List<Declarations>, read obligati
 // An unsatisfied single interface obligation names the interface and the type it is missing for.
 internal fn describe_unsatisfied_obligation<region r>(read context: Context<region r>, mut body: Body, read bounds: GenericBounds,
     actual: GenericArgument, error: CheckError): Unit {
-    if error.message != "unsatisfied interface obligation: type does not implement this interface" { return }
+    if !error.reason.is(super.super.CheckReason.UnsatisfiedInterface) { return }
     if !has_resolved_obligations(bounds) { return }
     let obligations = generic_obligations(bounds)
     if obligations.len() != 1usize { return }
@@ -2323,7 +2323,8 @@ internal fn check_generic_alias_bounds(read sources: List<SourceModule>, read de
                 let present(contract) = alias_bound_interface(sources, declarations, mounts, libraries, origin_module, bound) else { continue }
                 if !slice && alias_parameter_implements(sources, declarations, mounts, libraries, owner, alias_bounds, contract) { continue }
                 if try alias_parameter_covered(sources, declarations, mounts, libraries, owner, alias_bounds, contract, slice) { continue }
-                throw CheckError(CheckPhase.Type, span, "unsatisfied interface obligation: type does not implement this interface")
+                throw CheckError(CheckPhase.Type, span, "unsatisfied interface obligation: type does not implement this interface",
+                    super.super.CheckReason.UnsatisfiedInterface)
             }
         }
     }

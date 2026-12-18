@@ -45,13 +45,13 @@ internal module program_lowering;
 pub import value_helpers.{ borrow_message }
 pub import unsupported_reason.{ UnsupportedReason }
 import value_helpers.{ address_value, branch_view, child, emit_zero_array_place, owns_value, spill_store_value, store_backing_array, store_builtin_scalar, value_type }
-import operand_helpers.{ binary, operator, parameter_value }
+import operand_helpers.{ Operator, binary, operator, optional_operator, parameter_value }
 import indexing.{ eval_simple_index, schedule_array_index, schedule_slice_bounds, type_name_bytes }
 import local_search.{ emit_literal_view, find_iterator_next, find_local_slot_in_subtree, find_local_type_in_subtree, find_product_by_name }
 import zero_values.{ emit_zero_value, is_unborrowable_owner }
 import collections.{ emit_collection_index, lower_list_index, lower_to_vec, lower_unwrap_outcome, unwrap_byte_list_chain, usize_index }
 import function_lowering.{ lower_function }
-pub import initialization_checks.{ check_initialization, check_initialization_with_queries }
+pub import initialization_checks.{ check_initialization, check_initialization_reporting, check_initialization_with_queries }
 import initialization_checks.{ print_issue, private_error, report_borrows, report_borrows_with_queries, report_lowering_error, report_lowering_issue, static_array_ids }
 pub import program_lowering.{ lower }
 import program_lowering.{ unsize_owner }
@@ -82,7 +82,44 @@ module unions;
 
 module unsupported_reason;
 
-pub copy enum LoweringError { Inconsistent(Span), Unsupported(Span, UnsupportedReason), Invalid(InvalidIr), Uninitialized(Span), DelayedBinding(Span, bool), Borrow(Span, LoanViolation), BorrowGap(Span), SummaryRemapMiss }
+// `Unsupported` keeps the lowering site's numeric identity; a missing checked body has no such code.
+pub copy enum BorrowGapKind { MissingBody, Unsupported(u32) }
+
+extend BorrowGapKind {
+    pub fn is(other: BorrowGapKind): bool {
+        match (self, other) {
+            (BorrowGapKind.MissingBody, BorrowGapKind.MissingBody) => true,
+            (BorrowGapKind.Unsupported(first), BorrowGapKind.Unsupported(second)) => first == second,
+            _ => false
+        }
+    }
+}
+
+// A checked function and its source location, retained even when other functions also have gaps.
+pub copy type BorrowGap {
+    pub span: Span
+    pub kind: BorrowGapKind
+    pub module_index: usize
+    pub function_index: usize
+}
+
+extend BorrowGap {
+    pub fn code(): u32 {
+        match self.kind {
+            BorrowGapKind.MissingBody => 0u32,
+            BorrowGapKind.Unsupported(code) => code
+        }
+    }
+
+    pub fn message(): read [u8] from static {
+        match self.kind {
+            BorrowGapKind.MissingBody => b"checked function has no borrow lowering body",
+            BorrowGapKind.Unsupported(_) => b"borrow lowering does not support this construct"
+        }
+    }
+}
+
+pub copy enum LoweringError { Inconsistent(Span), Unsupported(Span, UnsupportedReason), Invalid(InvalidIr), Uninitialized(Span), DelayedBinding(Span, bool), Borrow(Span, LoanViolation), BorrowGap(BorrowGap), SummaryRemapMiss }
 
 copy type Value { slot: usize; value_type: DataType; root: usize? }
 
@@ -171,7 +208,7 @@ copy enum Work {
     BytePointer(NodeId),
     Borrow(MutArgument, Span, bool), BorrowTemporary(Span), Raise(Span), UnwrapOutcome(Span), Await(NodeId),
     ConstructOutcome(OutcomeType, bool, Span), BindPayload(usize, Span), BindOwnedPayload(usize?, usize, Span),
-    StageArmPayloads(usize), LoadStagedPayload(usize),
+    StageArmPayloads(usize, Span), LoadStagedPayload(usize, Span),
     BindTuplePattern(NodeId), BindOwnedTuplePattern(NodeId, usize),
     BindNestedPattern(NodeId, usize?, usize?, usize, NodeId?),
     ConstructPresent(CopyPayload, Span), BlackBox(NodeId),
@@ -207,6 +244,8 @@ type Builder<region r> {
 }
 
 extend<region r> Builder<region r> {
+    fn current_span(): Span { self.blocks[self.current].span }
+
     mut fn add_block(take parameters: List<DataType>, span: Span): usize {
         let index = self.blocks.len()
         self.blocks.push(PendingBlock(take parameters, List<Instruction>(), none, span, List<LocalEvent>(), List<(usize, Value)>(), none))
@@ -617,9 +656,12 @@ extend<region r> Builder<region r> {
         if copyable {
             try self.address(value, span)
         } else {
-            let root = self.owned.len()
-            self.owned.push(OwnedRoot(self.types.product_data(id), none))
-            self.blocks[self.current].instructions.push(Instruction(Operation.InitOwned(root, value.slot), span))
+            let root = if let present(root) = value.root { root } else {
+                let root = self.owned.len()
+                self.owned.push(OwnedRoot(self.types.product_data(id), none))
+                self.blocks[self.current].instructions.push(Instruction(Operation.InitOwned(root, value.slot), span))
+                root
+            }
             self.emit_value(Operation.BorrowOwned(root, false), self.types.place(Pointee.Product(id), PointerAccess.Read), span)
         }
     }

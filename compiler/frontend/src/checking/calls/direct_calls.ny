@@ -788,7 +788,7 @@ fn check_direct_call<region r>(read context: Context<region r>, mut body: Body, 
         }
     }
     let (result, call) = try check_direct_arguments(context, mut body, id, target, arguments,
-        instance.is_present() as usize, value_receiver, reachable, capturing, scoped_argument, item.span, callee.span)
+        instance.is_present() as usize, value_receiver, reachable, capturing, scoped_argument, item.span)
     if let Binding.CaptureCall(_, _, _) = call {
         body.record(id, Fact(result, present(call), none))
         return result

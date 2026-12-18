@@ -12,6 +12,8 @@ nylon lsp --target x86_64-unknown-linux-gnu
 
 Open documents support full and ranged text changes. Published diagnostics reflect the in-memory text. A command-line invocation reads the saved file. On incomplete input, navigation can use a token index even when the source cannot be compiled. Check the proposed edits before applying a rename that crosses module boundaries.
 
+Parameter rename includes named arguments when their callee resolves to the declaration. If a named-argument call could refer to multiple declarations, rename is rejected instead of editing a possibly unrelated call. The error identifies the call and up to eight declaration locations with one-based UTF-16 positions, along with the total number of declarations; disambiguate the call before retrying.
+
 ## Debug information
 
 ```sh

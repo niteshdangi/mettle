@@ -58,7 +58,7 @@ internal fn owner_expression<region r>(read context: Context<region r>, mut body
             return finish_expression(mut body, id, present(ValueType.from_result(context.types.store, signature.result)), present(Binding.Function(target)), false)
         }
         let (result, call) = try check_direct_arguments(context, mut body, id, target, arguments, 0usize, false,
-            reachable, false, false, item.span, keywords.span)
+            reachable, false, false, item.span)
         return finish_expression(mut body, id, result, present(call), false)
     }
     let module_name = if owner_word(words, b"heap") { b"boxed".to_vec() }

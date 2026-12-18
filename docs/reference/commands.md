@@ -7,6 +7,7 @@ For the options exposed by the installed compiler, consult `nylon --help`. The d
 | Invocation | Effect |
 | --- | --- |
 | `nylon check [INPUT]` | Check a file or package |
+| `nylon check [INPUT] --report-gaps` | Continue through independent lowering and borrow failures |
 | `nylon build [INPUT] -o FILE` | Compile and name the output |
 | `nylon run [INPUT] -- ARGS...` | Build and run, forwarding arguments after `--` |
 | `nylon test [INPUT]` | Run selected tests and source documentation examples |
@@ -17,6 +18,34 @@ For the options exposed by the installed compiler, consult `nylon --help`. The d
 | `nylon clean [DIR] --dry-run` | Preview package output removal |
 
 Square brackets here mark optional arguments. `-o` can be omitted to use the command’s default output. Omitting `--check` from `fmt` writes the formatted files. Omitting `--dry-run` from `clean` permits removal.
+
+`nylon check [INPUT] --report-gaps` opts into continued checking after independent lowering
+and borrow failures. It reports each failure and each borrow lowering gap at its source
+location using ordinary diagnostics; a gap is still an error, not a successful check.
+It also reports borrow failures after an initialization failure, without replacing the
+first failure's exit status. Without this option, the first lowering or borrow failure
+is reported as usual. The option applies to files and packages and does not change
+`build`, `run`, or `test`.
+
+## Standalone entry points
+
+A standalone source file can be checked without `main`. Standalone `--emit llvm`,
+`--emit ir` and `--emit object` also accept files without `main`. If a root
+`main` is present, these commands still validate it and retain it as the entry;
+an invalid `main` remains an error. A standalone executable build and `run`
+still require a valid `main`.
+
+Use `--entryless` (also spelled `--no-entry`) with standalone `check` or a
+non-executable `build` to explicitly suppress entry selection, even when the
+file defines `main`. It does not make an executable build entryless. Package
+entries retain their manifest-selected behavior: library entries already omit
+the entry requirement, and executable entries still require `main`.
+
+```sh
+nylon check helpers.ny
+nylon build helpers.ny --emit object -o helpers.o
+nylon build helpers.ny --emit llvm --entryless -o helpers.ll
+```
 
 ## Profiles and diagnostics
 

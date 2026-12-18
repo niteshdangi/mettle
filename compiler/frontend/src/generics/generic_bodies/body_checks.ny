@@ -6,7 +6,7 @@ import nylon_types.{ EnumId }
 import super.super.super.interface_solving.interfaces
 import super.super.super.{ CheckError, CheckPhase, Context, Declarations, FunctionHeader, GenericBounds, GenericCapture, NominalType, GenericLocal, GenericLoop, GenericMoves, GenericSignature, GenericType, SourceModule, child, name, node, ProductDemand, scalar_type, source_file }
 import super.super.super.types.nominal_types.{ annotation_nominal, product_member }
-import super.super.super.declaration.declaration_syntax.{ parameter_annotation }
+import super.super.super.declaration.declaration_syntax.{ contains_generic_parameter, parameter_annotation }
 import super.super.obligations.{ generic_obligations, has_resolved_obligations }
 import super.super.specialization.substitution.{ generic_tuple_component }
 import super.body_helpers.{ require_generic_type }
@@ -19,7 +19,11 @@ internal fn check_generic_body<region r>(read context: Context<region r>, read h
     for key in 0usize..signature.names.len() {
         let present(parameter) = signature.const_parameters.get(key) else { continue }
         if let present(initializer) = parameter.default_value {
-            let _ = try super.super.super.declaration.constants.eval_nodes.scalar_expression(context, initializer, parameter.scalar)
+            // Defaults that name parameters are evaluated only once their call arguments are known.
+            if !(try contains_generic_parameter(context.source.bytes.as_slice(), context.source.syntax,
+                node(context.source.syntax, initializer), signature.names)) {
+                let _ = try super.super.super.declaration.constants.eval_nodes.scalar_expression(context, initializer, parameter.scalar)
+            }
         }
     }
     if let GenericType.TupleResult(result) = signature.result {
@@ -41,7 +45,8 @@ internal fn check_generic_body<region r>(read context: Context<region r>, read h
             if demand.is_present() { return take demand }
             // The generic pre-check covers only part of the language; a construct it cannot model yet
             // is still checked in full on each specialization, so it must not reject the program.
-            if let CheckPhase.Feature = error.phase { return none }
+            if error.reason.is(super.super.super.CheckReason.Unsupported) ||
+                error.reason.is(super.super.super.CheckReason.GenericPrecheck) { return none }
             throw error
         }
     }

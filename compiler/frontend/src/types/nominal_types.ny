@@ -913,6 +913,9 @@ internal fn product_header(read bytes: [u8], read parsed: Parsed, declaration: A
     if item.children.end - item.children.begin != member_index + 1u32 { throw unsupported(item.span) }
     let members = node(parsed, child(parsed, item, member_index))
     if !members.kind.is(NodeKind.Members) { throw unsupported(members.span) }
+    if item.kind.is(NodeKind.Union) && members.children.begin == members.children.end {
+        throw CheckError(CheckPhase.Type, item.span, "union must contain at least one field")
+    }
     var destructor: NodeId? = none
     for index in members.children.begin..members.children.end {
         let id = parsed.children[index as usize]
@@ -1382,7 +1385,13 @@ internal fn signature_type(read store: nylon_types.TypeStore, read sources: List
         let parsed = read source.syntax
         let access = try thin_pointer_access(bytes, parsed, annotation)
         let pointee = node(parsed, child(parsed, annotation, 0u32))
-        if pointee.kind.is(NodeKind.TypeSlice) { return store.byte_slice_pointer(access) }
+        if pointee.kind.is(NodeKind.TypeSlice) {
+            if byte_slice_annotation(bytes, parsed, pointee) { return store.byte_slice_pointer(access) }
+            if let present(tid) = declarations[module_index].typed_annotations.get(annotation.span.begin) {
+                return DataType.Store(*tid)
+            }
+            return store.byte_slice_pointer(access)
+        }
         if pointee.kind.is(NodeKind.TypeErased) {
             if let present(shape) = erased_view(declarations, parsed, module_index, pointee) {
                 return store.erased_data(shape)

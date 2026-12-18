@@ -1025,6 +1025,11 @@ int build(const Options &requested,
     dependencies = options.injectedPackages;
     packageDependencies = options.packageDependencies;
   }
+  if (options.entryless && packageInput(options)) {
+    std::cerr << "nylon: error[package]: --entryless is only supported for "
+                 "standalone source files\n";
+    return 2;
+  }
   if (packageInput(options)) {
     if (options.command != "build" && options.command != "check" &&
         options.command != "lint") {
@@ -1131,6 +1136,14 @@ int build(const Options &requested,
       (options.emit == "static" || options.emit == "shared" ||
        options.emit == "package"))
     options.library = true;
+  if (options.entryless && options.command == "build")
+    options.library = true;
+  if (options.entryless && options.command == "build" &&
+      options.emit == "executable") {
+    std::cerr << "nylon: error[package]: --entryless cannot emit an "
+                 "executable\n";
+    return 1;
+  }
   auto requestsEmit = [&](const std::string &format) {
     return options.emit == format ||
            std::find(options.emits.begin(), options.emits.end(), format) !=
@@ -1392,6 +1405,19 @@ int build(const Options &requested,
   resolution::SourcePackages sourcePackages;
   auto tree = resolution::load(source, provider, diagnostics, library,
                                sourceModules, &loadedSources, &sourcePackages);
+  bool requireEntry =
+      !options.freestanding && !options.library && !options.entryless;
+  if (tree && requireEntry && !packageInput(options) &&
+      (options.command == "check" ||
+       (options.command == "build" && (options.emit == "llvm" ||
+        options.emit == "ir" || options.emit == "object")))) {
+    const auto &functions = tree->functions.localHeaders();
+    requireEntry = std::any_of(
+        functions.begin(), functions.end(),
+        [](const auto &function) {
+          return function.name == "main" && function.item.scope.empty();
+        });
+  }
   if (checkedCore)
     checkedCore->recordInputs(inputs);
   pipeline::PackageOwners packageOwners;
@@ -1487,7 +1513,7 @@ int build(const Options &requested,
   }
   auto prepared =
       tree ? pipeline::prepare(std::move(*tree), diagnostics,
-                               !options.freestanding && !options.library, facts,
+                               requireEntry, facts,
                                observer, packageOwners,
                                backend::evaluateNumeric, sourcePackages,
                                checkedCore ? checkedCore->importer()

@@ -14,7 +14,8 @@ internal fn lower_assignment<region r>(mut builder: Builder<region r>, read sour
     let item = parsed.nodes[id.index as usize]
     let at = item.span
     let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(at) }
-    let spelling = try operator(source, item)
+    let op = try operator(source, item)
+    let compound = op.assignment_binary()
     if let present(Binding.ListIndex(product)) = fact.binding {
         let idx_val = try builder.pop_value(at)
         let val = try builder.pop_value(at)
@@ -40,10 +41,10 @@ internal fn lower_assignment<region r>(mut builder: Builder<region r>, read sour
             builder.emit_value(Operation.Ext(ExtOp.make(5u8, rst, raw_val.slot)), rst, at)
             raw_val = try builder.pop_value(at)
         }
-        if spelling != b"=" {
+        if let present(kind) = compound {
             builder.emit_value(Operation.Ext(ExtOp.make(5u8, raw_val.value_type, elem_ptr.slot)), raw_val.value_type, at)
             let cur_val = try builder.pop_value(at)
-            let operation = try binary(builder.types, read spelling[0usize..spelling.len() - 1usize], cur_val, raw_val, at)
+            let operation = try binary(builder.types, kind, cur_val, raw_val, at)
             builder.emit(take operation, try cur_val.scalar(at), at)
             raw_val = try builder.pop_value(at)
         }
@@ -86,12 +87,12 @@ internal fn lower_assignment<region r>(mut builder: Builder<region r>, read sour
         let base = try storage_place(mut builder, source, parsed, checked, expressions, signature, child(parsed, parsed.nodes[target.index as usize], 0usize), true)
         if is_union(builder.types, owner) {
             if let present(parent_fact) = expressions.expression(parent_id), let present(Binding.Local(root)) = parent_fact.binding {
-                if spelling != b"=" { builder.emit_field_event_read(root, member, parsed.nodes[target.index as usize].span) }
+                if compound.is_present() { builder.emit_field_event_read(root, member, parsed.nodes[target.index as usize].span) }
                 builder.emit_field_event_assign(root, member, at)
             }
-            if spelling != b"=" {
+            if let present(kind) = compound {
                 let current = try union_load(mut builder, checked, owner, member, base, at)
-                let operation = try binary(builder.types, read spelling[0usize..spelling.len() - 1usize], current, right, at)
+                let operation = try binary(builder.types, kind, current, right, at)
                 builder.emit(take operation, try current.scalar(at), at)
                 let updated = try builder.pop_value(at)
                 try union_store(mut builder, checked, owner, member, base, updated, at)
@@ -100,15 +101,15 @@ internal fn lower_assignment<region r>(mut builder: Builder<region r>, read sour
             return
         }
         if let present(parent_fact) = expressions.expression(parent_id), let present(Binding.Local(root)) = parent_fact.binding {
-            if spelling != b"=" { builder.emit_field_event_read(root, member, parsed.nodes[target.index as usize].span) }
+            if compound.is_present() { builder.emit_field_event_read(root, member, parsed.nodes[target.index as usize].span) }
             builder.emit_field_event_assign(root, member, at)
         }
         var raw_right = try builder.take_value(right, at)
-        if spelling != b"=" {
+        if let present(kind) = compound {
             let fty = try field_data_type(mut builder.types, checked[owner.module_index].products[owner.index].fields[member].field_type, at)
             builder.emit_value(Operation.LoadField(owner, member, base.slot), fty, at)
             let cur_val = try builder.pop_value(at)
-            let operation = try binary(builder.types, read spelling[0usize..spelling.len() - 1usize], cur_val, raw_right, at)
+            let operation = try binary(builder.types, kind, cur_val, raw_right, at)
             builder.emit(take operation, try cur_val.scalar(at), at)
             raw_right = try builder.pop_value(at)
         }
@@ -187,7 +188,7 @@ internal fn lower_assignment<region r>(mut builder: Builder<region r>, read sour
                     p_id = child(parsed, parsed.nodes[p_id.index as usize], 0usize)
                 }
                 if let present(pf) = expressions.expression(p_id), let present(Binding.Local(root)) = pf.binding {
-                    if spelling != b"=" { builder.emit_field_event_read(root, member, parsed.nodes[target.index as usize].span) }
+                    if compound.is_present() { builder.emit_field_event_read(root, member, parsed.nodes[target.index as usize].span) }
                     builder.emit_field_event_assign(root, member, at)
                 }
             }
@@ -203,15 +204,15 @@ internal fn lower_assignment<region r>(mut builder: Builder<region r>, read sour
                     p_id = child(parsed, parsed.nodes[p_id.index as usize], 0usize)
                 }
                 if let present(pf) = expressions.expression(p_id), let present(Binding.Local(root)) = pf.binding {
-                    if spelling != b"=" { builder.emit_field_event_read(root, member, f_node.span) }
+                    if compound.is_present() { builder.emit_field_event_read(root, member, f_node.span) }
                     builder.emit_field_event_assign(root, member, at)
                 }
                 var raw_right = try builder.take_value(right, at)
-                if spelling != b"=" {
+                if let present(kind) = compound {
                     let fty = try field_data_type(mut builder.types, checked[owner.module_index].products[owner.index].fields[member].field_type, at)
                     builder.emit_value(Operation.LoadField(owner, member, owner_place.slot), fty, at)
                     let cur_val = try builder.pop_value(at)
-                    let operation = try binary(builder.types, read spelling[0usize..spelling.len() - 1usize], cur_val, raw_right, at)
+                    let operation = try binary(builder.types, kind, cur_val, raw_right, at)
                     builder.emit(take operation, try cur_val.scalar(at), at)
                     raw_right = try builder.pop_value(at)
                 }
@@ -224,7 +225,7 @@ internal fn lower_assignment<region r>(mut builder: Builder<region r>, read sour
         let lhs = child(parsed, item, 0usize)
         let through_alias = if let present(left) = expressions.expression(lhs),
             let present(Binding.MutableAlias(_)) = left.binding { true } else { false }
-        if spelling != b"=" || through_alias {
+        if compound.is_present() || through_alias {
             let target = parsed.nodes[lhs.index as usize].span
             builder.blocks[builder.current].locals.push(LocalEvent.Read(slot, target))
             builder.emit_whole_read(slot, target)
@@ -232,7 +233,7 @@ internal fn lower_assignment<region r>(mut builder: Builder<region r>, read sour
         builder.blocks[builder.current].locals.push(LocalEvent.Assign(slot, at))
         builder.emit_whole_assign(slot, at)
     }
-    let value = if spelling == b"=" { right } else {
+    let value = if let present(kind) = compound {
         // A destination the store below writes through a thin pointer (a tracked-slice element is
         // addressed by an untyped byte pointer, see `Work.ArrayIndex`) is read through it too, as
         // the element type, which the checker requires of the operand.
@@ -242,10 +243,10 @@ internal fn lower_assignment<region r>(mut builder: Builder<region r>, read sour
             builder.emit_value(Operation.Ext(ExtOp.make(5u8, element_type, destination.slot)), element_type, at)
             try builder.pop_value(at)
         } else { try builder.load(destination, at) }
-        let operation = try binary(builder.types, read spelling[0usize..spelling.len() - 1usize], left, right, at)
+        let operation = try binary(builder.types, kind, left, right, at)
         builder.emit(take operation, try left.scalar(at), at)
         try builder.pop_value(at)
-    }
+    } else { right }
     if let present(dest_root) = destination.root {
         if value.root != present(dest_root) {
             builder.blocks[builder.current].instructions.push(Instruction(Operation.DropOwned(dest_root), at))

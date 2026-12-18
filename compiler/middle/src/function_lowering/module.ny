@@ -354,7 +354,7 @@ internal fn lower_function(read sources: List<SourceModule>, owner: usize, read 
                 builder.emit_value(Operation.ConstructOptional(payload, present(operand.slot)), ty, at)
                 if owns_value(checked, builder.types, ty) { try builder.protect(ty, at) }
             },
-            Work.BindPayload(_, _) | Work.StageArmPayloads(_) | Work.LoadStagedPayload(_) =>
+            Work.BindPayload(_, _) | Work.StageArmPayloads(_, _) | Work.LoadStagedPayload(_, _) =>
                 try lower_pattern_work(mut builder, task, source, parsed, expressions, checked, signature),
             Work.BindOwnedPayload(_, _, _) =>
                 try lower_pattern_work(mut builder, task, source, parsed, expressions, checked, signature),

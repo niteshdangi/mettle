@@ -18,7 +18,8 @@ pub parent fn place_work_assembly<region r>(mut builder: Builder<region r>, read
     for (id, register) in spec.outputs.as_slice() {
         let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(at) }
         let present(Binding.Local(slot)) = fact.binding else { throw LoweringError.Inconsistent(at) }
-        let present(scalar) = fact.scalar else { throw LoweringError.Inconsistent(at) }
+        let scalar = if let present(scalar) = fact.scalar { scalar }
+            else if fact.pointer.is_present() { Scalar.Usize } else { throw LoweringError.Inconsistent(at) }
         let position = try builder.local_position(slot, at)
         outputs.push((scalar, register))
         destinations.push((position, scalar))
@@ -29,11 +30,16 @@ pub parent fn place_work_assembly<region r>(mut builder: Builder<region r>, read
     while input > 0usize {
         input -= 1usize
         let value = try builder.pop_value(at)
-        inputs.push((value.slot, try value.scalar(at), spec.inputs[input].1, spec.inputs[input].2))
+        if builder.types.pointer_of(value.value_type).is_present() {
+            builder.emit_value(Operation.Ext(ExtOp.make(1u8, DataType.from_scalar(Scalar.Usize), value.slot)), DataType.from_scalar(Scalar.Usize), at)
+            let address = try builder.pop_value(at)
+            inputs.push((address.slot, Scalar.Usize, spec.inputs[input].1, spec.inputs[input].2))
+        } else { inputs.push((value.slot, try value.scalar(at), spec.inputs[input].1, spec.inputs[input].2)) }
     }
     inputs.reverse()
     builder.emit(Operation.InlineAssembly(Assembly(take spec.template, take inputs, take outputs, spec.options)),
         Scalar.Unit, at)
+    if spec.options.noreturn { builder.close(Terminator.Abort); return }
     let emitted = builder.values.last().or_panic().slot
     for output in 0usize..destinations.len() {
         let scalar = destinations[output].1
@@ -45,7 +51,10 @@ pub parent fn place_work_assembly<region r>(mut builder: Builder<region r>, read
         let value = try builder.pop_value(at)
         let position = destinations[output].0
         let destination = builder.locals[position].value
-        if let present(st) = builder.types.stored_type(destination.value_type) {
+        if builder.types.pointer_of(destination.value_type).is_present() {
+            builder.emit_value(Operation.Ext(ExtOp.make(0u8, destination.value_type, value.slot)), destination.value_type, at)
+            builder.locals[position].value = try builder.pop_value(at)
+        } else if let present(st) = builder.types.stored_type(destination.value_type) {
             if owns_value(checked, builder.types, st) {
                 var raw = try builder.take_value(value, at)
                 if let present(rst) = builder.types.stored_type(raw.value_type) {

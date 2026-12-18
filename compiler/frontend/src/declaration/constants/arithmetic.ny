@@ -2,7 +2,7 @@ import core.text.Text
 import nylon_foundation.{ Span }
 import nylon_syntax.{ NodeKind }
 import nylon_types.{ Scalar }
-import super.super.super.{ Binding, CheckError, CheckPhase, Constant, integer, unsupported }
+import super.super.super.{ Binding, CheckError, CheckPhase, CheckReason, Constant, integer, unsupported }
 
 pub fn supports(kind: NodeKind): bool {
     match kind {
@@ -12,7 +12,7 @@ pub fn supports(kind: NodeKind): bool {
         NodeKind.Call | NodeKind.Tuple | NodeKind.Array | NodeKind.Repeat | NodeKind.If | NodeKind.Match => true,
         NodeKind.Block | NodeKind.Binding | NodeKind.Assign | NodeKind.Return | NodeKind.Present => true,
         NodeKind.Throw | NodeKind.Try | NodeKind.Success | NodeKind.Failure => true,
-        NodeKind.While | NodeKind.Loop | NodeKind.For | NodeKind.Break => true,
+        NodeKind.While | NodeKind.Loop | NodeKind.For | NodeKind.Break | NodeKind.Continue => true,
         NodeKind.None | NodeKind.Unsafe | NodeKind.Condition | NodeKind.Conditions | NodeKind.DefaultValue => true,
         _ => false
     }
@@ -24,7 +24,7 @@ pub parent fn signed_number(scalar: Scalar, bits: u128): i128 {
 }
 
 pub parent fn overflow(span: Span): CheckError {
-    CheckError(CheckPhase.Constant, span, "required integer constant overflows")
+    CheckError(CheckPhase.Constant, span, "required integer constant overflows", CheckReason.RequiredConstantOverflow)
 }
 
 // Inside a const fn body the seed reports overflow as a constant-expression failure.
@@ -33,8 +33,8 @@ pub parent fn evaluated_binary(read spelling: [u8], left_type: Scalar, right_typ
     match capture binary(spelling, left_type, right_type, left, right, span) {
         success(bits) => bits,
         failure(error) => {
-            if depth > 0usize && error.message == "required integer constant overflows" {
-                throw CheckError(CheckPhase.Constant, error.span, "integer overflow in constant expression")
+            if depth > 0usize && error.reason.is(CheckReason.RequiredConstantOverflow) {
+                throw CheckError(CheckPhase.Constant, error.span, "integer overflow in constant expression", CheckReason.ConstantOverflow)
             }
             throw error
         }
@@ -81,7 +81,7 @@ internal fn binary(read spelling: [u8], left_type: Scalar, right_type: Scalar,
             if operator == b">" { return (a > b) as u128 }
             if operator == b">=" { return (a >= b) as u128 }
         }
-        throw CheckError(CheckPhase.Feature, span, "unsupported operator in native required constant")
+        throw CheckError(CheckPhase.Feature, span, "unsupported operator in native required constant", CheckReason.UnsupportedFeature)
     }
     if operator == b"&&" || operator == b"||" { return right }
     if operator == b"==" { return (left == right) as u128 }
@@ -109,7 +109,7 @@ internal fn binary(read spelling: [u8], left_type: Scalar, right_type: Scalar,
         return (a >= b) as u128
     }
     if width == 0u32 {
-        throw CheckError(CheckPhase.Feature, span, "unsupported operator in native required constant")
+        throw CheckError(CheckPhase.Feature, span, "unsupported operator in native required constant", CheckReason.UnsupportedFeature)
     }
     if operator == b"<<" || operator == b">>" {
         if right >= width as u128 || (right_type.is_signed() && signed_number(right_type, right) < 0i128) {
@@ -147,5 +147,5 @@ internal fn binary(read spelling: [u8], left_type: Scalar, right_type: Scalar,
             return bits
         }
     }
-    throw CheckError(CheckPhase.Feature, span, "unsupported operator in native required constant")
+    throw CheckError(CheckPhase.Feature, span, "unsupported operator in native required constant", CheckReason.UnsupportedFeature)
 }

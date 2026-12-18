@@ -4,12 +4,12 @@ import std.io.Writer
 import std.macros.format
 import alloc.string.new
 import alloc.vec.List
-import nylon_backend_llvm.{ CallerSite, LinkError, OptLevel, OverflowChecks, caller_spans, compile_object, compile_shared_library, compile_static_library, emit_ir, link_executable }
+import nylon_backend_llvm.{ CallerSite, EmitError, LinkError, OptLevel, OverflowChecks, caller_spans, compile_object, compile_shared_library, compile_static_library, emit_error_message, emit_error_span, emit_ir, link_executable }
 import nylon_foundation.Span
 import nylon_pipeline.{ ReportedError, compile_modules_reporting, source_file }
 import nylon_syntax.macros.Origin
 import super.native_ir.format_native_ir
-import super.report_compile_errors
+import super.{ line_starts, report_compile_errors, write_mapped_issue }
 import super.sources.{ PackageSources, regular_source }
 
 pub parent copy enum BuildArtifact { Llvm, Object, Executable, StaticLibrary, SharedLibrary, NativeIr, Package }
@@ -56,6 +56,30 @@ fn report_tool_error(take error: LinkError, artifact: BuildArtifact): Unit {
             io.eprint(f"nylon: error[{phase}]: native {tool} failed: {status}\n")
         }
     }
+}
+
+fn report_emit_error(read loaded: PackageSources, error: EmitError): Unit throws io.Error {
+    let at = emit_error_span(error)
+    let message = emit_error_message(error)
+    if (at.source as usize) < loaded.paths.len() {
+        let module_path = read loaded.paths[at.source as usize]
+        if !module_path.source.as_os_str().is_empty() && (at.source as usize) < loaded.sources.len() {
+            let file = loaded.sources[at.source as usize].file
+            if file < loaded.sources.len() && loaded.sources[file].content.is_present() {
+                let source = source_file(loaded.sources, at.source as usize)
+                let origins = module_path.expansion.origins.as_slice()
+                let bytes = if origins.is_empty() { source.bytes.as_slice() } else { module_path.expansion.bytes.as_slice() }
+                if (at.begin as usize) <= bytes.len() && (origins.is_empty() || origins[0usize].start <= (at.begin as usize)) {
+                    var out = io.buf_writer(io.stderr())
+                    try write_mapped_issue(mut out, module_path.source.as_path(), bytes, line_starts(bytes),
+                        origins, at.begin as usize, "backend", message)
+                    try out.flush()
+                    return
+                }
+            }
+        }
+    }
+    io.eprint(f"nylon: error[backend]: {message}\n")
 }
 
 pub parent fn runtime_archive(): path.PathBuf throws io.Error {
@@ -121,13 +145,29 @@ fn stage_artifact(read temporary: path.Path, read output: path.Path, read bytes:
     }
     let verifier_path = match take capture resolve_tool(path.path_from_text("llvm-as")) {
         success(tool) => take tool,
-        failure(_) => path.path_from_text("llvm-as").to_path_buf()
+        failure(error) => {
+            if error.kind().is(io.ErrorKind.NotFound) {
+                io.eprint("nylon: error[backend]: cannot verify or publish build output: LLVM verifier 'llvm-as' not found on PATH\n")
+            } else {
+                let reason = error.message()
+                io.eprint(f"nylon: error[backend]: cannot resolve LLVM verifier 'llvm-as': {reason}\n")
+            }
+            return false
+        }
     }
     var verifier = process.command(verifier_path.as_os_str())
     verifier.arg_text("--disable-output")
     verifier.arg(ir.as_os_str())
-    if !(try verifier.status()).succeeded() {
-        io.eprint("nylon: error[backend]: LLVM rejected the generated module\n")
+    let status = match take capture verifier.status() {
+        success(status) => status,
+        failure(error) => {
+            let reason = error.message()
+            io.eprint(f"nylon: error[backend]: cannot run LLVM verifier 'llvm-as': {reason}\n")
+            return false
+        }
+    }
+    if !status.succeeded() {
+        io.eprint(f"nylon: error[backend]: LLVM rejected the generated module (llvm-as: {status})\n")
         return false
     }
     if let BuildArtifact.Llvm = artifact {
@@ -249,37 +289,41 @@ fn debug_positions(read bytes: [u8]): DebugPositions {
     DebugPositions(take lines, take continuations)
 }
 
-fn resolve_caller_sites(read loaded: PackageSources, read spans: List<Span>): (List<List<u8>>, List<CallerSite>)? {
+fn resolve_caller_sites(read loaded: PackageSources, read spans: List<Span>): (List<List<u8>>, List<CallerSite>) throws EmitError {
     var paths = List<List<u8>>()
     var positions = List<DebugPositions>()
     var sites = List<CallerSite>()
-    if spans.is_empty() { return present((take paths, take sites)) }
+    if spans.is_empty() { return (take paths, take sites) }
     for _ in 0usize..loaded.paths.len() {
         paths.push(List<u8>())
         positions.push(DebugPositions(List<usize>(), List<usize>()))
     }
     for span in spans.as_slice() {
         let source = span.source as usize
-        if source >= loaded.paths.len() { return none }
+        if source >= loaded.paths.len() || source >= loaded.sources.len() { throw EmitError.MissingCallerSite(span) }
         let module_path = read loaded.paths[source]
         let origins = module_path.expansion.origins.as_slice()
         var offset = span.begin as usize
         if !origins.is_empty() {
             let index = origins.partition_point(fn(read origin: Origin): bool { origin.start <= offset })
-            if index == 0usize { return none }
+            if index == 0usize { throw EmitError.MissingCallerSite(span) }
             let origin = origins[index - 1usize]
             if let present(invocation) = origin.invocation {
-                if invocation.source != span.source { return none }
+                if invocation.source != span.source { throw EmitError.MissingCallerSite(span) }
                 offset = invocation.begin as usize
             } else {
-                if origin.spelling.source != span.source { return none }
+                if origin.spelling.source != span.source { throw EmitError.MissingCallerSite(span) }
                 offset = origin.spelling.begin as usize + if origin.spelling.begin == origin.spelling.end {
                     0usize
                 } else { offset - origin.start }
             }
         }
-        let bytes = if origins.is_empty() { source_file(loaded.sources, source).bytes.as_slice() } else { module_path.expansion.bytes.as_slice() }
-        if offset > bytes.len() { return none }
+        let bytes = if origins.is_empty() {
+            let file = loaded.sources[source].file
+            if file >= loaded.sources.len() || loaded.sources[file].content.is_none() { throw EmitError.MissingCallerSite(span) }
+            source_file(loaded.sources, source).bytes.as_slice()
+        } else { module_path.expansion.bytes.as_slice() }
+        if offset > bytes.len() { throw EmitError.MissingCallerSite(span) }
         if positions[source].lines.is_empty() {
             paths[source] = module_path.source.as_os_str().as_bytes().to_vec()
             positions[source] = debug_positions(bytes)
@@ -291,7 +335,7 @@ fn resolve_caller_sites(read loaded: PackageSources, read spans: List<Span>): (L
         let last = item.continuations.as_slice().partition_point(fn(read byte: usize): bool { byte < offset })
         sites.push(CallerSite(span, line, 1usize + offset - start - (last - first)))
     }
-    present((take paths, take sites))
+    (take paths, take sites)
 }
 
 pub parent fn build_llvm_targets(read loaded: PackageSources, read targets: [BuildOutput], checks: OverflowChecks,
@@ -324,14 +368,17 @@ pub parent fn build_llvm_targets(read loaded: PackageSources, read targets: [Bui
     let native_ir = if needs_native_ir { format_native_ir(verified) } else { new() }
     let ir = if needs_llvm {
         let spans = caller_spans(verified)
-        let present((paths, sites)) = take resolve_caller_sites(loaded, spans) else {
-            io.eprint("nylon: error[internal]: cannot resolve a caller location in the original source\n")
-            return 1
+        let (paths, sites) = match take capture resolve_caller_sites(loaded, spans) {
+            success(resolved) => take resolved,
+            failure(error) => {
+                try report_emit_error(loaded, error)
+                return 1
+            }
         }
         match take capture emit_ir(verified, checks, paths, sites) {
             success(ir) => take ir,
-            failure(_) => {
-                io.eprint("nylon: error[backend]: cannot emit the verified program as hosted LLVM IR\n")
+            failure(error) => {
+                try report_emit_error(loaded, error)
                 return 1
             }
         }

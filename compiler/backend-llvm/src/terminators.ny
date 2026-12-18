@@ -130,7 +130,7 @@ pub parent fn append_terminator<region r>(mut out: String, mut allocas: String, 
                 nylon_ir.InvokeTarget.Erased(subject, method) => {
                     let present(shape) = program.types.erased_of(slot_data_type(program, signature, block, subject)) else { throw EmitError.InvalidIr(span) }
                     if shape >= program.erased.len() || method >= program.erased[shape].methods.len() { throw EmitError.InvalidIr(span) }
-                    append_erased_call(mut out, mut allocas, program, signature, block, block_id, base, subject, shape, method, arguments,
+                    try append_erased_call(mut out, mut allocas, program, signature, block, block_id, base, subject, shape, method, arguments,
                         base + block.instructions.len(), true)
                     let slot_sig = read program.erased[shape].methods[method]
                     if let present(error) = slot_sig.error { present((slot_sig.result, error)) } else { none }
@@ -468,7 +468,7 @@ pub parent fn append_terminator<region r>(mut out: String, mut allocas: String, 
                     append_effect_return(mut out, program, result, error, ret_val, block_id, false)
                     return
                 }
-                if let present(conv) = try check_product_to_fat_ptr(program, signature, block, result, returned, nylon_foundation.Span(0, 0, 0)) {
+                if let present(conv) = try check_product_to_fat_ptr(program, signature, block, result, returned, block.span) {
                     var tag = new()
                     append_format(mut tag, f"coerce.{block_id}.3")
                     append_product_to_fat_ptr(mut out, mut allocas, program, conv, value_at(program, block, block_id, base, returned), tag.as_text())
@@ -511,7 +511,7 @@ pub parent fn append_terminator<region r>(mut out: String, mut allocas: String, 
                 append_format(mut out, f" %ret.spill.{block_id}\n")
                 return
             }
-            if let present(conv) = try check_product_to_fat_ptr(program, signature, block, result, returned, nylon_foundation.Span(0, 0, 0)) {
+            if let present(conv) = try check_product_to_fat_ptr(program, signature, block, result, returned, block.span) {
                 var tag = new()
                 append_format(mut tag, f"ret.fat.{block_id}")
                 append_product_to_fat_ptr(mut out, mut allocas, program, conv, value_at(program, block, block_id, base, returned), tag.as_text())

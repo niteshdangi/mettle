@@ -294,6 +294,37 @@ internal fn constructor_field<region r>(read context: Context<region r>, read bo
     present((product, member, value))
 }
 
+internal fn static_aggregate_target<region r>(read context: Context<region r>, read body: Body, id: NodeId): bool? throws CheckError {
+    let parsed = read context.source.syntax
+    var cursor = id
+    var projected = false
+    loop {
+        let item = node(parsed, cursor)
+        if item.kind.is(NodeKind.Group) {
+            cursor = child(parsed, item, 0u32)
+        } else if item.kind.is(NodeKind.Field) || item.kind.is(NodeKind.Index) {
+            projected = true
+            cursor = child(parsed, item, 0u32)
+        } else { break }
+    }
+    let item = node(parsed, cursor)
+    if !item.kind.is(NodeKind.Name) { return none }
+    let spelling = try name(context.source.bytes.as_slice(), parsed, item)
+    if context.resolve(body, spelling).is_present() { return none }
+    let present(index) = try constant_target(context, context.owner.module_index, spelling, item.span) else { return none }
+    let constant = context.constants[index]
+    if !constant.is_static { return none }
+    if let ConstantType.StaticProduct(_, _) = constant.ty { return present(constant.mutable) }
+    if let ConstantType.Deferred(annotation) = constant.ty, projected {
+        let owner = constant.module_index
+        let source = source_file(context.sources, owner)
+        if node(source.syntax, annotation).kind.is(NodeKind.TypeArray) {
+            return present(constant.mutable)
+        }
+    }
+    none
+}
+
 internal fn checked_place<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
     enum_place: bool = false): CheckedPlace? throws CheckError {
     let parsed = read context.source.syntax

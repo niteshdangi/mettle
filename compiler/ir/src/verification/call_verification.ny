@@ -187,7 +187,8 @@ internal fn verify_erased_call(read program: Program, read values: List<DataType
 }
 
 pub parent fn verify_assembly(read values: List<DataType>, read assembly: Assembly, span: Span): DataType throws InvalidIr {
-    if assembly.outputs.is_empty() || (assembly.options.pure && !assembly.options.nomem) {
+    if (assembly.options.pure && (assembly.outputs.is_empty() || (!assembly.options.nomem && !assembly.options.readonly))) ||
+        (assembly.options.noreturn && !assembly.outputs.is_empty()) || (assembly.options.nomem && assembly.options.readonly) {
         throw InvalidIr(Violation.Operand, span)
     }
     var tied = List<bool>()

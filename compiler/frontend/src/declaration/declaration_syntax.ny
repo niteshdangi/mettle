@@ -5,7 +5,7 @@ import nylon_foundation.Span;
 import nylon_syntax.{ IndexRange, Kind, NodeId, NodeKind, Parsed, SyntaxNode };
 import nylon_types.{ CSymbol, DataType, EnumRepresentation, InlineHint, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement };
 import super.super.interface_solving.interfaces;
-import super.super.{ ActiveItem, CheckError, CheckPhase, Context, Declarations, EnumVariant, Enumeration, FunctionHeader, GenericArgument, GenericBounds,
+import super.super.{ ActiveItem, CheckError, CheckPhase, CheckReason, Context, Declarations, EnumVariant, Enumeration, FunctionHeader, GenericArgument, GenericBounds,
     GenericSignature, GenericType, InherentOwner, MethodReceiver, ModuleVisibility, NominalType, ProductParameter, ProductState,
     SourceModule, child, integer, integer_magnitude, integer_type, name, node, scalar_type, source_file, unsupported };
 import super.super.types.nominal_types.{ annotation_nominal, atomic_scalar_field, byte_slice_annotation, layout_representation, nominal_header,
@@ -521,7 +521,7 @@ internal fn signature_header(mut store: nylon_types.TypeStore, read bytes: [u8],
         let parameter = node(parsed, id)
         let annotation = parameter_annotation(parsed, parameter)
         if parameter.children.end - parameter.children.begin > annotation + 1u32 {
-            if unsafe_call || tracking || annotation == 2u32 {
+            if annotation == 2u32 {
                 throw unsupported(node(parsed, child(parsed, parameter, annotation + 1u32)).span)
             }
             defaulted = true
@@ -1051,7 +1051,7 @@ internal fn signature_syntax(read bytes: [u8], read parsed: Parsed, item: Syntax
 internal fn literal_array_count(read bytes: [u8], extent: SyntaxNode): usize throws CheckError {
     if !extent.kind.is(NodeKind.Integer) { throw unsupported(extent.span) }
     let (_, count) = try integer(read bytes[extent.span.begin as usize..extent.span.end as usize], extent.span)
-    if count > usize.MAX as u128 { throw CheckError(CheckPhase.Type, extent.span, "array size exceeds target address space") }
+    if count > usize.MAX as u128 { throw CheckError(CheckPhase.Type, extent.span, "array size exceeds target address space", CheckReason.ArraySize) }
     count as usize
 }
 
@@ -1108,7 +1108,7 @@ fn const_array_count_guarded<region r>(read context: Context<region r>, module_i
                         }
                         if (scalar.is_signed() && (count & (1u128 << (scalar.integer_width() - 1u32))) != 0u128) ||
                             count > usize.MAX as u128 {
-                            throw CheckError(CheckPhase.Type, item.span, "array size exceeds target address space")
+                            throw CheckError(CheckPhase.Type, item.span, "array size exceeds target address space", CheckReason.ArraySize)
                         }
                         return count as usize
                     }
@@ -1136,7 +1136,7 @@ fn const_array_count_guarded<region r>(read context: Context<region r>, module_i
                 if let CheckPhase.Feature = err.phase, c.module_index == context.owner.module_index {
                     let evaluated = try super.constants.eval_nodes.scalar_expression(context, c.initializer, Scalar.Usize)
                     if evaluated > usize.MAX as u128 {
-                        throw CheckError(CheckPhase.Limit, item.span, "array size exceeds target address space")
+                        throw CheckError(CheckPhase.Limit, item.span, "array size exceeds target address space", CheckReason.ArraySize)
                     }
                     evaluated as usize
                 } else { throw err }
@@ -1287,7 +1287,7 @@ fn const_array_count_guarded<region r>(read context: Context<region r>, module_i
             let right = try const_array_count_guarded(context, module_index, node(parsed, child(parsed, item, 1u32)), mut visiting, use_span, depth + 1usize)
             let result = try super.constants.arithmetic.binary(sp, Scalar.Usize, Scalar.Usize, left as u128, right as u128, item.span)
             if result > usize.MAX as u128 {
-                throw CheckError(CheckPhase.Limit, item.span, "array size exceeds target address space")
+                throw CheckError(CheckPhase.Limit, item.span, "array size exceeds target address space", CheckReason.ArraySize)
             }
             return result as usize
         }
@@ -1307,7 +1307,7 @@ internal fn array_annotation_bytes(read bytes: [u8], read parsed: Parsed, annota
     let count_u64 = count as u64
     let max_bytes = 0x7fff_ffff_ffff_ffffu64
     if elem_size > 0u64 && count_u64 > max_bytes / elem_size {
-        throw CheckError(CheckPhase.Limit, annotation.span, "array size exceeds target address space")
+        throw CheckError(CheckPhase.Limit, annotation.span, "array size exceeds target address space", CheckReason.ArraySize)
     }
     elem_size * count_u64
 }
@@ -1322,7 +1322,7 @@ internal fn scalar_array_annotation(read bytes: [u8], read parsed: Parsed, annot
     let count = try literal_array_count(bytes, node(parsed, child(parsed, annotation, 1u32)))
     let array = nylon_types.ScalarArray(element, count)
     if array.hosted_layout().is_none() {
-        throw CheckError(CheckPhase.Limit, annotation.span, "array size exceeds target address space")
+        throw CheckError(CheckPhase.Limit, annotation.span, "array size exceeds target address space", CheckReason.ArraySize)
     }
     array
 }

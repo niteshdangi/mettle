@@ -4,7 +4,7 @@ import nylon_ir.{ ExtOp, FunctionId, Operation, Terminator }
 import nylon_syntax.{ NodeId, NodeKind }
 import nylon_types.{ DataType, Pointee, PointerAccess, Scalar, SliceBacking }
 import nylon_frontend as frontend
-import super.super.{ Builder, LocalEvent, LoopFrame, LoweringError, Work, child, emit_zero_value, lower, operator, owns_value, parameter_value, schedule_array_index, schedule_slice_bounds, value_type }
+import super.super.{ Builder, LocalEvent, LoopFrame, LoweringError, Operator, Work, child, emit_zero_value, lower, operator, optional_operator, owns_value, parameter_value, schedule_array_index, schedule_slice_bounds, value_type }
 import super.super.places.{ storage_place }
 import super.super.coercions.{ callee_param_names }
 import super.super.patterns.{ field_data_type }
@@ -691,12 +691,8 @@ pub parent fn evaluate_call<region r>(mut builder: Builder<region r>, read sourc
                 arg_slot < checked[t.module_index].functions[t.index].parameters.len(),
                 {
                     let an = parsed.nodes[argument.index as usize]
-                    let is_explicit_take = an.kind.is(NodeKind.Unary) && {
-                        if let present(tok) = an.operation {
-                            let sp = parsed.tokens[tok as usize].span
-                            read source.bytes.as_slice()[sp.begin as usize..sp.end as usize] == b"take"
-                        } else { false }
-                    }
+                    let is_explicit_take = an.kind.is(NodeKind.Unary) &&
+                        (if let present(Operator.Take) = optional_operator(source, an) { true } else { false })
                     !is_explicit_take
                 } {
                 let pty = checked[t.module_index].functions[t.index].parameters[arg_slot]
@@ -769,20 +765,20 @@ pub parent fn evaluate_integer<region r>(mut builder: Builder<region r>, read so
     } else if item.kind.is(NodeKind.Unary) {
         let spelling = try operator(source, item)
         let inner = child(parsed, item, 0)
-        if spelling == b"-" || spelling == b"!", let present(Binding.EnumComparison(target)) = fact.binding {
+        if spelling.is(Operator.Negate) || spelling.is(Operator.Complement), let present(Binding.EnumComparison(target)) = fact.binding {
             builder.work.push(Work.UnaryOperator(FunctionId(target.module_index, target.index), span))
         }
-        else if spelling == b"-" { builder.work.push(Work.Negate(span)) }
-        else if spelling == b"!" { builder.work.push(Work.Complement(span)) }
+        else if spelling.is(Operator.Negate) { builder.work.push(Work.Negate(span)) }
+        else if spelling.is(Operator.Complement) { builder.work.push(Work.Complement(span)) }
         else if let present(Binding.TakeLocal(slot)) = fact.binding { builder.work.push(Work.MoveLocal(slot)) }
-        else if (spelling == b"mut" || spelling == b"read"), parsed.nodes[inner.index as usize].kind.is(NodeKind.Name),
+        else if (spelling.is(Operator.Mut) || spelling.is(Operator.Read)), parsed.nodes[inner.index as usize].kind.is(NodeKind.Name),
             let present(inf) = expressions.expression(inner),
             let present(Binding.TakeOwned(a_param, a_idx)) = inf.binding {
             let slot_id = if a_param { signature.local_count + a_idx } else { a_idx }
-            builder.work.push(Work.Borrow(if a_param { MutArgument.Parameter(a_idx) } else { MutArgument.Local(slot_id, parsed.nodes[inner.index as usize].span) }, parsed.nodes[inner.index as usize].span, spelling == b"mut"))
+            builder.work.push(Work.Borrow(if a_param { MutArgument.Parameter(a_idx) } else { MutArgument.Local(slot_id, parsed.nodes[inner.index as usize].span) }, parsed.nodes[inner.index as usize].span, spelling.is(Operator.Mut)))
             return
         }
-        else if (spelling == b"mut" || spelling == b"read"), parsed.nodes[inner.index as usize].kind.is(NodeKind.Index),
+        else if (spelling.is(Operator.Mut) || spelling.is(Operator.Read)), parsed.nodes[inner.index as usize].kind.is(NodeKind.Index),
             let present(inf) = expressions.expression(inner) {
             if let present(Binding.ArrayIndex(addressed)) = inf.binding {
                 try schedule_array_index(mut builder, source, parsed, checked, expressions, signature, inner, addressed, false)
@@ -790,13 +786,13 @@ pub parent fn evaluate_integer<region r>(mut builder: Builder<region r>, read so
             }
             if inf.binding.is_none() {
                 let idx_node = parsed.nodes[inner.index as usize]
-                builder.work.push(Work.SliceIndex(idx_node.span, spelling == b"mut"))
+                builder.work.push(Work.SliceIndex(idx_node.span, spelling.is(Operator.Mut)))
                 builder.work.push(Work.Evaluate(child(parsed, idx_node, 1usize)))
                 builder.work.push(Work.Evaluate(child(parsed, idx_node, 0usize)))
                 return
             }
         }
-        else if spelling == b"take", parsed.nodes[inner.index as usize].kind.is(NodeKind.Field),
+        else if spelling.is(Operator.Take), parsed.nodes[inner.index as usize].kind.is(NodeKind.Field),
             let present(ff) = expressions.expression(inner),
             let present(Binding.ProjectPlace(owner, member) | Binding.Project(owner, member) | Binding.LoadField(owner, member)) = ff.binding {
             var base_id = child(parsed, parsed.nodes[inner.index as usize], 0usize)
@@ -817,8 +813,8 @@ pub parent fn evaluate_integer<region r>(mut builder: Builder<region r>, read so
                 }
             }
         }
-        else if spelling != b"take" && spelling != b"read" && spelling != b"mut" && spelling != b"*" { throw LoweringError.Inconsistent(span) }
-        if spelling == b"*" { builder.work.push(Work.LoadView(span)) }
+        else if !spelling.is(Operator.Take) && !spelling.is(Operator.Read) && !spelling.is(Operator.Mut) && !spelling.is(Operator.Dereference) { throw LoweringError.Inconsistent(span) }
+        if spelling.is(Operator.Dereference) { builder.work.push(Work.LoadView(span)) }
         builder.work.push(Work.Evaluate(inner))
     } else { throw LoweringError.Inconsistent(span) }
 }
@@ -907,9 +903,8 @@ pub parent fn evaluate_binding<region r>(mut builder: Builder<region r>, read so
             let present(pat_fact) = expressions.expression(pat_id) else { throw LoweringError.Inconsistent(span) }
             let present(raw_decl_ty) = value_type(mut builder.types, pat_fact) else { throw LoweringError.Inconsistent(span) }
             let decl_ty = builder.types.stored_type(raw_decl_ty).or(raw_decl_ty)
-            if let present(Binding.Local(slot)) = fact.binding, let present(op) = item.operation {
-                let keyword = parsed.tokens[op as usize].span
-                let immutable = read source.bytes.as_slice()[keyword.begin as usize..keyword.end as usize] == b"let"
+            if let present(Binding.Local(slot)) = fact.binding, let present(op) = optional_operator(source, item) {
+                let immutable = op.is(Operator.Let)
                 if let present(product) = builder.types.product_of(decl_ty) {
                     let zero = try emit_zero_value(mut builder, checked, decl_ty, span)
                     if owns_value(checked, builder.types, decl_ty) {

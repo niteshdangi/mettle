@@ -13,7 +13,7 @@ import nylon_packages.{ BlobError, CacheKey, ResolveOptions, StoreLimits, acquir
 import nylon_pipeline.{ ModuleLink, ModuleVisibility, SourceFile, active_items, prepare_test_functions, refresh_inline_items, source_file }
 import nylon_syntax.parse_expanded
 import nylon_syntax.macros.Origin
-import super.{ NYLON_VERSION, PackageFlags, PackageOption, file_identity, invalid_arguments, load_build_input_emits, package_input, report, report_module_error, supported_target }
+import super.{ NYLON_VERSION, PackageFlags, PackageOption, entryless_option, file_identity, invalid_arguments, invalid_entryless, load_build_input_emits, package_input, report, report_module_error, standalone_entry, supported_target }
 import super.artifacts.{ BuildArtifact, BuildOutput, build_llvm, build_llvm_targets, create_work_directory, remove_work_directory, resolve_tool, runtime_archive }
 import super.harness
 import super.sources.{ PackageSources, regular_source }
@@ -26,7 +26,7 @@ fn build_usage(command: BuildCommand): i32 {
         io.eprint("usage: nylon bench [INPUT] [FILTER...] [--exact] [--include-ignored|--ignored] [--jobs N] [--format human|json] [build options]\n")
         return 2
     }
-    io.eprint("usage: nylon build [INPUT] [-o OUTPUT] [--standalone] [--target TRIPLE] [--library-dir PATH] [--emit executable|static|shared|object|llvm|ir|package] [--cc CXX] [--profile debug|release] [--overflow-checks on|off] [--entry NAME] [--features a,b] [--no-default-features] [--registry PATH] [--cache-dir PATH] [--locked|--offline|--frozen]\n")
+    io.eprint("usage: nylon build [INPUT] [-o OUTPUT] [--standalone] [--entryless|--no-entry] [--target TRIPLE] [--library-dir PATH] [--emit executable|static|shared|object|llvm|ir|package] [--cc CXX] [--profile debug|release] [--overflow-checks on|off] [--entry NAME] [--features a,b] [--no-default-features] [--registry PATH] [--cache-dir PATH] [--locked|--offline|--frozen]\n")
     2
 }
 
@@ -616,6 +616,7 @@ pub parent fn run_build(read args: env.ArgsOs, command: BuildCommand): i32 throw
     var libraries: usize? = none
     var debug: bool? = none
     var target_selected = false
+    var entryless = false
     var override_checks: bool? = none
     var package = PackageFlags(none, ResolveOptions(), false)
     var bench_options = harness.BenchOptions(List<List<u8>>(), false, false, false, false, 1usize)
@@ -658,6 +659,9 @@ pub parent fn run_build(read args: env.ArgsOs, command: BuildCommand): i32 throw
             bench_options.jobs = jobs
         } else if option.same(os_str_from_text("--explain")) {
             settings.explain = true
+        } else if entryless_option(option) {
+            if transient || entryless { return build_usage(command) }
+            entryless = true
         } else if option.same(os_str_from_text("--no-cache")) {
             settings.disabled = true
         } else if option.same(os_str_from_text("--cache-limit-kib")) || option.same(os_str_from_text("--cache-max-age-days")) {
@@ -744,6 +748,7 @@ pub parent fn run_build(read args: env.ArgsOs, command: BuildCommand): i32 throw
     if bench_options.include_ignored && bench_options.only_ignored { return build_usage(command) }
     let source = if let present(selected) = input { path.path_from_os_str(args[selected].as_os_str()) }
         else { path.path_from_text(".") }
+    if entryless && package_input(source) { return invalid_entryless() }
     if package.package_only && !package_input(source) {
         io.eprint("nylon: error[package]: --entry, --no-default-features, --registry, --locked, --offline and --frozen need a package directory or nylon.pkg\n")
         return 2
@@ -784,7 +789,15 @@ pub parent fn run_build(read args: env.ArgsOs, command: BuildCommand): i32 throw
             BuildArtifact.StaticLibrary | BuildArtifact.SharedLibrary | BuildArtifact.Package => {
                 loaded.executable = false
             },
-            _ => {}
+            BuildArtifact.Llvm | BuildArtifact.NativeIr | BuildArtifact.Object => {
+                loaded.executable = standalone_entry(loaded, entryless)
+            },
+            BuildArtifact.Executable => {
+                if entryless {
+                    io.eprint("nylon: error[package]: --entryless cannot emit an executable\n")
+                    return 1
+                }
+            }
         }
     }
     let destination = if let present(selected) = output { path.path_from_os_str(args[selected].as_os_str()).to_path_buf() }

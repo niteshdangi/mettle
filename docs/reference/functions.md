@@ -12,6 +12,8 @@ fn scale(value: i32, factor: i32 = 2): i32 {
 
 `scale(3)` returns 6. `scale(3, 4)` returns 12. Supplied arguments are evaluated in source order, followed by omitted defaults in declaration order. Default expressions resolve in the declaration environment. They may read earlier parameters subject to their access restrictions.
 
+An unsafe function can use unsafe operations in its defaults. A safe function may use an explicit `unsafe` block in a default when it establishes the operation’s preconditions. A default may throw or propagate a failure that matches the enclosing function’s `throws` type; callers that omit it handle that failure as part of the call. A caller-tracked call in a default records the default expression’s site.
+
 Parameter modes are part of the callable contract. A caller cannot use a consuming function where the declared callable must leave the input available. See [parameter modes](ownership.md).
 
 ## Results

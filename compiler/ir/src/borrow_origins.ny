@@ -1698,7 +1698,7 @@ fn transfer(mut state: State, read function: BorrowFunction, read types: TypeSto
                 let _ = uses.join(source)
             }
         },
-        BorrowOp.Call | BorrowOp.IndirectCall => {
+        BorrowOp.Call | BorrowOp.IndirectCall | BorrowOp.CatchCall => {
             if !state.created[result].is_empty() { transfer_result(mut state, types, instruction, block, at, mut value) }
         },
         BorrowOp.ScopeExit =>
@@ -1772,7 +1772,7 @@ fn prepare(mut state: State, read function: BorrowFunction, read types: TypeStor
                         count = paths.len()
                     } else { count = 1usize }
                 },
-                BorrowOp.Call | BorrowOp.IndirectCall => {
+                BorrowOp.Call | BorrowOp.IndirectCall | BorrowOp.CatchCall => {
                     let paths = view_paths(instruction.result.ty, types)
                     count = paths.len()
                 },

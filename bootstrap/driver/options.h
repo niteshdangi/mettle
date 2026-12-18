@@ -68,7 +68,7 @@ struct Options {
   bool docOnly = false, documentPrivate = false;
   bool unitTests = false;
   std::string harness;
-  bool library = false, emitExplicit = false;
+  bool library = false, emitExplicit = false, entryless = false;
   std::vector<std::string> emits;
   // `nylon lint`: (level, rule) from `--allow|--warn|--deny RULE`, in order;
   // the rule `warnings` selects every rule not named otherwise.

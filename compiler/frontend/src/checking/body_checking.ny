@@ -315,8 +315,6 @@ internal fn expression<region r>(read context: Context<region r>, mut body: Body
     if body.required_constant && !constants.arithmetic.supports(item.kind) && !item.kind.is(NodeKind.Call) {
         throw unsupported_constant_expression(item.span)
     }
-    if body.default_argument && (item.kind.is(NodeKind.Unsafe) || item.kind.is(NodeKind.Throw) ||
-        item.kind.is(NodeKind.Try) || item.kind.is(NodeKind.Capture)) { throw unsupported(item.span) }
     // An erased view expected of a leaf expression: coerce it (structural forms pass the expectation on).
     let expected_erased_shape = match expected_value {
         present(ValueType.Erased(shape)) => present(shape),
@@ -437,7 +435,7 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
                 try require_value_type(context, mut body, lower, last, source.span)
             }
             try require_value_type(context, mut body, upper, first, source.span)
-            if let present(scalar) = value_scalar(context, mut body, last), scalar.integer_width() == 0u32 {
+            if let present(scalar) = value_scalar(context, mut body, last), scalar.integer_width() == 0u32 && !scalar.is(Scalar.Char) {
                 throw CheckError(CheckPhase.Type, source.span, "range bounds must be integers")
             }
             lower
@@ -477,6 +475,7 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
                 let present(Binding.ByteWindows(_, _)) = fact.binding { true } else { false }
             match seq {
                 present(ValueType.Array(array)) => present(ValueType.Concrete(array.element)),
+                present(ValueType.ByteArray(_)) => present(ValueType.Concrete(Scalar.U8)),
                 present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous)) | present(ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) | present(ValueType.MutableBytes(_)) =>
                     present(if is_windows { ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) } else { ValueType.Concrete(Scalar.U8) }),
                 present(ValueType.TrackedSlice(SliceElement.Product(product), SliceBacking.Anonymous)) =>
@@ -1523,7 +1522,7 @@ internal fn export_body_detail<region r>(read context: Context<region r>, mut bo
                 super.super.format_type_mismatch(context, mut body, mismatch.expected, mismatch.actual, mut detail)
             }
         }
-    } else if let CheckPhase.Name = error.phase, error.message == "ambiguous import" {
+    } else if error.reason.is(super.super.CheckReason.AmbiguousImport) {
         // Name the used item: the written path's last component.
         let parsed = read context.source.syntax
         let bytes = context.source.bytes.as_slice()

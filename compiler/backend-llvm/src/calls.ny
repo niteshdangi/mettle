@@ -1,9 +1,23 @@
 import alloc.string.{ String, new }
 import alloc.vec.List
+import alloc.hash_map.Map
 import nylon_foundation.Span
 import nylon_ir.{ ArrayArgument, Block, Function, FunctionId, Program }
 import nylon_types.{ DataType, ProductId, Scalar }
-import super.{ CallerArguments, EmitError, append_data_type, append_format, append_function_result_type, append_native_parameters, append_product_to_fat_ptr, append_product_type, append_result_slot, append_result_type, append_value, check_product_to_fat_ptr, data_scalar, is_never_type, is_unit_type, llvm_type, lookup_function, needs_place_deref, needs_place_spill, slot_data_type, underlying_place_value, value_at }
+import super.{ CallerArguments, EmitError, append_data_type, append_format, append_function_result_type, append_native_parameters, append_product_to_fat_ptr, append_product_type, append_result_slot, append_result_type, append_value, check_product_to_fat_ptr, data_layout, data_scalar, is_never_type, is_unit_type, llvm_type, lookup_function, needs_place_deref, needs_place_spill, slot_data_type, underlying_place_value, value_at }
+
+pub parent fn c_indirect_aggregate(read program: Program, value_type: DataType): ProductId? {
+    let present(id) = program.types.product_of(value_type) else { return none }
+    var layouts = Map<(usize, usize, usize), (u64, u64)>()
+    if data_layout(program, value_type, mut layouts).0 > 16u64 { present(id) } else { none }
+}
+
+pub parent fn c_indirect_parameters(read program: Program, read function: Function): bool {
+    for parameter in function.parameters.as_slice() {
+        if c_indirect_aggregate(program, parameter).is_present() { return true }
+    }
+    false
+}
 
 fn c_extension(scalar: Scalar): read Text from static {
     let width = scalar.integer_width()
@@ -14,6 +28,7 @@ fn c_extension(scalar: Scalar): read Text from static {
 }
 
 pub parent fn append_c_result(mut out: String, read program: Program, value_type: DataType): Unit {
+    if c_indirect_aggregate(program, value_type).is_present() { out.push_str("void"); return }
     if let present(scalar) = data_scalar(value_type) {
         let extension = c_extension(scalar)
         if !extension.is_empty() { out.push_str(extension); out.push_str(" ") }
@@ -22,6 +37,12 @@ pub parent fn append_c_result(mut out: String, read program: Program, value_type
 }
 
 pub parent fn append_c_parameter(mut out: String, read program: Program, value_type: DataType): Unit {
+    if let present(id) = c_indirect_aggregate(program, value_type) {
+        out.push_str("ptr byval(")
+        append_product_type(mut out, id)
+        out.push_str(")")
+        return
+    }
     append_data_type(mut out, program, value_type)
     if let present(scalar) = data_scalar(value_type) {
         let extension = c_extension(scalar)
@@ -57,11 +78,15 @@ fn append_c_formals(mut out: String, read program: Program, read function: Funct
     declaration: bool): Unit {
     out.push_str("(")
     var first = true
+    if let present(id) = c_indirect_aggregate(program, function.result) {
+        append_result_slot(mut out, id)
+        first = false
+    }
     for parameter in function.parameters.as_slice() {
         if is_unit_type(parameter) { continue }
         if !first { out.push_str(", ") }
         first = false
-        if declaration { append_c_parameter(mut out, program, parameter) }
+        if declaration || c_indirect_aggregate(program, parameter).is_present() { append_c_parameter(mut out, program, parameter) }
         else { append_data_type(mut out, program, parameter) }
     }
     if variadic {
@@ -120,6 +145,12 @@ pub parent fn append_call<region r>(mut out: String, mut allocas: String, read p
     read variadic: List<DataType> = List<DataType>()): Unit throws EmitError {
     let present(callee) = lookup_function(program, target) else { throw EmitError.InvalidIr(span) }
     let call_index = if let present(index) = result_index { index } else { base + block.instructions.len() }
+    let c_result = if callee.c_symbol.is_present() { c_indirect_aggregate(program, callee.result) } else { none }
+    if let present(id) = c_result {
+        append_format(mut allocas, f"  %call.result.{block_id}.{call_index} = alloca ")
+        append_product_type(mut allocas, id)
+        allocas.push_str("\n")
+    }
     for array in arrays.as_slice() {
         let position = array.position
         let count = array.values.len()
@@ -173,6 +204,18 @@ pub parent fn append_call<region r>(mut out: String, mut allocas: String, read p
         } else {
             deref_positions.push(0u8)
         }
+        if callee.c_symbol.is_present(), c_indirect_aggregate(program, parameter).is_present() {
+            append_format(mut allocas, f"  %call.abi.{block_id}.{call_index}.{position} = alloca ")
+            append_data_type(mut allocas, program, parameter)
+            allocas.push_str("\n")
+            out.push_str("  store ")
+            append_data_type(mut out, program, parameter)
+            out.push_str(" ")
+            if deref_positions[position] == 1u8 { append_format(mut out, f"%call.deref.{block_id}.{call_index}.{position}") }
+            else { append_value(mut out, value_at(program, block, block_id, base, slot)) }
+            append_format(mut out, f", ptr %call.abi.{block_id}.{call_index}.{position}\n")
+            deref_positions[position] = 5u8
+        }
     }
     let target_module = target.module_index
     let target_function = target.index
@@ -196,7 +239,7 @@ pub parent fn append_call<region r>(mut out: String, mut allocas: String, read p
         program.types.array_of(callee.result).is_present()
     if array_result {
         append_format(mut out, f"  %v{call_index}.val = ")
-    } else if result_index.is_present() && construction.is_none() &&
+    } else if result_index.is_present() && construction.is_none() && c_result.is_none() &&
         (callee.error.is_present() || !is_unit_type(callee.result)) {
         append_format(mut out, f"  %v{call_index} = ")
     } else if callee.error.is_present() {
@@ -217,7 +260,11 @@ pub parent fn append_call<region r>(mut out: String, mut allocas: String, read p
         append_format(mut out, f" @nylon.{target_module}.{target_function}(")
     }
     var first_argument = true
-    if let present(id) = construction {
+    if let present(id) = c_result {
+        append_result_slot(mut out, id)
+        append_format(mut out, f"%call.result.{block_id}.{call_index}")
+        first_argument = false
+    } else if let present(id) = construction {
         append_result_slot(mut out, id)
         append_format(mut out, f"%v{call_index}")
         first_argument = false
@@ -243,9 +290,11 @@ pub parent fn append_call<region r>(mut out: String, mut allocas: String, read p
         out.push_str(" ")
         if array { append_format(mut out, f"%array.view.{call_index}.{position}") }
         else if let present(slot) = operand {
-            if deref_positions[position] == 1u8 { append_format(mut out, f"%call.deref.{block_id}.{call_index}.{position}") }
+            if deref_positions[position] == 5u8 { append_format(mut out, f"%call.abi.{block_id}.{call_index}.{position}") }
+            else if deref_positions[position] == 1u8 { append_format(mut out, f"%call.deref.{block_id}.{call_index}.{position}") }
             else if deref_positions[position] == 2u8 {
-                append_value(mut out, underlying_place_value(program, caller, block, block_id, base, slot).or_panic())
+                let present(place) = underlying_place_value(program, caller, block, block_id, base, slot) else { throw EmitError.InvalidIr(span) }
+                append_value(mut out, place)
             }
             else if deref_positions[position] == 3u8 { append_format(mut out, f"%call.spill.{block_id}.{call_index}.{position}") }
             else if deref_positions[position] == 4u8 { append_format(mut out, f"%call.fat.{block_id}.{call_index}.{position}") }
@@ -274,7 +323,14 @@ pub parent fn append_call<region r>(mut out: String, mut allocas: String, read p
         out.push_str("ptr ")
         try callers.append(mut out, span, tracking)
     }
-    out.push_str(")\n")
+    out.push_str(")")
+    if let present(symbol) = callee.c_symbol.as_view(), !symbol.unwind { out.push_str(" nounwind") }
+    out.push_str("\n")
+    if let present(id) = c_result, let present(index) = result_index {
+        append_format(mut out, f"  %v{index} = load ")
+        append_product_type(mut out, id)
+        append_format(mut out, f", ptr %call.result.{block_id}.{call_index}\n")
+    }
     if array_result {
         append_format(mut allocas, f"  %v{call_index} = alloca ")
         append_data_type(mut allocas, program, callee.result)
@@ -289,9 +345,19 @@ pub parent fn append_indirect_call(mut out: String, mut allocas: String, read pr
     base: usize, target: usize, id: usize, read arguments: List<usize>, result_index: usize?, span: Span): Unit throws EmitError {
     if id >= program.callables.len() { throw EmitError.InvalidIr(span) }
     let contract = read program.callables[id]
-    let result = if let present(o) = contract.outcome { program.types.find_outcome_data(o).or_panic() } else { contract.result }
+    if arguments.len() != contract.parameters.len() { throw EmitError.InvalidIr(span) }
+    let result = if let present(o) = contract.outcome {
+        let present(data) = program.types.find_outcome_data(o) else { throw EmitError.InvalidIr(span) }
+        data
+    } else { contract.result }
     let error = if let present(payload) = contract.error { present(program.types.copy_value_type(payload)) } else { none }
     let call_index = if let present(index) = result_index { index } else { base + block.instructions.len() }
+    let c_result = if contract.c_abi { c_indirect_aggregate(program, result) } else { none }
+    if let present(id) = c_result {
+        append_format(mut allocas, f"  %icall.result.{block_id}.{call_index} = alloca ")
+        append_product_type(mut allocas, id)
+        allocas.push_str("\n")
+    }
     var deref_positions = List<u8>()
     for position in 0usize..contract.parameters.len() {
         let parameter = contract.parameters[position]
@@ -325,11 +391,23 @@ pub parent fn append_indirect_call(mut out: String, mut allocas: String, read pr
                 append_product_to_fat_ptr(mut out, mut allocas, program, conv, value_at(program, block, block_id, base, slot), tag.as_text())
                 deref_positions.push(4u8)
             } else { deref_positions.push(0u8) }
+            if contract.c_abi && c_indirect_aggregate(program, parameter).is_present() {
+                append_format(mut allocas, f"  %icall.abi.{block_id}.{call_index}.{position} = alloca ")
+                append_data_type(mut allocas, program, parameter)
+                allocas.push_str("\n")
+                out.push_str("  store ")
+                append_data_type(mut out, program, parameter)
+                out.push_str(" ")
+                if deref_positions[position] == 1u8 { append_format(mut out, f"%icall.deref.{block_id}.{call_index}.{position}") }
+                else { append_value(mut out, value_at(program, block, block_id, base, slot)) }
+                append_format(mut out, f", ptr %icall.abi.{block_id}.{call_index}.{position}\n")
+                deref_positions[position] = 5u8
+            }
         } else { deref_positions.push(0u8) }
     }
-    if let present(index) = result_index, (error.is_present() || !is_unit_type(result)) {
+    if let present(index) = result_index, c_result.is_none() && (error.is_present() || !is_unit_type(result)) {
         append_format(mut out, f"  %v{index} = ")
-    } else if error.is_present() {
+    } else if error.is_present() && c_result.is_none() {
         append_format(mut out, f"  %invoke.{block_id} = ")
     } else { out.push_str("  ") }
     out.push_str("call ")
@@ -339,6 +417,11 @@ pub parent fn append_indirect_call(mut out: String, mut allocas: String, read pr
     append_value(mut out, value_at(program, block, block_id, base, target))
     out.push_str("(")
     var first = true
+    if let present(id) = c_result {
+        append_result_slot(mut out, id)
+        append_format(mut out, f"%icall.result.{block_id}.{call_index}")
+        first = false
+    }
     for position in 0usize..contract.parameters.len() {
         let parameter = contract.parameters[position]
         if is_unit_type(parameter) { continue }
@@ -349,25 +432,36 @@ pub parent fn append_indirect_call(mut out: String, mut allocas: String, read pr
         out.push_str(" ")
         if position < arguments.len() {
             let slot = arguments[position]
-            if deref_positions[position] == 1u8 { append_format(mut out, f"%icall.deref.{block_id}.{call_index}.{position}") }
+            if deref_positions[position] == 5u8 { append_format(mut out, f"%icall.abi.{block_id}.{call_index}.{position}") }
+            else if deref_positions[position] == 1u8 { append_format(mut out, f"%icall.deref.{block_id}.{call_index}.{position}") }
             else if deref_positions[position] == 2u8 {
-                append_value(mut out, underlying_place_value(program, caller, block, block_id, base, slot).or_panic())
+                let present(place) = underlying_place_value(program, caller, block, block_id, base, slot) else { throw EmitError.InvalidIr(span) }
+                append_value(mut out, place)
             }
             else if deref_positions[position] == 3u8 { append_format(mut out, f"%icall.spill.{block_id}.{call_index}.{position}") }
             else if deref_positions[position] == 4u8 { append_format(mut out, f"%icall.fat.{block_id}.{call_index}.{position}") }
             else { append_value(mut out, value_at(program, block, block_id, base, slot)) }
         }
-        else { core.panic.panic("missing argument in indirect call") }
+        else { throw EmitError.InvalidIr(span) }
     }
-    out.push_str(")\n")
+    out.push_str(")")
+    if contract.c_abi && !contract.c_unwind { out.push_str(" nounwind") }
+    out.push_str("\n")
+    if let present(id) = c_result, let present(index) = result_index {
+        append_format(mut out, f"  %v{index} = load ")
+        append_product_type(mut out, id)
+        append_format(mut out, f", ptr %icall.result.{block_id}.{call_index}\n")
+    }
 }
 
 // Erased dispatch (port of bootstrap/lowering/erasure.cpp): load method `method` from the table half
 // of the erased view and call it with the data half as receiver.
 pub parent fn append_erased_call(mut out: String, mut allocas: String, read program: Program, read caller: Function, read block: Block, block_id: usize,
-    base: usize, subject: usize, shape: usize, method: usize, read arguments: List<usize>, index: usize, invoked: bool = false): Unit {
+    base: usize, subject: usize, shape: usize, method: usize, read arguments: List<usize>, index: usize, invoked: bool = false): Unit throws EmitError {
     // `invoked`: the call ends its block as an invoke, so its tagged result is `%invoke.{block_id}`.
+    if shape >= program.erased.len() || method >= program.erased[shape].methods.len() { throw EmitError.InvalidIr(block.span) }
     let signature = read program.erased[shape].methods[method]
+    if arguments.len() != signature.parameters.len() { throw EmitError.InvalidIr(block.span) }
     append_format(mut out, f"  %ecall.data.{index} = extractvalue {{ ptr, ptr }} ")
     append_value(mut out, value_at(program, block, block_id, base, subject))
     append_format(mut out, f", 0\n  %ecall.table.{index} = extractvalue {{ ptr, ptr }} ")
@@ -417,7 +511,8 @@ pub parent fn append_erased_call(mut out: String, mut allocas: String, read prog
         let slot = arguments[position]
         if deref_positions[position] == 1u8 { append_format(mut out, f"%ecall.deref.{index}.{position}") }
         else if deref_positions[position] == 2u8 {
-            append_value(mut out, underlying_place_value(program, caller, block, block_id, base, slot).or_panic())
+            let present(place) = underlying_place_value(program, caller, block, block_id, base, slot) else { throw EmitError.InvalidIr(block.span) }
+            append_value(mut out, place)
         }
         else if deref_positions[position] == 3u8 { append_format(mut out, f"%ecall.spill.{index}.{position}") }
         else { append_value(mut out, value_at(program, block, block_id, base, slot)) }

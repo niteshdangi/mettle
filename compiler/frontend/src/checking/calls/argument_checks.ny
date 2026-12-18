@@ -12,15 +12,29 @@ import super.static_methods.{ call_backing_for_value }
 
 pub parent fn check_direct_arguments<region r>(read context: Context<region r>, mut body: Body, id: NodeId,
     target: FunctionId, arguments: SyntaxNode, first: usize, value_receiver: bool, reachable: bool,
-    capturing: bool, scoped_argument: bool, span: Span, callee_span: Span): (ValueType?, Binding) throws CheckError {
+    capturing: bool, scoped_argument: bool, span: Span): (ValueType?, Binding) throws CheckError {
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
+    let target_scope = read context.declarations[target.module_index]
+    let hdr_idx = target_scope.parameter_owners[target.index]
+    let ctor_product = if hdr_idx < target_scope.function_headers.len() {
+        target_scope.function_headers[hdr_idx].constructor
+    } else { none }
+    let target_params = read target_scope.parameters[hdr_idx]
     for position in arguments.children.begin..arguments.children.end {
         let argument = parsed.children[position as usize]
-        let slot = first + (position - arguments.children.begin) as usize
+        let item = node(parsed, argument)
+        var slot = first + (position - arguments.children.begin) as usize
+        if item.kind.is(NodeKind.NamedArgument) {
+            let argument_name = node(parsed, child(parsed, item, 0u32))
+            let spelling = try name(bytes, parsed, argument_name)
+            let present(found) = target_params.get(spelling) else { continue }
+            slot = *found
+        }
         if declared_mode(context, target, slot, b"read") == present(true) ||
             declared_mode(context, target, slot, b"mut") == present(true) {
-            try super.super.places.require_aligned_view(context, body, argument)
+            let value = if item.kind.is(NodeKind.NamedArgument) { child(parsed, item, 1u32) } else { argument }
+            try super.super.places.require_aligned_view(context, body, value)
         }
     }
     let signature = read context.declarations[target.module_index].functions[target.index]
@@ -66,9 +80,6 @@ pub parent fn check_direct_arguments<region r>(read context: Context<region r>, 
             result_value = resolved
         }
     }
-    if body.default_argument && (signature.error.is_present() || signature.track_caller) {
-        throw unsupported(callee_span)
-    }
     let variadic = if let present(symbol) = signature.c_symbol.as_view() { symbol.variadic } else { false }
     try require_call_safety(signature.unsafe_call || variadic, body.unsafe_context, span)
     let callee_source = source_file(context.sources, target.module_index)
@@ -97,12 +108,6 @@ pub parent fn check_direct_arguments<region r>(read context: Context<region r>, 
             }
         }
     }
-    let target_scope = read context.declarations[target.module_index]
-    let hdr_idx = target_scope.parameter_owners[target.index]
-    let ctor_product = if hdr_idx < target_scope.function_headers.len() {
-        target_scope.function_headers[hdr_idx].constructor
-    } else { none }
-    let target_params = read target_scope.parameters[hdr_idx]
     let supplied = (arguments.children.end - arguments.children.begin) as usize + first
     let required = if let present(defaults) = signature.defaults { defaults.first_parameter } else { signature.parameters.len() }
     let arg_count = (arguments.children.end - arguments.children.begin) as usize
@@ -384,12 +389,11 @@ pub parent fn check_direct_arguments<region r>(read context: Context<region r>, 
                     }
                     if viewed_base {
                         let copy_elem = !value_is_owned(context, present(ValueType.from_data(context.types.store, parameter)))
-                        throw CheckError(CheckPhase.Ownership, arg_node.span,
-                            if copy_elem {
-                                "cannot move out of a viewed place; a `take` argument consumes its value, so copy it into a binding first"
-                            } else {
-                                "cannot move out of a viewed place"
-                            })
+                        if copy_elem {
+                            throw CheckError(CheckPhase.Ownership, arg_node.span,
+                                "cannot move out of a viewed place; a `take` argument consumes its value, so copy it into a binding first")
+                        }
+                        throw CheckError(CheckPhase.Ownership, arg_node.span, "cannot move out of a viewed place")
                     }
                 }
             }

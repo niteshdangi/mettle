@@ -162,7 +162,7 @@ fn append_edge_derefs(mut out: String, mut allocas: String, read program: Progra
                 append_value(mut out, value_at(program, block, block_id, base, slot))
                 append_format(mut out, f", ptr %edge.spill.{block_id}.{alt}.{param_idx}\n")
             }
-        } else if let present(conv) = try check_product_to_fat_ptr(program, function, block, expected, slot, Span(0, 0, 0)) {
+        } else if let present(conv) = try check_product_to_fat_ptr(program, function, block, expected, slot, block.span) {
             var tag = new()
             append_format(mut tag, f"edge.fat.{block_id}.{alt}.{param_idx}")
             append_product_to_fat_ptr(mut out, mut allocas, program, conv, value_at(program, block, block_id, base, slot), tag.as_text())

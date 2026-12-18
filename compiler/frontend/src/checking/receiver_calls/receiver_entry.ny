@@ -498,6 +498,9 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
                 if !body.unsafe_context {
                     throw CheckError(CheckPhase.Unsafe, item.span, "operation requires an unsafe block or unsafe function")
                 }
+                if let present(place) = placed.as_view(), !place.target.writable {
+                    throw CheckError(CheckPhase.Ownership, receiver_node.span, "mut view requires a mutable place")
+                }
                 if arg_count != 0u32 || !callee.kind.is(NodeKind.GenericApply) {
                     throw CheckError(CheckPhase.Type, item.span, "invalid primitive operation or operand types")
                 }

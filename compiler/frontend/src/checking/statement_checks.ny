@@ -9,7 +9,7 @@ import super.patterns.store_patterns.{ bind_copy_tuple_pattern, is_mut_borrow_ex
 import super.patterns.variant_matching.{ bind_variant_payload, optional_pattern }
 import super.patterns.branch_joining.{ coerce_placeholder_value }
 import super.loans.{ LoanMode, PlacePath, PlaceRoot }
-import super.places.{ loan_place, safe_view_operand }
+import super.places.{ loan_place, safe_view_operand, static_aggregate_target }
 import super.value_checks.is_immutable_static_decl
 import super.body_checking.export_body_detail
 import super.receiver_calls.deref_support.{ require_index_deref_mut }
@@ -881,7 +881,7 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                                             success(v) => v,
                                             failure(se) => {
                                                 if let CheckPhase.Name = se.phase {
-                                                    throw CheckError(se.phase, extent.span, se.message)
+                                                    throw se.at(extent.span)
                                                 }
                                                 throw se
                                             }
@@ -987,9 +987,8 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                 match capture expression(context, mut body, initializer, reachable, view, false, annotation) {
                     success(v) => v,
                     failure(err) => {
-                        if let CheckPhase.Type = err.phase,
-                            err.message == "unsized value requires a view or a metadata-supporting owner" {
-                            throw CheckError(CheckPhase.Type, item.span, err.message)
+                        if err.reason.is(super.super.CheckReason.UnsizedValue) {
+                            throw err.at(item.span)
                         }
                         throw err
                     }
@@ -1381,6 +1380,15 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
         }
         let present(place) = try checked_place(context, mut body, lhs) else {
             if target.kind.is(NodeKind.Field) {
+                if let present(mutable) = try static_aggregate_target(context, body, lhs) {
+                    if !mutable {
+                        throw CheckError(CheckPhase.Ownership, target.span, "cannot write to immutable static storage")
+                    }
+                    if !body.unsafe_context {
+                        throw CheckError(CheckPhase.Unsafe, target.span, "operation requires an unsafe block or unsafe function")
+                    }
+                    throw CheckError(CheckPhase.Feature, target.span, "mutable aggregate static field writes are not implemented")
+                }
                 let expected = try expression(context, mut body, lhs, reachable, false, false, none, false, false, true)
                 let actual = try expression(context, mut body, rhs, reachable && expected.is_present(), false, false,
                     if simple { expected } else { none })
@@ -1393,6 +1401,12 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                 if let present(index) = try constant_target(context, context.owner.module_index,
                     try name(bytes, parsed, target), target.span) {
                     let constant = context.constants[index]
+                    if constant.mutable, let ConstantType.StaticProduct(_, _) = constant.ty {
+                        if !body.unsafe_context {
+                            throw CheckError(CheckPhase.Unsafe, target.span, "operation requires an unsafe block or unsafe function")
+                        }
+                        throw CheckError(CheckPhase.Feature, target.span, "mutable aggregate static writes are not implemented")
+                    }
                     if let ConstantType.StaticScalar(scalar, slot) = constant.ty {
                         if !constant.mutable || is_immutable_static_decl(context, constant) {
                             throw CheckError(CheckPhase.Ownership, target.span, "cannot write to immutable static storage")

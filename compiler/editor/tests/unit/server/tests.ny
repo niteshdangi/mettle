@@ -185,3 +185,110 @@ fn renames_method_parameter_named_arguments_across_workspace_files_by_receiver_t
     assert(!json.member(changes, "file:///wallet.ny".as_bytes()).is_present(),
         "unrelated Wallet.add method was modified")
 }
+
+@test
+fn rejects_ambiguous_parameter_callees_with_call_and_declaration_locations(): Unit {
+    let version = "test".as_bytes()
+    var session = lsp_session()
+    let _ = session.receive("{\"method\":\"initialize\",\"id\":1}".as_bytes(), version)
+    let _ = session.receive("{\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.ny\",\"text\":\"pub fn greet(value: i32): i32 { value }\\n\"}}}".as_bytes(), version)
+    let _ = session.receive("{\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///b.ny\",\"text\":\"pub fn greet(value: i32): i32 { value }\\n\"}}}".as_bytes(), version)
+    let _ = session.receive("{\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///caller.ny\",\"text\":\"import a.greet as g\\nimport b.greet as g\\nfn run() { g(value: 1) }\\n\"}}}".as_bytes(), version)
+    let expected = "ambiguous callee 'g' at file:///caller.ny:3:12 (2 declarations): file:///a.ny:1:8 (greet), file:///b.ny:1:8 (greet); rename of parameter 'value' requires checked binding information"
+
+    let update = session.receive("{\"method\":\"textDocument/rename\",\"id\":2,\"params\":{\"textDocument\":{\"uri\":\"file:///a.ny\"},\"position\":{\"line\":0,\"character\":13},\"newName\":\"target\"}}".as_bytes(), version)
+    let present(reply) = update.reply.as_view() else { panic("ambiguous parameter rename did not respond") }
+    assert(reply.as_slice() == "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32803,\"message\":\"ambiguous callee 'g' at file:///caller.ny:3:12 (2 declarations): file:///a.ny:1:8 (greet), file:///b.ny:1:8 (greet); rename of parameter 'value' requires checked binding information\"}}".as_bytes(),
+        "ambiguous rename did not report the call and both declarations")
+    let success(json) = capture parse_json(reply.as_slice()) else { panic("invalid ambiguous rename JSON") }
+    assert(json.member(present(json.root), "result".as_bytes()).is_none(), "ambiguous rename returned edits")
+    let present(message) = json.member(json.member(present(json.root), "error".as_bytes()), "message".as_bytes()) else { panic("missing ambiguity message") }
+    assert(json.string(present(message)).or_panic() == expected.as_bytes(), "wrong ambiguity diagnostic")
+
+    let prepare = session.receive("{\"method\":\"textDocument/prepareRename\",\"id\":3,\"params\":{\"textDocument\":{\"uri\":\"file:///a.ny\"},\"position\":{\"line\":0,\"character\":13}}}".as_bytes(), version)
+    let present(prepared) = prepare.reply.as_view() else { panic("ambiguous parameter prepare rename did not respond") }
+    assert(prepared.as_slice() == "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32803,\"message\":\"ambiguous callee 'g' at file:///caller.ny:3:12 (2 declarations): file:///a.ny:1:8 (greet), file:///b.ny:1:8 (greet); rename of parameter 'value' requires checked binding information\"}}".as_bytes(),
+        "prepare rename did not preserve the ambiguity rejection")
+}
+
+@test
+fn qualified_parameter_callees_disambiguate_same_name_functions(): Unit {
+    let version = "test".as_bytes()
+    var session = lsp_session()
+    let _ = session.receive("{\"method\":\"initialize\",\"id\":1}".as_bytes(), version)
+    let _ = session.receive("{\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.ny\",\"text\":\"pub fn greet(value: i32): i32 { value }\\n\"}}}".as_bytes(), version)
+    let _ = session.receive("{\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///b.ny\",\"text\":\"pub fn greet(value: i32): i32 { value }\\n\"}}}".as_bytes(), version)
+    let _ = session.receive("{\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///caller.ny\",\"text\":\"import a\\nimport b\\nfn run() { a.greet(value: 1); b.greet(value: 2) }\\n\"}}}".as_bytes(), version)
+    let update = session.receive("{\"method\":\"textDocument/rename\",\"id\":2,\"params\":{\"textDocument\":{\"uri\":\"file:///a.ny\"},\"position\":{\"line\":0,\"character\":13},\"newName\":\"target\"}}".as_bytes(), version)
+    let present(reply) = update.reply.as_view() else { panic("qualified parameter rename did not respond") }
+    let success(json) = capture parse_json(reply.as_slice()) else { panic("invalid qualified rename JSON") }
+    let changes = json.member(json.member(present(json.root), "result".as_bytes()), "changes".as_bytes())
+    assert(json.member(changes, "file:///a.ny".as_bytes()).is_present(), "qualified rename missed the target declaration")
+    assert(!json.member(changes, "file:///b.ny".as_bytes()).is_present(), "qualified rename changed a different module's declaration")
+    let present(caller) = json.member(changes, "file:///caller.ny".as_bytes()) else { panic("qualified rename missed the call") }
+    let node = json.nodes[caller]
+    assert((read reply.as_slice()[node.start..node.end]) == "[{\"range\":{\"start\":{\"line\":2,\"character\":19},\"end\":{\"line\":2,\"character\":24}},\"newText\":\"target\"}]".as_bytes(),
+        "qualified rename missed its call or changed an unrelated call")
+}
+
+@test
+fn reports_nested_sibling_callee_ambiguity_without_changing_unrelated_calls(): Unit {
+    let uri = "file:///nested.ny".as_bytes()
+    let document = line_index(owned("fn outer() {\n fn helper(value: i32): i32 { value }\n fn helper(value: i32): i32 { value }\n helper(value: 1)\n}\n".as_bytes()))
+    let refused = rename_reply("1".as_bytes(), uri, document, Position(1usize, 13usize), false, "target".as_bytes())
+    let expected = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32803,\"message\":\"ambiguous callee 'helper' at file:///nested.ny:4:2 (2 declarations): file:///nested.ny:2:5 (helper), file:///nested.ny:3:5 (helper); rename of parameter 'value' requires checked binding information\"}}"
+    assert(refused.as_slice() == expected.as_bytes(), "nested ambiguous callee did not identify both sibling declarations")
+
+    let unique = line_index(owned("fn outer() {\n fn helper(value: i32): i32 { value }\n helper(value: 1)\n}\nfn other(value: i32): i32 { value }\n".as_bytes()))
+    let safe = rename_reply("2".as_bytes(), uri, unique, Position(1usize, 13usize), false, "target".as_bytes())
+    let success(json) = capture parse_json(safe.as_slice()) else { panic("invalid unique nested parameter rename JSON") }
+    let changes = json.member(json.member(present(json.root), "result".as_bytes()), "changes".as_bytes())
+    let present(file) = json.member(changes, "file:///nested.ny".as_bytes()) else { panic("unique nested rename missed its file") }
+    let node = json.nodes[file]
+    assert((read safe.as_slice()[node.start..node.end]) == "[{\"range\":{\"start\":{\"line\":1,\"character\":11},\"end\":{\"line\":1,\"character\":16}},\"newText\":\"target\"},{\"range\":{\"start\":{\"line\":1,\"character\":30},\"end\":{\"line\":1,\"character\":35}},\"newText\":\"target\"},{\"range\":{\"start\":{\"line\":2,\"character\":8},\"end\":{\"line\":2,\"character\":13}},\"newText\":\"target\"}]".as_bytes(),
+        "unique nested rename missed a call or edited an unrelated function")
+}
+
+@test
+fn reports_ambiguous_method_callees_for_the_same_receiver(): Unit {
+    let version = "test".as_bytes()
+    var session = lsp_session()
+    let _ = session.receive("{\"method\":\"initialize\",\"id\":1}".as_bytes(), version)
+    let _ = session.receive("{\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///counter.ny\",\"text\":\"pub type Counter {}\\nextend Counter {\\n fn add(amount: i32): i32 { amount }\\n fn add(amount: i32): i32 { amount }\\n}\\n\"}}}".as_bytes(), version)
+    let _ = session.receive("{\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///caller.ny\",\"text\":\"import counter.Counter\\nfn run(c: Counter) { c.add(amount: 1) }\\n\"}}}".as_bytes(), version)
+    let update = session.receive("{\"method\":\"textDocument/rename\",\"id\":2,\"params\":{\"textDocument\":{\"uri\":\"file:///counter.ny\"},\"position\":{\"line\":2,\"character\":9},\"newName\":\"delta\"}}".as_bytes(), version)
+    let present(reply) = update.reply.as_view() else { panic("ambiguous method parameter rename did not respond") }
+    assert(reply.as_slice() == "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32803,\"message\":\"ambiguous callee 'add' at file:///caller.ny:2:24 (2 declarations): file:///counter.ny:3:5 (add), file:///counter.ny:4:5 (add); rename of parameter 'amount' requires checked binding information\"}}".as_bytes(),
+        "ambiguous method call did not report both declarations for its receiver")
+}
+
+@test
+fn bounds_ambiguous_callee_diagnostics_without_hiding_the_total(): Unit {
+    let uri = "file:///many.ny".as_bytes()
+    let document = line_index(owned("fn outer() {\n fn helper(value: i32): i32 { value }\n fn helper(value: i32): i32 { value }\n fn helper(value: i32): i32 { value }\n fn helper(value: i32): i32 { value }\n fn helper(value: i32): i32 { value }\n fn helper(value: i32): i32 { value }\n fn helper(value: i32): i32 { value }\n fn helper(value: i32): i32 { value }\n fn helper(value: i32): i32 { value }\n helper(value: 1)\n}\n".as_bytes()))
+    let refused = rename_reply("1".as_bytes(), uri, document, Position(1usize, 13usize), false, "target".as_bytes())
+    let expected = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32803,\"message\":\"ambiguous callee 'helper' at file:///many.ny:11:2 (9 declarations): file:///many.ny:2:5 (helper), file:///many.ny:3:5 (helper), file:///many.ny:4:5 (helper), file:///many.ny:5:5 (helper), file:///many.ny:6:5 (helper), file:///many.ny:7:5 (helper), file:///many.ny:8:5 (helper), file:///many.ny:9:5 (helper), and 1 more; rename of parameter 'value' requires checked binding information\"}}"
+    assert(refused.as_slice() == expected.as_bytes(), "ambiguous rename did not bound candidate locations or preserve their total")
+}
+
+@test
+fn nested_callees_shadow_outer_functions_without_making_them_ambiguous(): Unit {
+    let uri = "file:///shadow.ny".as_bytes()
+    let global = line_index(owned("fn helper(value: i32): i32 { value }\nfn outer() {\n fn helper(value: i32): i32 { value }\n helper(value: 1)\n}\n".as_bytes()))
+    let global_reply = rename_reply("1".as_bytes(), uri, global, Position(0usize, 12usize), false, "target".as_bytes())
+    let success(global_json) = capture parse_json(global_reply.as_slice()) else { panic("invalid shadowed global rename JSON") }
+    let global_changes = global_json.member(global_json.member(present(global_json.root), "result".as_bytes()), "changes".as_bytes())
+    let present(global_file) = global_json.member(global_changes, "file:///shadow.ny".as_bytes()) else { panic("shadowed global rename missed its file") }
+    let global_node = global_json.nodes[global_file]
+    assert((read global_reply.as_slice()[global_node.start..global_node.end]) == "[{\"range\":{\"start\":{\"line\":0,\"character\":10},\"end\":{\"line\":0,\"character\":15}},\"newText\":\"target\"},{\"range\":{\"start\":{\"line\":0,\"character\":29},\"end\":{\"line\":0,\"character\":34}},\"newText\":\"target\"}]".as_bytes(),
+        "global rename edited a nested function shadowing it")
+
+    let nested = line_index(owned("fn outer() {\n fn helper(value: i32): i32 { value }\n fn inner() {\n  fn helper(value: i32): i32 { value }\n  helper(value: 1)\n }\n helper(value: 2)\n}\n".as_bytes()))
+    let nested_reply = rename_reply("2".as_bytes(), uri, nested, Position(1usize, 13usize), false, "target".as_bytes())
+    let success(nested_json) = capture parse_json(nested_reply.as_slice()) else { panic("invalid shadowed nested rename JSON") }
+    let nested_changes = nested_json.member(nested_json.member(present(nested_json.root), "result".as_bytes()), "changes".as_bytes())
+    let present(nested_file) = nested_json.member(nested_changes, "file:///shadow.ny".as_bytes()) else { panic("shadowed nested rename missed its file") }
+    let nested_node = nested_json.nodes[nested_file]
+    assert((read nested_reply.as_slice()[nested_node.start..nested_node.end]) == "[{\"range\":{\"start\":{\"line\":1,\"character\":11},\"end\":{\"line\":1,\"character\":16}},\"newText\":\"target\"},{\"range\":{\"start\":{\"line\":1,\"character\":30},\"end\":{\"line\":1,\"character\":35}},\"newText\":\"target\"},{\"range\":{\"start\":{\"line\":6,\"character\":8},\"end\":{\"line\":6,\"character\":13}},\"newText\":\"target\"}]".as_bytes(),
+        "outer nested rename edited a deeper function shadowing it")
+}

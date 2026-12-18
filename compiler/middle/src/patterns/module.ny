@@ -5,7 +5,7 @@ import nylon_frontend as frontend
 import nylon_ir.{ Arithmetic, Comparison, Edge, ExtOp, Instruction, Operation, Terminator }
 import nylon_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode, character_value }
 import nylon_types.{ CopyPayload, DataType, EnumId, FieldType, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement }
-import super.{ Builder, LocalValue, LoweringError, Value, Work, child, find_local_slot_in_subtree, owns_value, value_type }
+import super.{ Builder, LocalValue, LoweringError, Operator, Value, Work, child, find_local_slot_in_subtree, optional_operator, owns_value, value_type }
 import nylon_ir.{ Bitwise }
 
 
@@ -256,22 +256,22 @@ pub parent fn lower_pattern_work<region r>(mut builder: Builder<region r>, task:
     read parsed: Parsed, read expressions: BodyFacts, read checked: List<CheckedModule>,
     read signature: frontend.Function): Unit throws LoweringError {
     match task {
-        Work.StageArmPayloads(count) => {
+        Work.StageArmPayloads(count, at) => {
             var popped = with_capacity<Value>(count)
-            for _ in 0usize..count { popped.push(try builder.pop_value(Span(0, 0, 0))) }
+            for _ in 0usize..count { popped.push(try builder.pop_value(at)) }
             popped.reverse()
             for i in 0usize..count {
                 builder.locals.push(LocalValue(1000000000usize + i, popped[i]))
             }
         },
-        Work.LoadStagedPayload(sentinel_id) => {
+        Work.LoadStagedPayload(sentinel_id, at) => {
             var found_pos: usize? = none
             var li = builder.locals.len()
             while li > 0usize {
                 li -= 1usize
                 if builder.locals[li].id == sentinel_id { found_pos = present(li); break }
             }
-            let present(pos) = found_pos else { throw LoweringError.Inconsistent(Span(0, 0, 0)) }
+            let present(pos) = found_pos else { throw LoweringError.Inconsistent(at) }
             let val = builder.locals[pos].value
             for shift in (pos + 1usize)..builder.locals.len() {
                 let entry = builder.locals[shift]
@@ -356,7 +356,7 @@ pub parent fn lower_pattern_work<region r>(mut builder: Builder<region r>, task:
         Work.TestPattern(id) => {
             try lower_pattern_test(mut builder, source, parsed, expressions, checked, id, parsed.nodes[id.index as usize].span)
         },
-        _ => { throw LoweringError.Inconsistent(Span(0, 0, 0)) }
+        _ => { throw LoweringError.Inconsistent(builder.current_span()) }
     }
 }
 
@@ -1808,10 +1808,7 @@ pub parent fn lower_nested_pattern<region r>(mut builder: Builder<region r>, rea
             let present(hi_bits) = scalar_pattern_bits(source, parsed, expressions, hi_id, sc) else {
                 throw LoweringError.Inconsistent(at)
             }
-            let inclusive = if let present(op_idx) = pnode.operation {
-                let op_sp = parsed.tokens[op_idx as usize].span
-                read source.bytes.as_slice()[op_sp.begin as usize..op_sp.end as usize] == b"..="
-            } else { false }
+            let inclusive = if let present(Operator.InclusiveRange) = optional_operator(source, pnode) { true } else { false }
             builder.emit(Operation.Integer(sc, lo_bits), sc, at)
             let lo_val = try builder.pop_value(at)
             builder.emit(Operation.Compare(Comparison.GreaterEqual, sc, scalar_v.slot, lo_val.slot), Scalar.Bool, at)

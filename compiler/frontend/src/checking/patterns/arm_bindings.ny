@@ -1,6 +1,6 @@
 import alloc.vec.List
 import nylon_foundation.{ Span }
-import nylon_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode }
+import nylon_syntax.{ Kind, NodeId, NodeKind, Parsed, SyntaxNode }
 import nylon_types.{ EnumId, Pointee }
 import super.super.super.{ Body, CheckError, CheckPhase, Context, ModuleVisibility, NominalType, ValueType, child, module_target, name, node, ungroup, unsupported, visible_at }
 import super.super.store_support.{ store_enum_id }
@@ -16,7 +16,33 @@ internal fn arm_pattern_binding(read bytes: [u8], read parsed: Parsed, arm: Synt
             if read bytes[item.span.begin as usize..item.span.end as usize] == wanted { return present(item) }
             continue
         }
-        for position in item.children.begin..item.children.end {
+        if item.kind.is(NodeKind.PatternField) {
+            if item.children.end > item.children.begin {
+                let last = item.children.end - 1u32
+                let next = parsed.children[last as usize]
+                pending.push(next)
+            }
+            continue
+        }
+        var first = item.children.begin
+        if item.kind.is(NodeKind.PatternVariant) || item.kind.is(NodeKind.PatternProduct) {
+            var delimiter = item.tokens.end
+            for index in item.tokens.begin..item.tokens.end {
+                let token = parsed.tokens[index as usize]
+                if token.kind.is(Kind.Symbol) &&
+                    (read bytes[token.span.begin as usize..token.span.end as usize] == b"(" ||
+                     read bytes[token.span.begin as usize..token.span.end as usize] == b"{") {
+                    delimiter = index
+                    break
+                }
+            }
+            while first < item.children.end {
+                let component = node(parsed, parsed.children[first as usize])
+                if component.tokens.begin >= delimiter { break }
+                first += 1u32
+            }
+        }
+        for position in first..item.children.end {
             let next = parsed.children[position as usize]
             pending.push(next)
         }

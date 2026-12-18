@@ -12,7 +12,7 @@ import super.eval_expressions.{ eval_assign, eval_binary, eval_block, eval_cast,
 import super.eval_patterns.{ bind_eval_pattern }
 import super.eval_values.{ clone_eval, eval_bits }
 import super.lookup.{ find_const_in_scope, resolve_env }
-import super.super.super.error_reporting.{ unsupported_constant_expression }
+import super.super.super.error_reporting.{ same_error, unsupported_constant_expression }
 
 fn eval_literal_node(read sources: List<SourceModule>, module_index: usize, item: SyntaxNode,
     has_fact: bool): EvalValue throws CheckError {
@@ -122,6 +122,15 @@ fn eval_control_node(read sources: List<SourceModule>, read declarations: List<C
             returning.push(clone_eval(read val))
             val
         },
+        NodeKind.Continue => {
+            if returning.is_empty() {
+                returning.push(EvalValue.Unit)
+                returning.push(EvalValue.Unit)
+                returning.push(EvalValue.Unit)
+                returning.push(EvalValue.Unit)
+            }
+            EvalValue.Unit
+        },
         _ => {
             let val = if item.children.end > item.children.begin {
                 try eval_node(sources, declarations, bodies, mut state,
@@ -216,7 +225,7 @@ fn eval_other_node(read sources: List<SourceModule>, read declarations: List<Con
     mut state: EvalState, const_index: usize?, module_index: usize, id: NodeId, item: SyntaxNode,
     mut env: List<(List<u8>, EvalValue)>, mut returning: List<EvalValue>, depth: usize): EvalValue throws CheckError {
     match item.kind {
-        NodeKind.Capture | NodeKind.Success | NodeKind.Failure | NodeKind.Throw | NodeKind.Try | NodeKind.Present | NodeKind.Return | NodeKind.Break =>
+        NodeKind.Capture | NodeKind.Success | NodeKind.Failure | NodeKind.Throw | NodeKind.Try | NodeKind.Present | NodeKind.Return | NodeKind.Break | NodeKind.Continue =>
             try eval_control_node(sources, declarations, bodies, mut state,
                 const_index, module_index, item, mut env, mut returning, depth),
         NodeKind.Tuple | NodeKind.Array | NodeKind.Repeat =>
@@ -331,8 +340,7 @@ pub fn evaluate(read sources: List<SourceModule>, read declarations: List<Consta
             var repeated = false
             for ei in 0usize..errors.len() {
                 let earlier = errors[ei]
-                if earlier.span.source == err.span.source && earlier.span.begin == err.span.begin &&
-                    earlier.span.end == err.span.end && earlier.message == err.message { repeated = true }
+                if same_error(earlier, err) { repeated = true }
             }
             if shown && !repeated { errors.push(err) }
         }
@@ -352,7 +360,7 @@ internal fn scalar_expression<region r>(read context: super.super.super.Context<
             take f
         },
         failure(err) => {
-            if let CheckPhase.Feature = err.phase {
+            if err.reason.is(super.super.super.CheckReason.UnsupportedConstantExpression) {
                 BodyFacts(List<super.super.super.ClosureCapture>(), 0usize, List<super.super.super.Expression?>(),
                     alloc.hash_map.Map<u32, super.super.super.MutArgument>(), alloc.hash_map.Map<u32, super.super.super.ErasedArgument>(),
                     Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, nylon_types.ScalarArray)>(), List<(usize, ValueType)>(), none)
@@ -421,10 +429,10 @@ internal fn scalar_expression<region r>(read context: super.super.super.Context<
         success(value) => take value,
         failure(error) => {
             if let CheckPhase.Constant = error.phase {
-                if error.message == "integer overflow in required constant" {
-                    throw CheckError(CheckPhase.Type, error.span, "required integer constant overflows")
+                if error.reason.is(super.super.super.CheckReason.RequiredConstantOverflow) {
+                    throw CheckError(CheckPhase.Type, error.span, "required integer constant overflows", error.reason)
                 }
-                throw CheckError(CheckPhase.Type, error.span, error.message)
+                throw CheckError(CheckPhase.Type, error.span, error.message, error.reason)
             }
             throw error
         }

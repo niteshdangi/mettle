@@ -139,12 +139,20 @@ fn check_generic_bound_node(read store: nylon_types.TypeStore, read sources: Lis
         return true
     }
     var pos_args = List<Pointee>()
+    var equalities = Map<usize, Pointee>()
     if bnode.kind.is(NodeKind.TypeApply) && bnode.children.end - bnode.children.begin == 2u32 {
         let b_args = node(parsed, child(parsed, bnode, 1u32))
         for ap in b_args.children.begin..b_args.children.end {
             let raw = node(parsed, parsed.children[ap as usize])
             if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
-            if raw.kind.is(NodeKind.TypeArgument) && raw.children.end - raw.children.begin == 2u32 { continue }
+            if raw.kind.is(NodeKind.TypeArgument) && raw.children.end - raw.children.begin == 2u32 {
+                let table = read declarations[req_iface.module_index].interfaces
+                let success((slot, value)) = capture table.associated_equality(req_iface.index, bytes, parsed, raw) else { return false }
+                let present(arg_pt) = resolve_pattern_pointee(store, sources, declarations, mounts, libraries,
+                    ext_owner, substitutions, const_subs, value) else { return false }
+                if equalities.insert(slot, arg_pt).is_present() { return false }
+                continue
+            }
             let success(inner) = capture generic_type_argument(parsed, parsed.children[ap as usize]) else { return true }
             let present(arg_pt) = resolve_pattern_pointee(store, sources, declarations, mounts, libraries,
                 ext_owner, substitutions, const_subs, inner) else { return true }
@@ -152,16 +160,17 @@ fn check_generic_bound_node(read store: nylon_types.TypeStore, read sources: Lis
         }
     }
     if let failure(_) = capture declarations[req_iface.module_index].interfaces.require_instance(
-        req_iface.index, sub_target, Map<usize, Pointee>(), bnode.span, take pos_args) {
+        req_iface.index, sub_target, equalities, bnode.span, take pos_args) {
         return false
     }
     true
 }
 
-fn generic_parameter_bounds_match(read store: nylon_types.TypeStore, read sources: List<SourceModule>,
+internal fn generic_parameter_bounds_match(read store: nylon_types.TypeStore, read sources: List<SourceModule>,
     read declarations: List<Declarations>, read mounts: List<Map<List<u8>, usize>>,
     read libraries: Map<List<u8>, usize>, owner: usize, binder: SyntaxNode,
-    read substitutions: Map<List<u8>, TypeIdentity>, read const_subs: Map<List<u8>, u64>): bool {
+    read substitutions: Map<List<u8>, TypeIdentity>, read const_subs: Map<List<u8>, u64>,
+    associated_only: bool = false): bool {
     if !binder.kind.is(NodeKind.GenericParameters) { return true }
     let source = source_file(sources, owner)
     let parsed = read source.syntax
@@ -176,6 +185,19 @@ fn generic_parameter_bounds_match(read store: nylon_types.TypeStore, read source
         if !bounds.kind.is(NodeKind.Bounds) { continue }
         for pos in bounds.children.begin..bounds.children.end {
             let bound = node(parsed, parsed.children[pos as usize])
+            if associated_only {
+                if !bound.kind.is(NodeKind.TypeApply) { continue }
+                let arguments = node(parsed, child(parsed, bound, 1u32))
+                var has_equality = false
+                for at in arguments.children.begin..arguments.children.end {
+                    let raw = node(parsed, parsed.children[at as usize])
+                    if raw.kind.is(NodeKind.TypeArgument) && raw.children.end - raw.children.begin == 2u32 {
+                        has_equality = true
+                        break
+                    }
+                }
+                if !has_equality { continue }
+            }
             if !check_generic_bound_node(store, sources, declarations, mounts, libraries,
                 owner, substitutions, const_subs, pt, bound) { return false }
         }

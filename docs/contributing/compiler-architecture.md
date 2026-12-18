@@ -154,6 +154,17 @@ callables, sums, tuples and arrays; it omits regions unless a separate
 diagnostic explicitly concerns them. The support path formatter chooses short
 nominal names unless two names in the same diagnostic collide.
 
+Frontend `CheckError` retains phase, span and displayed message and carries a
+`CheckReason` for compiler decisions. Recovery markers (`SeveralErrors`,
+`UnsupportedConstantExpression` and `NonConstCall`) are distinct from a true
+`Unsupported` feature (`UnsupportedFeature` for explicit feature diagnostics);
+generic pre-checking explicitly defers only its own
+unsupported work to specialization. When relocating a diagnostic, preserve its
+reason with `CheckError.at`. New producers should pass a reason explicitly;
+three-argument sites remain compatible and known message-based decisions are
+centralized in `legacy_reason` until their producers migrate. Do not compare
+diagnostic messages for control flow at new sites.
+
 The type system owns compilation-local region identities, declaration binders,
 universe ancestry and intersection regions; an unspecified source adds no
 constraint to an intersection. A `from` clause on an owner parameter's plain
@@ -574,6 +585,12 @@ Overlapping reads coexist, exclusive access conflicts, and parent authority resu
 after a child loan's last use. Receiver reservations permit intervening reads but
 require conflict-free activation on every incoming path. Borrow operations are
 semantic effects, not pre-check CSE candidates.
+Borrow lowering records gaps for checked functions without body facts and for
+unsupported lowering steps. A gap retains its source span, checked module and
+function indices, and a typed kind (with the lowering site's code when present).
+The lowering notes report these identities; the ordinary feature diagnostic
+remains at the original construct. Caught direct calls still define and carry
+their view-result loans; they do not turn into definite overwrites.
 
 Variant construction and tag tests are explicit IR operations. Initialization
 dataflow refines possible variants on branch edges and invalidates refinements on

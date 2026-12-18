@@ -5,10 +5,10 @@ import nylon_ir.borrow_ir.{ BorrowExit, BorrowOp, BorrowValue, Place, Projection
 import nylon_syntax.{ NodeId, NodeKind }
 import nylon_types.{ DataType }
 import nylon_types.store.records.{ ParameterMode, TypeId }
-import super.super.{ child, value_type }
+import super.super.{ Operator, child, optional_operator, value_type }
 import super.{ Context, Lowering, Unsupported }
 import super.dispatch_lowering.{ expression }
-import super.signature_building.{ arity, canonical, node, operator_text, raw_byte_product, text, type_id }
+import super.signature_building.{ arity, canonical, node, raw_byte_product, text, type_id }
 import super.view_tracking.{ static_binding, static_item_name }
 
 pub parent fn fact_type(mut types: nylon_types.TypeStore, read facts: BodyFacts, id: NodeId): TypeId? {
@@ -50,7 +50,7 @@ pub parent fn lower_place(mut state: Lowering, read source: SourceFile, read fac
     if item.kind.is(NodeKind.Group) && arity(item) == 1usize {
         return try lower_place(mut state, source, facts, context, mut types, child(source.syntax, item, 0usize))
     }
-    if item.kind.is(NodeKind.Unary) && operator_text(source, item).as_slice() == b"*" {
+    if item.kind.is(NodeKind.Unary), let present(Operator.Dereference) = optional_operator(source, item) {
         var place = try lower_place(mut state, source, facts, context, mut types, child(source.syntax, item, 0usize))
         // Memory behind a raw pointer is unchecked, as in the seed: reading the pointer is the
         // only tracked use, and what it points at lives outside any local's storage.

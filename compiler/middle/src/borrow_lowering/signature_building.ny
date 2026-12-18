@@ -8,7 +8,7 @@ import nylon_ir.borrow_views.{ only_static_views }
 import nylon_syntax.{ NodeId, NodeKind, SyntaxNode }
 import nylon_types.{ DataType, SliceBacking }
 import nylon_types.store.records.{ AggregateKind, ParameterMode, TypeId }
-import super.super.{ child }
+import super.super.{ Operator, child, optional_operator }
 import super.{ Parameter, Signature }
 import super.view_tracking.{ argument, static_views_only }
 
@@ -96,11 +96,6 @@ pub parent fn text(read source: SourceFile, span: Span): List<u8> {
     source.bytes.as_slice()[span.begin as usize..span.end as usize].to_vec()
 }
 
-pub parent fn operator_text(read source: SourceFile, item: SyntaxNode): List<u8> {
-    if let present(token) = item.operation { return text(source, source.syntax.tokens[token as usize].span) }
-    List<u8>()
-}
-
 pub parent fn is_identifier(read name: List<u8>): bool {
     if name.is_empty() { return false }
     for index in 0usize..name.len() {
@@ -116,11 +111,11 @@ pub parent fn reference(mode: ParameterMode): bool {
     match mode { ParameterMode.Read | ParameterMode.Mut => true, _ => false }
 }
 
-// Whether the parsed declaration carries a modifier token with spelling `word`.
-pub parent fn declared_with(read source: SourceFile, declaration: SyntaxNode, read word: [u8]): bool {
+// Whether the parsed declaration carries the modifier token.
+pub parent fn declared_with(read source: SourceFile, declaration: SyntaxNode, kind: Operator): bool {
     for index in 0usize..arity(declaration) {
         let part = node(source, child(source.syntax, declaration, index))
-        if part.kind.is(NodeKind.Modifier) && text(source, part.span).as_slice() == word { return true }
+        if part.kind.is(NodeKind.Modifier), let present(found) = optional_operator(source, part), found.is(kind) { return true }
     }
     false
 }
@@ -186,8 +181,8 @@ fn optional_borrow_return_mode(read source: SourceFile, declaration: SyntaxNode)
         if unwrapped.kind.is(NodeKind.TypeOptional) && arity(unwrapped) >= 1usize {
             let inner = unwrap_type_wrappers(source, child(source.syntax, unwrapped, 0usize))
             if inner.kind.is(NodeKind.TypeBorrow) {
-                let op = operator_text(source, inner)
-                return present(if op.as_slice() == b"mut" { ParameterMode.Mut } else { ParameterMode.Read })
+                let op = optional_operator(source, inner)
+                return present(if let present(Operator.Mut) = op { ParameterMode.Mut } else { ParameterMode.Read })
             }
         }
     }
@@ -212,8 +207,13 @@ fn build_signature(read source: SourceFile, read signature: frontend.Function, r
             while first + 1usize < arity(parameter) && node(source, child(source.syntax, parameter, first)).kind.is(NodeKind.Modifier) { first += 1usize }
             let name = node(source, child(source.syntax, parameter, first))
             names.push(text(source, name.span))
-            let spelled = operator_text(source, parameter)
-            modes.push(if spelled.as_slice() == b"read" { ParameterMode.Read } else if spelled.as_slice() == b"mut" { ParameterMode.Mut } else if spelled.as_slice() == b"take" { ParameterMode.Take } else { ParameterMode.Value })
+            let spelled = optional_operator(source, parameter)
+            modes.push(match spelled {
+                present(Operator.Read) => ParameterMode.Read,
+                present(Operator.Mut) => ParameterMode.Mut,
+                present(Operator.Take) => ParameterMode.Take,
+                _ => ParameterMode.Value
+            })
             explicit_borrow.push(parameter_has_explicit_borrow_type(source, parameter, first))
         }
     }
@@ -227,7 +227,7 @@ fn build_signature(read source: SourceFile, read signature: frontend.Function, r
         var has_explicit_borrow = false
         if index < receivers {
             // An implicit receiver is read unless declared otherwise; only a copy value is passed as is.
-            mode = if declared_with(source, declaration, b"take") { ParameterMode.Take } else if declared_with(source, declaration, b"mut") { ParameterMode.Mut } else if types.is_view(ty) || fat_pair(types, ty) || !types.is_copy(ty) { ParameterMode.Read } else { ParameterMode.Value }
+            mode = if declared_with(source, declaration, Operator.Take) { ParameterMode.Take } else if declared_with(source, declaration, Operator.Mut) { ParameterMode.Mut } else if types.is_view(ty) || fat_pair(types, ty) || !types.is_copy(ty) { ParameterMode.Read } else { ParameterMode.Value }
         } else if index - receivers < names.len() {
             name = names[index - receivers].as_slice().to_vec()
             mode = modes[index - receivers]

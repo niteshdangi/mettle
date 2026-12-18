@@ -327,8 +327,8 @@ fn lsp_document_diagnostics(read canonical_path: path.Path, read bytes: [u8], re
                 push_loaded_lsp_issue(mut diagnostics, mut extra, loaded, bytes, span, "ownership", "borrow violation")
                 break
             },
-            failure(CompileError.Lower(LoweringError.BorrowGap(span))) => {
-                push_loaded_lsp_issue(mut diagnostics, mut extra, loaded, bytes, span, "feature", "native borrow checking does not support this construct yet")
+            failure(CompileError.Lower(LoweringError.BorrowGap(gap))) => {
+                push_loaded_lsp_issue(mut diagnostics, mut extra, loaded, bytes, gap.span, "feature", "native borrow checking does not support this construct yet")
                 break
             },
             failure(CompileError.Lower(_)) => {

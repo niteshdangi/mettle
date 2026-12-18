@@ -1671,7 +1671,7 @@ pub parent fn append_instructions<region r>(mut out: String, mut allocas: String
             },
             Operation.ErasedCall(subject, method, arguments) => {
                 let present(shape) = program.types.erased_of(slot_data_type(program, signature, block, subject)) else { throw EmitError.InvalidIr(instruction.span) }
-                append_erased_call(mut out, mut allocas, program, signature, block, block_id, base, subject, shape, method, arguments, index)
+                try append_erased_call(mut out, mut allocas, program, signature, block, block_id, base, subject, shape, method, arguments, index)
             },
             Operation.ErasedUpcast(subject, parent) => {
                 let present(shape) = program.types.erased_of(slot_data_type(program, signature, block, subject)) else { throw EmitError.InvalidIr(instruction.span) }

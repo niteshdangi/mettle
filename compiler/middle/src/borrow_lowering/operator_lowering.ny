@@ -6,12 +6,12 @@ import nylon_ir.borrow_ir.{ BorrowExit, BorrowOp, BorrowValue, Place, Projection
 import nylon_syntax.{ NodeId, NodeKind }
 import nylon_types.{ DataType }
 import nylon_types.store.records.{ ParameterMode, TypeId }
-import super.super.{ child, value_type }
+import super.super.{ Operator, child, optional_operator, value_type }
 import super.{ Context, Lowering, Unsupported }
 import super.dispatch_lowering.{ expression }
 import super.pattern_lowering.{ condition_chain, pattern_bind, pattern_test }
 import super.place_lowering.{ binding_of, fact_type, lower_place }
-import super.signature_building.{ arity, fat_pair, is_identifier, node, operator_text, reference, remap_cell_type, text, type_id, view_like }
+import super.signature_building.{ arity, fat_pair, is_identifier, node, reference, remap_cell_type, text, type_id, view_like }
 import super.view_tracking.{ argument }
 
 pub parent fn merge(mut state: Lowering, ty: TypeId, take values: List<BorrowValue>, take blocks: List<usize>,
@@ -201,7 +201,7 @@ pub parent fn assign(mut state: Lowering, read source: SourceFile, read facts: B
         try lower_place(mut state, source, facts, context, mut types, target)
     }
     state.exclusive = false
-    if operator_text(source, item).as_slice() != b"=" {
+    if let present(kind) = optional_operator(source, item), kind.assignment_binary().is_present() {
         // A compound assignment reads and writes one scalar type; a static's place may not carry it.
         let value_type = value.ty
         let ty = state.place_type(types, place).or(value_type)
@@ -246,17 +246,17 @@ pub parent fn unary(mut state: Lowering, read source: SourceFile, read facts: Bo
     let item = node(source, id)
     if arity(item) != 1usize { throw Unsupported(item.span, 2036u32) }
     let operand = child(source.syntax, item, 0usize)
-    let spelled = operator_text(source, item)
-    if spelled.as_slice() == b"take" {
+    let spelled = optional_operator(source, item)
+    if let present(Operator.Take) = spelled {
         let place = try lower_place(mut state, source, facts, context, mut types, operand)
         return try load(mut state, facts, mut types, take place, id, true, node(source, operand).span)
     }
-    if spelled.as_slice() == b"*" {
+    if let present(Operator.Dereference) = spelled {
         let place = try lower_place(mut state, source, facts, context, mut types, id)
         return try load(mut state, facts, mut types, take place, id, false, item.span)
     }
-    if spelled.as_slice() == b"read" || spelled.as_slice() == b"mut" {
-        let is_mut = spelled.as_slice() == b"mut"
+    if let present(Operator.Read | Operator.Mut) = spelled {
+        let is_mut = if let present(Operator.Mut) = spelled { true } else { false }
         state.exclusive = is_mut
         var place = try lower_place(mut state, source, facts, context, mut types, operand)
         state.exclusive = false
@@ -329,7 +329,7 @@ pub parent fn binary(mut state: Lowering, read source: SourceFile, read facts: B
     let item = node(source, id)
     if arity(item) != 2usize { throw Unsupported(item.span, 2071u32) }
     let present(ty) = fact_type(mut types, facts, id) else { throw Unsupported(item.span, 2072u32) }
-    let spelled = operator_text(source, item)
+    let spelled = optional_operator(source, item)
     if let present(binding) = binding_of(facts, id) {
         let op_target: frontend.FunctionId? = match binding {
             Binding.Function(found) | Binding.ValueReceiverCall(found) | Binding.EnumComparison(found) => present(found),
@@ -357,11 +357,11 @@ pub parent fn binary(mut state: Lowering, read source: SourceFile, read facts: B
         }
     }
     let left = try expression(mut state, source, facts, context, mut types, child(source.syntax, item, 0usize))
-    if spelled.as_slice() == b"&&" || spelled.as_slice() == b"||" {
+    if let present(Operator.ShortAnd | Operator.ShortOr) = spelled {
         let more = state.block()
         let done = state.block()
         let first = state.current + 0usize
-        let both = spelled.as_slice() == b"&&"
+        let both = if let present(Operator.ShortAnd) = spelled { true } else { false }
         state.terminate(BorrowExit.Branch, present(left), if both { more } else { done }, if both { done } else { more },
             item.span)
         state.enter(more)

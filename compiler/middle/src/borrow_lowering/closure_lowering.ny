@@ -1,36 +1,62 @@
 import alloc.vec.List
 import nylon_foundation.Span
-import nylon_frontend.{ BodyFacts, SourceFile }
+import nylon_frontend.{ Binding, BodyFacts, SourceFile }
 import nylon_ir.borrow_ir.{ BorrowBlock, BorrowExit, BorrowFunction, BorrowLocal, BorrowOp, BorrowValue, Place, Projection, ValueAccess, WithinFlow }
 import nylon_syntax.{ NodeId, NodeKind }
 import nylon_types.{ DataType }
 import nylon_types.store.records.{ AggregateKind, ParameterMode, TypeId }
-import super.super.{ child }
+import super.super.{ Operator, child, optional_operator }
 import super.{ Context, LoopTargets, Lowering, Named, Parameter, Signature, Unsupported }
 import super.builtin_calls.{ name_use_type, pattern_names, typed_within, used_names }
 import super.dispatch_lowering.{ expression }
 import super.operator_lowering.{ literal }
 import super.pattern_lowering.{ leave, pattern_bind }
 import super.place_lowering.{ fact_type, primitive_annotation }
-import super.signature_building.{ arity, canonical, node, operator_text, reference, text, type_id }
+import super.signature_building.{ arity, canonical, node, reference, text, type_id }
 import super.view_tracking.{ argument }
+
+fn copy_signature(read signature: Signature): Signature {
+    var parameters = List<Parameter>()
+    for parameter in signature.parameters.as_slice() {
+        parameters.push(Parameter(parameter.name.as_slice().to_vec(), parameter.ty, parameter.mode))
+    }
+    Signature(take parameters, signature.result, signature.error, signature.has_receiver, signature.variadic)
+}
+
+fn closure_references(read source: SourceFile, read facts: BodyFacts, root: NodeId): List<u32> {
+    var pending = List<NodeId>()
+    pending.push(root)
+    var references = List<u32>()
+    while let present(current) = pending.pop() {
+        if let present(fact) = facts.expression(current), let present(Binding.ClosureCall(target)) = fact.binding,
+            !references.contains(target.index) {
+            references.push(target.index)
+        }
+        let item = node(source, current)
+        for index in 0usize..arity(item) { pending.push(child(source.syntax, item, index)) }
+    }
+    references
+}
 
 pub parent fn closure(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, read context: Context, mut types: nylon_types.TypeStore, id: NodeId): BorrowValue throws Unsupported {
     let item = node(source, id)
     if arity(item) == 0usize { throw Unsupported(item.span, 1352u32) }
+    let local_closure = if let present(fact) = facts.expression(id),
+        let present(Binding.Closure(_, _, _)) = fact.binding { true } else { false }
     // A function literal the body's facts never typed was checked as a function of its own; here it
     // is only a function value, which holds no loan of this body.
     if facts.expression(id).is_none() && facts.expression(child(source.syntax, item, arity(item) - 1usize)).is_none() {
-        return state.emit(BorrowOp.Constant, TypeId.unknown(), ValueAccess.Owned, List<BorrowValue>(), none, item.span)
+        return state.emit(BorrowOp.Constant, fact_type(mut types, facts, id).or(TypeId.unknown()), ValueAccess.Owned, List<BorrowValue>(), none, item.span)
     }
     let body_id = child(source.syntax, item, arity(item) - 1usize)
     // A literal handed to a generic callable (`stream_state(cell, fn(): T { ... })`) gets a function
-    // of its own, whose facts hold its body; this body typed only the literal itself.
-    if !typed_within(source, facts, body_id) {
+    // of its own, whose facts hold its body; this body typed only the literal itself. A named
+    // local closure still needs a call target even when its empty body has no descendant facts.
+    if !local_closure && !typed_within(source, facts, body_id) {
         if std.env.var_os(std.ffi.os_str_from_text("NYLON_LOWERING_NOTES")).is_present() {
             std.io.eprint(f"nylon: note: function literal checked on its own at {item.span.begin}\n")
         }
-        return state.emit(BorrowOp.Constant, TypeId.unknown(), ValueAccess.Owned, List<BorrowValue>(), none, item.span)
+        return state.emit(BorrowOp.Constant, fact_type(mut types, facts, id).or(TypeId.unknown()), ValueAccess.Owned, List<BorrowValue>(), none, item.span)
     }
     var taking = false
     var parameter_list: NodeId? = none
@@ -39,8 +65,7 @@ pub parent fn closure(mut state: Lowering, read source: SourceFile, read facts: 
         let part_id = child(source.syntax, item, index)
         let part = node(source, part_id)
         if part.kind.is(NodeKind.Modifier) {
-            let spelled = text(source, part.span)
-            if spelled.as_slice() == b"take" { taking = true }
+            if let present(Operator.Take) = optional_operator(source, part) { taking = true }
         }
         if part.kind.is(NodeKind.Parameters) {
             parameter_list = present(part_id)
@@ -129,8 +154,13 @@ pub parent fn closure(mut state: Lowering, read source: SourceFile, read facts: 
             }
             let present(found) = typed else { throw Unsupported(parameter.span, 1420u32) }
             var ty = found
-            let spelled = operator_text(source, parameter)
-            var mode = if spelled.as_slice() == b"read" { ParameterMode.Read } else if spelled.as_slice() == b"mut" { ParameterMode.Mut } else if spelled.as_slice() == b"take" { ParameterMode.Take } else { ParameterMode.Value }
+            let spelled = optional_operator(source, parameter)
+            var mode = match spelled {
+                present(Operator.Read) => ParameterMode.Read,
+                present(Operator.Mut) => ParameterMode.Mut,
+                present(Operator.Take) => ParameterMode.Take,
+                _ => ParameterMode.Value
+            }
             if reference(mode) && types.is_view(ty) { ty = types.view(ty).payload } else if reference(mode) { mode = ParameterMode.Value }
             let pattern = child(source.syntax, parameter, 0usize)
             let name = text(source, node(source, pattern).span)
@@ -165,7 +195,23 @@ pub parent fn closure(mut state: Lowering, read source: SourceFile, read facts: 
     var scopes = List<usize>()
     scopes.push(0usize)
     let base = state.closure_base + state.closures.len()
-    var child_state = Lowering(take function, 0usize, true, take scopes, take visible, List<LoopTargets>(), parameters.len() as u32, state.depth + 1usize, false, TypeId.unknown(), List<BorrowFunction>(), base, List<u32>(), List<usize>(), List<Signature>(), none)
+    var closure_nodes = List<u32>()
+    var closure_indices = List<usize>()
+    var closure_signatures = List<Signature>()
+    let references = closure_references(source, facts, body_id)
+    for referenced in references.as_slice() {
+        for index in 0usize..state.closure_nodes.len() {
+            if state.closure_nodes[index] == referenced {
+                let closure_node = state.closure_nodes[index]
+                let closure_index = state.closure_indices[index]
+                closure_nodes.push(closure_node)
+                closure_indices.push(closure_index)
+                closure_signatures.push(copy_signature(state.closure_signatures[index]))
+                break
+            }
+        }
+    }
+    var child_state = Lowering(take function, 0usize, true, take scopes, take visible, List<LoopTargets>(), parameters.len() as u32, state.depth + 1usize, false, TypeId.unknown(), List<BorrowFunction>(), base, take closure_nodes, take closure_indices, take closure_signatures, none)
     let _ = child_state.block()
     for index in 0usize..patterns.len() {
         let pattern = node(source, patterns[index])

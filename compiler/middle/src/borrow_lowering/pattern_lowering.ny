@@ -5,13 +5,13 @@ import nylon_frontend as frontend
 import nylon_ir.borrow_ir.{ BorrowExit, BorrowOp, BorrowValue, Place, Projection, ValueAccess }
 import nylon_syntax.{ NodeId, NodeKind, SyntaxNode }
 import nylon_types.store.records.{ ParameterMode, TypeId }
-import super.super.{ child }
+import super.super.{ Operator, child, optional_operator }
 import super.{ Context, LoopTargets, Lowering, Unsupported }
 import super.dispatch_lowering.{ expression }
 import super.operator_lowering.{ merge }
 import super.place_lowering.{ binding_of, compare, element_of, fact_type, field_index, literal_value, lower_place, nullable_pointer_variant, pattern_parts, pointer_branch, through_views, variant_branch, variant_index }
 import super.program.{ note_type }
-import super.signature_building.{ arity, node, operator_text, text, type_id, view_like }
+import super.signature_building.{ arity, node, text, type_id, view_like }
 import super.view_tracking.{ borrowed_operand }
 
 // The sub-patterns of a variant, tuple or product pattern and the places they match.
@@ -311,11 +311,15 @@ pub parent fn condition_chain(mut state: Lowering, read source: SourceFile, read
 pub parent fn matching(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, read context: Context, mut types: nylon_types.TypeStore, id: NodeId): BorrowValue throws Unsupported {
     let item = node(source, id)
     let subject_id = child(source.syntax, item, 0usize)
-    var spelled = operator_text(source, item)
-    if spelled.is_empty() && node(source, subject_id).kind.is(NodeKind.Unary) {
-        spelled = operator_text(source, node(source, subject_id))
+    var spelled = optional_operator(source, item)
+    if spelled.is_none() && node(source, subject_id).kind.is(NodeKind.Unary) {
+        spelled = optional_operator(source, node(source, subject_id))
     }
-    let mode = if spelled.as_slice() == b"take" { ParameterMode.Take } else if spelled.as_slice() == b"mut" { ParameterMode.Mut } else { ParameterMode.Read }
+    let mode = match spelled {
+        present(Operator.Take) => ParameterMode.Take,
+        present(Operator.Mut) => ParameterMode.Mut,
+        _ => ParameterMode.Read
+    }
     let taking = if let ParameterMode.Take = mode { true } else { false }
     var subject = Place.of_local(0usize)
     // A match on an optional cell (`match unsafe { read *cell.get() }`) reads the cell's payload

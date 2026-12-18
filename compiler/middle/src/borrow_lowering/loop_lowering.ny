@@ -4,13 +4,13 @@ import nylon_ir.borrow_ir.{ BorrowExit, BorrowOp, BorrowValue, Place, Projection
 import nylon_syntax.{ NodeId, NodeKind }
 import nylon_types.{ DataType }
 import nylon_types.store.records.{ AggregateKind, ParameterMode, TypeId }
-import super.super.{ child }
+import super.super.{ Operator, child, optional_operator }
 import super.{ Context, LoopTargets, Lowering, Unsupported }
 import super.builtin_calls.{ name_use_type }
 import super.dispatch_lowering.{ expression }
 import super.pattern_lowering.{ close_loop, label_text, pattern_bind }
 import super.place_lowering.{ binding_of, element_of, fact_type, lower_place, through_views }
-import super.signature_building.{ arity, fat_pair, node, operator_text, text }
+import super.signature_building.{ arity, fat_pair, node, text }
 import super.view_tracking.{ borrowed_operand, consuming_sequence }
 
 // `for pattern in sequence`: a borrowed sequence stays borrowed for the loop.
@@ -39,7 +39,7 @@ pub parent fn iterate(mut state: Lowering, read source: SourceFile, read facts: 
         var consumed: usize? = none
         var place = Place.of_local(0usize)
         let exclusive_seq = (node(source, sequence_id).kind.is(NodeKind.Unary) &&
-            operator_text(source, node(source, sequence_id)).as_slice() == b"mut") ||
+            (if let present(Operator.Mut) = optional_operator(source, node(source, sequence_id)) { true } else { false })) ||
             !facts.mutable_argument(sequence_id).is_none()
         if consuming_sequence(source, sequence_id) {
             let taken = try expression(mut state, source, facts, context, mut types, sequence_id)

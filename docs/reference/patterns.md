@@ -34,6 +34,10 @@ Every possible input must be covered. A guarded arm contributes no unconditional
 
 A failed guard leaves the value available to subsequent arms. A guard cannot consume a payload needed by a later arm. Remaining initialized owned fields follow ordinary [cleanup](cleanup.md).
 
+In a struct variant pattern such as `Message.Data { bytes: bound }`, `bytes` is the field label and `bound` is the binding. A non-copyable `bound` can be read by `match value`; moving it requires `match take value`.
+
+Struct variant fields can bind under their own names or with `field: name`. With `match mut`, those bindings are writable; an ordinary `match` does not make them writable.
+
 ## Destructuring
 
 `let (x, y) = pair` binds both tuple elements. `name @ pattern` names the matched value while testing a subpattern. A slice pattern may contain one rest, as in `[first, middle @ .., last]`. That pattern requires at least two elements.

@@ -7,7 +7,7 @@ import nylon_ir.borrow_views.{ view_paths }
 import nylon_syntax.{ NodeId, NodeKind }
 import nylon_types.{ DataType, ProductId }
 import nylon_types.store.records.{ AggregateKind, ParameterMode, TypeId }
-import super.super.{ child }
+import super.super.{ Operator, child, optional_operator }
 import super.{ Context, Lowering, Parameter, Signature, Unsupported }
 import super.closure_lowering.{ placeholder }
 import super.dispatch_lowering.{ expression }
@@ -15,7 +15,7 @@ import super.invocations.{ call }
 import super.operator_lowering.{ merge }
 import super.pattern_lowering.{ construct_variant }
 import super.place_lowering.{ binding_of, fact_type, lower_place, variant_branch }
-import super.signature_building.{ arity, erased_only, fat_pair, holds_payload, mentions_parameter, node, operator_text, reference, remap_cell_type, text, type_id }
+import super.signature_building.{ arity, erased_only, fat_pair, holds_payload, mentions_parameter, node, reference, remap_cell_type, text, type_id }
 import super.view_tracking.{ borrowed_operand, static_views_only }
 
 // `a.b.c` whose root name is not a local is a module or type path such as
@@ -371,7 +371,15 @@ fn is_shadowed(read shadowed: List<List<u8>>, read name: [u8]): bool {
 
 fn mutating_receiver(read facts: BodyFacts, read context: Context, id: NodeId): bool {
     let present(binding) = binding_of(facts, id) else { return false }
-    let present(target) = (match binding { Binding.ValueReceiverCall(found) => present(found), _ => none }) else { return false }
+    let present(target) = (match binding {
+        Binding.ValueReceiverCall(found) => present(found),
+        Binding.ClosureCall(closure) => {
+            if let present(fact) = facts.expression(closure),
+                let present(Binding.Closure(true, _, _)) = fact.binding { return true }
+            return false
+        },
+        _ => none
+    }) else { return false }
     if target.module_index >= context.offsets.len() { return false }
     let index = context.offsets[target.module_index] + target.index
     if index >= context.signatures.len() || context.signatures[index].parameters.is_empty() { return false }
@@ -449,8 +457,8 @@ pub parent fn used_names(read source: SourceFile, read facts: BodyFacts, read co
         shadowed.truncate(mark)
         return
     }
-    let spelled = operator_text(source, item)
-    let exclusive = item.kind.is(NodeKind.Unary) && spelled.as_slice() == b"mut"
+    let spelled = optional_operator(source, item)
+    let exclusive = item.kind.is(NodeKind.Unary) && (if let present(Operator.Mut) = spelled { true } else { false })
     let inherits = item.kind.is(NodeKind.Field) || item.kind.is(NodeKind.Index) || item.kind.is(NodeKind.Group)
     let mutates_base = item.kind.is(NodeKind.Call) && mutating_receiver(facts, context, id)
     for index in 0usize..arity(item) {

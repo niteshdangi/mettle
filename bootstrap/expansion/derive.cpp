@@ -37,8 +37,18 @@ std::string identifier(const std::string &name) {
 }
 
 bool mentions(const TypeSyntax &type, const std::string &name) {
-  if (type.name == name || (type.nested && mentions(*type.nested, name)))
+  if (type.form == TypeForm::Named && type.name == name)
     return true;
+  if (type.nested && mentions(*type.nested, name))
+    return true;
+  // The subject and interface of a projection are not the field type. Their
+  // own obligations do not establish a witness for the projected field.
+  if (type.form == TypeForm::Projection) {
+    for (const auto &argument : type.arguments)
+      if (argument.type && mentions(*argument.type, name))
+        return true;
+    return false;
+  }
   for (const auto &element : type.elements)
     if (mentions(element, name))
       return true;

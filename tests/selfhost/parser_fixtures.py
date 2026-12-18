@@ -186,7 +186,16 @@ def run_parser_fixtures(evidence, executable, native, directory, run, source, se
                 assert re.search(message, line), result.stderr
         entry.write_text("import std.{fs};\nfn main(): i32 { 0 }\n")
         actual = run([native, "check", str(app)], 1)
-        assert f"{entry}:1:8: error[feature]" in actual.stderr and "has not mounted" in actual.stderr, actual.stderr
+        assert f"{entry}:1:13: error[name]" in actual.stderr and "'std::fs'" in actual.stderr, actual.stderr
+        entry.write_text("import std.fs as alias;\nfn main(): i32 { 0 }\n")
+        actual = run([native, "check", str(app)], 1)
+        assert f"{entry}:1:1: error[name]" in actual.stderr and "'std::fs'" in actual.stderr, actual.stderr
+        entry.write_text("import alloc.{missing};\nfn main(): i32 { 0 }\n")
+        actual = run([native, "check", str(app)], 1)
+        assert f"{entry}:1:15: error[name]" in actual.stderr and "'alloc::missing'" in actual.stderr, actual.stderr
+        entry.write_text("import std.*;\nfn main(): i32 { 0 }\n")
+        actual = run([native, "check", str(app)], 1)
+        assert f"{entry}:1:1: error[name]" in actual.stderr and "'std'" in actual.stderr, actual.stderr
         entry.write_text("import mathlib.{Widget as Imported};\n"
                          "copy type Wrapper { imported: Imported; qualified: mathlib.Widget }\n"
                          "fn main(): i32 { 0 }\n")
@@ -220,6 +229,10 @@ def run_parser_fixtures(evidence, executable, native, directory, run, source, se
             run([tool, "check", str(entry), *options])
             run([tool, "build", str(entry), "-o", str(output), *options], env=llvm_env)
             run([str(output)], 42)
+
+        entry.write_text("import std.{value, missing};\nfn main(): i32 { 0 }\n")
+        actual = run([native, "check", str(entry), *options], 1)
+        assert f"{entry}:1:20: error[name]" in actual.stderr and "'std::missing'" in actual.stderr, actual.stderr
 
         root.write_text("pub import core.answer as item;\nimport core.values as item;\n")
         entry.write_text("fn main(): i32 { std.item() }\n")
@@ -611,12 +624,49 @@ def run_parser_fixtures(evidence, executable, native, directory, run, source, se
         run(command + ["--profile", "release", "--overflow-checks", "on"], env=llvm_env)
         checked = output.read_text()
         assert "@llvm.sadd.with.overflow.i32" in checked and "@nylon_rt_panic" in checked, checked
-        result = run(command, 1, env={**llvm_env, "PATH": ""})
-        assert "cannot verify or publish build output" in result.stderr, result.stderr
+        missing = run(command + ["--cc", str(llvm / "clang++")], 1, env={**llvm_env, "PATH": ""})
+        assert "error[backend]" in missing.stderr and "LLVM verifier 'llvm-as' not found on PATH" in missing.stderr, missing.stderr
+        assert "cannot verify or publish build output" in missing.stderr, missing.stderr
         assert output.read_text() == checked and not list(directory.glob(".nylon-llvm-*.tmp"))
+        native_ir = directory / "scalar.ir"
+        run([native, "build", str(path), "--emit", "ir", "-o", str(native_ir),
+             "--cc", str(directory / "missing-clang")],
+            env={**llvm_env, "PATH": "", "NYLON_RUNTIME": str(directory / "missing.a")})
+        ir = native_ir.read_text()
+        assert ir.startswith("entry @") and "fn @" in ir and "define " not in ir, ir
+        assert not list(directory.glob(".nylon-llvm-*.tmp"))
+        shadow = directory / "verifier-bin"
+        shadow.mkdir()
+        verifier = shadow / "llvm-as"
+        verifier.write_text("#!/bin/sh\nprintf 'fixture verifier failure\\n' >&2\nexit 7\n")
+        verifier.chmod(0o700)
+        shadow_env = {**llvm_env, "PATH": str(shadow)}
+        rejected = run(command, 1, env=shadow_env)
+        assert "fixture verifier failure" in rejected.stderr, rejected.stderr
+        assert "LLVM rejected the generated module" in rejected.stderr and "exit status: 7" in rejected.stderr, rejected.stderr
+        assert output.read_text() == checked and not list(directory.glob(".nylon-llvm-*.tmp"))
+        verifier.chmod(0o600)
+        rejected = run(command, 1, env=shadow_env)
+        assert "error[backend]" in rejected.stderr and "cannot run LLVM verifier 'llvm-as'" in rejected.stderr, rejected.stderr
+        assert output.read_text() == checked and not list(directory.glob(".nylon-llvm-*.tmp"))
+        verifier.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$NYLON_TEST_VERIFIER_ARGS\"\n"
+                            "exec \"$NYLON_TEST_LLVM_AS\" \"$@\"\n")
+        verifier.chmod(0o700)
+        log = directory / "verifier-arguments"
+        shadow_env.update({"NYLON_TEST_LLVM_AS": str(llvm / "llvm-as"),
+                           "NYLON_TEST_VERIFIER_ARGS": str(log)})
+        run(command + ["--cc", str(directory / "missing-clang")], env=shadow_env)
+        args = log.read_text().splitlines()
+        assert len(args) == 2 and args[0] == "--disable-output" and Path(args[1]).name == "module.ll", args
+        assert not Path(args[1]).exists()
+        published = output.read_bytes()
+        object_file = directory / "scalar-verifier.o"
+        run([native, "build", str(path), "--emit", "object", "-o", str(object_file),
+             "--cc", str(llvm / "clang++"), "--no-cache"], env=shadow_env)
+        assert object_file.read_bytes() and output.read_bytes() == published
         path.write_text("fn main(): i32 { match 1 { _ => 0 } }\n")
         result = run(command, 1, env=llvm_env)
-        assert "error[feature]" in result.stderr and output.read_text() == checked, result.stderr
+        assert "error[feature]" in result.stderr and output.read_bytes() == published, result.stderr
         evidence["cases"].append({"name": "build-scalar-llvm"})
     if selected("build-native-object-layout"):
         path = source("build-native-object-layout",

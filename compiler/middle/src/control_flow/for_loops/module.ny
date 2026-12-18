@@ -5,7 +5,7 @@ import nylon_frontend as frontend
 import nylon_ir.{ Arithmetic, Bitwise, Comparison, Edge, ExtOp, Instruction, Operation, Terminator }
 import nylon_syntax.{ NodeId, NodeKind, Parsed }
 import nylon_types.{ DataType, FieldType, Pointee, PointerAccess, Scalar, SliceBacking, SliceElement }
-import super.super.{ Builder, LoopFrame, LoweringError, UnsupportedReason, Value, Work, child, find_local_slot_in_subtree, find_local_type_in_subtree, lower, operator, owns_value, value_type }
+import super.super.{ Builder, LoopFrame, LoweringError, Operator, UnsupportedReason, Value, Work, child, find_local_slot_in_subtree, find_local_type_in_subtree, lower, operator, owns_value, value_type }
 import super.super.patterns.{ field_data_type, lower_tuple_pattern }
 import nylon_frontend.{ source_file }
 import nylon_ir.{ FunctionId, Shift }
@@ -777,7 +777,7 @@ internal fn lower_for_start<region r>(mut builder: Builder<region r>, read sourc
                 body_ty
             } else { mut_elem_dt }
             list_elem = present(elem_dt)
-            list_elem_mut = range.kind.is(NodeKind.Unary) && (try operator(source, range)) == b"mut"
+            list_elem_mut = range.kind.is(NodeKind.Unary) && (try operator(source, range)).is(Operator.Mut)
             if let present(r) = base.root, owns_value(checked, builder.types, elem_dt) {
                 var in_local = false
                 for lb in builder.locals.as_slice() {
@@ -876,7 +876,7 @@ internal fn lower_for_start<region r>(mut builder: Builder<region r>, read sourc
             present((bytes_val, none))
         } else { throw LoweringError.Inconsistent(range.span) }
     } else { none }
-    let inclusive = array.is_none() && (try operator(source, range)) == b"..="
+    let inclusive = array.is_none() && (try operator(source, range)).is(Operator.InclusiveRange)
     let upper = try builder.pop_value(at)
     let lower = try builder.pop_value(at)
     let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(at) }

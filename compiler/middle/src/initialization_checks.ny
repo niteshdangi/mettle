@@ -8,7 +8,7 @@ import nylon_types.store.records.{ TypeField, TypeId }
 import super.borrow_lowering.program.{ enrich_async_coro_fields, lower_borrow_program_with_reused, restore_async_coro_fields }
 import nylon_ir.borrow_effects.FunctionEffects
 import nylon_ir.borrow_loans.{ check_program_with_summaries }
-import super.{ BorrowSummaryCache, LoweringError }
+import super.{ BorrowGap, BorrowSummaryCache, LoweringError }
 import super.function_lowering.{ lower_function }
 import super.value_helpers.{ borrow_message }
 
@@ -35,16 +35,33 @@ pub fn check_initialization(read sources: List<SourceModule>, mut checked: List<
     let _ = try check_initialization_with_queries(sources, mut checked, empty_reused, empty_specs, empty_cache, false)
 }
 
+// Records independent failures before throwing the first initialization failure, or the first borrow failure.
+pub fn check_initialization_reporting(read sources: List<SourceModule>, mut checked: List<CheckedModule>,
+    mut reported: List<LoweringError>): Unit throws LoweringError {
+    let empty_reused = Set<(usize, usize)>()
+    let empty_specs = Map<(usize, usize), (usize, bool, usize, List<(usize, usize, usize)>)>()
+    let empty_cache = BorrowSummaryCache.new()
+    let _ = try check_initialization_impl(sources, mut checked, empty_reused, empty_specs, empty_cache, false, true, mut reported)
+}
+
 pub fn check_initialization_with_queries(read sources: List<SourceModule>, mut checked: List<CheckedModule>,
     read reused_fns: Set<(usize, usize)>,
     read spec_keys_by_fn: Map<(usize, usize), (usize, bool, usize, List<(usize, usize, usize)>)>,
     read prev_summaries: BorrowSummaryCache, record_summaries: bool = true): BorrowSummaryCache throws LoweringError {
+    var reported = List<LoweringError>()
+    try check_initialization_impl(sources, mut checked, reused_fns, spec_keys_by_fn, prev_summaries, record_summaries, false, mut reported)
+}
+
+fn check_initialization_impl(read sources: List<SourceModule>, mut checked: List<CheckedModule>,
+    read reused_fns: Set<(usize, usize)>,
+    read spec_keys_by_fn: Map<(usize, usize), (usize, bool, usize, List<(usize, usize, usize)>)>,
+    read prev_summaries: BorrowSummaryCache, record_summaries: bool, report_gaps: bool,
+    mut reported: List<LoweringError>): BorrowSummaryCache throws LoweringError {
     let arrays = static_array_ids(checked)
     var store = if checked.is_empty() { nylon_types.TypeStore.new() }
         else { core.mem.replace(mut checked[0usize].types, nylon_types.TypeStore.new()) }
     var first_error: LoweringError? = none
-    // With NYLON_LOWERING_NOTES set, keep going after a failed function so one run lists every one.
-    let keep_going = std.env.var_os(std.ffi.os_str_from_text("NYLON_LOWERING_NOTES")).is_present()
+    let keep_going = report_gaps || std.env.var_os(std.ffi.os_str_from_text("NYLON_LOWERING_NOTES")).is_present()
     for index in 0usize..checked.len() {
         let facts = read checked[index]
         for function in 0usize..facts.bodies.len() {
@@ -57,12 +74,14 @@ pub fn check_initialization_with_queries(read sources: List<SourceModule>, mut c
                     success(lowered) => {
                         if let failure(error) = capture nylon_ir.verify_result_initialization(lowered, checked[id.module_index].products[id.index].fields.len()) {
                             report_lowering_error(sources, LoweringError.Invalid(error))
+                            if report_gaps { reported.push(LoweringError.Invalid(error)) }
                             if first_error.is_none() { first_error = present(LoweringError.Invalid(error)) }
                             if !keep_going { break }
                         }
                     },
                     failure(error) => {
                         report_lowering_error(sources, error)
+                        if report_gaps { let copied = error; reported.push(copied) }
                         if first_error.is_none() { first_error = present(error) }
                         if !keep_going { break }
                     }
@@ -70,6 +89,7 @@ pub fn check_initialization_with_queries(read sources: List<SourceModule>, mut c
             } else if body.has_place_takes() {
                 if let failure(error) = take capture lower_function(sources, index, body, signature, checked, mut store, arrays, none, closure_env) {
                     report_lowering_error(sources, error)
+                    if report_gaps { let copied = error; reported.push(copied) }
                     if first_error.is_none() { first_error = present(error) }
                     if !keep_going { break }
                 }
@@ -81,13 +101,13 @@ pub fn check_initialization_with_queries(read sources: List<SourceModule>, mut c
     if let present(error) = first_error {
         // Keep going into the borrow pass too, so its rejections show in the same run.
         if keep_going {
-            if let failure(borrow) = take capture report_borrows_with_queries(sources, mut checked, reused_fns, spec_keys_by_fn, prev_summaries, false) {
+            if let failure(borrow) = take capture report_borrows_with_queries(sources, mut checked, reused_fns, spec_keys_by_fn, prev_summaries, false, report_gaps, mut reported) {
                 report_lowering_error(sources, borrow)
             }
         }
         throw error
     }
-    try report_borrows_with_queries(sources, mut checked, reused_fns, spec_keys_by_fn, prev_summaries, record_summaries)
+    try report_borrows_with_queries(sources, mut checked, reused_fns, spec_keys_by_fn, prev_summaries, record_summaries, report_gaps, mut reported)
 }
 
 // Runs the borrow IR checker. Both `check` and `lower` invoke this so semantic
@@ -96,7 +116,8 @@ internal fn report_borrows(read sources: List<SourceModule>, mut checked: List<C
     let empty_reused = Set<(usize, usize)>()
     let empty_specs = Map<(usize, usize), (usize, bool, usize, List<(usize, usize, usize)>)>()
     let empty_cache = BorrowSummaryCache.new()
-    let _ = try report_borrows_with_queries(sources, mut checked, empty_reused, empty_specs, empty_cache, false)
+    var reported = List<LoweringError>()
+    let _ = try report_borrows_with_queries(sources, mut checked, empty_reused, empty_specs, empty_cache, false, false, mut reported)
 }
 
 // Hands the type store back to the first module after borrow analysis. Every exit of the analysis
@@ -111,11 +132,12 @@ fn return_store(mut checked: List<CheckedModule>, take saved: List<(TypeId, List
 internal fn report_borrows_with_queries(read sources: List<SourceModule>, mut checked: List<CheckedModule>,
     read reused_fns: Set<(usize, usize)>,
     read spec_keys_by_fn: Map<(usize, usize), (usize, bool, usize, List<(usize, usize, usize)>)>,
-    read prev_summaries: BorrowSummaryCache, record_summaries: bool): BorrowSummaryCache throws LoweringError {
+    read prev_summaries: BorrowSummaryCache, record_summaries: bool, report_gaps: bool,
+    mut reported: List<LoweringError>): BorrowSummaryCache throws LoweringError {
     if checked.is_empty() { return BorrowSummaryCache.new() }
     var store = core.mem.replace(mut checked[0usize].types, nylon_types.TypeStore.new())
     let coro_saved = enrich_async_coro_fields(sources, checked, mut store)
-    var gaps = List<Span>()
+    var gaps = List<BorrowGap>()
     var offsets = List<usize>()
     var program = lower_borrow_program_with_reused(sources, checked, mut store, mut gaps, reused_fns, mut offsets)
     var cached_summaries = List<FunctionEffects?>()
@@ -148,17 +170,23 @@ internal fn report_borrows_with_queries(read sources: List<SourceModule>, mut ch
     }
     if remap_failed {
         return_store(mut checked, take coro_saved, take store)
+        if report_gaps { reported.push(LoweringError.SummaryRemapMiss) }
         throw LoweringError.SummaryRemapMiss
     }
     var out_summaries = List<FunctionEffects>()
     let errors = check_program_with_summaries(mut program, store, cached_summaries, mut out_summaries)
     for index in 0usize..gaps.len() {
-        report_lowering_issue(sources, "borrow checker cannot translate this yet", 0u32, gaps[index])
+        report_lowering_issue(sources, "borrow checker cannot translate this yet", gaps[index].code(), gaps[index].span)
+        if report_gaps { record_gap(mut reported, gaps[index]) }
     }
     if !errors.is_empty() {
         return_store(mut checked, take coro_saved, take store)
-        // With NYLON_LOWERING_NOTES set, list every rejection, not only the first, so one run
-        // shows all of them; the first is still the error thrown.
+        if report_gaps {
+            for index in 0usize..errors.len() {
+                reported.push(LoweringError.Borrow(errors[index].span, errors[index].violation))
+            }
+        }
+        // The legacy notes list the other rejections; the first is still the error thrown.
         if std.env.var_os(std.ffi.os_str_from_text("NYLON_LOWERING_NOTES")).is_present() {
             for index in 1usize..errors.len() {
                 report_lowering_error(sources, LoweringError.Borrow(errors[index].span, errors[index].violation))
@@ -191,6 +219,15 @@ internal fn report_borrows_with_queries(read sources: List<SourceModule>, mut ch
     take next_cache
 }
 
+internal fn record_gap(mut reported: List<LoweringError>, gap: BorrowGap): Unit {
+    for index in 0usize..reported.len() {
+        if let LoweringError.BorrowGap(previous) = reported[index],
+            previous.span.source == gap.span.source && previous.span.begin == gap.span.begin && previous.span.end == gap.span.end &&
+            previous.kind.is(gap.kind) && previous.module_index == gap.module_index && previous.function_index == gap.function_index { return }
+    }
+    reported.push(LoweringError.BorrowGap(gap))
+}
+
 // Prints one lowering failure with its line and source text, so a run can list them all.
 internal fn report_lowering_issue(read sources: List<SourceModule>, read kind: Text, code: u32, span: Span): Unit {
     // Opt-in, so ordinary diagnostics stay unchanged: set NYLON_LOWERING_NOTES.
@@ -217,14 +254,26 @@ internal fn print_issue(read sources: List<SourceModule>, read kind: Text, code:
     std.io.eprint(f"nylon: note: {kind} ({code}) at source {span.source} line {line}: {text}\n")
 }
 
+fn summary_span(read sources: List<SourceModule>): Span {
+    if sources.is_empty() { return Span(0u32, 0u32, 0u32) }
+    let file = sources[0usize].file
+    if file < sources.len(), let present(source) = sources[file].content.as_view() {
+        let parsed = read source.syntax
+        if let present(root) = parsed.root, (root.index as usize) < parsed.nodes.len() {
+            return parsed.nodes[root.index as usize].span
+        }
+    }
+    Span(file as u32, 0u32, 0u32)
+}
+
 internal fn report_lowering_error(read sources: List<SourceModule>, error: LoweringError): Unit {
     match error {
         LoweringError.Inconsistent(span) => report_lowering_issue(sources, "inconsistent lowering facts", 0u32, span),
         LoweringError.Unsupported(span, reason) => report_lowering_issue(sources, reason.message(), 0u32, span),
         LoweringError.Invalid(issue) => report_lowering_issue(sources, "invalid IR", issue.violation as u32, issue.span),
         LoweringError.Borrow(span, violation) => report_lowering_issue(sources, borrow_message(violation), 0u32, span),
-        LoweringError.BorrowGap(span) => report_lowering_issue(sources, "borrow checker gap", 0u32, span),
-        LoweringError.SummaryRemapMiss => print_issue(sources, "cached borrow summaries no longer match the program", 0u32, Span(0u32, 0u32, 0u32)),
+        LoweringError.BorrowGap(gap) => report_lowering_issue(sources, "borrow checker gap", gap.code(), gap.span),
+        LoweringError.SummaryRemapMiss => print_issue(sources, "cached borrow summaries no longer match the program", 0u32, summary_span(sources)),
         LoweringError.DelayedBinding(span, _) => report_lowering_issue(sources, "invalid delayed initialization", 0u32, span),
         LoweringError.Uninitialized(span) => report_lowering_issue(sources, "uninitialized value", 0u32, span)
     }

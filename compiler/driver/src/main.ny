@@ -7,7 +7,7 @@ import alloc.hash_map.Map
 import alloc.string.{ String, from_text }
 import core.clone.Clone
 import core.text.Text
-import nylon_syntax.{ Kind, Token, tokenize, parse, parse_expanded, node_name }
+import nylon_syntax.{ Kind, NodeKind, Parsed, SyntaxNode, Token, tokenize, parse, parse_expanded, node_name }
 import nylon_syntax.macros.Origin
 import nylon_syntax.reference_kind
 import nylon_foundation.{ Phase, Diagnostics, SOURCE_BYTES, Span, invalid_utf8 }
@@ -24,6 +24,7 @@ module doc_command;
 module lsp_command;
 module lint_command;
 module serve_command;
+module host_tools;
 module sources;
 module artifacts;
 module build_command;
@@ -324,10 +325,48 @@ pub fn default_library_dir(): path.PathBuf {
     }
 }
 
+fn standalone_function(read bytes: [u8], read syntax: Parsed, item: SyntaxNode): bool {
+    if !item.kind.is(NodeKind.Function) { return false }
+    for index in item.children.begin..item.children.end {
+        let id = syntax.children[index as usize]
+        let candidate = syntax.nodes[id.index as usize]
+        if !candidate.kind.is(NodeKind.Name) { continue }
+        let token = syntax.tokens[candidate.tokens.begin as usize]
+        if let present(name) = token.identifier(bytes), name.as_slice() == b"main" { return true }
+        return false
+    }
+    false
+}
+
+fn standalone_main(read loaded: PackageSources): bool {
+    let file = source_file(loaded.sources, 0usize)
+    let syntax = read file.syntax
+    for active in loaded.sources[0usize].items.as_slice() {
+        let item = syntax.nodes[active.id.index as usize]
+        if standalone_function(file.bytes, syntax, item) { return true }
+        if !item.kind.is(NodeKind.Foreign) { continue }
+        for index in item.children.begin..item.children.end {
+            let id = syntax.children[index as usize]
+            let member = syntax.nodes[id.index as usize]
+            if standalone_function(file.bytes, syntax, member) { return true }
+            if !member.kind.is(NodeKind.Members) { continue }
+            for position in member.children.begin..member.children.end {
+                let child = syntax.children[position as usize]
+                if standalone_function(file.bytes, syntax, syntax.nodes[child.index as usize]) { return true }
+            }
+        }
+    }
+    false
+}
+
+fn standalone_entry(read loaded: PackageSources, entryless: bool): bool {
+    !entryless && standalone_main(loaded)
+}
+
 fn check_source(read source: path.Path, read features: List<String>, read library_dir: path.Path,
-    debug_assertions: bool): i32 throws io.Error {
+    debug_assertions: bool, report_gaps: bool, entryless: bool): i32 throws io.Error {
     let present(loaded) = try load_single_graph(source, features, library_dir, debug_assertions) else { return 1 }
-    try check_loaded(loaded, true)
+    try check_loaded(loaded, standalone_entry(loaded, entryless), report_gaps)
 }
 
 fn write_module_error(mut out: List<u8>, read loaded: PackageSources, index: usize, error: CheckError, read detail: Text = ""): Unit throws io.Error {
@@ -339,7 +378,7 @@ fn write_module_error(mut out: List<u8>, read loaded: PackageSources, index: usi
         var description = from_text("")
         diagnostic_names.describe_name(source_file(loaded.sources, file), error, mut description)
         if !description.is_empty() {
-            let shown = CheckError(error.phase, diagnostic_names.owner_position(source_file(loaded.sources, file), error), error.message)
+            let shown = error.at(diagnostic_names.owner_position(source_file(loaded.sources, file), error))
             return try write_check_error(mut out, path.source.as_path(), original, shown, origins, description.as_text())
         }
     }
@@ -381,10 +420,10 @@ fn report_module_error(read loaded: PackageSources, index: usize, error: CheckEr
     1
 }
 
-fn check_loaded(read loaded: PackageSources, executable: bool): i32 throws io.Error {
+fn check_loaded(read loaded: PackageSources, executable: bool, report_gaps: bool): i32 throws io.Error {
     var detail = from_text("")
     var extra = List<ReportedError>()
-    match take capture check_modules_reporting(loaded.sources, loaded.mounts, executable, mut detail, mut extra, loaded.libraries) {
+    match take capture check_modules_reporting(loaded.sources, loaded.mounts, executable, mut detail, mut extra, loaded.libraries, report_gaps) {
         failure(error) => try report_compile_errors(loaded, error, detail.as_text(), extra),
         success(_) => 0
     }
@@ -418,8 +457,8 @@ fn write_compile_error(mut out: List<u8>, read loaded: PackageSources, error: Co
         },
         CompileError.Lower(LoweringError.Borrow(span, _)) => try write_module_error(mut out, loaded, span.source as usize,
             CheckError(CheckPhase.Ownership, span, "borrow check failed")),
-        CompileError.Lower(LoweringError.BorrowGap(span)) => try write_module_error(mut out, loaded, span.source as usize,
-            CheckError(CheckPhase.Feature, span, "borrow checker cannot translate this construct yet")),
+        CompileError.Lower(LoweringError.BorrowGap(gap)) => try write_module_error(mut out, loaded, gap.span.source as usize,
+            CheckError(CheckPhase.Feature, gap.span, "borrow checker cannot translate this construct yet")),
         CompileError.Lower(LoweringError.SummaryRemapMiss) => {
             out.extend_from_slice(b"nylon: error[internal]: cached borrow summaries no longer match the program; clear the query cache and retry\n")
         },
@@ -464,37 +503,47 @@ internal fn format_compile_error(read loaded: PackageSources, error: CompileErro
     take sink
 }
 
-fn check_graph(read graph: PackageGraph, read library_dir: path.Path, debug_assertions: bool): i32 throws io.Error {
+fn check_graph(read graph: PackageGraph, read library_dir: path.Path, debug_assertions: bool, report_gaps: bool): i32 throws io.Error {
     let present(loaded) = try load_graph(graph, library_dir, debug_assertions) else { return 1 }
-    try check_loaded(loaded, !graph.packages[0].is_library)
+    try check_loaded(loaded, !graph.packages[0].is_library, report_gaps)
 }
 
 fn check_input(read source: path.Path, read entry: Text, read options: ResolveOptions, package_options: bool,
-    read library_dir: path.Path, debug_assertions: bool): i32 throws io.Error {
+    read library_dir: path.Path, debug_assertions: bool, report_gaps: bool, entryless: bool): i32 throws io.Error {
     if !package_input(source) {
         if package_options {
             io.eprint("nylon: error[package]: --entry, --no-default-features, --registry, --locked, --offline and --frozen need a package directory or nylon.pkg\n")
             return 2
         }
-        return try check_source(source, options.features, library_dir, debug_assertions)
+        return try check_source(source, options.features, library_dir, debug_assertions, report_gaps, entryless)
     }
-    if source.is_dir() { return try check_package(source, entry, options, library_dir, debug_assertions) }
+    if entryless { return invalid_entryless() }
+    if source.is_dir() { return try check_package(source, entry, options, library_dir, debug_assertions, report_gaps) }
     if let present(parent) = source.parent() {
-        if !parent.as_os_str().is_empty() { return try check_package(parent, entry, options, library_dir, debug_assertions) }
+        if !parent.as_os_str().is_empty() { return try check_package(parent, entry, options, library_dir, debug_assertions, report_gaps) }
     }
-    try check_package(path.path_from_text("."), entry, options, library_dir, debug_assertions)
+    try check_package(path.path_from_text("."), entry, options, library_dir, debug_assertions, report_gaps)
 }
 
 fn check_package(read directory: path.Path, read entry: Text, read options: ResolveOptions,
-    read library_dir: path.Path, debug_assertions: bool): i32 throws io.Error {
+    read library_dir: path.Path, debug_assertions: bool, report_gaps: bool): i32 throws io.Error {
     match take capture resolve_with(directory, entry, options) {
-        success(graph) => { try check_graph(graph, library_dir, debug_assertions) },
+        success(graph) => { try check_graph(graph, library_dir, debug_assertions, report_gaps) },
         failure(error) => { try report_package_error(error) }
     }
 }
 
 fn check_usage(): i32 {
-    io.eprint("usage: nylon check [INPUT] [--standalone] [--target TRIPLE] [--profile debug|release] [--library-dir PATH] [--entry NAME] [--features a,b] [--no-default-features] [--registry PATH] [--cache-dir PATH] [--locked|--offline|--frozen]\n")
+    io.eprint("usage: nylon check [INPUT] [--standalone] [--entryless|--no-entry] [--target TRIPLE] [--profile debug|release] [--library-dir PATH] [--entry NAME] [--features a,b] [--no-default-features] [--registry PATH] [--cache-dir PATH] [--locked|--offline|--frozen] [--report-gaps]\n")
+    2
+}
+
+fn entryless_option(read value: OsStr): bool {
+    value.same(os_str_from_text("--entryless")) || value.same(os_str_from_text("--no-entry"))
+}
+
+fn invalid_entryless(): i32 {
+    io.eprint("nylon: error[package]: --entryless is only supported for standalone source files\n")
     2
 }
 
@@ -574,10 +623,15 @@ fn run_check(read args: env.ArgsOs): i32 throws io.Error {
     var libraries: usize? = none
     var debug: bool? = none
     var target_selected = false
+    var report_gaps = false
+    var entryless = false
     var package = PackageFlags(none, ResolveOptions(), false)
     while position < args.len() {
         let arg = args[position].as_os_str()
-        if arg.same(os_str_from_text("--library-dir")) {
+        if entryless_option(arg) {
+            if entryless { return check_usage() }
+            entryless = true
+        } else if arg.same(os_str_from_text("--library-dir")) {
             position += 1usize
             if position == args.len() || libraries.is_present() { return check_usage() }
             let bytes = args[position].as_os_str().as_bytes()
@@ -597,6 +651,9 @@ fn run_check(read args: env.ArgsOs): i32 throws io.Error {
             else { return check_usage() }
         } else if arg.same(os_str_from_text("--no-cache")) || arg.same(os_str_from_text("--explain")) {
             // Accepted for CLI parity with `nylon serve` resident checks.
+        } else if arg.same(os_str_from_text("--report-gaps")) {
+            if report_gaps { return check_usage() }
+            report_gaps = true
         } else {
             match package.parse(args, mut position) {
                 PackageOption.Invalid => { return check_usage() },
@@ -616,7 +673,7 @@ fn run_check(read args: env.ArgsOs): i32 throws io.Error {
         else { default_library_dir() }
     let library_dir = library_buf.as_path()
     let entry = if let present(selected) = package.entry { args[selected].as_os_str().to_str().or_panic() } else { "main" }
-    try check_input(source, entry, package.options, package.package_only, library_dir, debug.or(true))
+    try check_input(source, entry, package.options, package.package_only, library_dir, debug.or(true), report_gaps, entryless)
 }
 
 fn load_build_input(read source: path.Path, read entry: Text, read options: ResolveOptions, read library_dir: path.Path,
@@ -840,9 +897,11 @@ fn print_usage(): Unit {
     io.print("  nylon lint [INPUT]          Report lint diagnostics\n")
     io.print("  nylon doc [PATH...] [-o DIR]  Generate API documentation\n")
     io.print("  nylon clean [DIR] [--dry-run]  Remove package outputs\n")
+    io.print("  --entryless (or --no-entry) suppresses entry selection for standalone check or non-executable build\n")
     io.print("\n")
     io.print("INPUT defaults to the current package. Use --cache-dir DIR with clean\n")
     io.print("to explicitly clear a cache. Use --version to print the compiler version.\n")
+    io.print("Use nylon check --report-gaps to continue through independent lowering and borrow failures.\n")
 }
 
 fn run(): i32 throws io.Error {

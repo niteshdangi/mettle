@@ -2,7 +2,7 @@ import alloc.vec.{ List, with_capacity }
 import nylon_frontend.{ Binding, BodyFacts, CheckedModule, SourceFile, SourceModule, source_file }
 import nylon_ir.{ Arithmetic, Comparison, ExtOp, FunctionId, Instruction, Operation, Terminator }
 import nylon_syntax.{ NodeId, NodeKind, Parsed }
-import nylon_types.{ CopyPayload, DataType, Pointee, PointerAccess, Scalar, ScalarArray, SliceBacking, SliceElement }
+import nylon_types.{ CopyPayload, DataType, OutcomeType, Pointee, PointerAccess, Scalar, ScalarArray, SliceBacking, SliceElement }
 import super.super.{ Builder, LoweringError, Value, Work, callee_param_names, child, coerce_call_arg, owns_value, value_type }
 import super.super.patterns.{ field_data_type }
 import super.super.unions.{ is_union }
@@ -26,6 +26,68 @@ fn returns_borrowed_view(read types: nylon_types.TypeStore, read checked: List<C
     let sid = ty.id()
     !checked.is_empty() && checked[0usize].types.contains(sid) &&
         (checked[0usize].types.is_view(sid) || checked[0usize].types.is_pointer(sid) || checked[0usize].types.contains_views(sid, true))
+}
+
+fn default_call<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, helper: FunctionId,
+    take arguments: List<usize>, capture_outcome: OutcomeType?, mut capture_join: usize?,
+    first_default: usize, span: nylon_foundation.Span): Value throws LoweringError {
+    let function = read checked[helper.module_index].functions[helper.index]
+    if let present(error) = function.error {
+        let result = function.result
+        let result_owned = owns_value(checked, builder.types, result)
+        let error_owned = owns_value(checked, builder.types, error)
+        if let present(outer) = capture_outcome {
+            let present(ok_payload) = builder.types.effect_payload(result) else { throw LoweringError.Inconsistent(span) }
+            let error_type = if error.is_scalar(Scalar.Never) { DataType.from_scalar(Scalar.Unit) } else { error }
+            let present(error_payload) = builder.types.effect_payload(error_type) else { throw LoweringError.Inconsistent(span) }
+            let outcome = OutcomeType(ok_payload, error_payload)
+            let outcome_type = builder.types.outcome_data(outcome)
+            let outer_type = builder.types.outcome_data(outer)
+            let outer_owned = owns_value(checked, builder.types, outer_type)
+            if capture_join.is_none() { capture_join = present(builder.continuation(present(outer_type), span, outer_owned)) }
+            let join_option = capture_join
+            let join = join_option.or_panic()
+            builder.emit_value(Operation.CaptureCall(helper, take arguments), outcome_type, span)
+            let outcome_value = try builder.pop_value(span)
+            let owned = owns_value(checked, builder.types, outcome_type)
+            let outcome_value = try builder.root_owned_outcome(outcome_value, owned, span)
+            let ok_root = if result_owned { builder.new_root(result).root } else { none }
+            let err_root = if error_owned { builder.new_root(error_type).root } else { none }
+            let ok = builder.continuation(if result_owned { none } else { present(result) }, span, false)
+            let failed = builder.continuation(if error_owned { none } else { present(error_type) }, span)
+            let ok_edge = builder.edge(ok)
+            let failed_edge = builder.edge(failed)
+            if let present(root) = outcome_value.root {
+                builder.close(Terminator.SwitchOwnedOutcome(outcome, root, ok_root, err_root, take ok_edge, take failed_edge))
+            } else {
+                builder.close(Terminator.SwitchOutcome(outcome, outcome_value.slot, take ok_edge, take failed_edge))
+            }
+            builder.enter(failed)
+            let failed_value = if let present(root) = err_root { Value(0usize, error_type, present(root)) }
+                else { try builder.pop_value(span) }
+            let raw_failure = try builder.take_value(failed_value, span)
+            builder.emit_value(Operation.ConstructOutcome(outer, true, raw_failure.slot), outer_type, span)
+            let raw_outcome = try builder.pop_value(span)
+            let join_root = if let present(value) = builder.blocks[join].result_root { value.root } else { none }
+            builder.drop_roots(first_default, span, join_root)
+            if outer_owned {
+                let present(join_root) = builder.blocks[join].result_root else { throw LoweringError.Inconsistent(span) }
+                let present(root) = join_root.root else { throw LoweringError.Inconsistent(span) }
+                builder.blocks[builder.current].instructions.push(Instruction(Operation.InitOwned(root, raw_outcome.slot), span))
+            } else { builder.values.push(raw_outcome) }
+            builder.close(Terminator.Jump(builder.edge(join)))
+            builder.enter(ok)
+            if let present(root) = ok_root { Value(0usize, result, present(root)) }
+            else { try builder.pop_value(span) }
+        } else {
+            try builder.invoke(nylon_ir.InvokeTarget.Direct(helper), take arguments, present(result), error, span,
+                none, result_owned, error_owned)
+            try builder.pop_value(span)
+        }
+    } else {
+        builder.emit_value(Operation.Call(helper, take arguments), function.result, span)
+        try builder.pop_value(span)
+    }
 }
 
 internal fn lower_call<region r>(mut builder: Builder<region r>, read sources: List<SourceModule>, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts, read checked: List<CheckedModule>, id: NodeId, count: usize): Unit throws LoweringError {
@@ -257,6 +319,8 @@ internal fn lower_call<region r>(mut builder: Builder<region r>, read sources: L
         if !moved { arguments[position] = raw.slot }
     }
     let first_default = builder.owned.len()
+    let capture_outcome = if let present(Binding.CaptureCall(_, outcome, _)) = fact.binding { present(outcome) } else { none }
+    var capture_join: usize? = none
     match fact.binding {
         present(Binding.Function(target)) | present(Binding.ValueReceiverCall(target)) | present(Binding.ClosureEnvCall(target)) | present(Binding.ThrowingCall(target, _, _)) | present(Binding.CaptureCall(target, _, _)) => {
             let callee = read checked[target.module_index].functions[target.index]
@@ -288,6 +352,18 @@ internal fn lower_call<region r>(mut builder: Builder<region r>, read sources: L
                                         let hpty = helper_fn.parameters[hi]
                                         if builder.types.stored_type(hpty).is_present() {
                                             ha = (try builder.read_value(mval, item.span, !builder.types.is_read_place(hpty))).slot
+                                        } else if let present(CopyPayload.ReadProduct(dst_p)) = builder.types.optional_payload_of(hpty),
+                                            let present(CopyPayload.Product(src_p)) = builder.types.optional_payload_of(mval.value_type), src_p.is(dst_p) {
+                                            try builder.borrow_owned_optional(mval, item.span)
+                                            let cell_v = try builder.pop_value(item.span)
+                                            builder.emit_value(Operation.Ext(ExtOp(26u8, 0u8, 1u8, Scalar.Unit, dst_p.module_index, dst_p.index, cell_v.slot, src_p.module_index, src_p.index)), hpty, item.span)
+                                            ha = (try builder.pop_value(item.span)).slot
+                                        } else if let present(CopyPayload.ReadEnumeration(dst_e)) = builder.types.optional_payload_of(hpty),
+                                            let present(CopyPayload.Enumeration(src_e)) = builder.types.optional_payload_of(mval.value_type), src_e.is(dst_e) {
+                                            builder.emit_value(Operation.BorrowOwned(mr, false), mval.value_type, item.span)
+                                            let bv = try builder.pop_value(item.span)
+                                            builder.emit_value(Operation.Ext(ExtOp(26u8, 1u8, 1u8, Scalar.Unit, dst_e.module_index, dst_e.index, bv.slot, src_e.module_index, src_e.index)), hpty, item.span)
+                                            ha = (try builder.pop_value(item.span)).slot
                                         } else {
                                             builder.emit_value(Operation.BorrowOwned(mr, false), mval.value_type, item.span)
                                             let bv = try builder.pop_value(item.span)
@@ -301,22 +377,25 @@ internal fn lower_call<region r>(mut builder: Builder<region r>, read sources: L
                             }
                         }
                         let result = checked[helper.module_index].functions[helper.index].result
-                        builder.emit_value(Operation.Call(helper, take helper_args), result, item.span)
+                        let default_value = try default_call(mut builder, checked, helper, take helper_args,
+                            capture_outcome, mut capture_join, first_default, item.span)
                         if let present(pid) = builder.types.read_product_place(callee.parameters[position]) {
-                            var value = try builder.pop_value(item.span)
+                            var value = default_value
                             if !result.is(builder.types.product_data(pid)) { throw LoweringError.Inconsistent(item.span) }
                             let product = read checked[pid.module_index].products[pid.index]
                             try builder.borrow_default(value, pid, product.copyable, item.span)
                             value = try builder.pop_value(item.span)
                             final_args.push(value.slot)
                         } else if owns_value(checked, builder.types, result) {
-                            try builder.protect(result, item.span)
-                            let prot = try builder.pop_value(item.span)
+                            let prot = if default_value.root.is_present() { default_value } else {
+                                builder.values.push(default_value)
+                                try builder.protect(result, item.span)
+                                try builder.pop_value(item.span)
+                            }
                             move_arguments.push((position, prot))
                             final_args.push(0usize)
                         } else {
-                            let value = try builder.pop_value(item.span)
-                            final_args.push(value.slot)
+                            final_args.push(default_value.slot)
                         }
                     } else {
                         throw LoweringError.Inconsistent(item.span)
@@ -364,22 +443,25 @@ internal fn lower_call<region r>(mut builder: Builder<region r>, read sources: L
                         }
                     }
                     let result = checked[helper.module_index].functions[helper.index].result
-                    builder.emit_value(Operation.Call(helper, take helper_args), result, item.span)
+                    let default_value = try default_call(mut builder, checked, helper, take helper_args,
+                        capture_outcome, mut capture_join, first_default, item.span)
                     if let present(id) = builder.types.read_product_place(callee.parameters[position]) {
-                        var value = try builder.pop_value(item.span)
+                        var value = default_value
                         if !result.is(builder.types.product_data(id)) { throw LoweringError.Inconsistent(item.span) }
                         let product = read checked[id.module_index].products[id.index]
                         try builder.borrow_default(value, id, product.copyable, item.span)
                         value = try builder.pop_value(item.span)
                         arguments.push(value.slot)
                     } else if owns_value(checked, builder.types, result) {
-                        try builder.protect(result, item.span)
-                        let prot = try builder.pop_value(item.span)
+                        let prot = if default_value.root.is_present() { default_value } else {
+                            builder.values.push(default_value)
+                            try builder.protect(result, item.span)
+                            try builder.pop_value(item.span)
+                        }
                         move_arguments.push((position, prot))
                         arguments.push(0usize)
                     } else {
-                        let value = try builder.pop_value(item.span)
-                        arguments.push(value.slot)
+                        arguments.push(default_value.slot)
                     }
                 }
             } else if arguments.len() < callee.parameters.len() {
@@ -499,8 +581,20 @@ internal fn lower_call<region r>(mut builder: Builder<region r>, read sources: L
             let ty = builder.types.outcome_data(outcome)
             builder.emit_value(Operation.CaptureCall(FunctionId(target.module_index, target.index),
                 take arguments), ty, item.span)
-            if owns_value(checked, builder.types, ty) { try builder.protect(ty, item.span) }
-            let root = builder.values[builder.values.len() - 1usize].root
+            let raw = try builder.pop_value(item.span)
+            let owned = owns_value(checked, builder.types, ty)
+            if let present(join) = capture_join, owned {
+                let present(join_root) = builder.blocks[join].result_root else { throw LoweringError.Inconsistent(item.span) }
+                let present(root) = join_root.root else { throw LoweringError.Inconsistent(item.span) }
+                builder.blocks[builder.current].instructions.push(Instruction(Operation.InitOwned(root, raw.slot), item.span))
+                builder.values.push(Value(0usize, ty, present(root)))
+            } else {
+                builder.values.push(raw)
+                if owned { try builder.protect(ty, item.span) }
+            }
+            let root = if let present(join) = capture_join {
+                if let present(join_root) = builder.blocks[join].result_root { join_root.root } else { none }
+            } else { builder.values[builder.values.len() - 1usize].root }
             builder.drop_roots(first_default, item.span, root)
             if !returns_borrowed_view(builder.types, checked, ty) {
                 for tr in temp_borrowed_roots.as_slice() {
@@ -512,6 +606,10 @@ internal fn lower_call<region r>(mut builder: Builder<region r>, read sources: L
                 let mv = try builder.pop_value(item.span)
                 builder.emit(Operation.Ext(ExtOp.make(24u8, DataType.from_scalar(Scalar.Unit), mv.slot)), Scalar.Unit, item.span)
                 let _ = try builder.pop_value(item.span)
+            }
+            if let present(join) = capture_join {
+                builder.close(Terminator.Jump(builder.edge(join)))
+                builder.enter(join)
             }
         },
         present(Binding.Construct(product)) => { try call_bind_construct(mut builder, checked, item, fact, mut arguments, mut temp_borrowed_roots, mut temp_forget_roots, param_map, any_named, product) },

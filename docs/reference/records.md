@@ -31,6 +31,16 @@ type Counter {
 
 `Counter()` calls the declared initializer. `Counter(3)` no longer selects a generated constructor. Before all fields are initialized, `self` cannot escape or receive ordinary method calls. A failed initializer destroys only established fields.
 
+## Unions
+
+A `union` declares at least one field. Every field must have a sized type: a by-value slice or an unsized generic parameter cannot be stored as a field. Zero-sized fields are permitted. Fields overlap at offset zero; the union takes the largest field size and alignment and rounds its size to that alignment.
+
+```nylon
+union Word { integer: u32, bits: u32 }
+```
+
+Construction names exactly one field, for example `Word(integer: 42)`. Reading a union field requires `unsafe`; the value read must be valid for that field's type. A field requiring destruction must use `ManuallyDrop` storage.
+
 ## Receiver access
 
 | Declaration | Operation |

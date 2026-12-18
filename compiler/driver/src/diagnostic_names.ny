@@ -3,6 +3,46 @@ import nylon_syntax.{ Kind, NodeKind }
 import nylon_foundation.Span
 import nylon_pipeline.{ CheckError, SourceFile }
 
+// A group selector's span names one member; recover its import path for diagnostics.
+fn import_group_name(read source: SourceFile, span: Span): String? {
+    let bytes = source.bytes.as_slice()
+    let parsed = read source.syntax
+    for item in parsed.nodes.as_slice() {
+        if !item.kind.is(NodeKind.Import) { continue }
+        var path: usize? = none
+        var group: usize? = none
+        for position in item.children.begin..item.children.end {
+            let part = parsed.nodes[parsed.children[position as usize].index as usize]
+            if part.kind.is(NodeKind.ImportPath) { path = present(position as usize) }
+            if part.kind.is(NodeKind.ImportGroup) { group = present(position as usize) }
+        }
+        let present(path_position) = path else { continue }
+        let present(group_position) = group else { continue }
+        let path = parsed.nodes[parsed.children[path_position].index as usize]
+        let group = parsed.nodes[parsed.children[group_position].index as usize]
+        for position in group.children.begin..group.children.end {
+            let entry = parsed.nodes[parsed.children[position as usize].index as usize]
+            let selector = parsed.nodes[parsed.children[entry.children.begin as usize].index as usize]
+            if (span.begin < selector.span.begin || span.begin >= selector.span.end) &&
+                (span.begin != item.span.begin || span.end != item.span.end) { continue }
+            var name = from_text("")
+            for index in path.children.begin..path.children.end {
+                let component = parsed.nodes[parsed.children[index as usize].index as usize]
+                let token = parsed.tokens[component.tokens.begin as usize]
+                let present(word) = token.identifier(bytes) else { return none }
+                if !name.is_empty() { name.push_str("::") }
+                name.push_str(String.from_utf8_lossy(word.as_slice()).as_text())
+            }
+            let token = parsed.tokens[selector.tokens.begin as usize]
+            let present(word) = token.identifier(bytes) else { return none }
+            if !name.is_empty() { name.push_str("::") }
+            name.push_str(String.from_utf8_lossy(word.as_slice()).as_text())
+            return present(name)
+        }
+    }
+    none
+}
+
 // Work in the checked token stream. Offsets in an expanded source do not
 // necessarily point into the file that will be displayed to the user.
 pub parent fn describe_name(read source: SourceFile, error: CheckError, mut out: String): Unit {
@@ -72,6 +112,10 @@ pub parent fn describe_name(read source: SourceFile, error: CheckError, mut out:
         }
         path.push_str(String.from_utf8_lossy(word.as_slice()).as_text())
         next_word = false
+    }
+    if importing {
+        let group = import_group_name(source, error.span)
+        if group.is_present() { path = group.or_panic() }
     }
     if unknown_field {
         // The span covers the whole field access; the field is its last token.

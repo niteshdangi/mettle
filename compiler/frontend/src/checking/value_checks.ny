@@ -5,7 +5,7 @@ import nylon_foundation.{ Diagnostics, Span }
 import nylon_syntax.{ Kind, NodeId, NodeKind, SyntaxNode, byte_string_length, character_value }
 import nylon_types.{ DataType, FieldType, Pointee, PointerAccess, Scalar, SliceBacking, SliceElement, TypeIdentity }
 import super.loans.{ LoanMode }
-import super.super.{ ArrayOperand, Binding, Body, CheckError, CheckPhase, Constant, ConstantType, Context, Fact, FunctionId, GenericArgument, Literal, NominalType, ProductDemand, Specialization, SpecializationArguments, SpecializedEffect, ValueType, atomic_path, byte_slice_annotation, check_slice_range, checked_fact, checked_place, child, const_array_count, constant_target, constructor_field, declared_module, dependent_product_instance, enumeration, expression, field_value_base, finish_expression, floating_literal, function_target, generic_call_argument, generic_type_argument, has_generic_extension_member, integer, module_target, name, node, operator_span, owned_product_field_place, place_is_borrowed, place_key, primitive_scalar, product_field, product_pointee, require_borrow_field, require_type, scalar_array_annotation, scalar_type, signature_type, source_file, substitute, take_owned_place, thin_pointer_access, ungroup, unsupported }
+import super.super.{ ArrayOperand, Binding, Body, CheckError, CheckPhase, CheckReason, Constant, ConstantType, Context, Fact, FunctionId, GenericArgument, Literal, NominalType, ProductDemand, Specialization, SpecializationArguments, SpecializedEffect, ValueType, atomic_path, byte_slice_annotation, check_slice_range, checked_fact, checked_place, child, const_array_count, constant_target, constructor_field, declared_module, dependent_product_instance, enumeration, expression, field_value_base, finish_expression, floating_literal, function_target, generic_call_argument, generic_type_argument, has_generic_extension_member, integer, module_target, name, node, operator_span, owned_product_field_place, place_is_borrowed, place_key, primitive_scalar, product_field, product_pointee, require_borrow_field, require_type, scalar_array_annotation, scalar_type, signature_type, source_file, substitute, take_owned_place, thin_pointer_access, ungroup, unsupported }
 import super.super.InherentOwner
 import super.super.resolution.name_lookup.{ associated_constant_target, inherent_constant_lookup }
 import super.patterns.arm_bindings.{ enum_owner, enum_type }
@@ -13,7 +13,7 @@ import super.places.{ has_destructor, indexed_loan_base, loan_place }
 import super.super.types.nominal_types.static_read_pointee
 import super.super.types.type_resolution.copy_payload_from_pointee
 import super.super.interface_solving.interfaces
-import super.store_support.{ identity_to_value_type, is_mutable_slice_value, require_value_type, scalar_to_store, store_cast_allowed, store_deref_info, store_enum_id, store_field_info, store_index_info, store_is_bytes, store_is_text, store_product_id, store_scalar, store_unify, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar, value_type_to_store_id }
+import super.store_support.{ identity_to_value_type, is_mutable_slice_value, require_value_type, scalar_to_store, store_cast_allowed, store_deref_info, store_enum_id, store_field_info, store_index_info, store_is_bytes, store_is_text, store_pointer_cast_allowed, store_product_id, store_scalar, store_unify, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar, value_type_to_store_id }
 import super.super.error_reporting.{ unsupported_constant_expression }
 
 internal fn is_immutable_static_decl<region r>(read context: Context<region r>, constant: Constant): bool {
@@ -101,6 +101,22 @@ fn repeat_element_is_copy<region r>(read context: Context<region r>, ty: ValueTy
         ValueType.Array(_) | ValueType.ByteArray(_) => true,
         _ => false
     }
+}
+
+fn concrete_nominal_array<region r>(read context: Context<region r>, mut body: Body,
+    ty: ValueType, count: usize, span: Span): ValueType? throws CheckError {
+    let present(product) = match ty {
+        ValueType.Product(id) => present(id),
+        _ => none
+    } else { return none }
+    let header = read context.declarations[product.module_index].products[product.index]
+    if !header.parameters.is_empty() || header.application.is_present() { return none }
+    let present(element) = context.types.product_type(product) else { return none }
+    if let present(found) = context.types.store.find_array_type(element, count as u64) {
+        return present(ValueType.Store(found.id()))
+    }
+    body.product_demand = present(ProductDemand.StoredArray(element, count, span))
+    throw unsupported(span)
 }
 
 fn deferred_constant_type<region r>(read context: Context<region r>, constant: Constant, span: Span): ValueType throws CheckError {
@@ -283,7 +299,7 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
                     success(count) => count,
                     failure(error) => {
                         // A repetition count wider than 64 bits is the seed's array length limit.
-                        if let CheckPhase.Type = error.phase, error.message == "array size exceeds target address space" {
+                        if error.reason.is(CheckReason.ArraySize) {
                             throw CheckError(CheckPhase.Limit, item.span, "array length limit exceeded")
                         }
                         throw error
@@ -333,17 +349,24 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
                     if let present(ValueType.Store(etid)) = expected_value, context.types.store.is_array(etid) {
                         present(ValueType.Store(etid))
                     } else {
-                        match ty {
-                            ValueType.Product(p) | ValueType.ReadProduct(p) => present(ValueType.TrackedSlice(SliceElement.Product(p), SliceBacking.Anonymous)),
-                            ValueType.Enumeration(e) => present(ValueType.TrackedSlice(SliceElement.Enumeration(e), SliceBacking.Anonymous)),
-                            ValueType.Optional(cp) => present(ValueType.TrackedSlice(SliceElement.Optional(cp), SliceBacking.Anonymous)),
-                            ValueType.Text(_) =>
-                                present(ValueType.TrackedSlice(SliceElement.Text, SliceBacking.Static)),
-                            ValueType.Store(tid) => present(ValueType.TrackedSlice(SliceElement.Store(tid), SliceBacking.Anonymous)),
-                            // Views (`[a.as_path(), b.as_path()]`) are elements by their stored type.
-                            _ => if let present(tid) = value_type_to_store_id(context.types.store, body.integers, ty) {
-                                present(ValueType.TrackedSlice(SliceElement.Store(tid), SliceBacking.Anonymous))
-                            } else { throw unsupported(item.span) }
+                        let contextual_slice = if let present(ValueType.TrackedSlice(_, _)) = expected_value { true }
+                            else if let present(ValueType.Store(tid)) = expected_value { context.types.store.is_slice(tid) }
+                            else { false }
+                        if !contextual_slice, let present(array) = try concrete_nominal_array(context, mut body, ty, count, item.span) {
+                            present(array)
+                        } else {
+                            match ty {
+                                ValueType.Product(p) | ValueType.ReadProduct(p) => present(ValueType.TrackedSlice(SliceElement.Product(p), SliceBacking.Anonymous)),
+                                ValueType.Enumeration(e) => present(ValueType.TrackedSlice(SliceElement.Enumeration(e), SliceBacking.Anonymous)),
+                                ValueType.Optional(cp) => present(ValueType.TrackedSlice(SliceElement.Optional(cp), SliceBacking.Anonymous)),
+                                ValueType.Text(_) =>
+                                    present(ValueType.TrackedSlice(SliceElement.Text, SliceBacking.Static)),
+                                ValueType.Store(tid) => present(ValueType.TrackedSlice(SliceElement.Store(tid), SliceBacking.Anonymous)),
+                                // Views (`[a.as_path(), b.as_path()]`) are elements by their stored type.
+                                _ => if let present(tid) = value_type_to_store_id(context.types.store, body.integers, ty) {
+                                    present(ValueType.TrackedSlice(SliceElement.Store(tid), SliceBacking.Anonymous))
+                                } else { throw unsupported(item.span) }
+                            }
                         }
                     }
                 } else {
@@ -351,7 +374,7 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
                     try require_value_type(context, mut body, element, ValueType.Concrete(scalar), item.span)
                     let array = nylon_types.ScalarArray(scalar, count)
                     if array.hosted_layout().is_none() {
-                        throw CheckError(CheckPhase.Limit, item.span, "array size exceeds target address space")
+                        throw CheckError(CheckPhase.Limit, item.span, "array size exceeds target address space", CheckReason.ArraySize)
                     }
                     present(ValueType.Array(array))
                 }
@@ -374,6 +397,20 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
                     let input = if exclusive { child(parsed, outer, 0u32) } else { operand }
                     let source = try expression(context, mut body, input, reachable, false, false, none, false, false, exclusive)
                     if let present(actual) = source {
+                        if let ValueType.ByteSlicePointer(_) = actual, !exclusive {
+                            let result = present(ValueType.ByteSlicePointer(access))
+                            body.record(id, Fact(result, present(Binding.Ext(3u8, 0u8, input, NodeId(0u32), NodeId(0u32))), none))
+                            return result
+                        }
+                        if let ValueType.Store(tid) = actual, !exclusive, context.types.store.is_pointer(tid) {
+                            let target = context.types.store.byte_slice_pointer(access).id()
+                            if !store_pointer_cast_allowed(context, tid, target) {
+                                throw CheckError(CheckPhase.Type, item.span, "invalid scalar conversion")
+                            }
+                            let result = present(ValueType.ByteSlicePointer(access))
+                            body.record(id, Fact(result, present(Binding.Ext(3u8, 0u8, input, NodeId(0u32), NodeId(0u32))), none))
+                            return result
+                        }
                         let allowed = match actual {
                             ValueType.MutableBytes(_) => exclusive,
                             ValueType.Store(tid) => store_is_bytes(context, tid),
@@ -389,6 +426,46 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
                 }
                 if body.required_constant { throw unsupported(item.span) }
                 let access = try thin_pointer_access(bytes, parsed, annotation)
+                if pointee_node.kind.is(NodeKind.TypeSlice) {
+                    let present(target) = context.declarations[context.owner.module_index].typed_annotations.get(annotation.span.begin) else {
+                        throw unsupported(annotation.span)
+                    }
+                    let source = try expression(context, mut body, operand, reachable)
+                    if let present(ValueType.Store(tid)) = source {
+                        if context.types.store.is_pointer(tid) {
+                            if !store_pointer_cast_allowed(context, tid, *target) {
+                                throw CheckError(CheckPhase.Type, item.span, "invalid scalar conversion")
+                            }
+                        } else {
+                            let view = store_value_type(context, tid)
+                            if let ValueType.TrackedSlice(_, _) = view {
+                                if access as u32 == PointerAccess.Mut as u32 { throw CheckError(CheckPhase.Type, item.span, "invalid scalar conversion") }
+                            } else {
+                                throw CheckError(CheckPhase.Type, item.span, "invalid scalar conversion")
+                            }
+                        }
+                    } else if let present(ValueType.ByteSlicePointer(_)) = source {
+                        let payload = context.types.store.pointer(*target).payload
+                        if let nylon_types.store.records.PointerMetadata.ElementCount = context.types.store.pointer_metadata(payload) {} else {
+                            throw CheckError(CheckPhase.Type, item.span, "invalid scalar conversion")
+                        }
+                    } else if let present(ValueType.TrackedSlice(element, _)) = source {
+                        let present(payload) = context.types.store.slice_element(context.types.store.pointer(*target).payload) else {
+                            throw CheckError(CheckPhase.Type, item.span, "invalid scalar conversion")
+                        }
+                        let present(target_element) = context.types.store.slice_element_from_data(DataType.Store(payload)) else {
+                            throw CheckError(CheckPhase.Type, item.span, "invalid scalar conversion")
+                        }
+                        if access as u32 == PointerAccess.Mut as u32 || !element.is(target_element) {
+                            throw CheckError(CheckPhase.Type, item.span, "invalid scalar conversion")
+                        }
+                    } else if source.is_present() {
+                        throw CheckError(CheckPhase.Type, item.span, "invalid scalar conversion")
+                    }
+                    let result = if source.is_present() { present(ValueType.Store(*target)) } else { none }
+                    body.record(id, Fact(result, present(Binding.Ext(3u8, 0u8, operand, NodeId(0u32), NodeId(0u32))), none))
+                    return result
+                }
                 let pointee = if let success(sc) = capture scalar_type(bytes, pointee_node) {
                     Pointee.Scalar(sc)
                 } else {
@@ -434,12 +511,16 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
                 }
                 let result = present(ValueType.Store(context.types.store.thin_pointer_id(nylon_types.ThinPointer(access, pointee))))
                 match actual {
-                    ValueType.DoublePointer(_, _) | ValueType.RawBytePointer(_, _) => {
+                    ValueType.DoublePointer(_, _) | ValueType.RawBytePointer(_, _) | ValueType.ByteSlicePointer(_) | ValueType.ErasedPointer(_, _) => {
                         body.record(id, Fact(result, present(Binding.Ext(3u8, 0u8, operand, NodeId(0u32), NodeId(0u32))), none))
                         return result
                     },
                     ValueType.Store(tid) => {
                         if context.types.store.is_pointer(tid) {
+                            let target = context.types.store.thin_pointer_id(nylon_types.ThinPointer(access, pointee))
+                            if !store_pointer_cast_allowed(context, tid, target) {
+                                throw CheckError(CheckPhase.Type, item.span, "invalid scalar conversion")
+                            }
                             body.record(id, Fact(result, present(Binding.Ext(3u8, 0u8, operand, NodeId(0u32), NodeId(0u32))), none))
                             return result
                         }
@@ -785,6 +866,18 @@ fn check_read_operand<region r>(read context: Context<region r>, mut body: Body,
         if read bytes[op.begin as usize..op.end as usize] == b"*" {
             let operand = child(parsed, dereference, 0u32)
             let value = try expression(context, mut body, operand, reachable)
+            if let present(actual) = value {
+                let dereferenceable = match actual {
+                    ValueType.DoublePointer(_, _) => true,
+                    ValueType.RawBytePointer(_, _) | ValueType.ErasedPointer(_, _) => true,
+                    ValueType.ByteSlicePointer(_) | ValueType.ReadProduct(_) | ValueType.ScalarView(_, _) => true,
+                    ValueType.Store(tid) => store_deref_info(context, tid).is_present(),
+                    _ => actual.slice().is_present() || actual.is_bytes()
+                }
+                if !dereferenceable {
+                    throw CheckError(CheckPhase.Type, op, "dereference requires a view")
+                }
+            }
             if !body.unsafe_context && !(try super.places.safe_view_operand(context, body, operand)) {
                 throw CheckError(CheckPhase.Unsafe, op, "operation requires an unsafe block or unsafe function")
             }
@@ -869,6 +962,12 @@ fn check_read_operand<region r>(read context: Context<region r>, mut body: Body,
                 body.record(input, Fact(value, bind, none))
                 body.record(id, Fact(value, bind, none))
                 return value
+            }
+            if let present(ValueType.ScalarView(scalar, _)) = value {
+                let result = present(ValueType.Concrete(scalar))
+                body.record(input, Fact(result, none, none))
+                body.record(id, Fact(result, none, none))
+                return result
             }
             if value.is_none() {
                 body.record(id, Fact(none, none, none))
@@ -1060,6 +1159,9 @@ fn check_mut_operand<region r>(read context: Context<region r>, mut body: Body, 
             if let present(ValueType.Store(tid)) = pv,
                 let present(pt) = context.types.store.thin_pointer_parts(tid),
                 let Pointee.Product(p) = pt.pointee {
+                if let PointerAccess.Read = pt.access {
+                    throw CheckError(CheckPhase.Ownership, item.span, "mut view requires a mutable place")
+                }
                 let res = if let present(ValueType.MutReceiverResult(exp_p)) = expected_value, exp_p.is(p) {
                     expected_value
                 } else { present(ValueType.Product(p)) }
@@ -1180,9 +1282,11 @@ fn check_mut_operand<region r>(read context: Context<region r>, mut body: Body, 
 fn default_is_taken<region r>(read context: Context<region r>, span: Span): bool {
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
-    if context.owner.index >= context.declarations[context.owner.module_index].functions.len() { return false }
-    let signature = read context.declarations[context.owner.module_index].functions[context.owner.index]
-    let function = node(parsed, signature.declaration)
+    let scope = read context.declarations[context.owner.module_index]
+    if context.owner.index >= scope.parameter_owners.len() { return false }
+    let owner = scope.parameter_owners[context.owner.index]
+    if owner >= scope.function_headers.len() { return false }
+    let function = node(parsed, scope.function_headers[owner].declaration)
     for pos in function.children.begin..function.children.end {
         let list = node(parsed, parsed.children[pos as usize])
         if !list.kind.is(NodeKind.Parameters) { continue }
@@ -1253,6 +1357,12 @@ fn check_unary<region r>(read context: Context<region r>, mut body: Body, item: 
                         }
                         (present(ValueType.Store(context.types.store.thin_pointer_id(inner))), present(Binding.Ext(5u8, 0u8, operand, NodeId(0u32), NodeId(0u32))))
                     },
+                    present(ValueType.ErasedPointer(_, shape)) => {
+                        if !body.unsafe_context {
+                            throw CheckError(CheckPhase.Unsafe, operator, "operation requires an unsafe block or unsafe function")
+                        }
+                        (present(ValueType.Erased(shape)), present(Binding.Ext(26u8, 3u8, operand, NodeId(0u32), NodeId(0u32))))
+                    },
                     present(ValueType.ByteSlicePointer(PointerAccess.Mut)) => {
                         if !body.unsafe_context && !(try super.places.safe_view_operand(context, body, operand)) {
                             throw CheckError(CheckPhase.Unsafe, operator, "operation requires an unsafe block or unsafe function")
@@ -1293,9 +1403,10 @@ fn check_unary<region r>(read context: Context<region r>, mut body: Body, item: 
                                 present(Binding.Ext(if let ValueType.Product(_) = deref_vt { 26u8 } else { 5u8 }, 0u8, operand, NodeId(0u32), NodeId(0u32)))
                             } else { none }
                             (present(deref_vt), bind)
-                        } else { (present(ValueType.Store(tid)), none) }
+                        } else { throw CheckError(CheckPhase.Type, operator, "dereference requires a view") }
                     },
-                    other => (other, none)
+                    none => (none, none),
+                    _ => { throw CheckError(CheckPhase.Type, operator, "dereference requires a view") }
                 }
                 body.record(id, Fact(deref, deref_bind, none))
                 return deref
@@ -1386,7 +1497,7 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
                     _ => false
                 }
                 if !allows_unsized {
-                    throw CheckError(CheckPhase.Type, item.span, "unsized value requires a view or a metadata-supporting owner")
+                    throw CheckError(CheckPhase.Type, item.span, "unsized value requires a view or a metadata-supporting owner", CheckReason.UnsizedValue)
                 }
                 let (bounds, _) = try check_slice_range(context, mut body, subscript_node, reachable, base)
                 let view = present(if array.element.is(Scalar.U8) { ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) }
@@ -1411,11 +1522,20 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
                     _ => false
                 }
                 if !allows_unsized {
-                    throw CheckError(CheckPhase.Type, item.span, "unsized value requires a view or a metadata-supporting owner")
+                    throw CheckError(CheckPhase.Type, item.span, "unsized value requires a view or a metadata-supporting owner", CheckReason.UnsizedValue)
                 }
                 let (bounds, view) = try check_slice_range(context, mut body, subscript_node, reachable, base)
                 body.record(id, Fact(view, present(bounds), none))
                 return view
+            }
+            if context.types.store.is_array(tid) {
+                let operand = ungroup(parsed, base_id)
+                let addressed = if let present(fact) = body.expressions[operand.index as usize - body.first] {
+                    if let present(Binding.Local(_) | Binding.Parameter(_) | Binding.ProjectPlace(_, _) | Binding.ReadResultField(_, _)) = fact.binding {
+                        true
+                    } else { false }
+                } else { false }
+                binding = present(Binding.ArrayIndex(addressed))
             }
             present(length as usize)
         } else if let present(ValueType.Store(tid)) = base,
@@ -1429,7 +1549,7 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
                             _ => false
                         }
                         if !allows_unsized {
-                            throw CheckError(CheckPhase.Type, item.span, "unsized value requires a view or a metadata-supporting owner")
+                            throw CheckError(CheckPhase.Type, item.span, "unsized value requires a view or a metadata-supporting owner", CheckReason.UnsizedValue)
                         }
                         let (bounds, view) = try check_slice_range(context, mut body, subscript_node, reachable, present(ValueType.Array(array)))
                         body.record(id, Fact(view, present(bounds), none))
@@ -1447,7 +1567,7 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
                                 _ => false
                             }
                             if !allows_unsized {
-                                throw CheckError(CheckPhase.Type, item.span, "unsized value requires a view or a metadata-supporting owner")
+                                throw CheckError(CheckPhase.Type, item.span, "unsized value requires a view or a metadata-supporting owner", CheckReason.UnsizedValue)
                             }
                             let (bounds, view) = try check_slice_range(context, mut body, subscript_node, reachable, present(ValueType.Store(ptid)))
                             body.record(id, Fact(view, present(bounds), none))
@@ -1661,7 +1781,7 @@ internal fn check_index<region r>(read context: Context<region r>, mut body: Bod
                 _ => false
             }
             if !allows_unsized {
-                throw CheckError(CheckPhase.Type, item.span, "unsized value requires a view or a metadata-supporting owner")
+                throw CheckError(CheckPhase.Type, item.span, "unsized value requires a view or a metadata-supporting owner", CheckReason.UnsizedValue)
             }
             let (bounds, view) = try check_slice_range(context, mut body, subscript_node, reachable, base)
             body.record(id, Fact(view, present(bounds), none))
@@ -1724,6 +1844,7 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                 for key in 0usize..generic.names.len() {
                     if !generic.const_parameters.contains_key(key) { continue }
                     if generic.names[key].as_slice() == spelling.as_slice(),
+                        key < context.type_arguments.len(),
                         let GenericArgument.Constant(scalar, bits) = context.type_arguments[key] {
                         let value = present(ValueType.Concrete(scalar))
                         body.record(id, Fact(value, none, present(bits)))

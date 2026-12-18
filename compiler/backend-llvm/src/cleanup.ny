@@ -5,6 +5,7 @@ import nylon_foundation.Span
 import nylon_ir.{ Function, FunctionId, Program, enumeration, product }
 import nylon_types.{ DataType, EnumId, Pointee, PointerAccess, ProductId, Scalar }
 import super.{ EmitError, append_data_type, append_definition, append_variant_type, append_format, append_function_result_type, append_native_parameters, append_product_type, append_store_type, foreign_boundary, is_never_type, is_unit_type, lookup_function }
+import super.calls.c_indirect_aggregate
 
 fn append_frame_type(mut out: String, id: FunctionId): Unit {
     let owner = id.module_index
@@ -182,9 +183,18 @@ pub parent fn append_owned_wrapper(mut out: String, read program: Program, id: F
     }
     out.push_str(" }\n")
     append_definition(mut out, program, id, function, false)
-    out.push_str(") uwtable personality ptr @__gxx_personality_v0 {\nentry:\n  %frame = alloca ")
+    out.push_str(") uwtable")
+    if foreign_boundary(function) { out.push_str(" nounwind") }
+    out.push_str(" personality ptr @__gxx_personality_v0 {\nentry:\n  %frame = alloca ")
     append_frame_type(mut out, id)
     out.push_str("\n")
+    for parameter in 0usize..function.parameters.len() {
+        let ty = function.parameters[parameter]
+        if c_indirect_aggregate(program, ty).is_none() { continue }
+        append_format(mut out, f"  %p{parameter} = load ")
+        append_data_type(mut out, program, ty)
+        append_format(mut out, f", ptr %p{parameter}.val\n")
+    }
     append_root_addresses(mut out, id, function)
     for root in 0usize..function.owned.len() {
         let descriptor = function.owned[root]
@@ -207,7 +217,11 @@ pub parent fn append_owned_wrapper(mut out: String, read program: Program, id: F
     append_format(mut out, f" @nylon.body.{owner}.{index}(")
     if !append_native_parameters(mut out, program, function) { out.push_str(", ") }
     out.push_str("ptr %frame) to label %done unwind label %unwind\ndone:\n")
-    if never { out.push_str("  unreachable") } else {
+    if let present(_) = c_indirect_aggregate(program, function.result), function.c_symbol.is_present() {
+        out.push_str("  store ")
+        append_data_type(mut out, program, function.result)
+        out.push_str(" %result, ptr %result.slot\n  ret void")
+    } else if never { out.push_str("  unreachable") } else {
         out.push_str("  ret ")
         append_function_result_type(mut out, program, function)
         if returns_value { out.push_str(" %result") }
@@ -298,11 +312,11 @@ pub parent fn append_product_drop(mut out: String, read program: Program, id: Pr
     out.push_str("done:\n  ret void\n}\n\n")
 }
 
-pub parent fn append_enum_drop(mut out: String, read program: Program, id: EnumId): Unit throws EmitError {
+pub parent fn append_enum_drop(mut out: String, read program: Program, id: EnumId, span: Span): Unit throws EmitError {
     let owner = id.module_index
     let index = id.index
     let ty = program.types.enumeration_data(id)
-    let present(item) = enumeration(program, id) else { throw EmitError.InvalidIr(Span(0, 0, 0)) }
+    let present(item) = enumeration(program, id) else { throw EmitError.InvalidIr(span) }
     for ordinal in 0usize..item.variants.len() {
         let variant = read item.variants[ordinal]
         for offset in 0usize..variant.types.len() {
@@ -456,7 +470,7 @@ fn append_numeric_discriminant(mut out: String, read lit: nylon_types.store.reco
     }
 }
 
-pub parent fn append_store_drop(mut out: String, read program: Program, id: nylon_types.TypeId): Unit throws EmitError {
+pub parent fn append_store_drop(mut out: String, read program: Program, id: nylon_types.TypeId, span: Span): Unit throws EmitError {
     let idx = id.index
     let ty = DataType.Store(id)
     append_guarded_drop(mut out, program, ty)
@@ -515,14 +529,14 @@ pub parent fn append_store_drop(mut out: String, read program: Program, id: nylo
         _ => {}
     }
     let present(stored) = nylon_types.store.layout.object_layout(program.types, id) else {
-        throw EmitError.InvalidIr(Span(0, 0, 0))
+        throw EmitError.InvalidIr(span)
     }
     if let nylon_types.store.records.AggregateKind.Array = record.kind {
         if !record.components.is_empty(), let present(count) = program.types.array_length(id), count > 0u64,
             nylon_ir.is_owned(program, DataType.Store(record.components[0usize])) {
             let elem = record.components[0usize]
             let present(el) = nylon_types.store.layout.object_layout(program.types, elem) else {
-                throw EmitError.InvalidIr(Span(0, 0, 0))
+                throw EmitError.InvalidIr(span)
             }
             let align = if el.alignment == 0u64 { 1u64 } else { el.alignment }
             let stride = ((el.size + align - 1u64) / align) * align

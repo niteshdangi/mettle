@@ -6,6 +6,7 @@ import nylon_types.store.records.AggregateKind
 import nylon_types.TypeIdentity
 import nylon_types.TypeStore
 import super.super.super.interface_solving.interfaces
+import super.super.super.interface_solving.interface_conformance.generic_extensions.{ generic_parameter_bounds_match }
 import super.super.super.{ ActiveItem, Declarations, Enumeration, Function, FunctionHeader, NominalType, SourceModule, child, name, node, primitive_scalar, source_file }
 import super.super.super.types.nominal_types.{ annotation_nominal }
 import super.super.generic_bodies.body_helpers.{ generic_type_argument }
@@ -423,6 +424,10 @@ fn find_specific_extension_member(read store: nylon_types.TypeStore, read source
                 }
                 if !matched { continue }
                 if check_bounds && !meets_copy_bounds(store, sources, declarations, owner, node(parsed, child(parsed, item, gp_offset)), substitutions) {
+                    continue
+                }
+                if want_impl && check_bounds && !generic_parameter_bounds_match(store, sources, declarations, mounts, libraries,
+                    owner, node(parsed, child(parsed, item, gp_offset)), substitutions, Map<List<u8>, u64>(), true) {
                     continue
                 }
                 // This check reads only extension syntax and interface names, so probes without bound checks use it too.

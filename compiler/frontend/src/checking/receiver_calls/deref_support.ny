@@ -173,8 +173,8 @@ pub parent fn deref_receiver_target<region r>(read context: Context<region r>, m
     let owner_const = declared_const(context, context.owner)
     let projector_const = declared_const(context, projector)
     if owner_const == present(true) && projector_const == present(false) {
-        throw CheckError(CheckPhase.Constant, callee.span,
-            if mutable { "call to non-const function 'deref_mut' in a constant expression" } else { "call to non-const function 'deref' in a constant expression" })
+        if mutable { throw CheckError(CheckPhase.Constant, callee.span, "call to non-const function 'deref_mut' in a constant expression") }
+        throw CheckError(CheckPhase.Constant, callee.span, "call to non-const function 'deref' in a constant expression")
     }
     let projector_self = context.declarations[projector.module_index].functions[projector.index].parameters[0usize]
     let _ = try bind_method_receiver(context, mut body, base, receiver_node, receiver_id, operand, placed, input, sized,

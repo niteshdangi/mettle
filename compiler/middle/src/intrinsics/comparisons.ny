@@ -3,7 +3,7 @@ import nylon_foundation.{ Span }
 import nylon_frontend.{ CheckedModule }
 import nylon_ir.{ Arithmetic, Bitwise, Comparison, ExtOp, Operation, Terminator }
 import nylon_types.{ CopyPayload, DataType, EnumId, Pointee, PointerAccess, Scalar, ScalarArray, SliceBacking, SliceElement, TypeId }
-import super.super.{ Builder, LoweringError, UnsupportedReason, Value, owns_value, spill_store_value, store_builtin_scalar, unwrap_byte_list_chain, value_type }
+import super.super.{ Builder, LoweringError, Operator, UnsupportedReason, Value, owns_value, spill_store_value, store_builtin_scalar, unwrap_byte_list_chain, value_type }
 import super.super.patterns.{ field_data_type }
 import super.super.values.equality.{ lower_value_eq }
 
@@ -390,7 +390,7 @@ internal fn lower_mixed_sequence_eq<region r>(mut builder: Builder<region r>, re
 
 // `<`, `<=`, `>` and `>=` on arrays, slices and optionals, through the structural `Ordering`.
 internal fn lower_structural_order<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>,
-    read op: [u8], left: Value, right: Value, span: Span): Unit throws LoweringError {
+    op: Operator, left: Value, right: Value, span: Span): Unit throws LoweringError {
     var found: EnumId? = none
     var less_bits = 0u128
     var eq_bits = 0u128
@@ -414,9 +414,9 @@ internal fn lower_structural_order<region r>(mut builder: Builder<region r>, rea
     try lower_value_cmp(mut builder, checked, left, right, ord_id, less_bits, eq_bits, gt_bits, span)
     let order = try builder.pop_value(span)
     // `<` and `>` test for their variant; `<=` and `>=` exclude the opposite one.
-    let wanted = if read op == b"<" || read op == b">=" { less_bits } else { gt_bits }
+    let wanted = if op.is(Operator.Less) || op.is(Operator.GreaterEqual) { less_bits } else { gt_bits }
     builder.emit(Operation.EnumTest(ord_id, wanted, order.slot), Scalar.Bool, span)
-    if read op == b"<=" || read op == b">=" {
+    if op.is(Operator.LessEqual) || op.is(Operator.GreaterEqual) {
         let test = try builder.pop_value(span)
         builder.emit(Operation.Boolean(false), Scalar.Bool, span)
         let no = try builder.pop_value(span)

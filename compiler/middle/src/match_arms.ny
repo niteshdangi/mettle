@@ -1701,11 +1701,11 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
                         builder.work.push(Work.Discard(at))
                     }
                     if let present(st_idx) = staged_slots[offset] {
-                        builder.work.push(Work.LoadStagedPayload(1000000000usize + st_idx))
+                        builder.work.push(Work.LoadStagedPayload(1000000000usize + st_idx, at))
                     }
                 }
                 if staged_count > 0usize {
-                    builder.work.push(Work.StageArmPayloads(staged_count))
+                    builder.work.push(Work.StageArmPayloads(staged_count, pat_span))
                 }
             } else {
                 for position in first..end {

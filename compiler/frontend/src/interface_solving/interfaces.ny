@@ -339,7 +339,8 @@ extend Interface {
     fn selected(read key: InstanceKey, span: Span): usize throws CheckError {
         if let present(index) = self.ordinary.get(key) { return *index }
         if let present(index) = self.fallbacks.get(key) { return *index }
-        throw CheckError(CheckPhase.Type, span, "unsatisfied interface obligation: type does not implement this interface")
+        throw CheckError(CheckPhase.Type, span, "unsatisfied interface obligation: type does not implement this interface",
+            super.super.CheckReason.UnsatisfiedInterface)
     }
 }
 
@@ -1336,7 +1337,8 @@ extend Table {
             throw CheckError(CheckPhase.Name, span, "method is not declared by this interface")
         }
         let success(instance) = capture definition.selected(key, span) else {
-            throw CheckError(CheckPhase.Type, span, "unsatisfied interface obligation: type does not implement this interface")
+            throw CheckError(CheckPhase.Type, span, "unsatisfied interface obligation: type does not implement this interface",
+                super.super.CheckReason.UnsatisfiedInterface)
         }
         let present(function) = self.witness_method(instance, method) else { throw unsupported(span) }
         function
@@ -1637,7 +1639,8 @@ extend Table {
         let fallback = definition.fallbacks.get(key)
         if let present(index) = fallback, self.instances[*index].satisfies(equalities) { return }
         if ordinary.is_none() && fallback.is_none() {
-            throw CheckError(CheckPhase.Type, span, "unsatisfied interface obligation: type does not implement this interface")
+            throw CheckError(CheckPhase.Type, span, "unsatisfied interface obligation: type does not implement this interface",
+                super.super.CheckReason.UnsatisfiedInterface)
         }
         throw CheckError(CheckPhase.Type, span, "interface witness does not satisfy the required associated type equality")
     }
