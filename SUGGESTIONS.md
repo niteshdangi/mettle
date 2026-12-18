@@ -60,3 +60,19 @@ Consider a `std.task.timeout` helper that races a future against a timer and ret
 ## 005 · Keep package entry defaults in one specification
 
 **Resolved** · The [manifest](docs/reference/packages.md#manifest) defines the executable and library defaults. The grammar uses the selected entry file.
+
+## 006 · Let a Unit-returning main exit successfully
+
+**Open** · Program entry · [Your first program](docs/book/first-program.md)
+
+```nylon
+import std.io
+
+fn main() {
+    io.print("Hello, world!\n")
+}
+```
+
+When `main` returns `Unit`, normal completion should give the process exit status zero. Apply the same rule to inferred and explicit `Unit`. Preserve the exit status of an `i32` result, including when the compiler infers it.
+
+Check both `nylon run` and the built executable with this example and with `fn main() { 7 }`. The second program should exit with status 7.

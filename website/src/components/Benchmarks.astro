@@ -1,0 +1,219 @@
+---
+const { detailed = false } = Astro.props;
+const languages = ["nylon", "Rust", "Go", "Zig", "C++"];
+const metrics = [
+    ["Runtime", "Execute the compiled program", "ms"],
+    ["Clean build", "Build with an empty cache", "s"],
+    ["Incremental build", "Rebuild after a one-line edit", "ms"],
+];
+// Synthetic fixtures only. Each row follows the language order above.
+const workloads = [
+    {
+        id: "json",
+        name: "JSON parsing",
+        description: "Parse a 100 MB JSON file.",
+        times: [
+            [82, 78, 94, 83, 76],
+            [2.8, 4.6, 3.2, 2.7, 3.4],
+            [136, 218, 152, 162, 189],
+        ],
+    },
+    {
+        id: "sort",
+        name: "Sorting integers",
+        description: "Sort one million 32-bit integers.",
+        times: [
+            [44, 48, 42, 43, 41],
+            [1.8, 3.2, 1.5, 2.1, 2.4],
+            [112, 142, 94, 122, 171],
+        ],
+    },
+];
+const Heading = detailed ? "h1" : "h3";
+---
+
+<div class="wrap" data-benchmarks data-detailed={detailed}>
+    <div class="row">
+        <div>
+            <Heading class="heading">Benchmarks</Heading>
+            <p class="label">Simulated data · Lower is better</p>
+        </div>
+        <select id="job" aria-label="Workload">
+            {workloads.map((w) => (
+                <option value={w.id}>{w.name}</option>
+            ))}
+        </select>
+    </div>
+    {workloads.map((workload, index) => {
+        const rows = languages.map((language, i) => [
+            language,
+            ...workload.times.map((values) => values[i]),
+        ]);
+        const csv = [
+            "simulated,workload,language,runtime_ms,clean_s,rebuild_ms",
+            ...rows.map((row) => [true, workload.id, ...row].join(",")),
+        ].join("\n");
+        return (
+            <div data-workload={workload.id} hidden={index !== 0}>
+                <p>{workload.description} Each chart uses its own scale.</p>
+                <div class="plots">
+                    {metrics.map(([name, description, unit], i) => (
+                        <div class="plot">
+                            <h2>{name}</h2>
+                            <p>{description}</p>
+                            {workload.times[i].map((value, j) => (
+                                <div class="metric">
+                                    {languages[j]}
+                                    <div class="rail" aria-hidden="true">
+                                        <div
+                                            style={{
+                                                width:
+                                                    (100 * value) /
+                                                        Math.max(
+                                                            ...workload.times[
+                                                                i
+                                                            ],
+                                                        ) +
+                                                    "%",
+                                            }}
+                                        ></div>
+                                    </div>
+                                    <span>
+                                        {value} {unit}
+                                    </span>
+                                </div>
+                            ))}
+                        </div>
+                    ))}
+                </div>
+                <div class="meta">
+                    {detailed ? (
+                        <a href="#method">Measurement protocol ↓</a>
+                    ) : (
+                        <a href={"/benchmarks/?workload=" + workload.id}>
+                            Results and methodology →
+                        </a>
+                    )}
+                    <a
+                        download={"sample-" + workload.id + ".csv"}
+                        href={
+                            "data:text/csv;charset=utf-8," +
+                            encodeURIComponent(csv)
+                        }
+                    >
+                        Download sample CSV ↓
+                    </a>
+                </div>
+                {detailed && (
+                    <div class="table-scroll">
+                        <table>
+                            <caption>
+                                {workload.name} · Simulated timings
+                            </caption>
+                            <thead>
+                                <tr>
+                                    <th scope="col">Language</th>
+                                    {metrics.map(([name, , unit]) => (
+                                        <th scope="col">
+                                            {name} ({unit})
+                                        </th>
+                                    ))}
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {rows.map(([language, ...times]) => (
+                                    <tr>
+                                        <th scope="row">{language}</th>
+                                        {times.map((t) => (
+                                            <td>{t}</td>
+                                        ))}
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    </div>
+                )}
+            </div>
+        );
+    })}
+</div>
+<script>
+    const root = document.querySelector("[data-benchmarks]")!;
+    const select = root.querySelector("select")!;
+    const panels = root.querySelectorAll<HTMLElement>("[data-workload]");
+    const url = new URL(location.href);
+    const requested = url.searchParams.get("workload");
+    if (
+        requested &&
+        Array.from(select.options).some((o) => o.value === requested)
+    )
+        select.value = requested;
+    function display() {
+        panels.forEach(
+            (panel) => (panel.hidden = panel.dataset.workload !== select.value),
+        );
+    }
+    select.onchange = () => {
+        display();
+        if (root.getAttribute("data-detailed") === "true") {
+            const next = new URL(location.href);
+            next.searchParams.set("workload", select.value);
+            history.replaceState(null, "", next);
+        }
+    };
+    display();
+</script>
+<style>
+    .heading {
+        font-size: clamp(32px, 4vw, 44px);
+        line-height: 1.15;
+        letter-spacing: -0.05em;
+        color: var(--ink);
+        margin: 0;
+    }
+    .wrap .label {
+        font: 14px "Geist Mono Variable";
+        color: var(--soft);
+        margin-top: 9px;
+    }
+    .table-scroll {
+        overflow: auto;
+        margin-top: 52px;
+    }
+    table {
+        border-collapse: collapse;
+        width: 100%;
+        font-variant-numeric: tabular-nums;
+    }
+    caption {
+        text-align: left;
+        font-size: 22px;
+        font-weight: 600;
+        margin-bottom: 14px;
+    }
+    th,
+    td {
+        border-bottom: 1px solid var(--line);
+        text-align: right;
+        padding: 14px 8px;
+    }
+    th:first-child {
+        text-align: left;
+    }
+    thead {
+        color: var(--soft);
+    }
+    tbody tr:first-child {
+        color: var(--blue);
+        background: var(--wash);
+    }
+    @media (max-width: 600px) {
+        table {
+            font-size: 13px;
+        }
+        th,
+        td {
+            padding: 10px 3px;
+        }
+    }
+</style>

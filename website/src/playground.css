@@ -1,0 +1,251 @@
+* {
+    box-sizing: border-box;
+}
+body {
+    --bg: white;
+    --panel: #f7f9fd;
+    --ink: #111520;
+    --soft: #535d72;
+    --line: #dde2eb;
+    --blue: #294cd8;
+    --purple: #7835b3;
+    --green: #067251;
+    --red: #b7301c;
+    background: var(--bg);
+    color: var(--ink);
+    font:
+        16px "Geist Variable",
+        sans-serif;
+    letter-spacing: -0.02em;
+    margin: auto;
+    width: min(92%, 1440px);
+}
+body.dark {
+    color-scheme: dark;
+    --bg: #0c0e14;
+    --panel: #141924;
+    --ink: #f5f6fb;
+    --soft: #b8c1d6;
+    --line: #30394a;
+    --blue: #8da6ff;
+    --purple: #d3a5ff;
+    --green: #8edfc0;
+    --red: #ff9989;
+}
+header,
+.brand,
+.tools,
+h2 {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+}
+header {
+    height: 82px;
+    border-bottom: 1px solid var(--line);
+}
+.brand {
+    font-size: 30px;
+    font-weight: 700;
+    letter-spacing: -0.06em;
+    gap: 7px;
+}
+h1 {
+    font-size: 19px;
+    font-weight: 500;
+    color: var(--soft);
+    border-left: 1px solid var(--line);
+    padding-left: 18px;
+    margin-right: auto;
+}
+a,
+button,
+select {
+    font: inherit;
+    color: inherit;
+    text-decoration: none;
+    background: none;
+    cursor: pointer;
+    border: none;
+    padding: 0;
+}
+button:hover,
+a:hover {
+    color: var(--blue);
+}
+.tools {
+    padding: 28px 0;
+    font-weight: 520;
+    flex-wrap: wrap;
+}
+select,
+#run,
+#fix {
+    padding: 10px 16px;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+}
+select {
+    margin-right: auto;
+    background: var(--bg);
+}
+#run {
+    background: #2f54eb;
+    color: white;
+    border-color: transparent;
+}
+.panels {
+    display: grid;
+    grid-template-columns: 3fr 2fr;
+    border-radius: 12px;
+    overflow: hidden;
+    border: 1px solid var(--line);
+}
+section {
+    min-width: 0;
+}
+section + section {
+    border-left: 1px solid var(--line);
+    background: var(--panel);
+}
+h2 {
+    justify-content: space-between;
+    font-size: 15px;
+    font-weight: 550;
+    height: 54px;
+    border-bottom: 1px solid var(--line);
+    padding: 0 22px;
+    margin: 0;
+    background: var(--bg);
+}
+h2 span,
+footer,
+#status {
+    color: var(--soft);
+    font-size: 14px;
+    font-weight: 400;
+}
+#status:not(:empty) {
+    margin: 0 0 15px;
+    overflow-wrap: anywhere;
+}
+#status:empty {
+    display: none;
+}
+#copy,
+#fix,
+code {
+    color: var(--blue);
+}
+.result {
+    padding: 24px;
+}
+pre,
+code,
+.cm-editor .cm-scroller {
+    font:
+        15px/1.7 "Geist Mono Variable",
+        monospace;
+    letter-spacing: -0.02em;
+}
+pre {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    margin: 0;
+}
+.error {
+    color: var(--red);
+}
+#fix {
+    margin-top: 20px;
+    background: var(--bg);
+}
+footer {
+    padding: 18px 0;
+    line-height: 1.65;
+}
+.cm-editor {
+    height: clamp(420px, 65vh, 900px);
+}
+.cm-editor .cm-content {
+    padding: 20px 10px;
+    caret-color: var(--ink);
+}
+.cm-editor .cm-gutters {
+    background: var(--bg);
+    color: var(--soft);
+    border: 0;
+    padding-left: 8px;
+}
+.cm-editor .cm-cursor {
+    border-color: var(--ink);
+}
+.cm-editor .cm-activeLine,
+.cm-editor .cm-activeLineGutter {
+    background: #537cfd12;
+}
+.cm-editor.cm-focused .cm-scroller .cm-selectionBackground,
+.cm-editor .cm-selectionBackground {
+    background: #628bf84d;
+}
+@media (max-width: 800px) {
+    .panels {
+        grid-template-columns: 100%;
+    }
+    section + section {
+        border-left: 0;
+        border-top: 1px solid var(--line);
+    }
+    header,
+    .tools {
+        gap: 12px;
+        font-size: 14px;
+    }
+    header {
+        height: 65px;
+    }
+    .brand {
+        font-size: 23px;
+    }
+    .brand img {
+        width: 24px;
+    }
+    h1 {
+        font-size: 15px;
+        padding-left: 10px;
+    }
+    .tools {
+        padding: 18px 0;
+    }
+    .cm-editor {
+        height: 48vh;
+    }
+    .result {
+        min-height: 110px;
+        padding: 16px;
+    }
+    pre,
+    code,
+    .cm-editor .cm-scroller {
+        font-size: 13px;
+    }
+    .cm-editor .cm-content {
+        padding: 12px 0;
+    }
+}
+@media (max-width: 540px) {
+    .tools {
+        display: grid;
+        grid-template-columns: 1fr auto auto;
+    }
+    select {
+        grid-column: 1/3;
+        width: 100%;
+    }
+    #reset {
+        justify-self: end;
+    }
+    #download {
+        justify-self: start;
+    }
+}
