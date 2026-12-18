@@ -24,6 +24,6 @@ To reproduce a location reported by a debugger, use the executable, debug data a
 
 ## Related material
 
-[tooling and packages](../../spec/tooling-and-packages.md) · [`compiler/editor`](../../compiler/editor)
+[`compiler/editor`](../../compiler/editor)
 
 [Language reference](README.md)

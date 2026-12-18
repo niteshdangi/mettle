@@ -39,7 +39,7 @@ A name introduced by the definition has definition-site identity. A substituted 
 
 ## Related material
 
-[language grammar](../../spec/language-grammar.md) · [advanced contracts](../../spec/advanced-contracts.md) · [specification annex](../../spec/specification-annex.md) · [`compiler/syntax`](../../compiler/syntax)
+[`compiler/syntax`](../../compiler/syntax)
 
 ## In the book
 

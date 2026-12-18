@@ -37,7 +37,7 @@ A foreign variadic signature requires a compatible C ABI and at least one named 
 
 ## Related material
 
-[language grammar](../../spec/language-grammar.md) · [memory and concurrency](../../spec/memory-and-concurrency.md) · [platform contracts](../../spec/platform-contracts.md) · [`library/core/ffi.ny`](../../library/core/ffi.ny)
+[`library/core/ffi.ny`](../../library/core/ffi.ny)
 
 ## In the book
 

@@ -32,7 +32,7 @@ A borrowing iterator ties its yielded views to the source region. Changing the c
 
 ## Related material
 
-[language grammar](../../spec/language-grammar.md) · [semantic rules](../../spec/semantic-rules.md) · [specification annex](../../spec/specification-annex.md) · [`library/core/iter.ny`](../../library/core/iter.ny)
+[`library/core/iter.ny`](../../library/core/iter.ny)
 
 ## In the book
 

@@ -4,7 +4,7 @@ Temporary, non-normative notes from writing the book. Each proposal stays open u
 
 ## 001 · Explain reassignment to an immutable binding
 
-**Open** · Compiler diagnostics · [Variables and mutability](../docs/book/variables.md)
+**Open** · Compiler diagnostics · [Variables and mutability](docs/book/variables.md)
 
 ```nylon
 fn main(): i32 {
@@ -14,7 +14,7 @@ fn main(): i32 {
 }
 ```
 
-The [frontend test](../compiler/frontend/tests/unit/tests.ny) expects “cannot assign immutable binding more than once” for a similar update. A reader needs to know which declaration made the binding immutable and where to edit it.
+The [frontend test](compiler/frontend/tests/unit/tests.ny) expects “cannot assign immutable binding more than once” for a similar update. A reader needs to know which declaration made the binding immutable and where to edit it.
 
 Proposed diagnostic
 
@@ -33,17 +33,17 @@ Suggest `var` only when changing the declaration would make the update legal. If
 
 ## 002 · Check standalone Markdown examples
 
-**Open** · Tooling · [Running the examples](../docs/book/README.md#running-the-examples)
+**Open** · Tooling · [Running the examples](docs/book/README.md#running-the-examples)
 
 `nylon test --doc` runs examples from source comments. A complete program in a book chapter can drift away from the language without triggering that check.
 
-Consider an explicit Markdown input mode. Check complete programs by default, report errors against the original Markdown lines and distinguish snippets from complete files. An example marked `compile_fail` should fail for the intended reason. For instance, the [moved counter](../docs/book/ownership.md) should fail on the read of `first.value`, even if an unrelated typo would also make compilation fail.
+Consider an explicit Markdown input mode. Check complete programs by default, report errors against the original Markdown lines and distinguish snippets from complete files. An example marked `compile_fail` should fail for the intended reason. For instance, the [moved counter](docs/book/ownership.md) should fail on the read of `first.value`, even if an unrelated typo would also make compilation fail.
 
-Keep execution opt-in. Examples that touch files or sockets need an isolated working directory and explicit permission to run. The [package example](../docs/book/packages.md) also needs a way to group several files into one project.
+Keep execution opt-in. Examples that touch files or sockets need an isolated working directory and explicit permission to run. The [package example](docs/book/packages.md) also needs a way to group several files into one project.
 
 ## 003 · Show help for individual commands
 
-**Open** · CLI · [Checking and building a project](../docs/book/tools.md)
+**Open** · CLI · [Checking and building a project](docs/book/tools.md)
 
 A reader who knows how to run a file may still need to find the separator for program arguments or learn whether a command accepts a package directory.
 
@@ -51,7 +51,7 @@ Support `nylon run --help` and `nylon build --help` in both drivers. Show accept
 
 ## 004 · Give async operations a deadline
 
-**Open** · Standard library · [TCP project](../docs/book/echo.md)
+**Open** · Standard library · [TCP project](docs/book/echo.md)
 
 A server waiting for a missing client needs a way to stop waiting. The book joins short timers and checks each task handle. This adds latency even when all four clients succeed immediately.
 
@@ -59,8 +59,4 @@ Consider a `std.task.timeout` helper that races a future against a timer and ret
 
 ## 005 · Keep package entry defaults in one specification
 
-**Open** · Specification · [Packages](../docs/reference/packages.md)
-
-[Language grammar §2](language-grammar.md) assigns `src/main.ny` to both kinds of package. The [package contract](tooling-and-packages.md) and [manifest reader](../bootstrap/packages/manifest.cpp) use `src/lib.ny` for libraries and `src/main.ny` for executables.
-
-Let the package contract define the defaults. The grammar only needs to say that the selected entry supplies the root module. This keeps module lookup independent of entry selection.
+**Resolved** · The [manifest](docs/reference/packages.md#manifest) defines the executable and library defaults. The grammar uses the selected entry file.

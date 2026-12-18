@@ -37,7 +37,7 @@ Atomicity of individual operations does not combine a separate check and update 
 
 ## Related material
 
-[memory and concurrency](../../spec/memory-and-concurrency.md) · [semantic rules](../../spec/semantic-rules.md) · [`library/core/sync.ny`](../../library/core/sync.ny)
+[`library/core/sync.ny`](../../library/core/sync.ny)
 
 ## In the book
 

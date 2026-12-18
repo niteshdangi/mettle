@@ -50,7 +50,7 @@ let cents = match take charge {
 
 ## Related material
 
-[language grammar](../../spec/language-grammar.md) · [semantic rules](../../spec/semantic-rules.md) · [`tests/conformance/language/typed-outcome.ny`](../../tests/conformance/language/typed-outcome.ny)
+[`tests/conformance/language/typed-outcome.ny`](../../tests/conformance/language/typed-outcome.ny)
 
 ## In the book
 

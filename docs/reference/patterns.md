@@ -42,7 +42,7 @@ A declaration or parameter normally requires an irrefutable pattern. A refutable
 
 ## Related material
 
-[language grammar](../../spec/language-grammar.md) · [semantic rules](../../spec/semantic-rules.md) · [`library/core/option.ny`](../../library/core/option.ny)
+[`library/core/option.ny`](../../library/core/option.ny)
 
 ## In the book
 

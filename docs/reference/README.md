@@ -1,6 +1,6 @@
 # Language reference
 
-The nylon reference describes how source is parsed, checked and evaluated. For a guided introduction, start with [the book](../book/README.md). For the complete production rules, see the [language grammar](../../spec/language-grammar.md).
+The nylon reference describes how source is parsed, checked and evaluated. For a guided introduction, start with [the book](../book/README.md). See the [grammar](grammar.md) for syntax productions.
 
 ## Find a rule
 
@@ -14,7 +14,7 @@ The nylon reference describes how source is parsed, checked and evaluated. For a
 | When does overflow panic? | [Integer arithmetic](expressions.md#primitive-integer-arithmetic) and [constant evaluation](constants.md) |
 | Can a value cross a thread or foreign boundary? | [Thread transfer](threads.md), [layout](memory.md#representation) and [foreign calls](ffi.md) |
 
-Examples show either complete declarations or fragments in their enclosing context. A block marked `compile_fail` illustrates a rejected program. The [platform profiles](platforms.md) describe target contracts. Availability depends on the installed compiler and toolchain.
+Examples show either complete declarations or fragments in their enclosing context. A block marked `compile_fail` illustrates a rejected program. The [platform profiles](platforms.md) describe target contracts.
 
 ## Syntax and names
 

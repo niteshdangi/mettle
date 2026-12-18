@@ -63,7 +63,7 @@ void Parser::undoTokenEdits(std::size_t keep) {
     tokenEdits.pop_back();
   }
 }
-// What may follow a generic application (language-grammar section 13.3). A
+// What may follow a generic application (docs/reference/grammar.md). A
 // newline is a follower only where it is not suppressed by an open bracket,
 // which `peek` already guarantees.
 bool Parser::followsGenericApplication() {

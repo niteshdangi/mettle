@@ -41,9 +41,15 @@ A group imports the named members. `as` changes the local spelling. `pub import`
 
 Module items are collected before their bodies are resolved. Local bindings are searched from the innermost enclosing scope outwards. A local can shadow an imported name. Types, values and macros have distinct namespaces. The forms `first()` and `first!()` can therefore refer to different declarations. See [macros](macros.md) and [packages](packages.md).
 
+## Shadowing and member lookup
+
+Resolve the first name in a dotted path once, starting in the nearest scope. In `fn open(read path: path.Path)`, the annotation sees the imported module because the parameter enters scope after its type is checked. In the body, `path.name` looks for a member of the parameter. If that lookup fails, the compiler cannot retry it against the module. Use `import std.path as p` to keep the module accessible as `p`.
+
+A type parameter can use `T.Item` when its bounds identify one associated declaration. Multiple paths to the same declaration with the same substitutions count once. Distinct declarations require `T.(Interface).Item` even when their result types agree. Use the explicit form for projections on concrete types.
+
 ## Related material
 
-[language grammar](../../spec/language-grammar.md) · [semantic rules](../../spec/semantic-rules.md) · [`compiler/frontend`](../../compiler/frontend)
+[`compiler/frontend`](../../compiler/frontend)
 
 ## In the book
 

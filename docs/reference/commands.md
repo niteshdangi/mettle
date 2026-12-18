@@ -34,7 +34,7 @@ See [packages](packages.md), [test selection](testing.md) and [debugging](editor
 
 ## Related material
 
-[tooling and packages](../../spec/tooling-and-packages.md) · [`compiler/driver`](../../compiler/driver)
+[`compiler/driver`](../../compiler/driver)
 
 ## In the book
 

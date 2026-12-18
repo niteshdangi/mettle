@@ -58,7 +58,7 @@ Conversion and arithmetic have separate rules. See [operators](expressions.md) f
 
 ## Related material
 
-[language grammar](../../spec/language-grammar.md) · [semantic rules](../../spec/semantic-rules.md) · [specification annex](../../spec/specification-annex.md) · [`compiler/types`](../../compiler/types)
+[`compiler/types`](../../compiler/types)
 
 ## In the book
 

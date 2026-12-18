@@ -35,7 +35,7 @@ Constant parameters contribute their evaluated values to type identity. Array co
 
 ## Related material
 
-[semantic rules](../../spec/semantic-rules.md) · [specification annex](../../spec/specification-annex.md) · [advanced contracts](../../spec/advanced-contracts.md) · [`tests/compiler/consteval`](../../tests/compiler/consteval)
+[`tests/compiler/consteval`](../../tests/compiler/consteval)
 
 Required `const` items can hold supported products, including products
 constructed from other constants or returned by `const fn`. Named fields and

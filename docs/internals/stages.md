@@ -33,4 +33,4 @@ Start with the first failing stage. If an input is rejected, compare the phase, 
 
 For example, a compiler that silently reorders arguments could build successfully and still miscompile a call that reads and then changes an integer. The [snapshot case](../../tests/source/run/ownership/borrow-copy-snapshot.ny) isolates that behavior in one function call. See [regression cases](../contributing/regressions.md) for running a single case.
 
-[Stage commands](../../README.md#building-the-nylon-compiler-with-nylon) · [Native compilation](../contributing/native-compiler.md#native-compilation) · [Compiler internals](README.md)
+[Stage commands](../contributing/build.md#building-the-nylon-compiler-with-nylon) · [Native compilation](../contributing/native-compiler.md#native-compilation) · [Compiler internals](README.md)

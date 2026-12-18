@@ -4,7 +4,7 @@ The target determines data layout, pointer width, calling conventions, object fo
 
 ## Target identities
 
-The platform contract defines these reference profiles. A target triple identifies an ABI. Building for it also requires compatible runtime libraries, linker and system dependencies.
+A target triple identifies an ABI. Building for it also requires compatible runtime libraries, linker and system dependencies.
 
 | Triple | Calling environment | Object format |
 | --- | --- | --- |
@@ -14,8 +14,12 @@ The platform contract defines these reference profiles. A target triple identifi
 | `aarch64-apple-darwin` | Apple ARM64 | Mach-O |
 | `aarch64-linux-android` | Android ARM64 | ELF |
 | `wasm32-wasip1` | WASI Preview 1 | WebAssembly |
+| `wasm32-unknown-unknown` | Embedder imports only, no implicit WASI | WebAssembly |
+| `thumbv7m-none-eabi` | Cortex-M3, soft-float AAPCS32 | ELF |
 
-A reference profile does not imply an installed toolchain or working backend. See [installation](../book/installation.md) for the documented host setup.
+The deployment baselines are macOS 15.0 on Apple ARM64, Android API 28 on ARM64 and Windows 11 24H2 on x64. Linux x86-64 requires no AVX extensions. Linux ARM64 targets ARMv8-A. WASI starts with one thread. Both WebAssembly profiles trap or abort on panic. Cortex-M3 requires a user panic handler.
+
+See [installation](../book/installation.md) for host toolchain setup.
 
 ## Inline assembly
 
@@ -37,6 +41,6 @@ Input values are read before execution. Output destinations are evaluated once a
 
 ## Related material
 
-[platform contracts](../../spec/platform-contracts.md) · [specification annex](../../spec/specification-annex.md) · [advanced contracts](../../spec/advanced-contracts.md) · [`compiler/backend-llvm`](../../compiler/backend-llvm)
+[`compiler/backend-llvm`](../../compiler/backend-llvm)
 
 [Language reference](README.md)

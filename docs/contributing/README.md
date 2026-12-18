@@ -1,6 +1,6 @@
 # Contributing
 
-Start with the [repository contribution instructions](../../CONTRIBUTING.md) and [code quality standard](code-quality.md). The [build instructions](../../README.md#building-the-compiler) describe the host environment and toolchain.
+Start with the [repository contribution instructions](../../CONTRIBUTING.md) and [code quality standard](code-quality.md). The [build instructions](build.md#building-the-compiler) describe the host environment and toolchain.
 
 ## Start with a reproducible case
 
@@ -10,11 +10,11 @@ Start with the [repository contribution instructions](../../CONTRIBUTING.md) and
 
 | Change | Relevant contract | Where to look for a similar case |
 | --- | --- | --- |
-| Syntax or name lookup | [Grammar](../../spec/language-grammar.md) | [Accepted](../../tests/source/run) and [rejected](../../tests/source/fail) source programs |
-| Ownership, inference or cleanup | [Semantic rules](../../spec/semantic-rules.md) | [Conformance cases](../../tests/conformance) and [compiler tests](../../tests/compiler) |
+| Syntax or name lookup | [Grammar](../reference/grammar.md) | [Accepted](../../tests/source/run) and [rejected](../../tests/source/fail) source programs |
+| Ownership, inference or cleanup | [Semantic rules](../reference/README.md) | [Conformance cases](../../tests/conformance) and [compiler tests](../../tests/compiler) |
 | Library behavior | [Library source](../../library) | [Library tests](../../tests/library) |
-| Memory or thread behavior | [Memory and concurrency](../../spec/memory-and-concurrency.md) | [Runtime tests](../../tests/runtime) |
-| Package resolution or CLI behavior | [Tooling and packages](../../spec/tooling-and-packages.md) | [Package fixtures](../../tests/packages) and [driver cases](../../tests/harness/driver_cases.py) |
+| Memory or thread behavior | [Memory and concurrency](../reference/threads.md) | [Runtime tests](../../tests/runtime) |
+| Package resolution or CLI behavior | [Tooling and packages](../reference/packages.md) | [Package fixtures](../../tests/packages) and [driver cases](../../tests/harness/driver_cases.py) |
 | Native compiler behavior | [Native compiler](native-compiler.md) | [Self-hosting tests](../../tests/selfhost) |
 | Documentation | [Writing documentation](writing.md) | [Source examples and doctests](../guides/documentation.md) |
 

@@ -1,8 +1,6 @@
 # Compiler and library code quality standard
 
-Normative repository standard. It governs new work
-and code touched by a change. It does not declare future libraries implemented
-or convert test/sanitizer results into a safety proof.
+This standard applies to new and modified code. Tests and sanitizers can expose defects but cannot prove memory safety.
 
 ## 1. Non-negotiable priorities
 
@@ -112,9 +110,7 @@ where the language permits inference.
 
 `core` requires no allocator implementation, OS or executor. `alloc` depends on `core` and an
 explicit allocator; `std` adds hosted services. The optional async runtime is
-not imported implicitly. Library dependency enforcement must be added alongside
-the module/library implementations; it is currently a design/review obligation,
-not a completed automated module-graph check or a nylon formatter.
+not imported implicitly. Check these dependency boundaries when reviewing module imports.
 
 Public operations specify ownership/access, returned-view sources, effects,
 allocation/retention, failure, panic/cancellation, invalidation and complexity.
@@ -122,9 +118,8 @@ Compatibility includes Copy eligibility and default parameter access.
 Do not promise a stable native ABI, layout, iteration order or target property
 unless its owning contract and evidence establish it.
 
-Follow [library contracts](../../spec/library/library-and-abi.md), the
-[native operation translation](../../spec/library/library-surface.md), and the
-[memory model](../../spec/memory-and-concurrency.md). Native code must not silently erase
+Follow the [library contracts](../internals/library.md) and
+[thread safety rules](../reference/threads.md). Native code must not silently erase
 the selected operation contract or depend on the reference implementation/toolchain.
 
 ## 5. Unsafe, memory and concurrency
@@ -143,13 +138,9 @@ from an informal ownership description.
 
 ASan/UBSan compiler runs are required for new memory/unsafe work.
 They instrument project C++ code, not the prebuilt
-LLVM libraries or automatically every emitted nylon program. The driver now
-has opt-in `--sanitize address|thread` instrumentation for emitted nylon
+LLVM libraries or automatically every emitted nylon program. The driver provides opt-in `--sanitize address|thread` instrumentation for emitted nylon
 programs.
-The emitted-IR backend does not yet provide UBSan instrumentation:
-`--sanitize undefined` is rejected rather than promising checks that are not
-emitted. ThreadSanitizer, race/model checks and target-specific probes are
-required when concurrency is implemented. A passing sanitizer cannot prove the
+Concurrency changes require ThreadSanitizer, race and memory-model checks, and target-specific probes. A passing sanitizer cannot prove the
 language memory model sound.
 Sanitizer reports use exit status 99 in the selected scripts so compiler-negative
 tests expecting ordinary exit status 1 cannot count a report as a passing case.
@@ -190,8 +181,7 @@ cycle or a private-header import; do not generate tests for every helper or rule
 
 Diagnostics identify phase, source location and actionable cause. Distinguish
 malformed source, name/type/ownership failures, unsupported features, resource
-limits, I/O/link failures and compiler defects. A valid but unimplemented
-construct is not an invalid V1 feature.
+limits, I/O/link failures and compiler defects.
 
 Each behavioral change or bug fix needs a focused regression: acceptance and
 native execution where appropriate, rejection at the intended phase, and the
@@ -279,8 +269,7 @@ an explicit recorded decision. Temporary exceptions identify an owner/reason
 and exit condition. Do not silently grandfather a new failure.
 
 Review semantics, failure/cleanup, complexity, portability and tests before
-cosmetics. No feature or public contract is complete because code exists or
-metadata lists it. Report missing/unqualified work honestly.
+cosmetics. Verify each public contract with a behavioral test.
 Speed claims require measurements of equivalent behavior, not inference from
 implementation choices. Publication, licensing and paid
 infrastructure remain separate owner decisions.

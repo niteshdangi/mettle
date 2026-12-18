@@ -50,7 +50,7 @@ A read view permits shortening its region and is covariant in covariant payload 
 
 ## Related material
 
-[semantic rules](../../spec/semantic-rules.md) · [memory and concurrency](../../spec/memory-and-concurrency.md) · [`library/core/borrow.ny`](../../library/core/borrow.ny)
+[`library/core/borrow.ny`](../../library/core/borrow.ny)
 
 ## In the book
 

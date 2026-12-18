@@ -31,7 +31,7 @@ Pinning alone provides neither shared ownership nor synchronization. See [future
 
 ## Related material
 
-[advanced contracts](../../spec/advanced-contracts.md) · [memory and concurrency](../../spec/memory-and-concurrency.md) · [`library/core/pin.ny`](../../library/core/pin.ny)
+[`library/core/pin.ny`](../../library/core/pin.ny)
 
 ## In the book
 

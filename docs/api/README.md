@@ -1,6 +1,6 @@
 # Library API
 
-The source indexes below link to declarations in this checkout. To browse rendered signatures and documentation comments for a particular version, generate the HTML from that checkout.
+Follow the module links to read declarations, or generate HTML from the library sources to browse signatures and documentation comments.
 
 ## Find a module
 

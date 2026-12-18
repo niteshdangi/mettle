@@ -46,7 +46,7 @@ A place identifies storage, such as a local, a field, an indexed element or a de
 
 ## Related material
 
-[semantic rules](../../spec/semantic-rules.md) · [language grammar](../../spec/language-grammar.md) · [`tests/conformance/core/control-flow.ny`](../../tests/conformance/core/control-flow.ny)
+[`tests/conformance/core/control-flow.ny`](../../tests/conformance/core/control-flow.ny)
 
 ## In the book
 

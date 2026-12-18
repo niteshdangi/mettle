@@ -2,6 +2,12 @@
 
 A repeated build can reuse checked declarations, compiled code or a linked artifact. A wrong answer after an edit does not identify which of those results was reused. Keep the old and new inputs small enough that you can predict the answer by hand.
 
+## When reuse is valid
+
+A cache hit requires compatible compiler, host, target, SDK and build policy inputs. Include source dependencies, observed environment values and paths that affect the result. An editor can reuse CLI results only under the same conditions.
+
+Publish complete entries atomically. A materialized output must never allow a caller to modify a shared blob. Recover from corrupt entries by discarding and regenerating them. Apply byte and age limits only to entries outside active build leases and offline pins. Count separate debug files toward the budget. Eviction can change build time, but must preserve overflow behavior, panic strategy, specialization and ABI.
+
 ## Separate a stale executable from stale compilation
 
 Use a scratch directory with a file named `revision.ny`.

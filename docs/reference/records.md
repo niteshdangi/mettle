@@ -46,7 +46,7 @@ Explicit receivers can name a region and access mode, as in `receiver read self:
 
 ## Related material
 
-[language grammar](../../spec/language-grammar.md) · [semantic rules](../../spec/semantic-rules.md) · [`tests/conformance/language/defaults-and-methods.ny`](../../tests/conformance/language/defaults-and-methods.ny)
+[`tests/conformance/language/defaults-and-methods.ny`](../../tests/conformance/language/defaults-and-methods.ny)
 
 ## In the book
 

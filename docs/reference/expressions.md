@@ -63,7 +63,7 @@ A value-producing `loop` joins the types of its reachable `break` values. `while
 
 ## Related material
 
-[language grammar](../../spec/language-grammar.md) · [semantic rules](../../spec/semantic-rules.md) · [`library/core/ops.ny`](../../library/core/ops.ny)
+[`library/core/ops.ny`](../../library/core/ops.ny)
 
 ## In the book
 

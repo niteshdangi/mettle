@@ -32,6 +32,6 @@ Use `--explain` to inspect build decisions. `nylon clean --dry-run` previews rem
 
 ## Related material
 
-[tooling and packages](../../spec/tooling-and-packages.md) · [`tests/packages/build-script`](../../tests/packages/build-script)
+[`tests/packages/build-script`](../../tests/packages/build-script)
 
 [Language reference](README.md)

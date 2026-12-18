@@ -41,7 +41,7 @@ Where separate fields are tracked independently, moving a noncopyable field leav
 
 ## Related material
 
-[semantic rules](../../spec/semantic-rules.md) · [memory and concurrency](../../spec/memory-and-concurrency.md) · [`tests/conformance/core/ownership.ny`](../../tests/conformance/core/ownership.ny)
+[`tests/conformance/core/ownership.ny`](../../tests/conformance/core/ownership.ny)
 
 ## In the book
 

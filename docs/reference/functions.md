@@ -45,7 +45,7 @@ See [typed failure](errors.md) and [async calls](async.md).
 
 ## Related material
 
-[language grammar](../../spec/language-grammar.md) · [semantic rules](../../spec/semantic-rules.md) · [`tests/conformance/core/return-inference.ny`](../../tests/conformance/core/return-inference.ny)
+[`tests/conformance/core/return-inference.ny`](../../tests/conformance/core/return-inference.ny)
 
 ## In the book
 

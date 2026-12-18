@@ -1,7 +1,6 @@
 # Compiler, runtime and library architecture
 
-This document defines the required behavior of each compiler phase. It includes
-planned capabilities. For implementation details, use the [component maps](../internals/README.md)
+This document defines the required behavior of each compiler phase. For implementation details, use the [component maps](../internals/README.md)
 and identify [which compiler stage](../internals/stages.md) produced the result.
 
 ## 1. Repository and component boundaries
@@ -130,7 +129,7 @@ Moving the owner preserves heap-owned node addresses; deleting/replacing nodes
 would invalidate the facts and requires a new checked result.
 
 This is a deliberate current representation, not a persistent identity scheme.
-Module/source identities now have explicit owners; macros/incremental work must
+Module/source identities have explicit owners; macros/incremental work must
 extend these with expansion/definition/query identities at their owning boundaries.
 Never serialize
 node addresses, use offsets as globally stable declaration identities, or carry
@@ -658,15 +657,15 @@ explicit across boundaries.
 
 ## 4. Evolution of representations
 
-| Boundary | Required invariant | Owner of future expansion |
+| Boundary | Required invariant | Responsible component |
 | --- | --- | --- |
-| Source to syntax | Lossless tokens, spans, malformed/recovered input never executable | `source`, `syntax`, future macro expansion |
+| Source to syntax | Lossless tokens, spans, malformed/recovered input never executable | `source`, `syntax`, macro expansion |
 | Syntax to checked representation | Symbols/types/results resolved; no private inference handles escape | `resolution`, `semantics`, `types` |
 | Checked representation to typed CFG | Evaluation order and effects explicit; no syntax dependency in CFG | `lowering`, `ir` |
 | Typed CFG to ownership-checked CFG | Places/projections, moves/loans and initialization agree at joins | `analysis` |
 | Ownership-checked CFG to cleanup plan | Scope/order metadata and initialized-only destruction on normal and exceptional paths | `lowering`, `analysis`, `cleanup` |
-| Cleanup CFG to instantiated/runtime form | Concrete generic instances, closure/task storage, panic policy and ABI calls justified | `instances`, `pipeline`, future task/runtime/ABI expansion |
-| Runtime form to backend | Layout and target features explicit; language safety decisions already made | Future target/layout layer and backend adapter |
+| Cleanup CFG to instantiated/runtime form | Concrete generic instances, closure/task storage, panic policy and ABI calls justified | `instances`, `pipeline`, runtime and ABI lowering |
+| Runtime form to backend | Layout and target features explicit; language safety decisions already made | Target layout and backend adapter |
 
 Do not introduce a new full IR for every row merely to match another compiler.
 Use distinct operations, analysis products and verified wrapper types until
@@ -767,11 +766,11 @@ thread libraries, allocator-backed pin owners and general compile-time programmi
 | Assembly | Syntax records templates, operand modes/names, register classes or explicit registers, expression/destination identities, symbols, constants, clobber ABIs and options. Checked facts resolve them. Compiler-owned IR keeps resolved constraints/effects and ordered inputs/outputs without syntax pointers. Function/module metadata distinguishes inline, global and naked assembly. | Target-aware checking validates types, features, conflicts and option combinations. Lowering evaluates operands/destination places once in source order, obtains inputs before execution and publishes outputs only on normal completion. LLVM receives validated constraints. Naked physical ABI entries bypass ordinary frame/cleanup/prologue generation; no implicit unwind permission is granted. |
 | SIMD and target features | A compiler-owned target-facts record carries the selected architecture/data model, baseline and recognized features. The driver derives it from the explicit target; front-end types/IR do not include LLVM. Stable target-vector descriptors and operation signatures record element/lane shape, alignment and required features. Function features and checked feature predicates are explicit metadata. | Semantics and IR verification check availability under the function/profile or a dominating supported dispatch guard. The LLVM adapter lowers vector/target operations and validates agreement with its target machine. Detection must respect OS register-state requirements and the core/hosted boundary. Scalar intrinsics alone do not satisfy SIMD delivery. |
 
-Shared invariants for the implementation pass:
+Shared invariants
 
 - Keep current call sites source-compatible where practical by using explicit
   optional metadata/defaults, but never default an unknown target or capability
-  to permission. Retain the current qualified host/initial target scope.
+  to permission.
 - Thread target facts through driver, checking, pipeline and the verified
   program once. Assembly, feature contracts, vector layout and varargs must use
   the same facts rather than independent host guesses.
@@ -818,7 +817,7 @@ Shared invariants for the implementation pass:
   target/profile operation. A known but unavailable facility gets an
   explicit unsupported diagnostic, not unchecked instructions.
 
-Acceptance fixtures are planned with these interfaces: typed numeric boundaries
+Acceptance fixtures must cover typed numeric boundaries
 and const failures; Cell replacement and RefCell conflict/forget/unwind cases;
 conditional/generic Unpin and projected view effects; representation/metadata/
 zero-size C probes; static symbols, initialization, visibility and freestanding
@@ -826,8 +825,7 @@ objects; C-to-nylon variadic definitions with cursor copies and aggregates;
 assembly operand order, early/late clobbers, options, symbols and naked entries;
 and SIMD/feature acceptance, guarded execution and rejection. Reuse
 `tests/source`, `tests/compiler/backend/machine.py` and its C/C++ callbacks, plus
-`tools/test_linux_target.py`. Prepare the Linux freestanding and independent
-atomic memory-model/race cases before release qualification.
+`tools/test_linux_target.py`. Test freestanding Linux execution and atomic memory ordering separately.
 
 ### Async state-machine interfaces
 
@@ -843,10 +841,9 @@ Pinned `Future.poll` through `any Future<Output = T>` requires a fixed associate
 output. Borrowed dispatch is distinct from the explicit Static heap owner
 `alloc.future.Erased<T>` with typed poll/release callbacks and from
 `Heap<any Future>`'s general unsizing/drop path. Erased async-interface returns
-still need an explicit source future-storage contract.
+require an explicit contract for future storage.
 
-The shared interfaces must be implemented together, not enabled one at a time
-for source programs:
+The following phases share the same future identity and storage contract.
 
 - **Syntax and checking.** Preserve async function, closure and block bodies
   and their `await` expressions as syntax, with their original spans. Checking
@@ -855,9 +852,8 @@ for source programs:
   compiler-owned future identity and a usable `Future` implementation before
   checking callers, while keeping the hidden representation behind the
   existing opaque return contract. An async call captures its arguments but
-  does not execute its body. The implementation must resolve how generic
-  future identities and interface witnesses are declared before CFG analysis
-  supplies their fields; the current parser lowering avoids that cycle.
+  does not execute its body. Declare generic future identities and interface
+  witnesses before control-flow analysis determines the stored fields.
 - **CFG and analyses.** Lower the checked body into a typed CFG retaining
   explicit suspension and its resume edge, evaluation order, source scopes and
   source spans. Extend structural verification, initialization, SSA ownership,
@@ -905,8 +901,8 @@ Required fixtures cover read and mutable self-borrows, non-Copy locals,
 borrowed iteration, nested exits and typed failures, lexical drop order,
 cancellation at each initialization state, partial moves and panic cleanup.
 Negative cases must reject moves while loans remain live and invalid
-cross-thread state at the intended ownership/type phase. Existing unsupported
-fixtures must be updated when their cases are implemented, not merely removed.
+cross-thread state at the intended ownership/type phase.
+
 ## 5. Feature responsibilities
 
 Each feature keeps its dependencies, interfaces, invariants and tests within
@@ -926,8 +922,6 @@ the owning component boundaries.
 
 Modules are not packages, compiler components are not nylon modules, and
 syntax extensions are not a public plugin system. Keep these identities distinct.
-The language remains the complete agreed V1 scope; future placement is not
-permission to remove capabilities.
 
 ## Source spans and debug information
 
@@ -1045,7 +1039,7 @@ variadic function type even with no trailing operands. The adapter erases
 void call, and applies narrow-integer and boolean extension attributes to both
 declarations and calls. Thin raw pointers in ordinary signatures retain access
 and exact scalar or sized product pointee identity through checking and IR
-verification. C imports still accept only scalar pointees. The backend
+verification. The backend
 transports them as opaque LLVM `ptr` values, without alignment, non-null, or
 aliasing assumptions. Native raw pointer methods admit
 `add(usize)` and `read_unaligned()` on fixed-width integer and `bool` pointees
@@ -1058,11 +1052,7 @@ storage and read access. The cast preserves provenance and grants no access.
 Canonical `core.ptr.null<T>()` and `null_mut<T>()` produce typed thin nulls.
 Equality and inequality require the same access and pointee type and lower to
 LLVM pointer comparisons; neither proves aliasing nor enables dereference.
-Nominal product pointers can be passed or returned and explicitly cast to a
-supported scalar pointee; this does not add nominal pointer dereference or
-arithmetic. Unsized pointers with metadata beyond the
-existing byte-view conversions, other ABIs, variadic definitions and callable
-values, aggregate C ABI, callbacks, and link directives remain unsupported.
+A pointer cast preserves the address and access mode. Check alignment and validity for the destination type before dereferencing.
 
 Normalization interns derived product records instead of rewriting shared
 nominal definitions under a caller's substitutions or interface assumptions.
@@ -1076,13 +1066,12 @@ building, not backend failures. Native frames borrow those immutable plans for
 the lifetime of lowering rather than reconstructing them.
 
 Keep LLVM headers/libraries in the LLVM backend and its driver integration.
-The current adapter implements the specified scalar arithmetic profiles;
+The LLVM adapter implements the specified scalar arithmetic profiles;
 resource panic/unwind lowering consumes explicit scopes and static cleanup plans,
 then emits native runtime callbacks and per-frame flags.
 
-Backend-neutral semantic/ABI operations are the replacement point for V1.2,
-not an LLVM wrapper interface claimed to be a universal backend API.
-Do not implement speculative plugin loading or a second backend now.
+Express semantics and ABI operations independently of LLVM. Keep LLVM-specific
+types and calls inside the backend.
 
 ## 8. Runtime, libraries and tools
 
@@ -1098,7 +1087,7 @@ complexity; they do not depend on compiler C++ AST/type structures.
 with versioned compiler/runtime ABI contracts and target-specific implementations.
 It does not become a hidden universal dependency of core/no-OS output.
 The async executor remains a separate opt-in facility.
-The current hosted runtime's panic ABI is private compiler support, not a stable
+The hosted runtime's panic ABI is private compiler support, not a stable
 public C ABI. It uses C++ exceptions, a thread-local unwind-depth indicator and
 integer panic codes. `std.panic.catch_panic` is a hosted language API layered on
 that boundary and returns an owned code/message payload after cleanup. This API
@@ -1110,8 +1099,7 @@ mounts; each package instance gets a unique internal canonical prefix, while
 a path headed by a package name resolves to the owning package's root (its own
 name) or to a direct dependency alias. The driver owns Git CLI execution; the lock records its immutable
 commit and source checksum. Host dependency mounts and feature sets are kept
-separate from target mounts. Remote HTTP registries remain unspecified and
-unsupported.
+separate from target mounts.
 Failures carry the `manifest`, `package`, `lock` or `feature` phase.
 Documentation, formatting and editor protocol
 handling are clients of the compiler, not branches in semantic analysis.
@@ -1121,10 +1109,8 @@ an installed Rust toolchain.
 
 ## 9. Incrementality, determinism and testing
 
-Preserve the future query boundary:
-explicit inputs/options/target, compilation-scoped IDs, immutable published
-results and no undeclared environment reads in semantic components.
-Future cache keys must include source/dependency identities, features, target,
+Each query declares its inputs, options and target. Use compilation-scoped IDs and publish immutable results. Semantic components must declare any environment values they read.
+Cache keys must include source/dependency identities, features, target,
 compiler/runtime revisions and relevant configuration. A cache miss is not
 permission to guess a type or skip checking an unused generic body.
 
@@ -1136,17 +1122,14 @@ only directory names.
 
 The acceptance gate is current-source Debug/Release and sanitizer builds,
 static analysis, complete behavioral suites, byte-identical clean rebuilds and
-Linux target execution. Documentation must distinguish existing implementation,
-future boundaries and unqualified claims. Architecture changes update this
+Linux target execution. Architecture changes update this
 contract, the module graph and affected tests together.
 
 The boundary suite exercises IR rejection, dominance/phis, independent
 initialization, checked-tree lifetime/moves, immutable spelling, in-memory UTF-8
 and rejection before verified publication. Frontend/IR/analysis compilation
 receives no LLVM includes; the standalone boundary executable has no LLVM
-symbol dependency. The separate historical dependency checker is retired.
-Qualification requires revision-bound execution evidence, not
-inferred from component counts.
+symbol dependency.
 
 ## F-string lowering
 
@@ -1158,7 +1141,7 @@ Cross-branch inference: a generic call at the tail of an `if`/`else` or `match` 
 
 A hole's type is checked through the `core.fmt.Hole` bound of `core.fmt.field`: one blanket library implementation covers every sized `Display` type and `Text` has its own; when the bound fails, `Checker::interfaceObligation` reports a dedicated "cannot fill an f-string hole" error instead of the generic obligation message.
 
-Dotted-path resolution and generic application (grammar section 13): the parser applies the syntax-only generic-follower rule, including for `a<b>(c)`. A dotted expression chain stays a syntax-only `Field` chain; `dottedPath` (`syntax/ast.h`) flattens such a chain. The checker decides field versus qualified path in `Checker::qualifyDottedPath` (`semantics/names.cpp`), called by the `controlFlow` pre-check walk (which tracks lexical bindings) and over static initializers, before flow analysis and the call graph so both see the qualified call target: a lexically bound root is a value and keeps its field/method meaning (a local named like a type or module shadows it); otherwise the longest prefix whose leading segments are modules, types, interfaces, `Self` or generic parameters is resolved as a path (per-segment generic arguments map to `ownerGenericArguments`/`genericArguments`), and remaining links stay `Field` accesses. This syntax rewrite is done before any checked fact exists. The library loader also mounts a library root named by `core.x`/`alloc.x`/`std.x`.
+Dotted-path resolution and generic application ([generic arguments](../reference/grammar.md#tokens-after-generic-arguments)): the parser applies the syntax-only generic-follower rule, including for `a<b>(c)`. A dotted expression chain stays a syntax-only `Field` chain; `dottedPath` (`syntax/ast.h`) flattens such a chain. The checker decides field versus qualified path in `Checker::qualifyDottedPath` (`semantics/names.cpp`), called by the `controlFlow` pre-check walk (which tracks lexical bindings) and over static initializers, before flow analysis and the call graph so both see the qualified call target: a lexically bound root is a value and keeps its field/method meaning (a local named like a type or module shadows it); otherwise the longest prefix whose leading segments are modules, types, interfaces, `Self` or generic parameters is resolved as a path (per-segment generic arguments map to `ownerGenericArguments`/`genericArguments`), and remaining links stay `Field` accesses. This syntax rewrite is done before any checked fact exists. The library loader also mounts a library root named by `core.x`/`alloc.x`/`std.x`.
 
 `lint/lint.{h,cpp}` implements `nylon lint` through a checked-module observer.
 Findings are published only after the front end and ownership checks succeed.

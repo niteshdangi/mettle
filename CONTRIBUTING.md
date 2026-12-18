@@ -2,14 +2,13 @@
 
 The [code quality standard](docs/contributing/code-quality.md) is normative.
 The [compiler architecture](docs/contributing/compiler-architecture.md) defines responsibilities,
-representations and future feature placement. CMake declares the current
+representations and feature boundaries. CMake declares the
 component targets and dependencies.
-The [language specifications](spec/semantic-rules.md) define behavior;
-implementation convenience does not override them.
+The [language reference](docs/reference/README.md) defines the behavior that compilers must preserve.
 
 Batch dependent shared-interface changes coherently and run focused checks for
-the affected behavior. Until substantive self-hosting, limit C++ compiler changes
-to V1-required features, correctness/soundness fixes and measured performance work.
+the affected behavior. Limit bootstrap compiler changes to required language features,
+correctness and soundness fixes, and measured performance improvements.
 
 ## Local checks
 
@@ -56,11 +55,8 @@ each regression must guard meaningful behavior.
 
 - Explain the problem, changed behavior and affected compiler/library boundary.
 - Include a regression that fails without the fix and tests the relevant edge.
-- Record commands, configuration, target and actual results; identify skipped,
-  unimplemented or unqualified work explicitly.
+- Record commands, configuration, target and results. List any checks skipped and explain why.
 - Update affected specifications/examples when changing a contract.
 - Check safety, cleanup, evaluation order, arithmetic policy and compatibility.
 
-There is no selected project publication license and no hosted CI service is
-configured by these instructions. No contribution instruction authorizes
-publication, a license selection, or repository/registry access changes.
+Publication, licensing and changes to repository or registry access require separate authorization.

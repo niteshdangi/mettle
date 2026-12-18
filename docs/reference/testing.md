@@ -41,7 +41,7 @@ Examples retain the original file’s module context. A source line prefixed wit
 
 ## Related material
 
-[tooling and packages](../../spec/tooling-and-packages.md) · [`tests/harness/driver_cases.py`](../../tests/harness/driver_cases.py)
+[`tests/harness/driver_cases.py`](../../tests/harness/driver_cases.py)
 
 ## In the book
 

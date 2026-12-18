@@ -1,18 +1,15 @@
 # Bootstrap compiler
 
 This component map describes the [C++ seed](../../bootstrap). The seed builds
-[Stage 1](../internals/stages.md). Later stages run the [native compiler](native-compiler.md),
-whose package boundaries and feature coverage can differ. Both implementations
+[Stage 1](../internals/stages.md). Later stages run the [native compiler](native-compiler.md). Both implementations
 share the [phase contracts](compiler-architecture.md).
 
 ## Components and implementation boundaries
 
-The current compiler targets and direct link dependencies live in `CMakeLists.txt`.
+The compiler targets and direct link dependencies live in `CMakeLists.txt`.
 CMake discovers sources within each component directory. Include isolation,
 public-header use and the LLVM boundary are reviewed at source level; target
 dependencies alone do not prove them.
-The design below also identifies later components; do not create empty targets
-for them.
 
 | Component | Owns | Must not own |
 | --- | --- | --- |
@@ -126,7 +123,7 @@ The typed caller-location intrinsic requires a Copy product containing a read
 byte slice and two u64 coordinates. The IR archive persists tracking.
 `core.intrinsics.variant_ordinal<T>` read-borrows a Sized value and returns its
 logical declaration-order ordinal as usize, independent of explicit enum tags;
-non-enum values have ordinal zero. Const evaluation is not implemented.
+non-enum values have ordinal zero.
 
 Floating constant evaluation uses a per-compilation numeric callback, injected
 by the driver through the backend-independent pipeline and checker (including
@@ -225,10 +222,7 @@ vector; bounds and equalities are checked before the initializer is evaluated
 with the selected target's integer width, endianness and numeric evaluator.
 Results are cached per declaration and binding vector inside one target-specific
 checker, with cycles diagnosed per instantiation and the established
-constant-evaluation nesting limit covering expanding cycles. Uses whose owner
-remains symbolic are not yet lowered through generic function specialization.
-Region-generic nominal constants also remain unsupported because the current
-generic binding model does not substitute region arguments.
+constant-evaluation nesting limit covering expanding cycles.
 The resulting typed `StaticConstant` is materialized as a fresh value at each
 use, with its own cleanup ownership, rather than moved from shared storage.
 Required projections preserve field visibility and evaluator storage lifetime;
@@ -517,15 +511,13 @@ Successful source snapshots project their live type/region closure onto the
 immutable native prefix, retaining reachable binder/universe relationships
 without retaining obsolete body-only types from earlier edits.
 
-Source query eligibility currently excludes const/default/constructor/destructor
+Source query eligibility excludes const/default/constructor/destructor
 and async bodies; source interfaces/implementations, closures, static locals and
 global assembly conservatively fall back to ordinary checking. Exact spans
 participate in fingerprints, so shifted declarations can invalidate more than
 the edited function. First-load admission still validates the complete type and
 signature inventories; full records need not materialize for unused declarations.
-Focused sustained-edit coverage establishes
-discarding obsolete body types, not general bounded RSS or lifetime/sanitizer
-qualification.
+Check that repeated edits discard obsolete body types.
 
 **Specialization queries.** Eligible instantiated IR is retained before callee
 binding, under the source-query context and transitive invalidation contract.
@@ -927,8 +919,7 @@ symbols as well as the package's complete source/configuration identity.
 An expanded demand selects a distinct fragment; unchanged demand reuses it
 across consumer bodies. Whole-module O2 runs on that complete demanded native
 closure. Function-address identity, static storage and cleanup retain the
-existing cross-object contracts. This boundary does not claim fully
-demand-driven metadata admission.
+existing cross-object contracts.
 Cold source failures retain their original phase, source spans, related notes
 and generated-source provenance when forwarded into consumer diagnostics.
 
@@ -941,12 +932,11 @@ reported conservative miss; failed checking never publishes a success artifact.
 Corrupt or incompatible data is reported and rebuilt, never treated as proof
 that a package is valid.
 
-Core-first completion requires two different consumers to reuse one checked
+To verify cache reuse, check that two different consumers share one checked
 core interface and eligible native objects. Tests must distinguish that from
 whole-program cache hits and from merely reusing an object after rechecking
 core. Focused acceptance covers clean/warm equivalence, generics, constants,
 regions and cleanup, implementation/API/private-body edits, target/profile/
 feature changes, corruption, eviction and concurrent publication. Reused
 unchanged work and newly required instantiations must be distinguishable in
-the evidence. Record cold/warm time, memory and retained bytes; make no speedup
-claim before measurement. Runner changes alone do not complete this scope.
+the evidence. Record cold and warm build times, memory use and retained bytes.

@@ -1,5 +1,7 @@
 # Writing nylon documentation
 
+Write in the present tense. Describe behavior, prerequisites and limits that affect the reader. Document language rules and platform requirements independently of any particular compiler build. Track implementation gaps, temporary workarounds and release progress in the issue tracker. Apply this rule to contributor guides and repository READMEs as well.
+
 ## Choose where the information belongs
 
 | Reader’s question | Destination |

@@ -73,6 +73,6 @@ Trailing comments and newlines before `}` preserve the tail expression. A final 
 
 ## Related material
 
-[language grammar](../../spec/language-grammar.md) · [`compiler/syntax`](../../compiler/syntax)
+[`compiler/syntax`](../../compiler/syntax)
 
 [Language reference](README.md)

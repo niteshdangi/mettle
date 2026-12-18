@@ -44,7 +44,7 @@ Dropping pending state releases initialized resources. It does not undo a write 
 
 ## Related material
 
-[advanced contracts](../../spec/advanced-contracts.md) · [memory and concurrency](../../spec/memory-and-concurrency.md) · [language grammar](../../spec/language-grammar.md) · [`library/core/future.ny`](../../library/core/future.ny)
+[`library/core/future.ny`](../../library/core/future.ny)
 
 ## In the book
 

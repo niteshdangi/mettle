@@ -36,7 +36,7 @@ A pointer obtained before a list reallocates cannot access the new allocation th
 
 ## Related material
 
-[memory and concurrency](../../spec/memory-and-concurrency.md) · [specification annex](../../spec/specification-annex.md) · [`library/core/ptr.ny`](../../library/core/ptr.ny)
+[`library/core/ptr.ny`](../../library/core/ptr.ny)
 
 ## In the book
 

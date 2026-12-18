@@ -47,7 +47,7 @@ The path printed by `command -v` should end in `Release/nylon`. If another copy 
 
 Leave the compiler alongside its runtime and keep the checkout in place. You can now change to an empty directory for the first program.
 
-[Build instructions and incremental builds](../../README.md#building-the-compiler)
+[Build instructions and incremental builds](../contributing/build.md#building-the-compiler)
 
 ---
 

@@ -45,7 +45,7 @@ A locked dependency graph alone does not constrain the host capabilities of [bui
 
 ## Related material
 
-[tooling and packages](../../spec/tooling-and-packages.md) · [language grammar](../../spec/language-grammar.md) · [`compiler/packages`](../../compiler/packages)
+[`compiler/packages`](../../compiler/packages)
 
 ## In the book
 

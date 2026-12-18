@@ -6,9 +6,13 @@ The repository has two compiler implementations. The [bootstrap compiler](../con
 
 | Question | Evidence |
 | --- | --- |
-| What must a compiler phase preserve? | The [architecture contract](../contributing/compiler-architecture.md) defines required behavior, including work planned for later stages. |
-| What does this checkout implement? | Use the [seed component map](../contributing/bootstrap-compiler.md) or [native package map](../contributing/native-compiler.md#packages-and-responsibilities) to find the source. Check the relevant [regression case](../contributing/regressions.md) with the exact compiler stage in question. |
-| Why do two type representations coexist? | The [TypeStore migration plan](typestore-migration.md) records the transition and its milestones. The [store modules](../../compiler/types/src/store) show the representation in this checkout. |
+| What must a compiler phase preserve? | The [architecture contract](../contributing/compiler-architecture.md) defines required behavior. |
+| Where can I trace a compiler operation? | Use the [seed component map](../contributing/bootstrap-compiler.md) or [native package map](../contributing/native-compiler.md#packages-and-responsibilities) to find the source. Check the relevant [regression case](../contributing/regressions.md) with the exact compiler stage in question. |
+| How does the compiler preserve type identity? | [Type identity and layout](type-store.md) covers generic substitution and owned interface values. |
+
+## Runtime and library
+
+[Library contracts](library.md) cover allocation, resource ownership and target-specific operations.
 
 ## Investigations
 

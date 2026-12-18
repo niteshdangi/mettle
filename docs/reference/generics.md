@@ -47,7 +47,7 @@ Two independently generic inputs may have different concrete types. Two inputs d
 
 ## Related material
 
-[language grammar](../../spec/language-grammar.md) · [semantic rules](../../spec/semantic-rules.md) · [specification annex](../../spec/specification-annex.md) · [`tests/conformance/core/generics.ny`](../../tests/conformance/core/generics.ny)
+[`tests/conformance/core/generics.ny`](../../tests/conformance/core/generics.ny)
 
 ## In the book
 

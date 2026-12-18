@@ -44,7 +44,7 @@ A return constructs its result before leaving scopes. `break`, `continue` and pr
 
 ## Related material
 
-[semantic rules](../../spec/semantic-rules.md) · [memory and concurrency](../../spec/memory-and-concurrency.md) · [`library/core/panic.ny`](../../library/core/panic.ny)
+[`library/core/panic.ny`](../../library/core/panic.ny)
 
 ## In the book
 
