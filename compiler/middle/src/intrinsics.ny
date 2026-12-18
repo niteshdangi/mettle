@@ -5334,9 +5334,15 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
         if flags == 7u8 || flags == 8u8 || flags == 9u8 {
             let recv = try builder.pop_value(span)
             let new_val = if flags == 8u8 || flags == 9u8 { present(try builder.pop_value(span)) } else { none }
-            let place = try builder.read_value(recv, span, flags != 7u8)
+            var place = try builder.read_value(recv, span, flags != 7u8)
             let present(cell_prod) = builder.types.product_or_place(place.value_type) else {
                 throw LoweringError.Inconsistent(span)
+            }
+            // A cell reached through a read view still lends its payload for stores.
+            if flags != 7u8 && builder.types.is_read_place(place.value_type) {
+                let writable = builder.types.place(Pointee.Product(cell_prod), PointerAccess.Mut)
+                builder.emit_value(Operation.Ext(ExtOp.make(3u8, writable, place.slot)), writable, span)
+                place = try builder.pop_value(span)
             }
             let val_ty = try field_data_type(mut builder.types, checked[cell_prod.module_index].products[cell_prod.index].fields[0usize].field_type, span)
             if flags == 7u8 {

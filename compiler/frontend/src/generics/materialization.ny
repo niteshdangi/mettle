@@ -241,8 +241,55 @@ fn find_generic_extension_member(read store: nylon_types.TypeStore, read sources
     let specific = find_specific_extension_member(store, sources, declarations, mounts, libraries, product, member_name,
         is_constructor, check_bounds)
     if specific.is_present() || is_constructor { return specific }
+    let tuple_member = find_tuple_extension_member(store, sources, declarations, mounts, libraries, product, member_name)
+    if tuple_member.is_present() { return tuple_member }
     find_blanket_extension_member(store, sources, declarations, mounts, libraries, Pointee.Product(product),
         declarations[product.module_index].products[product.index].copyable, member_name, check_bounds)
+}
+
+// A member of `extend<A, B> (A, B)`: a tuple product has no nominal head, so its generic
+// extensions are matched component by component.
+fn find_tuple_extension_member(read store: nylon_types.TypeStore, read sources: List<SourceModule>,
+    read declarations: List<Declarations>, read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
+    product: ProductId, read member_name: List<u8>): (usize, ActiveItem, NodeId, Map<List<u8>, TypeIdentity>)? {
+    let present(tuple_type) = store.product_id_type(product) else { return none }
+    if !store.is_product(tuple_type) { return none }
+    let shape = store.product(tuple_type)
+    if let AggregateKind.Tuple = shape.kind {} else { return none }
+    for owner in 0usize..sources.len() {
+        if declarations[owner].generic_extensions.is_empty() { continue }
+        let source = source_file(sources, owner)
+        let parsed = read source.syntax
+        let bytes = source.bytes.as_slice()
+        for extension in declarations[owner].generic_extensions.as_slice() {
+            let item = node(parsed, extension.id)
+            if !item.kind.is(NodeKind.Extension) { continue }
+            let offset = extension.offset + (interfaces.unsafe_extension(bytes, parsed, extension) as u32) + 1u32
+            let total = item.children.end - item.children.begin
+            if total < offset + 2u32 { continue }
+            let target = node(parsed, child(parsed, item, offset))
+            if !target.kind.is(NodeKind.TypeTuple) { continue }
+            if (target.children.end - target.children.begin) as usize != shape.components.len() { continue }
+            let members = node(parsed, child(parsed, item, total - 1u32))
+            if !members.kind.is(NodeKind.Members) { continue }
+            var substitutions = Map<List<u8>, TypeIdentity>()
+            var matched = true
+            for slot in 0usize..shape.components.len() {
+                let part = node(parsed, parsed.children[target.children.begin as usize + slot])
+                if !match_extension_argument(store, sources, declarations, mounts, libraries, owner, part,
+                    TypeIdentity.Store(shape.components[slot]), mut substitutions) { matched = false; break }
+            }
+            if !matched { continue }
+            for pos in members.children.begin..members.children.end {
+                let mid = parsed.children[pos as usize]
+                let method = node(parsed, mid)
+                if !method.kind.is(NodeKind.Function) { continue }
+                let success(found) = capture interfaces.method_shape(bytes, parsed, method) else { continue }
+                if found.name == member_name { return present((owner, extension, mid, take substitutions)) }
+            }
+        }
+    }
+    none
 }
 
 // A member of a blanket `extend<T: Bound> T`, which applies to every type meeting the bounds. It is

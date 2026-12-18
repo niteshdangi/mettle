@@ -2992,7 +2992,9 @@ fn call(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, rea
                 let have = arguments.len()
                 let want = expects
                 let has_self = context.signatures[index].has_receiver
-                std.io.eprint(f"nylon: note: call has {have} arguments for {want} parameters (receiver {has_self}, method {method})\n")
+                let callee_module = target.module_index
+                let callee_index = target.index
+                std.io.eprint(f"nylon: note: call has {have} arguments for {want} parameters (receiver {has_self}, method {method}, callee {callee_module}:{callee_index})\n")
             }
             throw Unsupported(item.span, 1817u32)
         }
@@ -3668,6 +3670,10 @@ fn dispatch(mut state: Lowering, read source: SourceFile, read facts: BodyFacts,
             }
             // An untyped static item holds no loan of this body.
             if static_binding(facts, id) && static_item_name(name.as_slice()) {
+                return state.emit(BorrowOp.Constant, TypeId.unknown(), ValueAccess.Owned, List<BorrowValue>(), none, item.span)
+            }
+            // A type name used as the base of a variant or associated item holds no loan either.
+            if !name.is_empty() && name[0usize] >= b'A' && name[0usize] <= b'Z' {
                 return state.emit(BorrowOp.Constant, TypeId.unknown(), ValueAccess.Owned, List<BorrowValue>(), none, item.span)
             }
             throw Unsupported(item.span, 2322u32)
