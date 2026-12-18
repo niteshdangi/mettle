@@ -343,7 +343,33 @@ fn write_module_error(mut out: List<u8>, read loaded: PackageSources, index: usi
             return try write_check_error(mut out, path.source.as_path(), original, shown, origins, description.as_text())
         }
     }
+    // The catch-all feature errors name the construct the checker or lowering stopped at.
+    if detail.is_empty() && generic_construct_message(error.message) {
+        let located = source_file(loaded.sources, file).bytes.as_slice()
+        let limit = if (error.span.end as usize) < located.len() { error.span.end as usize } else { located.len() }
+        var excerpt = List<u8>()
+        var at = error.span.begin as usize
+        while at < limit && excerpt.len() < 72usize {
+            let byte = located[at]
+            if byte == b'\n' || byte == b'\r' || byte == b'\t' { excerpt.push(b' ') }
+            else if byte < 128u8 && byte >= 32u8 { excerpt.push(byte) }
+            else { excerpt.push(b'?') }
+            at += 1usize
+        }
+        if at < limit { excerpt.push(b'.'); excerpt.push(b'.'); excerpt.push(b'.') }
+        var message = from_text(error.message)
+        message.push_str(": `")
+        message.push_str(alloc.string.from_utf8_lossy(excerpt.as_slice()).as_text())
+        message.push_str("`")
+        return try write_check_error(mut out, path.source.as_path(), original, error, origins, message.as_text())
+    }
     try write_check_error(mut out, path.source.as_path(), original, error, origins, detail)
+}
+
+fn generic_construct_message(read message: Text): bool {
+    message.as_bytes() == b"native semantic checking does not support this construct yet" ||
+        message.as_bytes() == b"native lowering does not support this construct yet" ||
+        message.as_bytes() == b"borrow checker cannot translate this construct yet"
 }
 
 fn report_module_error(read loaded: PackageSources, index: usize, error: CheckError, read detail: Text = ""): i32 throws io.Error {
