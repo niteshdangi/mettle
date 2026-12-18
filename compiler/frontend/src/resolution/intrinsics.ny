@@ -1017,7 +1017,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
         if body.required_constant {
             throw CheckError(CheckPhase.Constant, path.span, "undefined behavior in constant expression")
         }
-        body.record(id, Fact(none, none, none))
+        body.record(id, Fact(none, present(Binding.Abort), none))
         return true
     }
     if callee.kind.is(NodeKind.Field) && (try intrinsic_path(context, body, path, b"assert_unchecked", scope, b"hint")) {
@@ -1037,7 +1037,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
             }
         }
         let res = if cond.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
-        body.record(id, Fact(res, none, none))
+        body.record(id, Fact(res, present(Binding.Ext(91u8, 0u8, cond_id, NodeId(0u32), NodeId(0u32))), none))
         return true
     }
     if callee.kind.is(NodeKind.Field) && (try intrinsic_path(context, body, path, b"data", scope, b"slice")) {

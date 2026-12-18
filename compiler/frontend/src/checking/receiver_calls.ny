@@ -13,7 +13,8 @@ import super.erasure.{ erased_call, erased_local, store_erased_shape }
 import super.store_support.{ copy_payload_to_store_id, identity_to_generic_arg, identity_to_value_type, is_mutable_slice_value, require_value_type, slice_element_to_pointee, store_deref_info, store_enum_id, store_generic_arg, store_index_info, store_is_bytes, store_is_text, store_product_id, store_scalar, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar }
 import super.super.interface_solving.interfaces
 import super.super.types.nominal_types.{ product_pointee, read_product_type, signature_type }
-import super.super.generics.materialization.{ has_generic_enum_extension_member, has_generic_scalar_member, has_generic_slice_extension_member }
+import super.super.generics.materialization.{ has_generic_enum_extension_member, has_generic_optional_extension_member, has_generic_outcome_extension_member, has_generic_scalar_member, has_generic_slice_extension_member }
+import super.calls.generic_implementation_witness
 
 internal copy enum ReceiverCall { Checked(ValueType?), Resolve(FunctionId?, bool) }
 
@@ -301,7 +302,7 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
     let integer_bytes = !body.required_constant && spelling == b"to_be_bytes"
     let is_local_receiver = try field_value_base(context, body, receiver_node)
     let atomic_method = spelling == b"load" || spelling == b"store" || spelling == b"swap" ||
-        spelling == b"fetch_add" || spelling == b"fetch_sub" || spelling == b"fetch_not" ||
+        spelling == b"fetch_add" || spelling == b"fetch_sub" || spelling == b"fetch_not" || spelling == b"as_ptr" ||
         spelling == b"compare_exchange" || spelling == b"compare_exchange_weak" || scalar_atomic_mask_op(spelling).is_present()
     let static_receiver = if !is_local_receiver && (spelling == b"load" || spelling == b"compare_exchange") && receiver_node.kind.is(NodeKind.Name) {
         if let present(constant) = try constant_target(context, context.owner.module_index,
@@ -567,6 +568,11 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
             present(value) => value.is_text(),
             none => false
         }
+        if let present((product, sized)) = nominal,
+            let present(converted) = try blanket_into_call(context, mut body, member, base, receiver_node,
+                placed, input, explicit, arguments, Pointee.Product(product), expected_value, reachable) {
+            return converted
+        }
         if let present((product, sized)) = nominal {
             return try check_nominal_receiver(context, mut body, id, callee, arguments, member,
                 base, receiver_node, receiver_id, operand, placed, input, product, sized,
@@ -673,6 +679,41 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
             let present(target) = try inherent_instance_target(context, InherentOwner.Text, member) {
             value_receiver = true
             instance = present(target)
+        } else if !body.required_constant && !view_measure && !integer_bytes && integer_method.is_none(), text_input,
+            let present(declaration) = try inherent_method_declaration(context, InherentOwner.Text, member, true),
+            context.declarations[declaration.module_index].definition_ids[declaration.index].is_none(),
+            let present(signature) = context.declarations[declaration.module_index].function_headers[declaration.index].generics.as_view() {
+            // A text method with its own generic parameters (`trim_matches<P: Pattern>`): the text
+            // view is the instance's receiver, and the call specializes like a generic function call.
+            if let present(place) = placed.as_view() {
+                try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Shared, false)
+            }
+            let types = if callee.kind.is(NodeKind.GenericApply) { present(node(parsed, child(parsed, callee, 1u32))) } else { none }
+            let value = try specialize_typed_call(context, mut body, NodeId(id.index), declaration, signature, types, arguments,
+                reachable, capturing, false, none)
+            body.record(id, Fact(value, none, none))
+            return ReceiverCall.Checked(value)
+        } else if !body.required_constant && !view_measure && !integer_bytes && integer_method.is_none(),
+            let present(value) = input, let present(scalar) = value_scalar(context, mut body, value),
+            let present(declaration) = try inherent_method_declaration(context, InherentOwner.Scalar(scalar), member, true),
+            context.declarations[declaration.module_index].definition_ids[declaration.index].is_none(),
+            let present(signature) = context.declarations[declaration.module_index].function_headers[declaration.index].generics.as_view(),
+            let present(receiver) = context.declarations[declaration.module_index].function_headers[declaration.index].method_receiver {
+            // A primitive member with its own generic parameters (`bool.then_present<T>`, `bool.then<T, F>`):
+            // the scalar is the instance's receiver, and the call specializes like a generic function call.
+            if let interfaces.Receiver.Mut = receiver.access {
+                let present(place) = placed.as_view() else {
+                    throw CheckError(CheckPhase.Ownership, receiver_node.span, "mut view requires a mutable place")
+                }
+                try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Exclusive, false)
+            } else if let present(place) = placed.as_view() {
+                try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Shared, false)
+            }
+            let types = if callee.kind.is(NodeKind.GenericApply) { present(node(parsed, child(parsed, callee, 1u32))) } else { none }
+            let value = try specialize_typed_call(context, mut body, NodeId(id.index), declaration, signature, types, arguments,
+                reachable, capturing, false, none)
+            body.record(id, Fact(value, none, none))
+            return ReceiverCall.Checked(value)
         } else if !body.required_constant && !view_measure && !integer_bytes && integer_method.is_none(),
             let present(value) = input, let present(scalar) = value_scalar(context, mut body, value),
             let present(target) = try inherent_instance_target(context, InherentOwner.Scalar(scalar), member) {
@@ -691,6 +732,12 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
             match attempt {
                 success(checked) => { return checked },
                 failure(problem) => {
+                    // An optional or outcome receiver reaches the members of its generic library extension.
+                    if !body.required_constant, let present(owner) = structural_receiver_owner(context, input),
+                        let present(result) = try structural_extension_call(context, mut body, id, callee, member, base, receiver_node,
+                            receiver_id, operand, placed, input, explicit, arguments, owner, reachable, capturing) {
+                        return result
+                    }
                     // A primitive receiver reaches a blanket `extend<T> T` member through its materialization.
                     if !body.required_constant, let present(value) = input, let present(scalar) = value_scalar(context, mut body, value) {
                         let member_name = try name(bytes, parsed, member)
@@ -706,6 +753,174 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
         }
     }
     ReceiverCall.Resolve(instance, value_receiver)
+}
+
+// The owner of the generic extension members (`extend<T> T?`, `extend<T, E> (Outcome<T, E>)`) of
+// an optional or outcome receiver, by value or through a view.
+fn structural_receiver_owner<region r>(read context: Context<region r>, input: ValueType?): InherentOwner? {
+    match input {
+        present(ValueType.Optional(payload)) => {
+            let present(payload_tid) = copy_payload_to_store_id(context.types.store, payload) else { return none }
+            present(InherentOwner.Optional(payload_tid))
+        },
+        present(ValueType.Outcome(outcome)) => {
+            let present(outcome_data) = context.types.store.find_outcome_data(outcome) else { return none }
+            let outcome_tid = outcome_data.id()
+            if context.types.store.outcome_parts(outcome_tid).is_none() { return none }
+            present(InherentOwner.Outcome(outcome_tid))
+        },
+        present(ValueType.Store(tid)) => {
+            let inner = store_unwrap_view(context, tid).0
+            if let present(payload_tid) = context.types.store.optional_payload(inner) { return present(InherentOwner.Optional(payload_tid)) }
+            if context.types.store.outcome_parts(inner).is_present() { return present(InherentOwner.Outcome(inner)) }
+            none
+        },
+        _ => none
+    }
+}
+
+// A call of a member of `extend<T> T?` or `extend<T, E> (Outcome<T, E>)` (`value.map(f)`,
+// `value.is_present_and(test)`): the receiver
+// is moved, copied or lent as the member's receiver asks, and a member with its own generic
+// parameters is specialized like a generic function call. A member not materialized yet is
+// recorded as a demand for the checking loop.
+fn structural_extension_call<region r>(read context: Context<region r>, mut body: Body, id: NodeId, callee: SyntaxNode,
+    member: SyntaxNode, base: NodeId, receiver_node: SyntaxNode, receiver_id: NodeId, operand: NodeId,
+    read placed: CheckedPlace?, input: ValueType?, explicit: LoanMode?, arguments: SyntaxNode, owner: InherentOwner,
+    reachable: bool, capturing: bool): ReceiverCall? throws CheckError {
+    let parsed = read context.source.syntax
+    let bytes = context.source.bytes.as_slice()
+    let member_name = try name(bytes, parsed, member)
+    let present(declaration) = try inherent_method_declaration(context, owner, member, true) else {
+        match owner {
+            InherentOwner.Optional(payload) => {
+                if has_generic_optional_extension_member(context.types.store, context.sources, context.declarations, payload, member_name) {
+                    body.product_demand = present(ProductDemand.GenericOptionalMethod(payload, member_name, callee.span))
+                    throw unsupported(callee.span)
+                }
+            },
+            InherentOwner.Outcome(outcome) => {
+                if has_generic_outcome_extension_member(context.types.store, context.sources, context.declarations, outcome, member_name) {
+                    body.product_demand = present(ProductDemand.GenericOutcomeMethod(outcome, member_name, callee.span))
+                    throw unsupported(callee.span)
+                }
+            },
+            _ => {}
+        }
+        return none
+    }
+    let header = read context.declarations[declaration.module_index].function_headers[declaration.index]
+    let present(receiver) = header.method_receiver else { return none }
+    var value_receiver = false
+    match receiver.access {
+        interfaces.Receiver.Take => {
+            if explicit.is_present() {
+                throw CheckError(CheckPhase.Ownership, receiver_node.span, "consuming method requires an owned receiver")
+            }
+            if value_is_owned(context, input) && placed.is_present() {
+                let moved = try take_owned_place(context, mut body, base, base, reachable, true)
+                if moved.is_none() { throw unsupported(receiver_node.span) }
+            }
+            value_receiver = true
+        },
+        interfaces.Receiver.Mut => {
+            if let present(LoanMode.Shared) = explicit {
+                throw CheckError(CheckPhase.Ownership, receiver_node.span, "mutable place required for mutable borrow or receiver")
+            }
+            let present(place) = placed.as_view() else {
+                throw CheckError(CheckPhase.Ownership, receiver_node.span, "mut view requires a mutable place")
+            }
+            try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Exclusive)
+        },
+        _ => {
+            if let present(place) = placed.as_view() {
+                try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Shared)
+            } else {
+                let _ = body.mutable_arguments.insert(base.index, MutArgument.Temporary(receiver_id))
+            }
+        }
+    }
+    if let present(signature) = header.generics.as_view() {
+        let types = if callee.kind.is(NodeKind.GenericApply) { present(node(parsed, child(parsed, callee, 1u32))) } else { none }
+        let value = try specialize_typed_call(context, mut body, NodeId(id.index), declaration, signature, types, arguments,
+            reachable, capturing, false, none)
+        body.record(id, Fact(value, none, none))
+        return present(ReceiverCall.Checked(value))
+    }
+    let present(index) = context.declarations[declaration.module_index].definition_ids[declaration.index] else { return none }
+    present(ReceiverCall.Resolve(present(FunctionId(declaration.module_index, index)), value_receiver))
+}
+
+// `value.into()` with no `into` of its own stands for the target's `From` witness (`extend<T, U: From<T>> T
+// implements Into<U>`): the expected type names the target, and the receiver is moved into `from`.
+fn blanket_into_call<region r>(read context: Context<region r>, mut body: Body, member: SyntaxNode, base: NodeId,
+    receiver_node: SyntaxNode, read placed: CheckedPlace?, input: ValueType?,
+    explicit: LoanMode?, arguments: SyntaxNode, source: Pointee, expected_value: ValueType?,
+    reachable: bool): ReceiverCall? throws CheckError {
+    if arguments.children.begin != arguments.children.end { return none }
+    let bytes = context.source.bytes.as_slice()
+    if read bytes[member.span.begin as usize..member.span.end as usize] != b"into" { return none }
+    let target = match expected_value {
+        present(ValueType.Product(p)) => interfaces.Target.Product(p),
+        present(ValueType.Enumeration(e)) => interfaces.Target.Enumeration(e),
+        present(ValueType.Concrete(s)) => interfaces.Target.Scalar(s),
+        _ => { return none }
+    }
+    if let Pointee.Product(product) = source {
+        if (try inherent_method_declaration(context, InherentOwner.Product(product), member, true)).is_present() { return none }
+        if let interfaces.Target.Product(p) = target, p.is(product) { return none }
+    }
+    let present(core_root) = context.libraries.get(b"core".to_vec()) else { return none }
+    let present(convert) = declared_module(context.sources, *core_root, b"convert".to_vec()) else { return none }
+    let present(NominalType.Interface(contract)) = context.declarations[convert.index].type_names.get(b"From".to_vec()) else { return none }
+    var supplied = List<Pointee>()
+    supplied.push(source)
+    let table = read context.declarations[contract.module_index].interfaces
+    let function = match capture table.select(contract.index, target, take supplied, b"from".to_vec(), member.span) {
+        success(found) => found,
+        failure(_) => {
+            let present(found) = try generic_implementation_witness(context, mut body, target, b"from".to_vec(), member.span) else { return none }
+            // The inherent `from` must take this source; another `From` implementation is not this conversion.
+            let parameters = read context.declarations[found.module_index].functions[found.index].parameters
+            if parameters.len() != 1usize { return none }
+            let takes_source = match source {
+                Pointee.Product(product) => if let present(p) = context.types.store.product_of(parameters[0usize]) { p.is(product) } else { false },
+                Pointee.Enumeration(enumeration) => if let present(e) = context.types.store.enumeration_of(parameters[0usize]) { e.is(enumeration) } else { false },
+                _ => false
+            }
+            if !takes_source { return none }
+            found
+        }
+    }
+    if explicit.is_present() {
+        throw CheckError(CheckPhase.Ownership, receiver_node.span, "consuming method requires an owned receiver")
+    }
+    if value_is_owned(context, input) && placed.is_present() {
+        let moved = try take_owned_place(context, mut body, base, base, reachable, true)
+        if moved.is_none() { throw unsupported(receiver_node.span) }
+    }
+    present(ReceiverCall.Resolve(present(function), true))
+}
+
+// `end.offset_from(start)` and its byte and unsigned forms: the distance between two pointers into one
+// allocation, in elements of the pointee (or bytes). The element form requires the same pointer type.
+fn pointer_distance_call<region r>(read context: Context<region r>, mut body: Body, id: NodeId, callee: SyntaxNode,
+    arguments: SyntaxNode, receiver_id: NodeId, input: ValueType?, read spelling: [u8], reachable: bool): ReceiverCall? throws CheckError {
+    let parsed = read context.source.syntax
+    try require_call_safety(true, body.unsafe_context, callee.span)
+    let bytes_form = spelling.len() > 5usize && read spelling[0usize..5usize] == b"byte_"
+    let unsigned = spelling.len() > 9usize && read spelling[spelling.len() - 9usize..spelling.len()] == b"_unsigned"
+    let origin_id = child(parsed, arguments, 0u32)
+    let origin = try expression(context, mut body, origin_id, reachable, false, false, input)
+    if !bytes_form, let present(receiver) = input {
+        try require_value_type(context, mut body, origin, receiver, node(parsed, origin_id).span)
+    }
+    let result = if origin.is_present() && input.is_present() {
+        present(ValueType.Concrete(if unsigned { Scalar.Usize } else { Scalar.Isize }))
+    } else { none }
+    let flags: u8 = (if bytes_form { 1u8 } else { 0u8 }) | (if unsigned { 2u8 } else { 0u8 })
+    body.record(id, Fact(result, present(Binding.Ext(56u8, flags, receiver_id, origin_id, NodeId(0u32))), none))
+    present(ReceiverCall.Checked(result))
 }
 
 // The element type of a slice receiver value, for members of `extend<T> [T]`.
@@ -882,6 +1097,23 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
         if spelling == b"fetch_not" && !sc.is(Scalar.Bool) {
             throw CheckError(CheckPhase.Type, node(parsed, id).span, "invalid primitive operation or operand types")
         }
+        if spelling == b"as_ptr" && arg_count == 0u32 {
+            let pointer = nylon_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(sc))
+            let result = present(ValueType.Store(context.types.store.thin_pointer_id(pointer)))
+            body.record(id, Fact(result, present(Binding.Ext(55u8, 17u8, operand, NodeId(0u32), NodeId(0u32))), none))
+            return present(ReceiverCall.Checked(result))
+        }
+        if spelling == b"fetch_not" {
+            if arg_count != 1u32 {
+                throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
+            }
+            let order_id = child(parsed, arguments, 0u32)
+            let order_val = try expression(context, mut body, order_id, reachable, false, false, present(ValueType.AtomicOrdering))
+            try require_type(context.types.store, mut body, order_val, ValueType.AtomicOrdering, node(parsed, order_id).span)
+            let result = if order_val.is_present() { present(ValueType.Concrete(Scalar.Bool)) } else { none }
+            body.record(id, Fact(result, present(Binding.Ext(55u8, 16u8, operand, order_id, NodeId(0u32))), none))
+            return present(ReceiverCall.Checked(result))
+        }
         if spelling == b"load" {
             if arg_count != 1u32 {
                 throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
@@ -945,6 +1177,32 @@ fn check_intrinsic_receiver<region r>(read context: Context<region r>, mut body:
                 present(ValueType.Outcome(OutcomeType(payload, payload)))
             } else { none }
             body.record(id, Fact(result, present(Binding.Ext(55u8, 5u8, operand, NodeId(0u32), NodeId(0u32))), none))
+            return present(ReceiverCall.Checked(result))
+        }
+    }
+    // `or_panic("message")` unwraps like `or_panic()`; the message only names the failure.
+    if spelling == b"or_panic" && arguments.children.end - arguments.children.begin == 1u32 {
+        let unwrap_payload: (ValueType, bool)? = match input {
+            present(ValueType.Optional(payload)) =>
+                present((ValueType.from_data(context.types.store, context.types.store.copy_value_type(payload)), true)),
+            present(ValueType.Outcome(outcome)) =>
+                present((ValueType.from_data(context.types.store, context.types.store.effect_value_type(outcome.ok)), false)),
+            present(ValueType.Store(tid)) => {
+                let (inner_tid, _, _) = store_unwrap_view(context, tid)
+                if let present(pay_tid) = context.types.store.optional_payload(inner_tid) {
+                    present((store_value_type(context, pay_tid), true))
+                } else if let present((ok_tid, _)) = context.types.store.outcome_parts(inner_tid) {
+                    present((store_value_type(context, ok_tid), false))
+                } else { none }
+            },
+            _ => none
+        }
+        if let present((unwrapped, is_optional)) = unwrap_payload {
+            let message_id = child(parsed, arguments, 0u32)
+            let message = try expression(context, mut body, message_id, reachable, false, false, none)
+            let result = if message.is_present() { present(unwrapped) } else { none }
+            let unwrap = if is_optional { Binding.OptionalUnwrap(receiver_id) } else { Binding.OutcomeUnwrap(receiver_id) }
+            body.record(id, Fact(result, present(unwrap), none))
             return present(ReceiverCall.Checked(result))
         }
     }
@@ -1926,6 +2184,42 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
                 return ReceiverCall.Checked(res)
             }
         }
+        // `MaybeUninit<T>.write(value)` initializes the payload and lends it mutably.
+        if spelling == b"write" && arguments.children.end - arguments.children.begin == 1u32,
+            let present(app) = context.declarations[product.module_index].products[product.index].application.as_view(),
+            app.arguments.len() == 1usize,
+            let present(core_root) = context.libraries.get(b"core".to_vec()),
+            let present(mem_mod) = declared_module(context.sources, *core_root, b"mem".to_vec()),
+            app.origin.module_index == mem_mod.index,
+            context.declarations[app.origin.module_index].products[app.origin.index].name.as_slice() == b"MaybeUninit",
+            let present(payload) = context.types.store.identity_pointee(app.arguments[0usize]) {
+            let slot_type: ValueType? = match payload {
+                Pointee.Scalar(sc) => present(ValueType.Concrete(sc)),
+                Pointee.Product(p) => present(ValueType.Product(p)),
+                Pointee.Enumeration(e) => present(ValueType.Enumeration(e)),
+                _ => none
+            }
+            let view: ValueType? = match payload {
+                Pointee.Scalar(sc) => present(ValueType.ScalarView(sc, true)),
+                Pointee.Product(p) => present(ValueType.Product(p)),
+                _ => none
+            }
+            if let present(expected_slot) = slot_type, let present(res) = view {
+                if let present(place) = placed.as_view() {
+                    if !place.target.writable || place.read_only {
+                        throw CheckError(CheckPhase.Ownership, receiver_node.span, "mut view requires a mutable place")
+                    }
+                    try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Exclusive)
+                } else {
+                    let _ = body.mutable_arguments.insert(base.index, MutArgument.Temporary(receiver_id))
+                }
+                let val_arg = child(parsed, arguments, 0u32)
+                let av = try consuming_operand(context, mut body, val_arg, reachable, present(expected_slot))
+                try require_value_type(context, mut body, av, expected_slot, node(parsed, val_arg).span)
+                body.record(id, Fact(present(res), present(Binding.Ext(15u8, 10u8, receiver_id, val_arg, NodeId(0u32))), none))
+                return ReceiverCall.Checked(present(res))
+            }
+        }
         if (spelling == b"as_ptr" || spelling == b"as_mut_ptr" || spelling == b"assume_init" || spelling == b"assume_init_read") &&
             arguments.children.begin == arguments.children.end,
             let present(app) = context.declarations[product.module_index].products[product.index].application.as_view(),
@@ -2352,7 +2646,40 @@ fn deref_receiver_target<region r>(read context: Context<region r>, mut body: Bo
     let bytes = context.source.bytes.as_slice()
     let present(deref_fn) = try deref_projector(context, mut body, product, b"deref".to_vec(), member.span) else { return none }
     let deref_result = context.declarations[deref_fn.module_index].functions[deref_fn.index].result
-    let present(target_place) = context.types.store.product_place(deref_result) else { return none }
+    let present(target_place) = context.types.store.product_place(deref_result) else {
+        // A product whose `Deref` target is a slice (`List<T>` → `[T]`) lends that slice to the
+        // members of `extend<T> [T]`.
+        let result_tid = match deref_result { DataType.Store(tid) => tid }
+        let (slice_tid, _, _) = store_unwrap_view(context, result_tid)
+        let present(element) = context.types.store.slice_element(slice_tid) else { return none }
+        let member_name = try name(bytes, parsed, member)
+        let present(method) = try inherent_method_declaration(context, InherentOwner.Slice(element), member, true) else {
+            if has_generic_slice_extension_member(context.types.store, context.sources, context.declarations, element, member_name) {
+                body.product_demand = present(ProductDemand.GenericSliceMethod(element, member_name, callee.span))
+                throw unsupported(callee.span)
+            }
+            return none
+        }
+        let present(slice_target) = context.declarations[method.module_index].definition_ids[method.index] else { return none }
+        let target = FunctionId(method.module_index, slice_target)
+        if context.declarations[target.module_index].functions[target.index].parameters.is_empty() { return none }
+        let header = read context.declarations[method.module_index].function_headers[method.index]
+        let present(receiver_access) = header.method_receiver else { return none }
+        let mutable = if let interfaces.Receiver.Mut = receiver_access.access { true } else { false }
+        let projector = if mutable {
+            let present(found) = try deref_projector(context, mut body, product, b"deref_mut".to_vec(), member.span) else {
+                throw CheckError(CheckPhase.Ownership, callee.span, "selected mutable receiver requires matching DerefMut")
+            }
+            found
+        } else { deref_fn }
+        if context.declarations[projector.module_index].functions[projector.index].parameters.is_empty() { return none }
+        let projector_self = context.declarations[projector.module_index].functions[projector.index].parameters[0usize]
+        let _ = try bind_method_receiver(context, mut body, base, receiver_node, receiver_id, operand, placed, input, sized,
+            explicit, reachable, projector_self)
+        let projected = ValueType.from_result(context.types.store, context.declarations[projector.module_index].functions[projector.index].result)
+        body.record(child(parsed, callee, 1u32), Fact(present(projected), present(Binding.Function(projector)), none))
+        return present(target)
+    }
     let target_product = target_place.0
     var selected_method = try inherent_instance_target(context, InherentOwner.Product(target_product), member)
     if selected_method.is_none() {
@@ -3260,6 +3587,13 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             body.record(id, Fact(res, present(Binding.Ext(1u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
         }
+        if (ptr_sp == b"offset_from" || ptr_sp == b"byte_offset_from" || ptr_sp == b"offset_from_unsigned" ||
+            ptr_sp == b"byte_offset_from_unsigned") && arguments.children.end - arguments.children.begin == 1u32 {
+            if let present(distance) = try pointer_distance_call(context, mut body, id, callee, arguments, receiver_id, input,
+                ptr_sp, reachable) {
+                return distance
+            }
+        }
         if (ptr_sp == b"sub" || ptr_sp == b"offset" || ptr_sp == b"wrapping_add" ||
             ptr_sp == b"wrapping_sub" || ptr_sp == b"wrapping_offset") &&
             arguments.children.end - arguments.children.begin == 1u32 {
@@ -3380,6 +3714,13 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
             let res = present(ValueType.Concrete(Scalar.Usize))
             body.record(id, Fact(res, present(Binding.Ext(1u8, 0u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
+        }
+        if (ptr_sp == b"offset_from" || ptr_sp == b"byte_offset_from" || ptr_sp == b"offset_from_unsigned" ||
+            ptr_sp == b"byte_offset_from_unsigned") && arguments.children.end - arguments.children.begin == 1u32 {
+            if let present(distance) = try pointer_distance_call(context, mut body, id, callee, arguments, receiver_id, input,
+                ptr_sp, reachable) {
+                return distance
+            }
         }
         if (ptr_sp == b"sub" || ptr_sp == b"offset" || ptr_sp == b"wrapping_add" ||
             ptr_sp == b"wrapping_sub" || ptr_sp == b"wrapping_offset") &&
@@ -3570,6 +3911,29 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
         let res = if completes { present(ValueType.Concrete(Scalar.Unit)) } else { none }
         body.record(id, Fact(res, none, none))
         return ReceiverCall.Checked(res)
+    }
+    if !body.required_constant && !view_measure && !integer_bytes && integer_method.is_none(),
+        let present(value) = input, let present(element) = slice_receiver_element(context, value),
+        let present(declaration) = try inherent_method_declaration(context, InherentOwner.Slice(element), member, true),
+        let present(signature) = context.declarations[declaration.module_index].function_headers[declaration.index].generics.as_view() {
+        // A slice method with its own generic parameters (`binary_search_by<F>`, `chunk_by<F>`): the
+        // slice view is the instance's receiver, and the call specializes like a generic function call.
+        let writes = if let present(receiver) = context.declarations[declaration.module_index].function_headers[declaration.index].method_receiver,
+            let interfaces.Receiver.Mut = receiver.access { true } else { false }
+        let writable_array = writes && (if let ValueType.Array(_) = value { true } else { false }) &&
+            (if let present(place) = placed.as_view() { place.target.writable } else { false })
+        if writes && !writable_array && !is_mutable_slice_value(context, body, receiver_id, value) {
+            throw CheckError(CheckPhase.Ownership, receiver_node.span, "mut view requires a mutable place")
+        }
+        if let present(place) = placed.as_view() {
+            let mode = if writes { LoanMode.Exclusive } else { LoanMode.Shared }
+            try loan_place(mut body, place, receiver_id, operand, receiver_node.span, reachable, mode, true, writes && !writable_array)
+        }
+        let types = if callee.kind.is(NodeKind.GenericApply) { present(node(parsed, child(parsed, callee, 1u32))) } else { none }
+        let checked = try specialize_typed_call(context, mut body, NodeId(id.index), declaration, signature, types, arguments,
+            reachable, false, false, none)
+        body.record(id, Fact(checked, none, none))
+        return ReceiverCall.Checked(checked)
     }
     if !body.required_constant && !view_measure && !integer_bytes && integer_method.is_none(),
         let present(value) = input, let present(element) = slice_receiver_element(context, value),

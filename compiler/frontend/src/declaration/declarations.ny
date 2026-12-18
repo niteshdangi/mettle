@@ -582,7 +582,8 @@ internal fn collect(mut store: nylon_types.TypeStore, read sources: List<SourceM
         Map<usize, FunctionDeclaration>(), Map<usize, (interfaces.InterfaceId, usize)>(),
         Map<usize, (FunctionId, EnumId, DataType)>(), Map<usize, AsyncKind>(),
         Map<usize, Map<List<u8>, TypeIdentity>>(), take foreign_statics, Map<usize, List<u8>>(), Map<u32, TypeId>(), Map<u32, usize>(), List<nylon_types.ErasedShape>(), List<(usize, usize)>(),
-        Map<(usize, u32), (ProductId, FunctionId)>(), Map<usize, FunctionId>(), Map<usize, (ProductId, List<super.super.ClosureCaptureSpec>)>(), Map<usize, ProductId>())
+        Map<(usize, u32), (ProductId, FunctionId)>(), Map<usize, FunctionId>(), Map<usize, (ProductId, List<super.super.ClosureCaptureSpec>)>(), Map<usize, ProductId>(),
+        Map<usize, Map<List<u8>, TypeIdentity>>())
 }
 
 internal fn resolve_defaults(mut store: nylon_types.TypeStore, read sources: List<SourceModule>, mut declarations: List<Declarations>,

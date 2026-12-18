@@ -9,7 +9,7 @@ import super.super.types.nominal_types.{ annotation_nominal, byte_slice_annotati
 import super.super.types.type_resolution.copy_payload_from_pointee
 import super.super.declaration.declaration_syntax.{ const_array_count, generic_parameter, required_parameter_count, scalar_array_annotation }
 import super.super.generics.obligations.{ dependent_copy_product, dependent_enum_instance, require_concrete_bounds }
-import super.super.generics.materialization.has_generic_enum_extension_member
+import super.super.generics.materialization.{ has_generic_enum_extension_member, has_generic_scalar_member }
 import super.patterns.coerce_placeholder_value
 import super.places.{ field_value_base, place_is_borrowed, safe_view_operand }
 import super.arguments.{ call_argument_value, place_argument }
@@ -334,6 +334,22 @@ internal fn call_expression<region r>(read context: Context<region r>, mut body:
                 present(ValueType.Store(tid)) => context.types.store.is_callable(store_unwrap_view(context, tid).0),
                 _ => false
             }
+        } else if callee.kind.is(NodeKind.Field), node(parsed, child(parsed, callee, 0u32)).kind.is(NodeKind.Name),
+            let present(found) = context.resolve(body, try name(bytes, parsed, node(parsed, child(parsed, callee, 0u32)))),
+            let present(owner) = match found.scalar {
+                present(ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.MutReceiverResult(p)) => present(p),
+                present(ValueType.Store(tid)) => super.store_support.store_product_id(context, tid),
+                _ => none
+            } {
+            // `self.f(x)` where `f` is a field holding a callable.
+            let member = try name(bytes, parsed, node(parsed, child(parsed, callee, 1u32)))
+            var holds_callable = false
+            for field in context.layouts[owner.module_index][owner.index].fields.as_slice() {
+                if field.name.as_slice() == member.as_slice() {
+                    holds_callable = context.types.store.is_callable(field.field_type.id())
+                }
+            }
+            holds_callable
         } else { callee.kind.is(NodeKind.Group) }
     if indirect {
         let target = try expression(context, mut body, callee_id, reachable)
@@ -1057,6 +1073,84 @@ fn bind_field_application<region r>(read context: Context<region r>, target: Pro
     }
 }
 
+// The `From`/`TryFrom` witness a blanket `Into`/`TryInto` call stands for.
+// The member of a generic implementation that witnesses `method` for `target`; records the
+// materialization demand when the member exists but is not materialized yet.
+internal fn generic_implementation_witness<region r>(read context: Context<region r>, mut body: Body, target: interfaces.Target,
+    read method: List<u8>, span: Span): FunctionId? throws CheckError {
+    match target {
+        interfaces.Target.Product(product) => {
+            if let present(d) = context.declarations[product.module_index].inherent_methods.get((0u8, product.index, method.as_slice().to_vec())),
+                let present(fi) = context.declarations[d.module_index].definition_ids[d.index] {
+                return present(FunctionId(d.module_index, fi))
+            }
+            if has_generic_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
+                context.libraries, product, method.as_slice().to_vec(), false) {
+                body.product_demand = present(ProductDemand.GenericMethod(product, method.as_slice().to_vec(), span))
+                throw unsupported(span)
+            }
+            none
+        },
+        interfaces.Target.Enumeration(enumeration) => {
+            if let present(d) = context.declarations[enumeration.module_index].inherent_methods.get((1u8, enumeration.index, method.as_slice().to_vec())),
+                let present(fi) = context.declarations[d.module_index].definition_ids[d.index] {
+                return present(FunctionId(d.module_index, fi))
+            }
+            if has_generic_enum_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
+                context.libraries, enumeration, method.as_slice().to_vec()) {
+                body.product_demand = present(ProductDemand.GenericEnumMethod(enumeration, method.as_slice().to_vec(), span))
+                throw unsupported(span)
+            }
+            none
+        },
+        interfaces.Target.Scalar(scalar) => {
+            // A blanket implementation (`extend<T> T implements From<T>`) for a primitive.
+            if let present(d) = context.declarations[0usize].inherent_methods.get((2u8, scalar as usize, method.as_slice().to_vec())),
+                let present(fi) = context.declarations[d.module_index].definition_ids[d.index] {
+                return present(FunctionId(d.module_index, fi))
+            }
+            if has_generic_scalar_member(context.types.store, context.sources, context.declarations, context.package_mounts,
+                context.libraries, scalar, method.as_slice().to_vec()) {
+                body.product_demand = present(ProductDemand.GenericScalarMethod(scalar, method.as_slice().to_vec(), span))
+                throw unsupported(span)
+            }
+            none
+        }
+    }
+}
+
+fn delegated_witness<region r>(read context: Context<region r>, contract: interfaces.InterfaceId, target: interfaces.Target,
+    read supplied: [Pointee], read method: [u8], span: Span): FunctionId? {
+    if supplied.len() != 1usize { return none }
+    let table = read context.declarations[contract.module_index].interfaces
+    let written = table.declaration_name(contract.index)
+    let from_name = if written.as_slice() == b"Into" && read method == b"into" { b"From".to_vec() }
+        else if written.as_slice() == b"TryInto" && read method == b"try_into" { b"TryFrom".to_vec() }
+        else { return none }
+    let from_method = if read method == b"into" { b"from".to_vec() } else { b"try_from".to_vec() }
+    let present(from_index) = table.named_index(from_name) else { return none }
+    let subject: interfaces.Target? = match supplied[0usize] {
+        Pointee.Product(p) => present(interfaces.Target.Product(p)),
+        Pointee.Enumeration(e) => present(interfaces.Target.Enumeration(e)),
+        Pointee.Scalar(s) => present(interfaces.Target.Scalar(s)),
+        _ => none
+    }
+    let present(subject_target) = subject else { return none }
+    let argument: Pointee? = match target {
+        interfaces.Target.Product(p) => present(Pointee.Product(p)),
+        interfaces.Target.Enumeration(e) => present(Pointee.Enumeration(e)),
+        interfaces.Target.Scalar(s) => present(Pointee.Scalar(s)),
+        _ => none
+    }
+    let present(argument_pointee) = argument else { return none }
+    var arguments = List<Pointee>()
+    arguments.push(argument_pointee)
+    match capture table.select(from_index, subject_target, take arguments, from_method, span) {
+        success(found) => present(found),
+        failure(_) => none
+    }
+}
+
 fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode,
     id: NodeId, callee: SyntaxNode, arguments: SyntaxNode, reachable: bool, 
     expected_value: ValueType?, capturing: bool, projecting: bool): DirectCallTarget throws CheckError {
@@ -1301,6 +1395,18 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                 match capture context.declarations[contract.module_index].interfaces.select(contract.index, target, take supplied, method, callee.span) {
                     success(fn_id) => present(fn_id),
                     failure(_) => {
+                        // `T.(Into<U>).into(x)` is `U.(From<T>).from(x)`, as the blanket implementation spells it.
+                        if let success((contract_again, supplied_again)) = capture contextual_interface_application(context, annotation),
+                            let present(delegated) = delegated_witness(context, contract_again, target, supplied_again.as_slice(),
+                                method.as_slice(), callee.span) {
+                            return DirectCallTarget.Resolved(delegated)
+                        }
+                        // A witness supplied by a generic implementation (`extend<T> Range<T> implements
+                        // RangeBounds<T>`, `extend<T> List<T> implements Borrow<[T]>`) is a member of the
+                        // applied product, materialized on demand like its other generic members.
+                        if let present(witness) = try generic_implementation_witness(context, mut body, target, method, callee.span) {
+                            return DirectCallTarget.Resolved(witness)
+                        }
                         if annotation.kind.is(NodeKind.TypeApply) && arguments.children.end - arguments.children.begin == 1u32 {
                             let arg_id = ungroup(parsed, child(parsed, arguments, 0u32))
                             let operand = if node(parsed, arg_id).kind.is(NodeKind.Unary) {
@@ -4367,7 +4473,20 @@ fn infer_generic_static_method<region r>(read context: Context<region r>, mut bo
         else { return none }
     let arg_id = child(parsed, arguments, arg_idx)
     let present(arg_val) = try peek_static_arg_value(context, mut body, arg_id) else { return none }
-    let present(identity) = generic_arg_from_value(context, mut body, arg_val) else { return none }
+    // `NonNull.new(pointer)`: the type argument is the pointee of the pointer argument.
+    let non_null = context.declarations[origin.module_index].products[origin.index].name.as_slice() == b"NonNull"
+    let stored_pointer = if let ValueType.Store(tid) = arg_val { context.types.store.pointer_of(DataType.Store(tid)) } else { none }
+    let identity = if let ValueType.DoublePointer(_, thin) = arg_val, non_null {
+        let present(pointee) = context.types.store.find_identity_named(thin.pointee) else { return none }
+        GenericArgument.Store(pointee.id())
+    } else if let present(thin) = stored_pointer, non_null {
+        // `NonNull.new(values.as_mut_ptr())`: a raw pointer typed by the store names its pointee the same way.
+        let present(pointee) = context.types.store.find_identity_named(thin.pointee) else { return none }
+        GenericArgument.Store(pointee.id())
+    } else {
+        let present(plain) = generic_arg_from_value(context, mut body, arg_val) else { return none }
+        plain
+    }
     let present(actual) = dependent_product_instance(context.declarations, origin, identity) else {
         body.product_demand = present(ProductDemand.UnaryDefault(origin, identity, callee.span))
         throw unsupported(callee.span)
@@ -4442,6 +4561,27 @@ fn peek_static_arg_value<region r>(read context: Context<region r>, mut body: Bo
                 }
             }
             return none
+        }
+        // `values.as_mut_ptr()` / `values.as_ptr()` on a local array, slice or list: a raw pointer to its elements.
+        if sub_callee.kind.is(NodeKind.Field) && sub_args.children.begin == sub_args.children.end,
+            let success(method) = capture name(bytes, parsed, node(parsed, child(parsed, sub_callee, 1u32))),
+            method.as_slice() == b"as_mut_ptr" || method.as_slice() == b"as_ptr" {
+            let owner_node = node(parsed, ungroup(parsed, child(parsed, sub_callee, 0u32)))
+            if owner_node.kind.is(NodeKind.Name), let success(owner_name) = capture name(bytes, parsed, owner_node),
+                let present(local) = context.resolve(body, owner_name), let present(owner_value) = local.scalar {
+                let element: Pointee? = match owner_value {
+                    ValueType.Array(array) => present(Pointee.Scalar(array.element)),
+                    ValueType.TrackedSlice(slice_element, _) => slice_element_to_pointee(slice_element),
+                    ValueType.Product(p) | ValueType.ReadProduct(p) =>
+                        if let present(app) = context.declarations[p.module_index].products[p.index].application.as_view(),
+                            !app.arguments.is_empty() { context.types.store.identity_pointee(app.arguments[0usize]) } else { none },
+                    _ => none
+                }
+                if let present(pointee) = element {
+                    let access = if method.as_slice() == b"as_mut_ptr" { PointerAccess.Mut } else { PointerAccess.Read }
+                    return present(ValueType.DoublePointer(access, nylon_types.ThinPointer(access, pointee)))
+                }
+            }
         }
         if sub_callee.kind.is(NodeKind.Field) {
             if let success(present(decl)) = capture static_method_or_infer(context, mut body, sub_callee, sub_args, none),

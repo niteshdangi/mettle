@@ -652,13 +652,43 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
             let left_id = child(parsed, item, 0)
             let right_id = child(parsed, item, 1)
             let left = try expression(context, mut body, left_id, reachable, false, false, none, false, false, true)
-            let present(ValueType.Optional(payload)) = left else { throw unsupported(item.span) }
+            // An optional the store spells (`T?` of a stored payload) coalesces like a direct one.
+            let payload_found: nylon_types.CopyPayload? = match left {
+                present(ValueType.Optional(payload)) => present(payload),
+                present(ValueType.Store(tid)) => context.types.store.optional_payload_of(DataType.Store(tid)),
+                _ => none
+            }
+            let present(payload) = payload_found else { throw unsupported(item.span) }
             let value = ValueType.from_data(context.types.store, context.types.store.copy_value_type(payload))
             let fallback = try expression(context, mut body, right_id, reachable, false, false, present(value))
             if fallback.is_present() {
                 try require_value_type(context, mut body, fallback, value, node(parsed, right_id).span)
             }
             body.record(id, Fact(present(value), present(Binding.OptionalOr(left_id, right_id)), none))
+            present(value)
+        },
+        // `a?.member`: the member of the payload of `a`, or `none` when `a` is `none`.
+        NodeKind.OptionalField => {
+            let base_id = child(parsed, item, 0)
+            let left = try expression(context, mut body, base_id, reachable, false, false, none, false, false, true)
+            let left_payload: nylon_types.CopyPayload? = match left {
+                present(ValueType.Optional(payload)) => present(payload),
+                present(ValueType.Store(tid)) => context.types.store.optional_payload_of(DataType.Store(tid)),
+                _ => none
+            }
+            let present(nylon_types.CopyPayload.Product(owner) | nylon_types.CopyPayload.ReadProduct(owner)) = left_payload else {
+                throw unsupported(item.span)
+            }
+            let (member, field_value) = try product_field(context, owner, item)
+            let field_payload: nylon_types.CopyPayload? = match field_value {
+                ValueType.Concrete(sc) => present(nylon_types.CopyPayload.Scalar(sc)),
+                ValueType.Product(q) => present(nylon_types.CopyPayload.Product(q)),
+                ValueType.Enumeration(e) => present(nylon_types.CopyPayload.Enumeration(e)),
+                _ => none
+            }
+            let present(carried) = field_payload else { throw unsupported(item.span) }
+            let value = ValueType.Optional(carried)
+            body.record(id, Fact(present(value), present(Binding.OptionalMember(base_id, owner, member)), none))
             present(value)
         },
         _ => { throw unsupported(item.span) }

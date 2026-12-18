@@ -327,7 +327,7 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
             mut_byte_self = true
             false
         }
-        else { context.types.store.is_read_place(parameter) || context.types.store.is_receiver_borrow(parameter) || value_is_owned(context, found.scalar) ||
+        else { context.types.store.is_read_place(parameter) || context.types.store.is_receiver_borrow(parameter) || (!found.writable && value_is_owned(context, found.scalar)) ||
             context.types.store.read_atomic_of(parameter).is_present() }
     } else if delayed { false }
     else if let present(ValueType.Product(id)) = found.scalar,

@@ -287,8 +287,16 @@ fn bool_macro_edit(span: Span, value: bool, mut detail: String): Edit throws Che
     let decl_parsed = nylon_syntax.parse(decl_bytes, span.source)
     let decl_root = decl_parsed.root
     let decl = node(decl_parsed, child(decl_parsed, node(decl_parsed, decl_root.or_panic()), 0u32))
-    var inv_bytes = with_capacity<u8>(span.end as usize)
-    for _ in 0usize..(span.end as usize) { inv_bytes.push(b' ') }
+    // The detector is an expression, so its stand-in invocation sits in a function body whenever the
+    // space before it allows: at file level it would expand as an item macro.
+    let wrapped = span.begin >= 9u32
+    var inv_bytes = with_capacity<u8>(span.end as usize + 2usize)
+    for _ in 0usize..(span.end as usize + 2usize) { inv_bytes.push(b' ') }
+    if wrapped {
+        let prefix = b"fn _f(){"
+        for at in 0usize..prefix.len() { inv_bytes[at] = prefix[at] }
+        inv_bytes[span.end as usize + 1usize] = b'}'
+    }
     inv_bytes[span.begin as usize] = b'_'
     inv_bytes[span.begin as usize + 1usize] = b'm'
     inv_bytes[span.begin as usize + 2usize] = b'!'
@@ -296,7 +304,15 @@ fn bool_macro_edit(span: Span, value: bool, mut detail: String): Edit throws Che
     inv_bytes[span.end as usize - 1usize] = b')'
     let inv_parsed = nylon_syntax.parse(inv_bytes.as_slice(), span.source)
     let inv_root = inv_parsed.root
-    let inv = node(inv_parsed, child(inv_parsed, node(inv_parsed, inv_root.or_panic()), 0u32))
+    var inv = node(inv_parsed, child(inv_parsed, node(inv_parsed, inv_root.or_panic()), 0u32))
+    if wrapped {
+        for candidate in inv_parsed.nodes.as_slice() {
+            if candidate.kind.is(NodeKind.MacroInvocation) && candidate.span.begin == span.begin {
+                inv = *candidate
+                break
+            }
+        }
+    }
     match take capture nylon_syntax.macros.expand_invocation(decl_bytes, decl_parsed, decl, inv_bytes.as_slice(), inv_parsed, inv, mut detail) {
         success(edit) => take edit,
         failure(error) => { throw macro_error(error) }

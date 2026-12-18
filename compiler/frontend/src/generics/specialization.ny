@@ -1818,7 +1818,22 @@ fn resolve_deferred_callback_output<region r>(read context: Context<region r>, d
                         }
                     }
                 }
+            } else if let InherentOwner.Enumeration(recv_enum) = mr.owner {
+                if let present(app) = context.declarations[recv_enum.module_index].enumerations[recv_enum.index].application.as_view() {
+                    let origin_params = read context.declarations[app.origin.module_index].enumerations[app.origin.index].parameters
+                    let limit = if origin_params.len() < app.arguments.len() { origin_params.len() } else { app.arguments.len() }
+                    for pi in 0usize..limit {
+                        if origin_params[pi].name == out_name {
+                            return DataType.Store(app.arguments[pi].id())
+                        }
+                    }
+                }
             }
+        }
+        // Owner parameters bound when the member was materialized (`extend<T> T?`, `extend<K, V> Entry<K, V>`).
+        if let present(subs) = context.declarations[decl_module].header_substitutions.get(declaration.index),
+            let present(identity) = subs.get(out_name.as_slice().to_vec()) {
+            return DataType.Store(identity.id())
         }
     }
     try signature_type(context.types.store, context.sources, context.declarations, context.layouts, decl_mounts,
@@ -3688,6 +3703,42 @@ internal fn intern_specialization(mut store: nylon_types.TypeStore, take request
                 _ => read_product_type(store, self_prod, layouts[self_prod.module_index][self_prod.index])
             }
             parameters.push(recv)
+        } else if let present(mr) = header.method_receiver, let InherentOwner.Slice(element) = mr.owner {
+            // A member of `extend<T> [T]`: the receiver is the slice view its access asks for.
+            let slice_tid = store.slice_type(element)
+            let slice_identity = TypeIdentity.Store(slice_tid)
+            let writable = if let interfaces.Receiver.Mut = mr.access { true } else { false }
+            parameters.push(if store.identity_is_text(slice_identity) {
+                if writable { store.mutable_bytes(SliceBacking.Anonymous) } else { store.text_data(SliceBacking.Anonymous) }
+            } else if writable {
+                DataType.Store(store.view_type(slice_tid, nylon_types.store.records.ParameterMode.Mut))
+            } else if let present(pt) = store.identity_slice_element(slice_identity), let present(se) = SliceElement.from_pointee(pt) {
+                store.backing_view(SliceBacking.Anonymous, se)
+            } else {
+                DataType.Store(store.view_type(slice_tid, nylon_types.store.records.ParameterMode.Read))
+            })
+        } else if let present(mr) = header.method_receiver, let InherentOwner.Outcome(outcome) = mr.owner {
+            parameters.push(match mr.access {
+                interfaces.Receiver.Take => DataType.Store(outcome),
+                interfaces.Receiver.Mut => DataType.Store(store.view_type(outcome, nylon_types.store.records.ParameterMode.Mut)),
+                _ => DataType.Store(store.view_type(outcome, nylon_types.store.records.ParameterMode.Read))
+            })
+        } else if let present(mr) = header.method_receiver, let InherentOwner.Text = mr.owner {
+            parameters.push(store.text_data(SliceBacking.Anonymous))
+        } else if let present(mr) = header.method_receiver, let InherentOwner.Scalar(scalar) = mr.owner {
+            // A member of `extend bool` or a blanket primitive member: the scalar itself, or its place.
+            parameters.push(if let interfaces.Receiver.Mut = mr.access { store.place(Pointee.Scalar(scalar), PointerAccess.Mut) }
+                else { DataType.from_scalar(scalar) })
+        } else if let present(mr) = header.method_receiver, let InherentOwner.Optional(payload) = mr.owner {
+            // A member of `extend<T> T?`: the receiver is the optional itself, or a view of it.
+            var components = List<nylon_types.TypeId>()
+            components.push(payload)
+            let optional = store.structural(nylon_types.store.records.AggregateKind.Optional, take components)
+            parameters.push(match mr.access {
+                interfaces.Receiver.Take => DataType.Store(optional),
+                interfaces.Receiver.Mut => DataType.Store(store.view_type(optional, nylon_types.store.records.ParameterMode.Mut)),
+                _ => DataType.Store(store.view_type(optional, nylon_types.store.records.ParameterMode.Read))
+            })
         }
         let receiver_offset = parameters.len()
         var format_parameters = List<usize>()
@@ -3925,6 +3976,14 @@ internal fn intern_specialization(mut store: nylon_types.TypeStore, take request
         if !recv_subs.is_empty() {
             let _ = declarations[owner].member_substitutions.insert(index + 0usize, take recv_subs)
         }
+    }
+    if let present(inherited) = declarations[owner].header_substitutions.get(declaration) {
+        var subs = Map<List<u8>, TypeIdentity>()
+        var names = inherited.keys()
+        while let present(spelling) = names.next() {
+            let _ = subs.insert(spelling.as_slice().to_vec(), *inherited.get(spelling).or_panic())
+        }
+        let _ = declarations[owner].member_substitutions.insert(index + 0usize, take subs)
     }
     let _ = instances.insert(take key, FunctionId(owner, index))
     let stable_key = if stable_ok { present((owner + 0usize, false, declaration + 0usize, take stable_types)) } else { none }

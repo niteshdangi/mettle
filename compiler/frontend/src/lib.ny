@@ -68,7 +68,7 @@ import checking.body_checking.{ check_body, check_body_reporting, check_body_wit
 pub import checking.body_checking.{ literal_condition, loop_label };
 import declaration.declarations.{ check_foreign_symbols, collect, resolve_defaults };
 import generics.materialization.{ append_usize_decimal, encode_hash_type, has_generic_extension_member, materialize_binary_product,
-    materialize_generic_apply_product, materialize_generic_enum_member, materialize_generic_member, materialize_generic_slice_member, materialize_generic_scalar_member, materialize_ref_cell, materialize_tuple, materialize_tuple_expr,
+    materialize_generic_apply_product, materialize_generic_enum_member, materialize_generic_member, materialize_generic_slice_member, materialize_generic_scalar_member, materialize_generic_optional_member, materialize_generic_outcome_member, materialize_ref_cell, materialize_tuple, materialize_tuple_expr,
     materialize_multi_generic, materialize_multi_generic_enum, materialize_unary_default, materialize_unary_enum_default,
     prematerialize_specialized_body_types };
 
@@ -360,7 +360,9 @@ extend Function {
 
 pub copy type DefaultArguments { pub first_parameter: usize; pub first_helper: usize }
 
-copy enum InherentOwner { Product(ProductId), Enumeration(EnumId), Scalar(Scalar), Text, Slice(TypeId) }
+// `Optional(payload)` owns the members of `extend<T> T?` materialized for that payload type, and
+// `Outcome(outcome)` those of `extend<T, E> (Outcome<T, E>)` for that outcome type.
+copy enum InherentOwner { Product(ProductId), Enumeration(EnumId), Scalar(Scalar), Text, Slice(TypeId), Optional(TypeId), Outcome(TypeId) }
 copy type MethodReceiver { owner: InherentOwner; annotation: NodeId?; access: interfaces.Receiver }
 
 type FunctionHeader {
@@ -605,6 +607,7 @@ enum ProductDemand {
     GenericMethod(ProductId, List<u8>, Span), GenericConstructor(ProductId, Span),
     GenericEnumMethod(EnumId, List<u8>, Span),
     GenericSliceMethod(TypeId, List<u8>, Span), GenericScalarMethod(Scalar, List<u8>, Span),
+    GenericOptionalMethod(TypeId, List<u8>, Span), GenericOutcomeMethod(TypeId, List<u8>, Span),
     RegionalWitness(interfaces.InterfaceId, ProductId, Span),
     DefaultProduct(usize, ProductId, Span), GenericApplyProduct(usize, NodeId, Span), UnaryDefault(ProductId, GenericArgument, Span),
     MultiGeneric(usize, ProductId, List<TypeIdentity>, Span),
@@ -672,7 +675,7 @@ pub copy enum Binding {
     DirectCallbackArgument, DirectCallbackParameter(FunctionId),
     ClosureConstruct(ProductId), ClosureEnvCall(FunctionId),
     CaptureCall(FunctionId, OutcomeType, bool), UnwrapOutcome, Await(FunctionId, ProductId),
-    TaggedPattern(bool, usize?), TuplePattern, OptionalPattern(usize?), OptionalCheck(NodeId, bool), OptionalUnwrap(NodeId), OptionalOr(NodeId, NodeId), OptionalClone(NodeId, FunctionId), OutcomeCheck(NodeId, bool), OutcomeUnwrap(NodeId), EnumCast(EnumId), LetElse, TakeLocal(usize),
+    TaggedPattern(bool, usize?), TuplePattern, OptionalPattern(usize?), OptionalCheck(NodeId, bool), OptionalUnwrap(NodeId), OptionalOr(NodeId, NodeId), OptionalMember(NodeId, ProductId, usize), OptionalClone(NodeId, FunctionId), OutcomeCheck(NodeId, bool), OutcomeUnwrap(NodeId), EnumCast(EnumId), LetElse, TakeLocal(usize),
     TakeOwned(bool, usize), TakeProductField(bool, usize, usize, bool),
     Ext(u8, u8, NodeId, NodeId, NodeId), ListIndex(ProductId), ToVec(FunctionId, NodeId), ClonedToVec(FunctionId, FunctionId, NodeId),
     HashWrite(FunctionId, NodeId, NodeId), MapIndex(FunctionId, NodeId, NodeId),
@@ -1139,6 +1142,9 @@ type Declarations {
     closure_product_fns: Map<usize, FunctionId>
     closure_fn_captures: Map<usize, (ProductId, List<ClosureCaptureSpec>)>
     closure_fn_envs: Map<usize, ProductId>
+    // Header index of a generic member materialized from a generic extension (`extend<T> T?`) ->
+    // the extension's parameters as the receiver fixes them; each instance's body inherits them.
+    header_substitutions: Map<usize, Map<List<u8>, TypeIdentity>>
 }
 
 copy enum ValueType {
@@ -2078,7 +2084,9 @@ extend InherentOwner {
             InherentOwner.Enumeration(id) => (id.module_index, 1u8, id.index),
             InherentOwner.Scalar(scalar) => (0usize, 2u8, scalar as usize),
             InherentOwner.Text => (0usize, 3u8, 0usize),
-            InherentOwner.Slice(element) => (0usize, 4u8, element.index as usize)
+            InherentOwner.Slice(element) => (0usize, 4u8, element.index as usize),
+            InherentOwner.Optional(payload) => (0usize, 5u8, payload.index as usize),
+            InherentOwner.Outcome(outcome) => (0usize, 6u8, outcome.index as usize)
         }
     }
 }
@@ -3033,6 +3041,20 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                         let key = (4u8, element.index as usize, name.as_slice().to_vec())
                         if !declarations[0usize].inherent_methods.contains_key(key) { throw unsupported(span) }
                     },
+                    present(ProductDemand.GenericOptionalMethod(payload, name, span)) => {
+                        try materialize_generic_optional_member(sources, mut declarations, mut product_states, mounts, libraries,
+                            mut registry, mut applications, mut pending, payload, name, span)
+                        link_all(sources, declarations, libraries, mut registry)
+                        let key = (5u8, payload.index as usize, name.as_slice().to_vec())
+                        if !declarations[0usize].inherent_methods.contains_key(key) { throw unsupported(span) }
+                    },
+                    present(ProductDemand.GenericOutcomeMethod(outcome, name, span)) => {
+                        try materialize_generic_outcome_member(sources, mut declarations, mut product_states, mounts, libraries,
+                            mut registry, mut applications, mut pending, outcome, name, span)
+                        link_all(sources, declarations, libraries, mut registry)
+                        let key = (6u8, outcome.index as usize, name.as_slice().to_vec())
+                        if !declarations[0usize].inherent_methods.contains_key(key) { throw unsupported(span) }
+                    },
                     present(ProductDemand.GenericScalarMethod(scalar, name, span)) => {
                         try materialize_generic_scalar_member(sources, mut declarations, mut product_states, mounts, libraries,
                             mut registry, mut applications, mut pending, scalar, name, span)
@@ -3144,7 +3166,7 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                                         ProductDemand.UnaryEnumDefault(origin, argument, span) =>
                                             capture materialize_unary_enum_default(sources, mut declarations, mut product_states, mounts, libraries,
                                                 mut registry, mut applications, origin, argument, span),
-                                        ProductDemand.GenericMethod(_, _, span) | ProductDemand.GenericEnumMethod(_, _, span) | ProductDemand.GenericSliceMethod(_, _, span) | ProductDemand.GenericScalarMethod(_, _, span) | ProductDemand.GenericConstructor(_, span) | ProductDemand.RegionalWitness(_, _, span) | ProductDemand.ArrayType(_, span) | ProductDemand.StoredArray(_, _, span) | ProductDemand.OutcomeType(_, span) =>
+                                        ProductDemand.GenericMethod(_, _, span) | ProductDemand.GenericEnumMethod(_, _, span) | ProductDemand.GenericSliceMethod(_, _, span) | ProductDemand.GenericScalarMethod(_, _, span) | ProductDemand.GenericOptionalMethod(_, _, span) | ProductDemand.GenericOutcomeMethod(_, _, span) | ProductDemand.GenericConstructor(_, span) | ProductDemand.RegionalWitness(_, _, span) | ProductDemand.ArrayType(_, span) | ProductDemand.StoredArray(_, _, span) | ProductDemand.OutcomeType(_, span) =>
                                             throw CheckError(CheckPhase.Constant, span, "unresolved demand in deferred constant initializer")
                                     }
                                     if let failure(err) = mat { throw err }
@@ -3644,6 +3666,12 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                     ProductDemand.GenericSliceMethod(element, method_name, span) =>
                         capture materialize_generic_slice_member(sources, mut declarations, mut product_states, mounts, libraries,
                             mut registry, mut applications, mut pending, element, method_name, span),
+                    ProductDemand.GenericOptionalMethod(payload, method_name, span) =>
+                        capture materialize_generic_optional_member(sources, mut declarations, mut product_states, mounts, libraries,
+                            mut registry, mut applications, mut pending, payload, method_name, span),
+                    ProductDemand.GenericOutcomeMethod(outcome, method_name, span) =>
+                        capture materialize_generic_outcome_member(sources, mut declarations, mut product_states, mounts, libraries,
+                            mut registry, mut applications, mut pending, outcome, method_name, span),
                     ProductDemand.GenericScalarMethod(scalar, method_name, span) =>
                         capture materialize_generic_scalar_member(sources, mut declarations, mut product_states, mounts, libraries,
                             mut registry, mut applications, mut pending, scalar, method_name, span),

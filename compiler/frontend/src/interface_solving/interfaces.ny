@@ -473,6 +473,11 @@ extend Table {
         List<u8>()
     }
 
+    // The index of the interface declared as `name` in this module.
+    pub fn named_index(read name: List<u8>): usize? {
+        if let present(found) = self.names.get(name) { present(*found) } else { none }
+    }
+
     pub fn static_bound(index: usize): bool { self.declarations[index].static_bound }
 
     pub fn sized_bound(index: usize): bool { self.declarations[index].sized_bound }

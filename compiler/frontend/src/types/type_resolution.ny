@@ -1360,6 +1360,16 @@ internal fn record_callable_annotations(mut store: nylon_types.TypeStore, read s
                 }
                 continue
             }
+            // A parenthesized type, such as the `(Outcome<i32, i32>)` argument of `Poll<..>`, is its inner type.
+            if item.kind.is(NodeKind.TypeGroup) && item.children.end - item.children.begin == 1u32,
+                !declarations[owner].typed_annotations.contains_key(item.span.begin) {
+                let inner = node(parsed, child(parsed, item, 0u32))
+                if let present(found) = declarations[owner].typed_annotations.get(inner.span.begin) {
+                    let tid = *found
+                    let _ = declarations[owner].typed_annotations.insert(item.span.begin, tid)
+                }
+                continue
+            }
             // Outcomes of declared types are interned here, inner ones first, since signature
             // resolution only reads the store.
             if item.kind.is(NodeKind.TypeOutcome) && item.children.end - item.children.begin == 2u32 {
