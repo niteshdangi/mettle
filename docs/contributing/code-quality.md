@@ -20,18 +20,6 @@ Bound work driven by input, including nested syntax, generic instantiation and
 constant evaluation. Report exhausted limits at the operation that exceeded
 them. Never publish a partial result as a successful cache entry.
 
-### Review structural lint findings
-
-Run `nylon lint` on the affected package. The repository [lint policy](../../nylon.lint) sets warning and denial thresholds for nylon sources. Use the [structural rules](../reference/commands.md#structural-lints)
-to locate code that mixes responsibilities. For example, a parser routine
-that also resolves names belongs in two phases. Keep token handling in the
-parser and move lookup into the frontend. Splitting the routine into numbered
-helpers would leave the dependency in place.
-
-For a large dispatch table, check whether the cases share one invariant before
-splitting them. If an exception is justified, document the invariant beside
-the narrowest applicable override.
-
 ## 3. Ownership and cleanup
 
 For a change to moves or borrows, trace the affected place from initialization to

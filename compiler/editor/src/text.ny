@@ -5,7 +5,7 @@ pub copy type Position { pub line: usize; pub character: usize }
 pub copy type TextRange { pub start: Position; pub end: Position }
 pub type LineIndex { bytes: List<u8>; starts: List<usize> }
 
-pub parent fn build_starts(read bytes: [u8]): List<usize> {
+fn build_starts(read bytes: [u8]): List<usize> {
     var starts = List<usize>()
     starts.push(0usize)
     var i = 0usize
@@ -43,16 +43,6 @@ fn sequence_length(lead: u8): usize {
 
 fn utf16_units(lead: u8): usize { if lead < 0xf0u8 { 1usize } else { 2usize } }
 
-pub parent fn line_number(read starts: [usize], offset: usize): usize {
-    var low = 0usize
-    var high = starts.len()
-    while low + 1 < high {
-        let middle = low + (high - low) / 2
-        if starts[middle] <= offset { low = middle } else { high = middle }
-    }
-    low
-}
-
 extend LineIndex {
     pub fn contents(): read [u8] from self { self.bytes.as_slice() }
 
@@ -62,6 +52,16 @@ extend LineIndex {
         if end > self.starts[line] && self.bytes[end - 1] == b'\n' { end -= 1 }
         if end > self.starts[line] && self.bytes[end - 1] == b'\r' { end -= 1 }
         end
+    }
+
+    fn line_at(offset: usize): usize {
+        var low = 0usize
+        var high = self.starts.len()
+        while low + 1 < high {
+            let middle = low + (high - low) / 2
+            if self.starts[middle] <= offset { low = middle } else { high = middle }
+        }
+        low
     }
 
     pub fn offset(position: Position): usize {
@@ -79,7 +79,7 @@ extend LineIndex {
 
     pub fn position(offset: usize): Position {
         let clamped = min(offset, self.bytes.len())
-        let line = line_number(self.starts.as_slice(), clamped)
+        let line = self.line_at(clamped)
         let end = min(clamped, self.line_end(line))
         var at = self.starts[line]
         var units = 0usize
@@ -93,7 +93,7 @@ extend LineIndex {
 
     pub fn line_column(offset: usize): (usize, usize) {
         let clamped = min(offset, self.bytes.len())
-        let line = line_number(self.starts.as_slice(), clamped)
+        let line = self.line_at(clamped)
         let end = min(clamped, self.line_end(line))
         var column = 1usize
         for at in self.starts[line]..end {

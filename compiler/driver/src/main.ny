@@ -22,7 +22,6 @@ module native_ir;
 module format_command;
 module doc_command;
 module lsp_command;
-module lint_config;
 module lint_command;
 module serve_command;
 module sources;
