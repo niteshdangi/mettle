@@ -14,7 +14,7 @@ packages: [
         version: "0.1.0"
         id: "nylon-foundation@0.1.0|path+../foundation|target"
         source: "path+../foundation"
-        checksum: "sha256-tree-2:471415759a781eb690d7f5a74c1a2143255f8b7b25babf46f903fe6d123bd885"
+        checksum: "sha256-tree-2:d71dfea32f9df0642c727bcd994acd6021798a1b0ee58e0c5b035ecbdf1595e0"
         features: []
         dependencies: []
     }
@@ -32,7 +32,7 @@ packages: [
         version: "0.1.0"
         id: "nylon-types@0.1.0|path+../types|target"
         source: "path+../types"
-        checksum: "sha256-tree-2:bbfede8eb35c766053611f75aff09af9fb854786551f2394d4918cf1ca5f159d"
+        checksum: "sha256-tree-2:2c8831c6aac25c69720f43c00e5ef586db15d818e3f71a10ba119e4dfea789dd"
         features: []
         dependencies: []
     }
