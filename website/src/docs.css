@@ -1,0 +1,18 @@
+@import "@fontsource-variable/geist/index.css";
+@import "@fontsource-variable/geist-mono/index.css";
+:root {
+    --sl-font: "Geist Variable", sans-serif;
+    --sl-font-mono: "Geist Mono Variable", monospace;
+    --sl-color-accent-high: #9bb0ff;
+    --sl-color-accent: #4165ef;
+}
+:root[data-theme="light"] {
+    --sl-color-accent-high: #2548ce;
+    --sl-color-accent: #2f54eb;
+}
+h1,
+h2,
+h3,
+.site-title {
+    letter-spacing: -0.04em;
+}

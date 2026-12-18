@@ -1,0 +1,280 @@
+---
+import "@fontsource-variable/geist/index.css";
+import "@fontsource-variable/geist-mono/index.css";
+import "../home.css";
+import script from "../demo.js?raw";
+---
+
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>nylon — Systems programming</title>
+        <link rel="icon" href="/mark.svg" />
+    </head>
+    <body id="top">
+        <nav>
+            <a class="brand" href="#top">
+                <img src="/mark.svg" width="31" height="31" alt="" />
+                nylon
+            </a>
+            <div id="links">
+                <a href="/docs/">Docs</a>
+                <a
+                    href="#demo"
+                    onclick="setTimeout(()=>src.querySelector('input').select(),100)"
+                >
+                    Playground
+                </a>
+                <a href="#bench">Benchmarks</a>
+                <a href="#community">Community</a>
+            </div>
+            <span>
+                <a href="https://github.com/niteshdangi/mettle">GitHub</a>
+            </span>
+            <button id="theme" aria-label="Switch theme">
+                <svg
+                    viewBox="0 0 20 20"
+                    width="20"
+                    height="20"
+                    fill="none"
+                    stroke="currentColor"
+                >
+                    <circle cx="10" cy="10" r="8" />
+                    <path fill="currentColor" d="M10 2a8 8 0 0 1 0 16Z" />
+                </svg>
+            </button>
+            <button
+                id="menu"
+                aria-label="Menu"
+                onclick="links.classList.toggle('open')"
+            >
+                ☰
+            </button>
+        </nav>
+        <main>
+            <header>
+                <h1>
+                    Simple. Safe.
+                    <br />
+                    <strong>Fast.</strong>
+                </h1>
+                <p>
+                    nylon is a systems programming language with expressive
+                    syntax, compile-time memory safety, and fast incremental
+                    builds.
+                </p>
+                <div class="actions">
+                    <a href="#install" class="btn primary">
+                        Get started <span>→</span>
+                    </a>
+                    <a
+                        class="btn"
+                        href="#demo"
+                        onclick="setTimeout(()=>src.querySelector('input').select(),100)"
+                    >
+                        Playground <span>↓</span>
+                    </a>
+                </div>
+            </header>
+            <article id="demo">
+                <div class="bar">
+                    <button onclick="show(0)">Mutation</button>
+                    <button id="own" onclick="show(1)">
+                        Ownership
+                    </button>
+                    <button onclick="show(2)">Memory safety</button>
+                    <button class="run" onclick="runSample()">
+                        Run
+                    </button>
+                    <button onclick="copyCode(this)">Copy</button>
+                </div>
+                <div id="hint">
+                    Simulation · Edit the underlined numbers, then press Run.
+                </div>
+                <pre id="src"></pre>
+                <aside aria-live="polite">
+                    <span id="kind">Output</span>
+                    <div id="result"></div>
+                </aside>
+                <div id="repair" hidden>
+                    Ownership moved to <code>guest</code>. Read the seat from
+                    its new owner.{" "}
+                    <button onclick="fixTicket()">Use guest.seat →</button>
+                </div>
+            </article>
+        </main>
+        <section>
+            <div>
+                <h2>Simplicity</h2>
+                <p>
+                    Use an expression to choose a price. nylon infers the type
+                    of the result.
+                </p>
+                <pre><b>let</b> group = <em>6</em>
+<b>let</b> fee = <b>if</b> group &gt; <em>4</em> &#123; <em>8</em> &#125; <b>else</b> &#123; <em>10</em> &#125;</pre>
+                <a href="/docs/book/">Explore the language →</a>
+            </div>
+            <div>
+                <h2>Memory safety</h2>
+                <p>
+                    Move a ticket to a new owner and nylon stops you from using
+                    the old one.
+                </p>
+                <pre><b>let</b> guest = <b>take</b> ticket
+<b>let</b> seat = ticket.seat
+<span class="err">error: use after move</span></pre>
+                <a href="#demo" onclick="show(2)">
+                    See the error and fix →
+                </a>
+            </div>
+            <div>
+                <h2>Speed</h2>
+                <p>
+                    Check edits without linking. Reuse previous build results
+                    when compiling native code.
+                </p>
+                <pre><i>nylon</i> check
+<i>nylon</i> build</pre>
+                <a href="/docs/reference/build/">Explore the toolchain →</a>
+            </div>
+        </section>
+        <div class="band" id="bench">
+            <div class="wrap">
+                <div class="row">
+                    <div>
+                        <h3>Benchmarks</h3>
+                        <div class="note" style="margin-top:8px">
+                            Simulated data for layout review
+                        </div>
+                    </div>
+                    <select id="job" aria-label="Workload" onchange="chart()">
+                        <option value="0">JSON parsing</option>
+                        <option value="1">Sorting integers</option>
+                    </select>
+                </div>
+                <p id="description"></p>
+                <div class="plots" id="plots"></div>
+                <div class="meta">
+                    <details>
+                        <summary>Methodology &amp; reproduction</summary>
+                        <p>
+                            Use identical inputs and check that every program
+                            produces the same output. Time a clean build with an
+                            empty cache, then repeat after changing one
+                            function. Measure execution separately.
+                        </p>
+                        <p>
+                            Example configuration · Ryzen 9 7950X · 32 GB RAM ·
+                            Linux x86-64 · Release builds · Median of 30 runs
+                        </p>
+                        <p>
+                            Example compiler versions · nylon dev · Rust 1.85.0
+                            · Go 1.24.0 · Zig 0.14.0 · Clang 19
+                        </p>
+                        <p>
+                            <a id="csv" download="sample.csv">
+                                Download sample CSV ↓
+                            </a>{" "}
+                            &nbsp;{" "}
+                            <a id="protocol" download="benchmark-plan.txt">
+                                Reproduction checklist ↓
+                            </a>
+                        </p>
+                        <small id="sources">
+                            Design preview. Benchmark artifacts will accompany
+                            measured results.
+                        </small>
+                    </details>
+                    <span class="note">Lower is better</span>
+                </div>
+            </div>
+        </div>
+        <div class="wrap row start" id="install">
+            <div>
+                <h3>Install nylon</h3>
+                <p>
+                    Replace ARCHIVE with the downloaded filename. Compare the
+                    SHA-256 hash with the release checksum. Unpack only if they
+                    match.
+                </p>
+                <div class="actions">
+                    <a
+                        href="https://github.com/niteshdangi/mettle/releases"
+                        class="btn primary"
+                    >
+                        Downloads ↓
+                    </a>
+                    <a href="/docs/book/installation/">Installation guide →</a>
+                </div>
+            </div>
+            <div class="term">
+                <div id="tabs">
+                    <button>Linux</button>
+                    <button>macOS</button>
+                    <button>Windows</button>
+                </div>
+                <pre id="shell"></pre>
+            </div>
+        </div>
+        <div class="wrap explore" id="learn">
+            <div>
+                <h3>Explore nylon</h3>
+            </div>
+            <div>
+                <a class="item" href="/docs/book/">
+                    The book
+                    <span>
+                        Build a booking system from your first function onward.
+                    </span>
+                    →
+                </a>
+                <a class="item" href="/docs/reference/">
+                    Language reference
+                    <span>
+                        Look up types, expressions, and ownership rules.
+                    </span>
+                    →
+                </a>
+                <a class="item" href="/docs/api/">
+                    Standard library
+                    <span>Find modules, functions, and examples.</span>→
+                </a>
+                <a class="item" href="/docs/guides/">
+                    Guides<span>Work through common programming tasks.</span>→
+                </a>
+            </div>
+        </div>
+        <footer id="community">
+            <a href="#top" class="brand">
+                <img src="/mark.svg" width="31" height="31" alt="" />
+                nylon
+            </a>
+            <div>
+                Learn<a href="/docs/book/">The book</a>
+                <a href="/docs/examples/">Examples</a>
+                <a href="/docs/errors/">Diagnostics</a>
+            </div>
+            <div>
+                Tools<a href="#install">Installation</a>
+                <a href="/docs/reference/commands/">CLI reference</a>
+                <a href="#bench">Benchmarks</a>
+            </div>
+            <div>
+                Community
+                <a href="https://github.com/niteshdangi/mettle">GitHub</a>
+                <a href="https://github.com/niteshdangi/mettle/issues">
+                    Issues
+                </a>
+                <a href="https://github.com/niteshdangi/mettle/blob/main/CONTRIBUTING.md">
+                    Contributing
+                </a>
+                <a href="https://github.com/niteshdangi/mettle/releases">
+                    Release history
+                </a>
+            </div>
+        </footer>
+        <script is:inline set:html={script}></script>
+    </body>
+</html>
