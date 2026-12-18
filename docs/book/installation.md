@@ -28,6 +28,8 @@ nylon --version
 
 To reuse this setting in new Bash sessions, add the `export` line to `$HOME/.bashrc`. If the wrong version runs, use `type -a nylon` to see which entry takes precedence.
 
+For a shorter command, you can add `alias ny=nylon` to `$HOME/.bashrc`. In a new Bash session, `ny check hello.ny` then runs the same command as `nylon check hello.ny`.
+
 ## Check the installation
 
 Save the [first program](first-program.md) as `hello.ny` in a new directory. Run `nylon check hello.ny` and then `nylon run hello.ny`. If checking succeeds but linking fails, inspect the first missing library or tool in the diagnostic. See [Isolate a failure](../reference/commands.md#isolate-a-failure).
