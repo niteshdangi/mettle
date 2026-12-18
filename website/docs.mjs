@@ -19,6 +19,8 @@ function link(file, href) {
     if (/^(?:[a-z]+:|#|\/)/i.test(href)) return href;
     const [path, anchor] = href.split("#");
     const target = join(dirname(file), path);
+    if (file === "api/README.md" && href === "../../library/core/num.ny")
+        return "/library/core-num/";
     const url =
         target.endsWith(".md") && !target.startsWith("../")
             ? route(target)
@@ -63,12 +65,10 @@ export function book() {
             groups.push({ label: line.slice(3), items: [] });
         const match = line.match(/^\d+\. \[(.+?)\]\((.+?\.md)\)/);
         if (match)
-            groups
-                .at(-1)
-                .items.push({
-                    label: match[1],
-                    link: route("book/" + match[2]),
-                });
+            groups.at(-1).items.push({
+                label: match[1],
+                link: route("book/" + match[2]),
+            });
     }
     return groups.filter((group) => group.items.length);
 }

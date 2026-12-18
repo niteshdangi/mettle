@@ -13,11 +13,42 @@ export default defineConfig({
             expressiveCode: { shiki: { langs: [grammar] } },
             sidebar: [
                 { label: "Documentation", link: "/docs/" },
-                { label: "The book", link: "/docs/book/" },
-                ...book(),
+                {
+                    label: "The book",
+                    collapsed: true,
+                    items: [
+                        { label: "Introduction", link: "/docs/book/" },
+                        ...book(),
+                    ],
+                },
+                {
+                    label: "Standard library",
+                    items: [
+                        { label: "Module directory", link: "/docs/api/" },
+                        { label: "core", link: "/docs/api/core/" },
+                        { label: "alloc", link: "/docs/api/alloc/" },
+                        { label: "std", link: "/docs/api/std/" },
+                        {
+                            label: "core.num",
+                            items: [
+                                {
+                                    label: "Integer parsing",
+                                    link: "/library/core-num/",
+                                },
+                                {
+                                    label: "parse",
+                                    link: "/library/core-num/parse/",
+                                },
+                                {
+                                    label: "parse_radix",
+                                    link: "/library/core-num/parse-radix/",
+                                },
+                            ],
+                        },
+                    ],
+                },
                 ...Object.entries({
                     reference: "Language reference",
-                    api: "Standard library",
                     guides: "Practical guides",
                     examples: "Examples",
                     errors: "Diagnostics",
