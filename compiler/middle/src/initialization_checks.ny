@@ -148,7 +148,7 @@ internal fn report_borrows_with_queries(read sources: List<SourceModule>, mut ch
     }
     if remap_failed {
         return_store(mut checked, take coro_saved, take store)
-        throw LoweringError.BorrowGap(Span(0, 0, 0))
+        throw LoweringError.SummaryRemapMiss
     }
     var out_summaries = List<FunctionEffects>()
     let errors = check_program_with_summaries(mut program, store, cached_summaries, mut out_summaries)
@@ -224,6 +224,7 @@ internal fn report_lowering_error(read sources: List<SourceModule>, error: Lower
         LoweringError.Invalid(issue) => report_lowering_issue(sources, "invalid IR", issue.violation as u32, issue.span),
         LoweringError.Borrow(span, violation) => report_lowering_issue(sources, borrow_message(violation), 0u32, span),
         LoweringError.BorrowGap(span) => report_lowering_issue(sources, "borrow checker gap", 0u32, span),
+        LoweringError.SummaryRemapMiss => print_issue(sources, "cached borrow summaries no longer match the program", 0u32, Span(0u32, 0u32, 0u32)),
         LoweringError.DelayedBinding(span, _) => report_lowering_issue(sources, "invalid delayed initialization", 0u32, span),
         LoweringError.Uninitialized(span) => report_lowering_issue(sources, "uninitialized value", 0u32, span)
     }

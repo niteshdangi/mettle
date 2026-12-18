@@ -30,6 +30,9 @@ fn lowering_error(error: LoweringError): CompileError {
     if let LoweringError.BorrowGap(_) = error {
         return CompileError.Lower(error)
     }
+    if let LoweringError.SummaryRemapMiss = error {
+        return CompileError.Lower(error)
+    }
     if let LoweringError.DelayedBinding(span, repeated) = error {
         if repeated {
             return CompileError.Check(CheckError(CheckPhase.Type, span, "cannot assign immutable binding more than once"))

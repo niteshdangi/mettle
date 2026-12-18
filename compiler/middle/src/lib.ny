@@ -82,7 +82,7 @@ module unions;
 
 module unsupported_reason;
 
-pub copy enum LoweringError { Inconsistent(Span), Unsupported(Span, UnsupportedReason), Invalid(InvalidIr), Uninitialized(Span), DelayedBinding(Span, bool), Borrow(Span, LoanViolation), BorrowGap(Span) }
+pub copy enum LoweringError { Inconsistent(Span), Unsupported(Span, UnsupportedReason), Invalid(InvalidIr), Uninitialized(Span), DelayedBinding(Span, bool), Borrow(Span, LoanViolation), BorrowGap(Span), SummaryRemapMiss }
 
 copy type Value { slot: usize; value_type: DataType; root: usize? }
 

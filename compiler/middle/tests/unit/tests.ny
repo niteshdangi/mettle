@@ -143,7 +143,8 @@ fn lower_partition_point_with_capture(): Unit {
         failure(LoweringError.Uninitialized(span)) => core.panic.panic_fmt(f"uninitialized partition value at {span.begin}"),
         failure(LoweringError.Unsupported(span, reason)) => core.panic.panic_fmt(f"unsupported partition lowering at {span.begin}"),
         failure(LoweringError.Borrow(span, _)) => core.panic.panic_fmt(f"unexpected borrow error at {span.begin}"),
-        failure(LoweringError.BorrowGap(span)) => core.panic.panic_fmt(f"borrow lowering gap at {span.begin}")
+        failure(LoweringError.BorrowGap(span)) => core.panic.panic_fmt(f"borrow lowering gap at {span.begin}"),
+        failure(LoweringError.SummaryRemapMiss) => core.panic.panic("borrow summary remap miss")
     }
     let program = verified.program()
     let function = read program.modules[0usize].functions[0usize]

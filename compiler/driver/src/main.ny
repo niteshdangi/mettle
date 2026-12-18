@@ -420,6 +420,9 @@ fn write_compile_error(mut out: List<u8>, read loaded: PackageSources, error: Co
             CheckError(CheckPhase.Ownership, span, "borrow check failed")),
         CompileError.Lower(LoweringError.BorrowGap(span)) => try write_module_error(mut out, loaded, span.source as usize,
             CheckError(CheckPhase.Feature, span, "borrow checker cannot translate this construct yet")),
+        CompileError.Lower(LoweringError.SummaryRemapMiss) => {
+            out.extend_from_slice(b"nylon: error[internal]: cached borrow summaries no longer match the program; clear the query cache and retry\n")
+        },
         CompileError.Lower(LoweringError.Uninitialized(span)) => {
             let source = span.source
             let begin = span.begin
