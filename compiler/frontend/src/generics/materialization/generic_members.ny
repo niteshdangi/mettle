@@ -9,6 +9,7 @@ import super.super.super.interface_solving.interfaces
 import super.super.super.{ ActiveItem, CheckError, CheckPhase, ConstParameter, Declarations, DefaultArguments, DefinitionWork, Function, FunctionDeclaration, FunctionHeader, FunctionId, GenericArgument, GenericBounds, GenericSignature, GenericType, InherentOwner, ModuleVisibility, ProductApplications, ProductState, SourceModule, child, has_byte_tail, name, node, source_file }
 import super.super.super.types.nominal_types.{ canonical_format_message, signature_type }
 import super.super.super.types.type_registry.{ TypeRegistry }
+import super.super.super.declaration.declarations.default_helper_parameter
 import super.super.super.declaration.declaration_syntax.{ constructor_header, contains_generic_parameter, parameter_annotation, parameter_default, signature_header }
 import super.application_flush.{ member_binds_region, resolve_substituted_type, single_region_argument }
 import super.extension_members.{ find_generic_extension_member, is_maybe_uninit_product, push_aligned_header }
@@ -487,8 +488,13 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
             let helper_res = if data_type.scalar().is_present() || registry.store.optional_payload_of(data_type).is_present() { data_type }
                 else if let present(SliceBacking.Anonymous) = registry.store.text_backing_of(data_type) { registry.store.text_data(SliceBacking.Static) }
                 else if let present(SliceBacking.Static) = registry.store.text_backing_of(data_type) { data_type }
+                else if let present((id, PointerAccess.Read)) = registry.store.product_place(data_type) { registry.store.product_data(id) }
                 else { data_type }
-            default_helpers.push(Function(default_node, default_node, helper_res, List<DataType>(), false, 0usize,
+            var earlier = with_capacity<DataType>(pi + recv_offset)
+            for p in 0usize..(pi + recv_offset) {
+                earlier.push(default_helper_parameter(mut registry.store, declarations, layouts, params[p]))
+            }
+            default_helpers.push(Function(default_node, default_node, helper_res, take earlier, false, 0usize,
                 InlineHint.Default, h_unsafe, false, none, err_ty, none, none, List<usize>()))
         }
     }

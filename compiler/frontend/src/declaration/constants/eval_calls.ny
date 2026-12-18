@@ -717,7 +717,7 @@ fn eval_const_fn_call(read sources: List<SourceModule>, read declarations: List<
             while state.type_env.len() > saved_type_env { let _ = state.type_env.pop() }
             if state.panic_direct {
                 state.panic_direct = false
-                throw CheckError(err.phase, call_span, err.message)
+                throw err.at(call_span)
             }
             throw err
         }

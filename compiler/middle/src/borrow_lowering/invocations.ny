@@ -11,7 +11,7 @@ import super.closure_lowering.{ closure_call }
 import super.dispatch_lowering.{ expression }
 import super.operator_lowering.{ literal }
 import super.pattern_lowering.{ construct_variant }
-import super.place_lowering.{ binding_of, fact_type, lower_place }
+import super.place_lowering.{ binding_of, fact_type, lower_place, variant_field_index }
 import super.signature_building.{ arity, canonical, lowered_view, mentions_parameter, node, text, type_id }
 import super.view_tracking.{ argument }
 
@@ -49,10 +49,9 @@ pub parent fn call(mut state: Lowering, read source: SourceFile, read facts: Bod
                     let fname = text(source, node(source, child(source.syntax, arg_node, 0usize)).span)
                     let val_id = child(source.syntax, arg_node, 1usize)
                     var slot = vfields.len()
-                    for vi in 0usize..vfields.len() {
-                        let fidx = vfields[vi]
-                        if fidx < types.product(ty).fields.len() && types.product(ty).fields[fidx].name.as_slice() == fname.as_slice() {
-                            slot = vi + 0usize
+                    if let present(fidx) = variant_field_index(types, ty, ordinal, fname) {
+                        for vi in 0usize..vfields.len() {
+                            if vfields[vi] == fidx { slot = vi; break }
                         }
                     }
                     let value = try expression(mut state, source, facts, context, mut types, val_id)
@@ -89,11 +88,18 @@ pub parent fn call(mut state: Lowering, read source: SourceFile, read facts: Bod
         },
         Binding.IndirectCall(_) => {
             let target = try expression(mut state, source, facts, context, mut types, callee_id)
+            let contract = if let present(ty) = fact_type(mut types, facts, callee_id) {
+                if types.is_callable(ty) { present(ty) } else { none }
+            } else if types.is_callable(target.ty) { present(target.ty) } else { none }
             var call_operands = List<BorrowValue>()
             for position in 0usize..arguments.len() {
                 let arg_node = node(source, arguments[position])
                 let val_id = if arg_node.kind.is(NodeKind.NamedArgument) && arity(arg_node) == 2usize { child(source.syntax, arg_node, 1usize) } else { arguments[position] }
-                let value = try expression(mut state, source, facts, context, mut types, val_id)
+                let value = if let present(id) = contract, position < types.callable(id).parameters.len() {
+                    let parameter_ty = types.callable(id).parameters[position].ty
+                    let parameter_mode = types.callable(id).parameters[position].mode
+                    try argument(mut state, source, facts, context, mut types, val_id, parameter_ty, parameter_mode, false)
+                } else { try expression(mut state, source, facts, context, mut types, val_id) }
                 { let copied0 = value; call_operands.push(copied0) }
             }
             let result = fact_type(mut types, facts, id).or(type_id(DataType.from_scalar(nylon_types.Scalar.Unit)))

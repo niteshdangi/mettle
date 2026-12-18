@@ -3,7 +3,7 @@ import alloc.vec.{ List, with_capacity }
 import nylon_foundation.Span
 import nylon_syntax.{ Kind, NodeId, NodeKind, Parsed }
 import nylon_types.{ DataType, EnumId, InlineHint, Pointee, PointerAccess, ProductId, Scalar, TypeIdentity }
-import super.super.{ ActiveItem, AsyncKind, CheckError, CheckPhase, Constant, ConstantType, Declarations, Enumeration, Function, FunctionDeclaration, FunctionId, InherentOwner, ModuleVisibility, NominalType, ProductHeader, ProductState, SourceModule, annotation_nominal, atomic_scalar_field, child, constructor_header, enumeration, generic_type_argument, integer, name, node, owned_product_value, parameter_annotation, primitive_scalar, product_pointee, read_product_type, receiver_borrow_payload, receiver_borrow_product, ref_cell_application, require_nominal_argument_bounds, scalar_type, signature_header, signature_type, source_file, unsupported }
+import super.super.{ ActiveItem, AsyncKind, CheckError, CheckPhase, CheckReason, Constant, ConstantType, Declarations, Enumeration, Function, FunctionDeclaration, FunctionId, InherentOwner, ModuleVisibility, NominalType, ProductHeader, ProductState, SourceModule, annotation_nominal, atomic_scalar_field, child, constructor_header, enumeration, generic_type_argument, integer, name, node, owned_product_value, parameter_annotation, primitive_scalar, product_pointee, read_product_type, receiver_borrow_payload, receiver_borrow_product, ref_cell_application, require_nominal_argument_bounds, scalar_type, signature_header, signature_type, source_file }
 import super.declaration_syntax.{ after_visibility, item_visibility }
 import super.super.types.nominal_types.static_read_pointee
 import super.super.interface_solving.interfaces
@@ -21,6 +21,7 @@ import super.super.{ AliasState, EnumVariant, GenericObligations, GenericType, P
 import super.declaration_syntax.{ contains_generic_parameter }
 import super.super.types.nominal_types.{ ensure_field_type }
 import super.super.generics.generic_bodies.body_helpers.{ dependent_product_parts }
+import super.super.syntax_access.unsupported_reason
 
 
 fn register_constructor(read bytes: [u8], read parsed: Parsed, has_parent: bool, owner: usize, product: ProductId,
@@ -30,7 +31,7 @@ fn register_constructor(read bytes: [u8], read parsed: Parsed, has_parent: bool,
     let header = read declarations[product.module_index].products[product.index]
     if !header.parameters.is_empty() ||
         state.layout.is_none() || declarations[product.module_index].constructors.contains_key(product.index) {
-        throw unsupported(span)
+        throw unsupported_reason(span, CheckReason.UnsupportedConstructor)
     }
     let (function, parameters) = take try constructor_header(bytes, parsed, id, has_parent, product)
     let target = FunctionDeclaration(owner, declarations[owner].function_headers.len())
@@ -1165,7 +1166,7 @@ internal fn resolve_signatures(mut store: nylon_types.TypeStore, read sources: L
                     Pointee.Product(product) => {
                         if declarations[product.module_index].products[product.index].members.kind.is(NodeKind.TypeTuple) {
 
-                            throw unsupported(annotation.span)
+                            throw unsupported_reason(annotation.span, CheckReason.UnsupportedExtensionOwner)
                         }
                         InherentOwner.Product(product)
                     },
@@ -1173,12 +1174,12 @@ internal fn resolve_signatures(mut store: nylon_types.TypeStore, read sources: L
                         let header = read declarations[enumeration.module_index].enumerations[enumeration.index]
                         if header.variants.is_empty() {
 
-                            throw unsupported(annotation.span)
+                            throw unsupported_reason(annotation.span, CheckReason.UnsupportedExtensionOwner)
                         }
                         InherentOwner.Enumeration(enumeration)
                     },
                     Pointee.Scalar(scalar) => InherentOwner.Scalar(scalar),
-                    _ => { throw unsupported(annotation.span) }
+                    _ => { throw unsupported_reason(annotation.span, CheckReason.UnsupportedExtensionOwner) }
                 }
             }
             let (owner_module, owner_kind, owner_index) = owner.identity()
@@ -1195,7 +1196,7 @@ internal fn resolve_signatures(mut store: nylon_types.TypeStore, read sources: L
                     native_ext = native_ext || rp == package_index
                 }
                 if !native_owner || !native_ext {
-                    throw unsupported(annotation.span)
+                    throw unsupported_reason(annotation.span, CheckReason.UnsupportedExtensionPackage)
                 }
             }
             let members = node(parsed, child(parsed, item, extension.offset + 1u32))
@@ -1203,7 +1204,7 @@ internal fn resolve_signatures(mut store: nylon_types.TypeStore, read sources: L
                 let id = parsed.children[position as usize]
                 let member_node = node(parsed, id)
                 if member_node.kind.is(NodeKind.Constructor) {
-                    let InherentOwner.Product(product) = owner else { throw unsupported(member_node.span) }
+                    let InherentOwner.Product(product) = owner else { throw unsupported_reason(member_node.span, CheckReason.UnsupportedExtensionConstructor) }
                     match capture register_constructor(bytes, parsed, sources[module_index].parent.is_present(), module_index,
                         product, id, layouts, mut declarations) {
                         success(_) => {},
@@ -1390,7 +1391,7 @@ internal fn resolve_signatures(mut store: nylon_types.TypeStore, read sources: L
                             let product = try canonical_format_message(sources, declarations, module_mounts, libraries,
                                 module_index, annotation, span)
                             if layouts[product.module_index][product.index].region_field.is_none() {
-                                throw unsupported(annotation.span)
+                                throw unsupported_reason(annotation.span, CheckReason.UnsupportedFormatMessage)
                             }
                             let _ = store.region_product(product, SliceBacking.Parameter(parameter))
                             resolved_parameters.push((parameter, GenericType.FormatMessage(product)))
@@ -1398,7 +1399,7 @@ internal fn resolve_signatures(mut store: nylon_types.TypeStore, read sources: L
                             let annotation = node(parsed, id)
                             let resolved = try signature_type(store, sources, declarations, layouts, module_mounts, libraries,
                                 module_index, annotation, true, false, false, true)
-                            let present(payload) = store.effect_payload(resolved) else { throw unsupported(annotation.span) }
+                            let present(payload) = store.effect_payload(resolved) else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedOutcomePayload) }
                             resolved_parameters.push((parameter, GenericType.Outcome(slot, payload)))
                         } else if let GenericType.DeferredMutParameter(id) = generic.parameters[parameter] {
                             let annotation = node(parsed, id)
@@ -1439,18 +1440,18 @@ internal fn resolve_signatures(mut store: nylon_types.TypeStore, read sources: L
                                 let outcome = node(parsed, child(parsed, annotation, 0u32))
                                 let arguments = node(parsed, child(parsed, outcome, 1u32))
                                 if arguments.children.end - arguments.children.begin != 2u32 {
-                                    throw unsupported(annotation.span)
+                                    throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericOutcome)
                                 }
                                 let ok = try generic_type_argument(parsed, child(parsed, arguments, 0u32))
                                 let present(slot) = try generic_parameter(bytes, parsed, ok, generic.names) else {
-                                    throw unsupported(ok.span)
+                                    throw unsupported_reason(ok.span, CheckReason.UnsupportedGenericOutcome)
                                 }
                                 let err_argument = child(parsed, arguments, 1u32)
                                 let error_annotation = try generic_type_argument(parsed, err_argument)
                                 let error = try signature_type(store, sources, declarations, layouts, module_mounts,
                                     libraries, module_index, error_annotation, true, false, false, true)
                                 let present(payload) = store.effect_payload(error) else {
-                                    throw unsupported(error_annotation.span)
+                                    throw unsupported_reason(error_annotation.span, CheckReason.UnsupportedOutcomePayload)
                                 }
                                 GenericType.Outcome(slot, payload)
                             } else if annotation.kind.is(NodeKind.TypeApply) {
@@ -1467,10 +1468,10 @@ internal fn resolve_signatures(mut store: nylon_types.TypeStore, read sources: L
                                     match capture dependent_product_type(sources, declarations, mounts, libraries, module_index, generic, annotation, false) {
                                         success(product) => {
                                             if let GenericType.DependentProduct(_, _) = product, !generic.takes[parameter] {
-                                                throw unsupported(annotation.span)
+                                                throw unsupported_reason(annotation.span, CheckReason.UnsupportedDependentProductAccess)
                                             }
                                             if let GenericType.DependentProduct2(_, _, _) = product, !generic.takes[parameter] {
-                                                throw unsupported(annotation.span)
+                                                throw unsupported_reason(annotation.span, CheckReason.UnsupportedDependentProductAccess)
                                             }
                                             product
                                         },
@@ -1640,14 +1641,14 @@ internal fn resolve_signatures(mut store: nylon_types.TypeStore, read sources: L
                         let state = read layouts[product.module_index][product.index]
                         let byte_tail = has_byte_tail(store, state)
                         if !state.value_eligible && !byte_tail && !state.read_eligible && state.layout.is_none() {
-                            throw unsupported(node(parsed, header.declaration).span)
+                            throw unsupported_reason(node(parsed, header.declaration).span, CheckReason.UnsupportedMethodReceiver)
                         }
                         if let present(id) = method_receiver.annotation {
                             var annotation = node(parsed, id)
                             if annotation.kind.is(NodeKind.TypeSources) { annotation = node(parsed, child(parsed, annotation, 0u32)) }
                             let Pointee.Product(owner) = try product_pointee(sources, declarations, module_mounts, libraries,
-                                module_index, present(product), annotation) else { throw unsupported(annotation.span) }
-                            if !owner.is(product) { throw unsupported(annotation.span) }
+                                module_index, present(product), annotation) else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedReceiverProduct) }
+                            if !owner.is(product) { throw unsupported_reason(annotation.span, CheckReason.UnsupportedReceiverProduct) }
                         }
                         if byte_tail { store.read_byte_product(product) }
                         else if taking { store.product_data(product) }
@@ -1660,8 +1661,8 @@ internal fn resolve_signatures(mut store: nylon_types.TypeStore, read sources: L
                             if !annotation.kind.is(NodeKind.TypeName) ||
                                 read bytes[annotation.span.begin as usize..annotation.span.end as usize] != b"Self" {
                                 let Pointee.Enumeration(owner) = try product_pointee(sources, declarations, module_mounts,
-                                    libraries, module_index, none, annotation) else { throw unsupported(annotation.span) }
-                                if !owner.is(enumeration) { throw unsupported(annotation.span) }
+                                    libraries, module_index, none, annotation) else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedReceiverEnumeration) }
+                                if !owner.is(enumeration) { throw unsupported_reason(annotation.span, CheckReason.UnsupportedReceiverEnumeration) }
                             }
                         }
                         store.enumeration_data(enumeration)
@@ -1717,15 +1718,15 @@ internal fn resolve_signatures(mut store: nylon_types.TypeStore, read sources: L
                     let format_type = if annotation.kind.is(NodeKind.TypeApply) {
                         let present(resolved) = try region_product_type_mut(mut store, sources, declarations, layouts,
                             module_mounts, libraries, module_index, annotation, header.region_binder, present(slot)) else {
-                            throw unsupported(annotation.span)
+                            throw unsupported_reason(annotation.span, CheckReason.UnsupportedFormatMessage)
                         }
                         if let present(index) = store.region_parameter_of(resolved) {
-                            if region_source.is_present() { throw unsupported(annotation.span) }
+                            if region_source.is_present() { throw unsupported_reason(annotation.span, CheckReason.UnsupportedRegionSource) }
                             region_source = present(index)
                         }
                         resolved
                     } else {
-                        if layouts[product.module_index][product.index].region_field.is_none() { throw unsupported(annotation.span) }
+                        if layouts[product.module_index][product.index].region_field.is_none() { throw unsupported_reason(annotation.span, CheckReason.UnsupportedFormatMessage) }
                         store.region_product(product, SliceBacking.Parameter(slot))
                     }
                     format_parameters.push(slot)
@@ -1748,8 +1749,8 @@ internal fn resolve_signatures(mut store: nylon_types.TypeStore, read sources: L
                     let present(payload) = try optional_cell_annotation(sources, module_mounts, libraries, module_index, annotation) {
                     let annotation = node(parsed, payload)
                     let present(product) = store.product_of(try signature_type(store, sources, declarations, layouts, module_mounts,
-                        libraries, module_index, annotation, true, false, false, true)) else { throw unsupported(annotation.span) }
-                    if declarations[product.module_index].products[product.index].copyable { throw unsupported(annotation.span) }
+                        libraries, module_index, annotation, true, false, false, true)) else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedOptionalCell) }
+                    if declarations[product.module_index].products[product.index].copyable { throw unsupported_reason(annotation.span, CheckReason.UnsupportedOptionalCell) }
                     parameters.push(store.optional_cell(product, PointerAccess.Read))
                     continue
                 }
@@ -1789,7 +1790,7 @@ internal fn resolve_signatures(mut store: nylon_types.TypeStore, read sources: L
                     !layouts[taken_product.module_index][taken_product.index].value_eligible &&
                     !owned_product_value(store, declarations, layouts, taken_product) {
                     if let present(index) = store.region_parameter_of(descriptor) {
-                        if region_source.is_present() { throw unsupported(annotation.span) }
+                        if region_source.is_present() { throw unsupported_reason(annotation.span, CheckReason.UnsupportedRegionSource) }
                         region_source = present(index)
                     }
                     parameters.push(descriptor)
@@ -1799,7 +1800,7 @@ internal fn resolve_signatures(mut store: nylon_types.TypeStore, read sources: L
                     if let present(descriptor) = try region_product_type_mut(mut store, sources, declarations, layouts, module_mounts,
                         libraries, module_index, annotation, header.region_binder, present(parameters.len())) {
                         if let present(index) = store.region_parameter_of(descriptor) {
-                            if region_source.is_present() { throw unsupported(annotation.span) }
+                            if region_source.is_present() { throw unsupported_reason(annotation.span, CheckReason.UnsupportedRegionSource) }
                             region_source = present(index)
                         }
                         if access == b"read", let present((product, _)) = store.region_product_of(descriptor),
@@ -1886,9 +1887,9 @@ internal fn resolve_signatures(mut store: nylon_types.TypeStore, read sources: L
                         layouts[id.module_index][id.index].read_eligible &&
                         layouts[id.module_index][id.index].region_field.is_present() {
                         let arguments = node(parsed, child(parsed, annotation, 1u32))
-                        if arguments.children.end - arguments.children.begin != 1u32 { throw unsupported(annotation.span) }
+                        if arguments.children.end - arguments.children.begin != 1u32 { throw unsupported_reason(annotation.span, CheckReason.UnsupportedRegionParameter) }
                         let argument = node(parsed, child(parsed, arguments, 0u32))
-                        if !argument.kind.is(NodeKind.TypeRegionArgument) { throw unsupported(argument.span) }
+                        if !argument.kind.is(NodeKind.TypeRegionArgument) { throw unsupported_reason(argument.span, CheckReason.UnsupportedRegionParameter) }
                         let origin = try name(bytes, parsed, node(parsed, child(parsed, argument, 0u32)))
                         if origin.as_slice() != b"static" {
                             let present(binder) = header.region_binder else {
@@ -1904,7 +1905,7 @@ internal fn resolve_signatures(mut store: nylon_types.TypeStore, read sources: L
                 }
                 let mutable = if parameter.operation.is_present() {
                     if foreign || (access != b"mut" && access != b"take" && access != b"read") {
-                        throw unsupported(parameter.span)
+                        throw unsupported_reason(parameter.span, CheckReason.UnsupportedParameterAccess)
                     }
                     access == b"mut"
                 } else { false }
@@ -1940,7 +1941,7 @@ internal fn resolve_signatures(mut store: nylon_types.TypeStore, read sources: L
                     success(ty) => ty,
                     failure(error) => {
                         if let CheckPhase.Limit = error.phase {
-                            throw CheckError(CheckPhase.Limit, parameter.span, error.message)
+                            throw error.at(parameter.span)
                         }
                         if foreign, let CheckPhase.Feature = error.phase {
                             throw CheckError(CheckPhase.Feature, parameter.span, "foreign parameter has no specified C-compatible representation")
@@ -1956,7 +1957,7 @@ internal fn resolve_signatures(mut store: nylon_types.TypeStore, read sources: L
                     // A region wrapper moves as the views it holds.
                     declarations[product.module_index].products[product.index].regions.is_empty() &&
                     !owned_product_value(store, declarations, layouts, product) {
-                    throw unsupported(annotation.span)
+                    throw unsupported_reason(annotation.span, CheckReason.UnsupportedOwnedProduct)
                 }
                 if access == b"read" {
                     if let present(product) = store.product_of(resolved),
@@ -1968,7 +1969,7 @@ internal fn resolve_signatures(mut store: nylon_types.TypeStore, read sources: L
                             parameters.push(resolved)
                             continue
                         }
-                        throw unsupported(annotation.span)
+                        throw unsupported_reason(annotation.span, CheckReason.UnsupportedReadProduct)
                     }
                     let place = if let present(place) = store.as_read_place(resolved) { place }
                         else if let present(nylon_types.CopyPayload.Product(product)) = store.optional_payload_of(resolved),
@@ -2096,7 +2097,7 @@ internal fn resolve_signatures(mut store: nylon_types.TypeStore, read sources: L
                     let inner = node(parsed, payload)
                     if let present((product, cell_access)) = store.optional_cell_of(parameters[index]), let PointerAccess.Read = cell_access {
                         let Pointee.Product(id) = try product_pointee(sources, declarations, module_mounts, libraries,
-                            module_index, none, inner) else { throw unsupported(inner.span) }
+                            module_index, none, inner) else { throw unsupported_reason(inner.span, CheckReason.UnsupportedOptionalCell) }
                         if !id.is(product) {
                             throw CheckError(CheckPhase.Region, inner.span, "returned product must match the source cell payload")
                         }
@@ -2142,7 +2143,7 @@ internal fn resolve_signatures(mut store: nylon_types.TypeStore, read sources: L
                             libraries, module_index, pointee, true, false, false, true)
                         if let present(se) = store.slice_element_from_data(resolved) {
                             present(store.tracked_slice(se, SliceBacking.Parameter(source)))
-                        } else { throw unsupported(pointee.span) }
+                        } else { throw unsupported_reason(pointee.span, CheckReason.UnsupportedRegionSliceElement) }
                     } else if view.kind.is(NodeKind.TypeName),
                         let present(NominalType.Text) = try annotation_nominal(sources, declarations, module_mounts, libraries, module_index, view) {
                         present(store.text_data(SliceBacking.Parameter(source)))
@@ -2239,16 +2240,16 @@ internal fn resolve_signatures(mut store: nylon_types.TypeStore, read sources: L
                     effect, true, true, false, true)
                 if !resolved.is_scalar(Scalar.Never) && (store.effect_payload(resolved).is_none() ||
                     (if let present((SliceElement.Byte, SliceBacking.Anonymous)) = store.tracked_slice_of(resolved) { true } else { false })) {
-                    throw unsupported(effect.span)
+                    throw unsupported_reason(effect.span, CheckReason.UnsupportedFailureType)
                 }
                 present(resolved)
             } else { none }
             let symbol = if let present(name) = header.c_symbol.as_view() { present(name.duplicate()) } else { none }
             if header.asynchronous {
                 let output_ty = if let present(err) = error {
-                    let present(ok) = store.effect_payload(result) else { throw unsupported(annotation.span) }
+                    let present(ok) = store.effect_payload(result) else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedAsyncOutcome) }
                     let err_payload = if err.is_scalar(Scalar.Never) { EffectPayload.Value(nylon_types.CopyPayload.Scalar(Scalar.Unit)) }
-                        else if let present(payload) = store.effect_payload(err) { payload } else { throw unsupported(annotation.span) }
+                        else if let present(payload) = store.effect_payload(err) { payload } else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedAsyncOutcome) }
                     store.outcome_data(OutcomeType(ok, err_payload))
                 } else { result }
                 let output_owned = if let present(p) = store.product_of(output_ty) {
@@ -2272,8 +2273,8 @@ internal fn resolve_signatures(mut store: nylon_types.TypeStore, read sources: L
                 } else { false }
                 let poll_enum = EnumId(module_index, base_enum_count + new_enums.len())
                 var poll_variants = List<EnumVariant>()
-                poll_variants.push(EnumVariant(b"Ready".to_vec(), 0u128, IndexRange(0u32, 0u32), alloc.vec.from_array([output_ty])))
-                poll_variants.push(EnumVariant(b"Pending".to_vec(), 1u128, IndexRange(0u32, 0u32), List<DataType>()))
+                poll_variants.push(EnumVariant(b"Ready".to_vec(), 0u128, IndexRange(0u32, 0u32), alloc.vec.from_array([output_ty]), List<List<u8>>()))
+                poll_variants.push(EnumVariant(b"Pending".to_vec(), 1u128, IndexRange(0u32, 0u32), List<DataType>(), List<List<u8>>()))
                 var poll_indices = Map<List<u8>, usize>()
                 let _ = poll_indices.insert(b"Ready".to_vec(), 0usize)
                 let _ = poll_indices.insert(b"Pending".to_vec(), 1usize)
@@ -2433,7 +2434,7 @@ internal fn resolve_signatures(mut store: nylon_types.TypeStore, read sources: L
                             }
                         }
                     } else if let present(payload) = try receiver_borrow_payload(bytes, parsed, annotation) {
-                        let present(_) = receiver_product else { throw unsupported(annotation.span) }
+                        let present(_) = receiver_product else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedInterfaceReceiver) }
                         let product = try receiver_borrow_product(store, sources, declarations, layouts, module_mounts,
                             libraries, module_index, receiver_product, node(parsed, payload))
                         let _ = results.insert(id.index, read_product_type(store, product, layouts[product.module_index][product.index]))
@@ -2491,7 +2492,7 @@ internal fn resolve_signatures(mut store: nylon_types.TypeStore, read sources: L
         failure(error) => { throw error }
     }
     for constant in constants.as_slice() {
-        if constant.is_static && !constant.mutable, let ConstantType.StaticProduct(ann_id, decl_span) = constant.ty {
+        if constant.is_static && !constant.mutable, let ConstantType.StaticProduct(ann_id, decl_span, _) = constant.ty {
             let src = source_file(sources, constant.module_index)
             let module_mounts = read mounts[sources[constant.module_index].package_index]
             if (try ref_cell_application(sources, declarations, module_mounts, libraries,

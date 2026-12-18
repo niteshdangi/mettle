@@ -1,7 +1,7 @@
 import nylon_syntax.{ NodeId, NodeKind, SyntaxNode }
 import nylon_types.{ Pointee, ProductId, Scalar }
-import super.super.super.{ Binding, Body, CheckError, CheckPhase, Context, Fact, GenericArgument, NominalType, ProductDemand, ValueType }
-import super.super.super.{ child, consuming_operand, declared_module, dependent_product_instance, name, node, owned_product_value, ref_cell_new_root, ref_cell_payload, require_type, unshadowed_core, unsupported, value_field_type, visible_nominal }
+import super.super.super.{ Binding, Body, CheckError, CheckPhase, CheckReason, Context, Fact, GenericArgument, NominalType, ProductDemand, ValueType }
+import super.super.super.{ child, consuming_operand, declared_module, dependent_product_instance, name, node, owned_product_value, ref_cell_new_root, ref_cell_payload, require_type, unshadowed_core, unsupported_reason, value_field_type, visible_nominal }
 import super.super.store_support.{ require_value_type, store_enum_id, store_product_id, store_scalar, value_type_to_store_id }
 import super.super.super.resolution.intrinsics.intrinsic_root
 
@@ -51,13 +51,13 @@ pub parent fn ref_cell_constructor<region r>(read context: Context<region r>, mu
             else { Pointee.Store(tid) }
         },
         ValueType.Array(array) => Pointee.Array(array),
-        _ => { throw unsupported(span) }
+        _ => { throw unsupported_reason(span, CheckReason.UnsupportedCallConstructorType) }
     }
     let present(cell) = context.declarations[core].ref_cells.get(payload.identity_key()) else {
         body.product_demand = present(ProductDemand.RefCell(core, payload, span))
-        throw unsupported(span)
+        throw unsupported_reason(span, CheckReason.UnsupportedCallMaterialization)
     }
-    if !owned_product_value(context.types.store, context.declarations, context.layouts, *cell) { throw unsupported(span) }
+    if !owned_product_value(context.types.store, context.declarations, context.layouts, *cell) { throw unsupported_reason(span, CheckReason.UnsupportedCallConstructorType) }
     body.record(id, Fact(present(ValueType.Product(*cell)), present(Binding.ConstructRefCell(*cell)), none))
     true
 }
@@ -138,11 +138,11 @@ pub parent fn builtin_cell_constructor<region r>(read context: Context<region r>
         try require_type(context.types.store, mut body, actual, ValueType.Concrete(scalar), span)
     }
     let prod = if let present(p) = matched_expected { p } else {
-        let present(tid) = value_type_to_store_id(context.types.store, body.integers, value) else { throw unsupported(span) }
+        let present(tid) = value_type_to_store_id(context.types.store, body.integers, value) else { throw unsupported_reason(span, CheckReason.UnsupportedCallConstructorType) }
         let ga = GenericArgument.Store(tid)
         let present(found) = dependent_product_instance(context.declarations, origin, ga) else {
             body.product_demand = present(ProductDemand.UnaryDefault(origin, ga, span))
-            throw unsupported(span)
+            throw unsupported_reason(span, CheckReason.UnsupportedCallMaterialization)
         }
         found
     }

@@ -10,19 +10,26 @@ import super.{ storage_place }
 pub parent fn place_work_assembly<region r>(mut builder: Builder<region r>, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts, read checked: List<CheckedModule>, id: NodeId): Unit throws LoweringError {
     let item = parsed.nodes[id.index as usize]
     let at = item.span
-    let success(spec) = take capture frontend.assembly.describe(source, item) else {
+    let success(spec) = take capture frontend.assembly.describe(source, item, false, builder.types.target()) else {
         throw LoweringError.Inconsistent(at)
     }
     var outputs = with_capacity<(Scalar, AssemblyRegister)>(spec.outputs.len())
-    var destinations = with_capacity<(usize, Scalar)>(spec.outputs.len())
-    for (id, register) in spec.outputs.as_slice() {
+    var destinations = with_capacity<(usize?, Scalar)>(spec.outputs.len())
+    for output in 0usize..spec.outputs.len() {
+        let (id, register) = spec.outputs[output]
+        if parsed.nodes[id.index as usize].kind.is(NodeKind.AssemblyDiscard) {
+            let present(scalar) = spec.output_classes[output].discard_scalar() else { throw LoweringError.Inconsistent(at) }
+            outputs.push((scalar, register))
+            destinations.push((none, scalar))
+            continue
+        }
         let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(at) }
         let present(Binding.Local(slot)) = fact.binding else { throw LoweringError.Inconsistent(at) }
         let scalar = if let present(scalar) = fact.scalar { scalar }
             else if fact.pointer.is_present() { Scalar.Usize } else { throw LoweringError.Inconsistent(at) }
         let position = try builder.local_position(slot, at)
         outputs.push((scalar, register))
-        destinations.push((position, scalar))
+        destinations.push((present(position), scalar))
         if expressions.local_is_taken(slot) { builder.blocks[builder.current].locals.push(LocalEvent.Initialize(slot)) }
     }
     var inputs = with_capacity<(usize, Scalar, AssemblyRegister, usize?)>(spec.inputs.len())
@@ -37,6 +44,13 @@ pub parent fn place_work_assembly<region r>(mut builder: Builder<region r>, read
         } else { inputs.push((value.slot, try value.scalar(at), spec.inputs[input].1, spec.inputs[input].2)) }
     }
     inputs.reverse()
+    for (_, scalar, _, target) in inputs.as_slice() {
+        if let present(output) = target, destinations[output].0.is_none() {
+            let register = outputs[output].1
+            outputs[output] = (scalar, register)
+            destinations[output] = (none, scalar)
+        }
+    }
     builder.emit(Operation.InlineAssembly(Assembly(take spec.template, take inputs, take outputs, spec.options)),
         Scalar.Unit, at)
     if spec.options.noreturn { builder.close(Terminator.Abort); return }
@@ -49,7 +63,7 @@ pub parent fn place_work_assembly<region r>(mut builder: Builder<region r>, read
     while output > 0usize {
         output -= 1usize
         let value = try builder.pop_value(at)
-        let position = destinations[output].0
+        let present(position) = destinations[output].0 else { continue }
         let destination = builder.locals[position].value
         if builder.types.pointer_of(destination.value_type).is_present() {
             builder.emit_value(Operation.Ext(ExtOp.make(0u8, destination.value_type, value.slot)), destination.value_type, at)

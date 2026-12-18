@@ -3,7 +3,7 @@ import alloc.vec.{ List, with_capacity }
 import nylon_foundation.{ Span }
 import nylon_syntax.{ NodeKind, SyntaxNode }
 import nylon_types.{ Pointee, PointerAccess, Scalar, SliceBacking, TypeIdentity }
-import super.super.super.{ CheckError, CheckPhase, Context, GenericArgument, NominalType, GenericMoves, GenericSignature, GenericType, child, name, node, ProductDemand, source_file, unsupported }
+import super.super.super.{ CheckError, CheckPhase, CheckReason, Context, GenericArgument, NominalType, GenericMoves, GenericSignature, GenericType, child, name, node, ProductDemand, source_file, unsupported_reason }
 import super.super.super.types.nominal_types.{ annotation_nominal, product_pointee }
 import super.super.super.declaration.declaration_syntax.{ contains_generic_parameter, generic_parameter, required_parameter_count }
 import super.super.super.resolution.name_lookup.{ function_target, static_method_declaration, visible_nominal }
@@ -59,7 +59,7 @@ pub parent fn check_generic_call<region r>(read context: Context<region r>, read
             }
             let annotation = try generic_type_argument(parsed, child(parsed, types, 0u32))
             let present(slot) = try generic_parameter(bytes, parsed, annotation, signature.names) else {
-                throw unsupported(annotation.span)
+                throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericTypeArgument)
             }
             let acc = if mutable { nylon_types.PointerAccess.Mut } else { nylon_types.PointerAccess.Read }
             return GenericType.Store(context.types.store.find_pointer_generic_param(acc, slot).or_panic())
@@ -111,8 +111,8 @@ pub parent fn check_generic_call<region r>(read context: Context<region r>, read
         let operand = child(parsed, args, 0u32)
         let actual = try check_generic_value(context, signature, parameters, mut moved, operand, false, true)
         if gt_is_never(actual) { return actual }
-        let GenericType.Store(atid) = actual else { throw unsupported(node(parsed, operand).span) }
-        let present(slot) = context.types.store.generic_param_slot(atid) else { throw unsupported(node(parsed, operand).span) }
+        let GenericType.Store(atid) = actual else { throw unsupported_reason(node(parsed, operand).span, CheckReason.UnsupportedGenericTypeArgument) }
+        let present(slot) = context.types.store.generic_param_slot(atid) else { throw unsupported_reason(node(parsed, operand).span, CheckReason.UnsupportedGenericTypeArgument) }
         return GenericType.RefCell(slot)
     }
     if !signature.constant && application.kind.is(NodeKind.Field),
@@ -334,7 +334,7 @@ pub parent fn check_generic_call<region r>(read context: Context<region r>, read
                 let parameter = signature.parameters[*slot]
                 if (if let GenericType.Store(ptid) = parameter { context.types.store.read_slice_generic_param_of(ptid).is_present() } else { false }) || gt_is_bytes(context.types.store, parameter) {
                     let member = try name(bytes, parsed, method)
-                    if member.as_slice() != b"len" { throw unsupported(method.span) }
+                    if member.as_slice() != b"len" { throw unsupported_reason(method.span, CheckReason.UnsupportedGenericMethod) }
                     if args.children.begin != args.children.end {
                         throw CheckError(CheckPhase.Type, args.span, "function argument count does not match its parameters")
                     }
@@ -356,7 +356,7 @@ pub parent fn check_generic_call<region r>(read context: Context<region r>, read
         }
     }
     if let present(span) = capturing, !signature.implicit_read, !application.kind.is(NodeKind.GenericApply) {
-        throw unsupported(span)
+        throw unsupported_reason(span, CheckReason.UnsupportedGenericCapture)
     }
     if application.kind.is(NodeKind.Field) && (signature.implicit_read ||
         node(parsed, child(parsed, application, 0u32)).kind.is(NodeKind.Call) ||
@@ -374,7 +374,7 @@ pub parent fn check_generic_call<region r>(read context: Context<region r>, read
             args.children.end - args.children.begin == 1u32 && capturing.is_none() {
             let actual = try check_generic_value(context, signature, parameters, mut moved,
                 child(parsed, application, 0u32), false, false, none, true)
-            let present(_) = gt_enum(context.types.store, actual) else { throw unsupported(base.span) }
+            let present(_) = gt_enum(context.types.store, actual) else { throw unsupported_reason(base.span, CheckReason.UnsupportedGenericMethod) }
             let argument = child(parsed, args, 0u32)
             let other = try check_generic_value(context, signature, parameters, mut moved, argument, false, false)
             try require_generic_type(context.types.store, other, actual, node(parsed, argument).span)
@@ -386,7 +386,7 @@ pub parent fn check_generic_call<region r>(read context: Context<region r>, read
             if gt_is_text(context.types.store, actual) { return GenericType.Store(context.types.store.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous).or_panic().id()) }
             if let GenericType.BorrowedText(origin) = actual { return GenericType.BorrowedBytes(origin) }
             if gt_is_never(actual) { return actual }
-            let present(root) = try generic_place_root(context, signature, parameters, moved, base) else { throw unsupported(base.span) }
+            let present(root) = try generic_place_root(context, signature, parameters, moved, base) else { throw unsupported_reason(base.span, CheckReason.UnsupportedGenericMethod) }
             return try check_generic_view_method(context, mut moved, actual, root, method)
         }
         let list_slice = if method_name.as_slice() != b"as_slice" { false }
@@ -403,25 +403,25 @@ pub parent fn check_generic_call<region r>(read context: Context<region r>, read
             let received = try check_generic_value(context, signature, parameters, mut moved,
                 child(parsed, application, 0u32), false, false, none, true)
             if list_slice {
-                if args.children.begin != args.children.end { throw unsupported(args.span) }
-                let present(element) = generic_list_element(context, received) else { throw unsupported(base.span) }
+                if args.children.begin != args.children.end { throw unsupported_reason(args.span, CheckReason.UnsupportedGenericArgument) }
+                let present(element) = generic_list_element(context, received) else { throw unsupported_reason(base.span, CheckReason.UnsupportedGenericSliceArgument) }
                 if let GenericType.BorrowedProduct(_, origin) = received {
                     if let SliceElement.Byte = element { return GenericType.BorrowedBytes(origin) }
-                    throw unsupported(base.span)
+                    throw unsupported_reason(base.span, CheckReason.UnsupportedGenericSliceArgument)
                 }
-                if gt_read_product(context.types.store, received).is_none() { throw unsupported(base.span) }
+                if gt_read_product(context.types.store, received).is_none() { throw unsupported_reason(base.span, CheckReason.UnsupportedGenericSliceArgument) }
                 if let SliceElement.Byte = element {
                     return GenericType.Store(context.types.store.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous).or_panic().id())
                 }
                 return GenericType.Store(context.types.store.find_backing_view(SliceBacking.Anonymous, element).or_panic().id())
             }
-            let present(se) = gt_slice_element(context.types.store, received) else { throw unsupported(base.span) }
+            let present(se) = gt_slice_element(context.types.store, received) else { throw unsupported_reason(base.span, CheckReason.UnsupportedGenericSliceArgument) }
             let (pointee, parameter_type) = match se {
                 SliceElement.Byte => (Pointee.Scalar(Scalar.U8), GenericType.Store(scalar_to_store(Scalar.U8))),
                 SliceElement.Scalar(scalar) => (Pointee.Scalar(scalar), GenericType.Store(scalar_to_store(scalar))),
                 SliceElement.Product(product) => (Pointee.Product(product), GenericType.Store(context.types.store.place(Pointee.Product(product), PointerAccess.Read).id())),
                 SliceElement.Enumeration(id) => (Pointee.Enumeration(id), GenericType.Store(context.types.store.enumeration_data(id).id())),
-                _ => { throw unsupported(base.span) }
+                _ => { throw unsupported_reason(base.span, CheckReason.UnsupportedGenericSliceArgument) }
             }
             let (parameter, predicate) = try partition_predicate(context, args, pointee)
             let scope = moved.locals.len()
@@ -433,7 +433,7 @@ pub parent fn check_generic_call<region r>(read context: Context<region r>, read
             return GenericType.Store(scalar_to_store(Scalar.Usize))
         }
         if !base.kind.is(NodeKind.Name) {
-            if capturing.is_present() { throw unsupported(item.span) }
+            if capturing.is_present() { throw unsupported_reason(item.span, CheckReason.UnsupportedGenericCapture) }
             let value = try check_generic_value(context, signature, parameters, mut moved,
                 child(parsed, application, 0u32), false, false, none, true)
             if let GenericType.Store(vtid) = value {
@@ -446,7 +446,7 @@ pub parent fn check_generic_call<region r>(read context: Context<region r>, read
                     return try check_generic_mut_method(context, signature, parameters, mut moved, index, method, args, capturing, none, false)
                 }
             }
-            if args.children.begin != args.children.end { throw unsupported(item.span) }
+            if args.children.begin != args.children.end { throw unsupported_reason(item.span, CheckReason.UnsupportedGenericArgument) }
             if let present(result) = try generic_optional_method(context, mut moved, value, method_name, method.span, none) {
                 return result
             }
@@ -459,7 +459,7 @@ pub parent fn check_generic_call<region r>(read context: Context<region r>, read
             if let present(owner) = gt_product(context.types.store, value),
                 let present(result) = try check_concrete_plain_method(context, signature, parameters, mut moved,
                     root, value, false, owner, method, args) { return result }
-            let present(root) = root else { throw unsupported(base.span) }
+            let present(root) = root else { throw unsupported_reason(base.span, CheckReason.UnsupportedGenericMethod) }
             return try check_generic_view_method(context, mut moved, value, root, method)
         }
         let spelling = try name(bytes, parsed, base)
@@ -478,7 +478,7 @@ pub parent fn check_generic_call<region r>(read context: Context<region r>, read
                 return result
             }
             if let present(array) = gt_array(context.types.store, value) {
-                if capturing.is_present() { throw unsupported(item.span) }
+                if capturing.is_present() { throw unsupported_reason(item.span, CheckReason.UnsupportedGenericCapture) }
                 let writable = method_name.as_slice() == b"split_at_mut"
                 if (writable || method_name.as_slice() == b"split_at") && array.element.is(Scalar.U8) &&
                     args.children.end - args.children.begin == 1u32 {
@@ -493,9 +493,9 @@ pub parent fn check_generic_call<region r>(read context: Context<region r>, read
                     return GenericType.ByteHalves(root, writable)
                 }
             }
-            let present(owner) = gt_any_product(context.types.store, value) else { throw unsupported(base.span) }
+            let present(owner) = gt_any_product(context.types.store, value) else { throw unsupported_reason(base.span, CheckReason.UnsupportedGenericMethod) }
             if let present(at) = capturing {
-                if args.children.begin != args.children.end { throw unsupported(item.span) }
+                if args.children.begin != args.children.end { throw unsupported_reason(item.span, CheckReason.UnsupportedGenericArgument) }
                 return try check_local_effect_method(context, mut moved, index, owner, method, at)
             }
             let writable = moved.locals[index].writable
@@ -503,10 +503,10 @@ pub parent fn check_generic_call<region r>(read context: Context<region r>, read
                 present(root), value, writable, owner, method, args) {
                 return result
             }
-            if args.children.begin != args.children.end { throw unsupported(item.span) }
+            if args.children.begin != args.children.end { throw unsupported_reason(item.span, CheckReason.UnsupportedGenericArgument) }
             return try check_generic_view_method(context, mut moved, value, root, method)
         }
-        let present(slot) = parameters.get(spelling) else { throw unsupported(base.span) }
+        let present(slot) = parameters.get(spelling) else { throw unsupported_reason(base.span, CheckReason.UnsupportedGenericMethod) }
         if (method_name.as_slice() == b"len" || method_name.as_slice() == b"is_empty") &&
             args.children.begin == args.children.end {
             if let present(result) = generic_sequence_measure(context, signature.parameters[*slot], method_name.as_slice() == b"is_empty") {
@@ -534,12 +534,12 @@ pub parent fn check_generic_call<region r>(read context: Context<region r>, read
             matched_bound
         } else { none }
         let present(bound) = resolved_bound else {
-            if capturing.is_present() { throw unsupported(item.span) }
+            if capturing.is_present() { throw unsupported_reason(item.span, CheckReason.UnsupportedGenericCapture) }
             if let present(owner) = gt_any_product(context.types.store, input),
                 !gt_mut_product(context.types.store, input).is_present(),
                 let present(result) = try check_concrete_plain_method(context, signature, parameters, mut moved,
                     present(*slot), input, false, owner, method, args) { return result }
-            if args.children.begin != args.children.end { throw unsupported(item.span) }
+            if args.children.begin != args.children.end { throw unsupported_reason(item.span, CheckReason.UnsupportedGenericArgument) }
             return try check_generic_view_method(context, mut moved, input, *slot, method)
         }
         let scope = read context.declarations[context.owner.module_index]
@@ -573,7 +573,7 @@ pub parent fn check_generic_call<region r>(read context: Context<region r>, read
         for index in 0usize..contract.parameters.len() {
             let operand = child(parsed, args, index as u32)
             let interfaces.ContractParameter.Value(scalar) = contract.parameters[index] else {
-                throw unsupported(node(parsed, operand).span)
+                throw unsupported_reason(node(parsed, operand).span, CheckReason.UnsupportedGenericArgument)
             }
             let actual = try check_generic_value(context, signature, parameters, mut moved, operand, false,
                 false, present(scalar))
@@ -582,14 +582,14 @@ pub parent fn check_generic_call<region r>(read context: Context<region r>, read
         if let present(scalar) = result.scalar() { return GenericType.Store(scalar_to_store(scalar)) }
         if contract.borrows_receiver() {
             let root = *slot
-            let product = if let present((id, place_access)) = context.types.store.product_place(result), let PointerAccess.Read = place_access { id } else if let present(id) = context.types.store.read_byte_product_of(result) { id } else { throw unsupported(method.span) }
+            let product = if let present((id, place_access)) = context.types.store.product_place(result), let PointerAccess.Read = place_access { id } else if let present(id) = context.types.store.read_byte_product_of(result) { id } else { throw unsupported_reason(method.span, CheckReason.UnsupportedGenericResult) }
             let origin = moved.borrow_origin(root)
             return GenericType.BorrowedProduct(product, origin)
         }
         if projecting {
             if let present((product, place_access)) = context.types.store.product_place(result), let PointerAccess.Read = place_access { return GenericType.Store(context.types.store.place(Pointee.Product(product), PointerAccess.Read).id()) } else if let present(product) = context.types.store.read_byte_product_of(result) { return GenericType.Store(context.types.store.place(Pointee.Product(product), PointerAccess.Read).id()) }
         }
-        throw unsupported(item.span)
+        throw unsupported_reason(item.span, CheckReason.UnsupportedGenericResult)
     }
     if application.kind.is(NodeKind.Name) {
         let spelling = try name(bytes, parsed, application)
@@ -617,7 +617,7 @@ pub parent fn check_generic_call<region r>(read context: Context<region r>, read
             }
         }
         if moved.find_local(spelling.as_slice()).is_present() || parameters.contains_key(spelling) {
-            throw unsupported(application.span)
+            throw unsupported_reason(application.span, CheckReason.UnsupportedGenericCallable)
         }
         let caller = context.owner.module_index
         let scope = macro_reference_scope(source, application.span.begin).or(caller)
@@ -680,22 +680,22 @@ pub parent fn check_generic_call<region r>(read context: Context<region r>, read
         let present(product) = try generated_constructor(context, target, application.span, none, true) else {
             let args = node(parsed, child(parsed, item, 1u32))
             if signature.constant || args.children.end - args.children.begin != 1u32 ||
-                macro_reference_scope(source, application.span.begin).is_present() { throw unsupported(application.span) }
+                macro_reference_scope(source, application.span.begin).is_present() { throw unsupported_reason(application.span, CheckReason.UnsupportedGenericCall) }
             let actual = node(parsed, ungroup(parsed, child(parsed, args, 0u32)))
-            if !actual.kind.is(NodeKind.Unary) { throw unsupported(actual.span) }
+            if !actual.kind.is(NodeKind.Unary) { throw unsupported_reason(actual.span, CheckReason.UnsupportedGenericArgument) }
             let access = try operator_span(parsed, actual)
-            if read bytes[access.begin as usize..access.end as usize] != b"mut" { throw unsupported(access) }
+            if read bytes[access.begin as usize..access.end as usize] != b"mut" { throw unsupported_reason(access, CheckReason.UnsupportedGenericArgument) }
             let operand = node(parsed, ungroup(parsed, child(parsed, actual, 0u32)))
-            if !operand.kind.is(NodeKind.Name) { throw unsupported(operand.span) }
+            if !operand.kind.is(NodeKind.Name) { throw unsupported_reason(operand.span, CheckReason.UnsupportedGenericArgument) }
             let binding = try name(bytes, parsed, operand)
-            if moved.find_local(binding.as_slice()).is_present() { throw unsupported(operand.span) }
-            let present(slot) = parameters.get(binding) else { throw unsupported(operand.span) }
+            if moved.find_local(binding.as_slice()).is_present() { throw unsupported_reason(operand.span, CheckReason.UnsupportedGenericArgument) }
+            let present(slot) = parameters.get(binding) else { throw unsupported_reason(operand.span, CheckReason.UnsupportedGenericArgument) }
             let present(product) = gt_mut_product(context.types.store, signature.parameters[*slot]) else {
                 throw CheckError(CheckPhase.Ownership, operand.span, "mut view requires a mutable place")
             }
             let target = try function_target(context, context.owner.module_index, spelling, application.span)
             let owner = read context.declarations[target.module_index]
-            let present(index) = owner.definition_ids[target.index] else { throw unsupported(application.span) }
+            let present(index) = owner.definition_ids[target.index] else { throw unsupported_reason(application.span, CheckReason.UnsupportedGenericCall) }
             let function = read owner.functions[index]
             try require_call_safety(function.unsafe_call, moved.unsafe_context, item.span)
             if function.error.is_present() {
@@ -705,7 +705,7 @@ pub parent fn check_generic_call<region r>(read context: Context<region r>, read
                 !function.parameters[0usize].is(context.types.store.place(Pointee.Product(product), PointerAccess.Mut)) {
                 throw CheckError(CheckPhase.Type, actual.span, "argument does not match the parameter type")
             }
-            let present(result) = function.result.scalar() else { throw unsupported(item.span) }
+            let present(result) = function.result.scalar() else { throw unsupported_reason(item.span, CheckReason.UnsupportedGenericResult) }
             return GenericType.Store(scalar_to_store(result))
         }
         let args = node(parsed, child(parsed, item, 1u32))
@@ -834,7 +834,7 @@ pub parent fn check_generic_call<region r>(read context: Context<region r>, read
             }
         }
     }
-    if !application.kind.is(NodeKind.GenericApply) { throw unsupported(application.span) }
+    if !application.kind.is(NodeKind.GenericApply) { throw unsupported_reason(application.span, CheckReason.UnsupportedGenericCall) }
     let callee = node(parsed, child(parsed, application, 0u32))
     if let present(root) = take try intrinsic_root(context, callee, b"variant_ordinal", b"intrinsics"),
         moved.find_local(root.as_slice()).is_none(),
@@ -889,13 +889,13 @@ pub parent fn check_generic_call<region r>(read context: Context<region r>, read
     let scope = macro_reference_scope(source, callee.span.begin).or(caller_module)
     let target = if callee.kind.is(NodeKind.Field) {
         let owner = node(parsed, child(parsed, callee, 0u32))
-        if !owner.kind.is(NodeKind.Name) { throw unsupported(owner.span) }
+        if !owner.kind.is(NodeKind.Name) { throw unsupported_reason(owner.span, CheckReason.UnsupportedGenericCall) }
         let spelling = try name(bytes, parsed, owner)
         if moved.find_local(spelling.as_slice()).is_present() || parameters.contains_key(spelling) {
-            throw unsupported(owner.span)
+            throw unsupported_reason(owner.span, CheckReason.UnsupportedGenericCallable)
         }
         for parameter in signature.names.as_slice() {
-            if parameter.as_slice() == spelling.as_slice() { throw unsupported(owner.span) }
+            if parameter.as_slice() == spelling.as_slice() { throw unsupported_reason(owner.span, CheckReason.UnsupportedGenericCallable) }
         }
         let member = node(parsed, child(parsed, callee, 1u32))
         let present(method) = try static_method_declaration(context, scope, spelling, owner.span, member) else {
@@ -909,14 +909,14 @@ pub parent fn check_generic_call<region r>(read context: Context<region r>, read
                 }
                 return GenericType.DeferredResult(child(parsed, callee, 0u32))
             }
-            throw unsupported(callee.span)
+            throw unsupported_reason(callee.span, CheckReason.UnsupportedGenericMethod)
         }
         method
     } else {
-        if !callee.kind.is(NodeKind.Name) { throw unsupported(callee.span) }
+        if !callee.kind.is(NodeKind.Name) { throw unsupported_reason(callee.span, CheckReason.UnsupportedGenericCall) }
         let spelling = try name(bytes, parsed, callee)
         if moved.find_local(spelling.as_slice()).is_present() || parameters.contains_key(spelling) {
-            throw unsupported(callee.span)
+            throw unsupported_reason(callee.span, CheckReason.UnsupportedGenericCallable)
         }
         if let success(present(NominalType.Product(origin))) = capture visible_nominal(context, scope, spelling, callee.span),
             !context.declarations[origin.module_index].products[origin.index].parameters.is_empty() {
@@ -945,7 +945,7 @@ pub parent fn check_generic_call<region r>(read context: Context<region r>, read
                 return GenericType.Store(context.types.store.product_data(origin).id())
             }
             moved.product_demand = present(ProductDemand.GenericApplyProduct(scope, child(parsed, item, 0u32), application.span))
-            throw unsupported(application.span)
+            throw unsupported_reason(application.span, CheckReason.GenericProductDemand)
         }
         try function_target(context, scope, spelling, callee.span)
     }
@@ -953,7 +953,7 @@ pub parent fn check_generic_call<region r>(read context: Context<region r>, read
     let present(called) = header.generics.as_view() else {
         throw CheckError(CheckPhase.Type, callee.span, "function does not take type arguments")
     }
-    if called.implicit_read { throw unsupported(application.span) }
+    if called.implicit_read { throw unsupported_reason(application.span, CheckReason.UnsupportedGenericCall) }
     try require_call_safety(header.unsafe_call, moved.unsafe_context, item.span)
     if signature.constant && !called.constant {
         throw CheckError(CheckPhase.Type, callee.span, "const function requires a const callee")
@@ -968,7 +968,7 @@ pub parent fn check_generic_call<region r>(read context: Context<region r>, read
         if explicit_region_count == region_count {
             throw CheckError(CheckPhase.Region, argument.span, "excess explicit region arguments")
         }
-        if argument.children.end - argument.children.begin != 1u32 { throw unsupported(argument.span) }
+        if argument.children.end - argument.children.begin != 1u32 { throw unsupported_reason(argument.span, CheckReason.UnsupportedGenericTypeArgument) }
         let region_name = node(parsed, child(parsed, argument, 0u32))
         inferred_regions.push(present(try generic_region(bytes, parsed, region_name, signature.regions)))
         explicit_region_count += 1usize
@@ -996,7 +996,7 @@ pub parent fn check_generic_call<region r>(read context: Context<region r>, read
         }
         let argument = try generic_type_argument(parsed, id)
         let bound = read called.bounds[index]
-        if bound.callback.is_present() { throw unsupported(argument.span) }
+        if bound.callback.is_present() { throw unsupported_reason(argument.span, CheckReason.UnsupportedGenericTypeArgument) }
         if let present(slot) = try generic_parameter(bytes, parsed, argument, signature.names) {
             try require_generic_bounds(bound, signature.bounds[slot].unsized,
                 signature.bounds[slot].static_bound.is_present(), argument.span)
@@ -1009,7 +1009,7 @@ pub parent fn check_generic_call<region r>(read context: Context<region r>, read
             let head = node(parsed, child(parsed, argument, 0u32))
             let present(nominal) = try annotation_nominal(context.sources, context.declarations,
                 context.package_mounts[context.sources[context.owner.module_index].package_index],
-                context.libraries, context.owner.module_index, head) else { throw unsupported(argument.span) }
+                context.libraries, context.owner.module_index, head) else { throw unsupported_reason(argument.span, CheckReason.UnsupportedGenericTypeArgument) }
             match nominal {
                 NominalType.Product(origin) => {
                     arguments.push(GenericType.Store(context.types.store.product_data(origin).id()))
@@ -1017,19 +1017,19 @@ pub parent fn check_generic_call<region r>(read context: Context<region r>, read
                 NominalType.Enumeration(origin) => {
                     arguments.push(GenericType.Store(context.types.store.enumeration_data(origin).id()))
                 },
-                _ => { throw unsupported(argument.span) }
+                _ => { throw unsupported_reason(argument.span, CheckReason.UnsupportedGenericTypeArgument) }
             }
             unchanged = false
         } else {
             let concrete = try generic_call_argument(context, argument)
             try require_concrete_bounds(context, bound, concrete, argument.span)
-            let GenericArgument.Store(tid) = concrete else { throw unsupported(argument.span) }
-            let present(ty) = context.types.store.identity_pointee(TypeIdentity.Store(tid)) else { throw unsupported(argument.span) }
+            let GenericArgument.Store(tid) = concrete else { throw unsupported_reason(argument.span, CheckReason.UnsupportedGenericTypeArgument) }
+            let present(ty) = context.types.store.identity_pointee(TypeIdentity.Store(tid)) else { throw unsupported_reason(argument.span, CheckReason.UnsupportedGenericTypeArgument) }
             arguments.push(match ty {
                 Pointee.Scalar(scalar) => GenericType.Store(scalar_to_store(scalar)),
                 Pointee.Product(product) => GenericType.Store(context.types.store.product_data(product).id()),
                 Pointee.Enumeration(id) => GenericType.Store(context.types.store.enumeration_data(id).id()),
-                _ => { throw unsupported(argument.span) }
+                _ => { throw unsupported_reason(argument.span, CheckReason.UnsupportedGenericTypeArgument) }
             })
             unchanged = false
         }
@@ -1043,7 +1043,7 @@ pub parent fn check_generic_call<region r>(read context: Context<region r>, read
         if let GenericType.Store(atid) = arguments[index], let present(slot) = context.types.store.generic_param_slot(atid),
             has_resolved_obligations(called.bounds[index]) {
             for obligation in generic_obligations(called.bounds[index]) {
-                if !unchanged { throw unsupported(types.span) }
+                if !unchanged { throw unsupported_reason(types.span, CheckReason.UnsupportedGenericRemap) }
                 try require_abstract_interface(signature.bounds[slot], obligation, pre_regions.as_slice(), types.span)
             }
         }
@@ -1073,7 +1073,7 @@ pub parent fn check_generic_call<region r>(read context: Context<region r>, read
                 current_regions.as_slice(), unchanged, span)
             try require_generic_type(context.types.store, actual, required, span)
             if gt_is_never(actual) {
-                if index + 1usize != supplied { throw unsupported(span) }
+                if index + 1usize != supplied { throw unsupported_reason(span, CheckReason.UnsupportedGenericControlFlow) }
                 completes = false
             }
             continue
@@ -1087,7 +1087,7 @@ pub parent fn check_generic_call<region r>(read context: Context<region r>, read
             called.takes[index], expected)
         try require_generic_type(context.types.store, actual, required, span)
         if gt_is_never(actual) {
-            if index + 1usize != supplied { throw unsupported(span) }
+            if index + 1usize != supplied { throw unsupported_reason(span, CheckReason.UnsupportedGenericControlFlow) }
             completes = false
         }
     }

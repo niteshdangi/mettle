@@ -5,7 +5,7 @@ import nylon_types.{ DataType, EffectPayload, EnumId, OutcomeType, Pointee, Poin
 import nylon_types.TypeIdentity
 import super.super.super.types.type_resolution.tuple_key_from_values
 import super.super.super.interface_solving.interfaces
-import super.super.super.{ BinaryProductDemand, Body, CheckError, CheckPhase, Context, FunctionDeclaration, GenericArgument, GenericSignature, NominalType, ProductDemand, ValueType, child, has_byte_tail, name, node, primitive_scalar, source_file, unsupported }
+import super.super.super.{ BinaryProductDemand, Body, CheckError, CheckPhase, CheckReason, Context, FunctionDeclaration, GenericArgument, GenericSignature, NominalType, ProductDemand, ValueType, child, has_byte_tail, name, node, primitive_scalar, source_file, unsupported_reason }
 import super.super.super.types.nominal_types.{ annotation_nominal, product_pointee, sourced_borrow }
 import super.super.super.declaration.declaration_syntax.{ enumeration, parameter_annotation, thin_pointer_access }
 import super.super.generic_bodies.body_helpers.{ generic_type_argument }
@@ -133,6 +133,26 @@ fn unit_type_name_identity<region r>(read context: Context<region r>, declaratio
             _ => none
         }
         return found
+    }
+    none
+}
+
+fn unit_projection_argument<region r>(read context: Context<region r>, declaration_module: usize,
+    read generic: GenericSignature, read actual_types: [GenericArgument], annotation: SyntaxNode): Pointee? {
+    if annotation.kind.is(NodeKind.TypeName) && annotation.children.end - annotation.children.begin == 1u32 {
+        if let present(identity) = unit_type_name_identity(context, declaration_module, generic, actual_types, annotation) {
+            return context.types.store.identity_pointee(identity)
+        }
+    } else if annotation.kind.is(NodeKind.TypeApply) {
+        let (product, _, _) = resolve_unit_type_apply(context, declaration_module, generic, actual_types, annotation)
+        if let present(id) = product { return present(Pointee.Product(id)) }
+        let (enumeration, _, _) = resolve_unit_enum_apply(context, declaration_module, generic, actual_types, annotation)
+        if let present(id) = enumeration { return present(Pointee.Enumeration(id)) }
+    } else if annotation.kind.is(NodeKind.TypeProjection) ||
+        annotation.kind.is(NodeKind.TypeName) && annotation.children.end - annotation.children.begin == 2u32 {
+        if let present(dt) = projection_unit_result(context, declaration_module, generic, actual_types, annotation) {
+            return present(context.types.store.pointee_form(dt.id()))
+        }
     }
     none
 }
@@ -435,24 +455,56 @@ pub parent fn projection_unit_result<region r>(read context: Context<region r>, 
     let arity = target_node.children.end - target_node.children.begin
     var base_node = target_node
     var assoc_node = target_node
+    var qualifier: interfaces.InterfaceId? = none
+    var projected_base: Pointee? = none
+    var supplied = List<Pointee>()
     if target_node.kind.is(NodeKind.TypeName) && arity == 2u32 {
         base_node = node(decl_parsed, child(decl_parsed, target_node, 0u32))
         assoc_node = node(decl_parsed, child(decl_parsed, target_node, 1u32))
     } else if target_node.kind.is(NodeKind.TypeProjection) && arity == 3u32 {
         let base = node(decl_parsed, child(decl_parsed, target_node, 0u32))
-        if !base.kind.is(NodeKind.TypeName) || base.children.end - base.children.begin != 1u32 { return none }
-        base_node = node(decl_parsed, child(decl_parsed, base, 0u32))
+        if base.kind.is(NodeKind.TypeName) && base.children.end - base.children.begin == 1u32 {
+            base_node = node(decl_parsed, child(decl_parsed, base, 0u32))
+        } else if base.kind.is(NodeKind.TypeProjection) || base.kind.is(NodeKind.TypeName) && base.children.end - base.children.begin == 2u32 {
+            if let present(dt) = projection_unit_result(context, declaration_module, generic, actual_types, base) {
+                projected_base = present(context.types.store.pointee_form(dt.id()))
+            } else { return none }
+        } else if base.kind.is(NodeKind.TypeApply) {
+            projected_base = unit_projection_argument(context, declaration_module, generic, actual_types, base)
+            if projected_base.is_none() { return none }
+        } else { return none }
+        let iface = node(decl_parsed, child(decl_parsed, target_node, 1u32))
+        let head = if iface.kind.is(NodeKind.TypeApply) { node(decl_parsed, child(decl_parsed, iface, 0u32)) } else { iface }
+        let mounts = read context.package_mounts[context.sources[declaration_module].package_index]
+        if let success(present(NominalType.Interface(found))) = capture annotation_nominal(context.sources, context.declarations,
+            mounts, context.libraries, declaration_module, head) {
+            qualifier = present(found)
+        } else { return none }
+        if iface.kind.is(NodeKind.TypeApply) {
+            let arguments = node(decl_parsed, child(decl_parsed, iface, 1u32))
+            for position in arguments.children.begin..arguments.children.end {
+                let raw = node(decl_parsed, decl_parsed.children[position as usize])
+                if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
+                let success(argument) = capture generic_type_argument(decl_parsed, decl_parsed.children[position as usize]) else { return none }
+                let present(pointee) = unit_projection_argument(context, declaration_module, generic, actual_types, argument) else { return none }
+                supplied.push(pointee)
+            }
+        }
         assoc_node = node(decl_parsed, child(decl_parsed, target_node, 2u32))
     } else { return none }
-    let success(base_name) = take capture name(decl_bytes, decl_parsed, base_node) else { return none }
     let success(assoc_name) = take capture name(decl_bytes, decl_parsed, assoc_node) else { return none }
-    var slot_opt: usize? = none
-    for ni in 0usize..generic.names.len() {
-        if generic.names[ni].as_slice() == base_name.as_slice() { slot_opt = present(ni); break }
+    var pointee = projected_base
+    if pointee.is_none() {
+        let success(base_name) = take capture name(decl_bytes, decl_parsed, base_node) else { return none }
+        var slot_opt: usize? = none
+        for ni in 0usize..generic.names.len() {
+            if generic.names[ni].as_slice() == base_name.as_slice() { slot_opt = present(ni); break }
+        }
+        let present(slot) = slot_opt else { return none }
+        if slot >= actual_types.len() || slot >= generic.bounds.len() { return none }
+        pointee = generic_arg_pointee(context.types.store, actual_types[slot])
     }
-    let present(slot) = slot_opt else { return none }
-    if slot >= actual_types.len() || slot >= generic.bounds.len() { return none }
-    let present(pointee) = generic_arg_pointee(context.types.store, actual_types[slot]) else { return none }
+    let present(pointee) = pointee else { return none }
     let target = match pointee {
         Pointee.Product(product) => interfaces.Target.Product(product),
         Pointee.Enumeration(enumeration) => interfaces.Target.Enumeration(enumeration),
@@ -464,10 +516,41 @@ pub parent fn projection_unit_result<region r>(read context: Context<region r>, 
         let present(info) = context.declarations[product.module_index].coroutines.get(product.index) {
         return present(info.2)
     }
+    if let present(contract) = qualifier {
+        let table = read context.declarations[contract.module_index].interfaces
+        if let success(assoc_slot) = capture table.associated_index(contract.index, assoc_name, target_node.span),
+            let present(instance) = table.find_instance(contract.index, target, take supplied),
+            table.deferred_associated_type(instance, assoc_slot).is_none() &&
+            table.deferred_associated_default(instance, assoc_slot).is_none() {
+            return present(table.associated_value_type(context.types.store, instance, assoc_slot))
+        }
+        return none
+    }
+    let success(base_name) = take capture name(decl_bytes, decl_parsed, base_node) else { return none }
+    var slot_opt: usize? = none
+    for ni in 0usize..generic.names.len() {
+        if generic.names[ni].as_slice() == base_name.as_slice() { slot_opt = present(ni); break }
+    }
+    let present(slot) = slot_opt else { return none }
     for obligation in generic_obligations(generic.bounds[slot]) {
         let table = read context.declarations[obligation.contract.module_index].interfaces
         let success(assoc_slot) = capture table.associated_index(obligation.contract.index, assoc_name, target_node.span) else { continue }
-        let success(instance) = capture table.erasure_instance(obligation.contract.index, target, target_node.span) else { continue }
+        var positional = List<Pointee>()
+        var valid = true
+        for position in 0usize..obligation.positional.len() {
+            if let present(concrete) = obligation.concrete_positional.get(position) {
+                positional.push(*concrete)
+            } else {
+                let parameter = obligation.positional[position]
+                if parameter == obligation.subject { positional.push(target.pointee()) }
+                else if parameter < actual_types.len(), let present(identity) = actual_types[parameter].find_identity(context.types.store),
+                    let present(argument) = context.types.store.identity_pointee(identity) {
+                    positional.push(argument)
+                } else { valid = false; break }
+            }
+        }
+        if !valid { continue }
+        let present(instance) = table.find_instance(obligation.contract.index, target, take positional) else { continue }
         if table.deferred_associated_type(instance, assoc_slot).is_present() ||
             table.deferred_associated_default(instance, assoc_slot).is_present() { continue }
         return present(table.associated_value_type(context.types.store, instance, assoc_slot))
@@ -511,7 +594,7 @@ internal fn resolve_generic_unit_result<region r>(read context: Context<region r
                 for arg in actual_types { arguments.push(arg) }
                 body.product_demand = present(ProductDemand.EscapingClosure(declaration, literal, take arguments, take captures,
                     take names, take types, result, taking, span))
-                throw unsupported(span)
+                throw unsupported_reason(span, CheckReason.UnsupportedGenericClosureDemand)
             },
             none => {}
         }
@@ -657,7 +740,7 @@ internal fn resolve_generic_unit_result<region r>(read context: Context<region r
                 found_res = present(context.types.store.product_data(*tid))
             } else {
                 body.product_demand = present(ProductDemand.TupleExpr(declaration.module_index, res_id, take elems, span))
-                throw unsupported(span)
+                throw unsupported_reason(span, CheckReason.UnsupportedGenericProductDemand)
             }
         }
     } else if !is_optional && ptr_acc.is_none() && target_node.kind.is(NodeKind.TypeOutcome) &&
@@ -731,13 +814,13 @@ internal fn resolve_generic_unit_result<region r>(read context: Context<region r
             }
             if trailing_defaults, let present(demand_arg) = identity_to_generic_arg(context, missing_wanted[0usize]) {
                 body.product_demand = present(ProductDemand.UnaryDefault(origin, demand_arg, span))
-                throw unsupported(span)
+                throw unsupported_reason(span, CheckReason.UnsupportedGenericProductDemand)
             }
         } else if missing_wanted.len() == 2usize && origin_params.len() == 2usize,
             let present(p1) = context.types.store.product_of(DataType.Store(missing_wanted[0usize].id())),
             let present(p2) = context.types.store.product_of(DataType.Store(missing_wanted[1usize].id())) {
             body.product_demand = present(ProductDemand.Binary(BinaryProductDemand(origin, p1, p2, span)))
-            throw unsupported(span)
+            throw unsupported_reason(span, CheckReason.UnsupportedGenericProductDemand)
         } else if missing_wanted.len() >= 2usize && missing_wanted.len() <= origin_params.len() && {
             var defaults = true
             for pi in missing_wanted.len()..origin_params.len() {
@@ -746,7 +829,7 @@ internal fn resolve_generic_unit_result<region r>(read context: Context<region r
             defaults
         } {
             body.product_demand = present(ProductDemand.MultiGeneric(context.owner.module_index, origin, take missing_wanted, span))
-            throw unsupported(span)
+            throw unsupported_reason(span, CheckReason.UnsupportedGenericProductDemand)
         }
     }
     if let present(eorigin) = missing_enum_origin {
@@ -758,7 +841,7 @@ internal fn resolve_generic_unit_result<region r>(read context: Context<region r
             }
             if trailing_defaults, let present(demand_arg) = identity_to_generic_arg(context, missing_enum_wanted[0usize]) {
                 body.product_demand = present(ProductDemand.UnaryEnumDefault(eorigin, demand_arg, span))
-                throw unsupported(span)
+                throw unsupported_reason(span, CheckReason.UnsupportedGenericEnumerationDemand)
             }
         } else if missing_enum_wanted.len() >= 2usize && missing_enum_wanted.len() <= eparams.len() && {
             var defaults = true
@@ -768,7 +851,7 @@ internal fn resolve_generic_unit_result<region r>(read context: Context<region r
             defaults
         } {
             body.product_demand = present(ProductDemand.MultiGenericEnum(context.owner.module_index, eorigin, take missing_enum_wanted, span))
-            throw unsupported(span)
+            throw unsupported_reason(span, CheckReason.UnsupportedGenericEnumerationDemand)
         }
     }
     if ptr_acc.is_none(), let present(ValueType.Product(exp)) = expected_value,

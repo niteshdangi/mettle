@@ -1,11 +1,12 @@
-import alloc.hash_map.Map
+import alloc.hash_map.{ Map, Set }
 import core.iter.Iterator
 import alloc.vec.List
 import nylon_foundation.Span
 import nylon_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode }
 import nylon_types.{ DataType, EnumId, InlineHint, Pointee, PointerAccess, ProductId, Scalar, SliceBacking }
-import super.super.{ ActiveItem, CheckError, CheckPhase, Function, FunctionId, ModuleVisibility, child, explicit_receiver, item_visibility, name, node, receiver_borrow_payload,
-    primitive_scalar, scalar_type, signature_syntax, ungroup, unsupported }
+import super.super.{ ActiveItem, CheckError, CheckPhase, CheckReason, Function, FunctionId, ModuleVisibility, child, explicit_receiver, item_visibility, name, node, receiver_borrow_payload,
+    primitive_scalar, scalar_type, signature_syntax, ungroup }
+import super.super.syntax_access.unsupported_reason
 
 copy enum ContractType { Concrete(Scalar), Argument(usize), Associated(usize) }
 copy enum ContractResult { Value(ContractType), Nominal(usize), ReceiverBorrow(usize) }
@@ -87,7 +88,7 @@ pub type MethodShape {
 }
 
 pub fn method_shape(read bytes: [u8], read parsed: Parsed, item: SyntaxNode): MethodShape throws CheckError {
-    if !item.kind.is(NodeKind.Function) { throw unsupported(item.span) }
+    if !item.kind.is(NodeKind.Function) { throw unsupported_reason(item.span, CheckReason.UnsupportedInterfaceMethodShape) }
     let count = item.children.end - item.children.begin
     var offset = 0u32
     while offset < count {
@@ -95,7 +96,7 @@ pub fn method_shape(read bytes: [u8], read parsed: Parsed, item: SyntaxNode): Me
         if !attribute.kind.is(NodeKind.Attribute) { break }
         let identifier = node(parsed, child(parsed, attribute, 0u32))
         if read bytes[identifier.span.begin as usize..identifier.span.end as usize] != b"inline" {
-            throw unsupported(attribute.span)
+            throw unsupported_reason(attribute.span, CheckReason.UnsupportedInterfaceMethodAttribute)
         }
         offset += 1u32
     }
@@ -113,10 +114,10 @@ pub fn method_shape(read bytes: [u8], read parsed: Parsed, item: SyntaxNode): Me
             receiver_mode as u32 == Receiver.Read as u32 {
             receiver_mode = if spelling == b"mut" { Receiver.Mut }
                 else if spelling == b"take" { Receiver.Take } else { Receiver.Static }
-        } else { throw unsupported(part.span) }
+        } else { throw unsupported_reason(part.span, CheckReason.UnsupportedInterfaceMethodModifier) }
         offset += 1u32
     }
-    if count < offset + 3u32 { throw unsupported(item.span) }
+    if count < offset + 3u32 { throw unsupported_reason(item.span, CheckReason.UnsupportedInterfaceMethodShape) }
     let prefix = node(parsed, child(parsed, item, offset + 1u32))
     let generic = prefix.kind.is(NodeKind.GenericParameters)
     let (region_binder, type_binder) = if generic {
@@ -136,7 +137,7 @@ pub fn method_shape(read bytes: [u8], read parsed: Parsed, item: SyntaxNode): Me
         } else { (none, present(child(parsed, item, offset + 1u32))) }
     } else { (none, none) }
     let extra = generic as u32
-    if count < offset + 3u32 + extra { throw unsupported(item.span) }
+    if count < offset + 3u32 + extra { throw unsupported_reason(item.span, CheckReason.UnsupportedInterfaceMethodShape) }
     let list = node(parsed, child(parsed, item, offset + 1u32 + extra))
     let explicit = try explicit_receiver(bytes, parsed, list, receiver_mode as u32 != Receiver.Read as u32)
     let receiver_annotation = if let present((annotation, access)) = explicit {
@@ -152,7 +153,7 @@ pub fn method_shape(read bytes: [u8], read parsed: Parsed, item: SyntaxNode): Me
     if offset < count {
         let part = node(parsed, child(parsed, item, offset))
         if part.kind.is(NodeKind.TypeEffect) {
-            if part.children.end - part.children.begin != 1u32 { throw unsupported(part.span) }
+            if part.children.end - part.children.begin != 1u32 { throw unsupported_reason(part.span, CheckReason.UnsupportedInterfaceMethodResult) }
             error = present(child(parsed, part, 0u32))
             offset += 1u32
         }
@@ -163,18 +164,23 @@ pub fn method_shape(read bytes: [u8], read parsed: Parsed, item: SyntaxNode): Me
     }
     if offset < count {
         let id = child(parsed, item, offset)
-        if !node(parsed, id).kind.is(NodeKind.Block) { throw unsupported(item.span) }
+        if !node(parsed, id).kind.is(NodeKind.Block) { throw unsupported_reason(item.span, CheckReason.UnsupportedInterfaceMethodBody) }
         body = present(id)
         offset += 1u32
     }
-    if offset != count { throw unsupported(item.span) }
+    if offset != count { throw unsupported_reason(item.span, CheckReason.UnsupportedInterfaceMethodShape) }
     MethodShape(attributes, receiver_mode, unsafe_call, take spelling, region_binder, type_binder, receiver_annotation,
         take parameters, result, error, constraints, body, take locals)
 }
 
 // `constant` marks a `const N: T` parameter, which takes a constant argument; `copy_bound` a
 // type parameter declared with a `Copy` bound.
-copy type InterfaceParameter { unsized_allowed: bool; self_default: bool; constant: bool; copy_bound: bool }
+copy enum InterfaceDefaultArgument { Self, Parameter(usize), Scalar(Scalar), Deferred(NodeId), Resolved(Pointee) }
+copy type InterfaceParameter { unsized_allowed: bool; self_default: bool; constant: bool; copy_bound: bool; default: InterfaceDefaultArgument? }
+
+extend InterfaceParameter {
+    fn defaulted(): bool { self.default.is_present() }
+}
 pub type AbstractReadMethod { pub declaration: NodeId; pub shape: MethodShape; pub parameters: List<usize> }
 
 // Map iteration follows key hashes, which differ between the seed-built and the
@@ -205,7 +211,34 @@ pub fn source_ordered_names(read methods: Map<List<u8>, AbstractReadMethod>): Li
     }
     names
 }
-pub type Parent { pub contract: InterfaceId; pub arguments: List<usize>; pub span: Span }
+pub type Parent { pub contract: InterfaceId; pub arguments: List<usize>; pub concrete: Map<usize, Pointee>; pub span: Span }
+
+pub fn parent_instance_arguments(read edge: Parent, target: Target, read child_arguments: [Pointee],
+    self_slot: usize): List<Pointee>? {
+    var arguments = List<Pointee>()
+    for position in 0usize..edge.arguments.len() {
+        if let present(pointee) = edge.concrete.get(position) { arguments.push(*pointee) }
+        else if edge.arguments[position] == self_slot { arguments.push(target.pointee()) }
+        else if edge.arguments[position] < child_arguments.len() {
+            let argument = child_arguments[edge.arguments[position]]
+            arguments.push(argument)
+        }
+        else { return none }
+    }
+    present(take arguments)
+}
+
+pub fn interface_argument_key(read arguments: [Pointee]): List<(usize, usize, usize)> {
+    var key = List<(usize, usize, usize)>()
+    for argument in arguments { key.push(argument.identity_key()) }
+    key
+}
+
+pub fn copy_interface_arguments(read arguments: [Pointee]): List<Pointee> {
+    var copied = List<Pointee>()
+    for argument in arguments { copied.push(argument) }
+    copied
+}
 
 type Interface {
     visibility: ModuleVisibility
@@ -222,6 +255,7 @@ type Interface {
     associated_family_binders: List<NodeId?>
     associated_bounds: List<(usize, NodeId)>
     associated_defaults: List<NodeId?>
+    associated_default_values: List<AssociatedDefaultValue?>
     ordinary: Map<InstanceKey, usize>
     fallbacks: Map<InstanceKey, usize>
     parent_annotations: List<NodeId>
@@ -240,8 +274,10 @@ pub fn unsafe_extension(read bytes: [u8], read parsed: Parsed, declaration: Acti
 }
 
 copy enum AssociatedValue { Deferred(NodeId), Default(usize, NodeId), Resolved(Pointee), ReadProduct(ProductId), BorrowedText }
+copy enum AssociatedDefaultValue { Self, Scalar(Scalar) }
 
 type Instance {
+    target: Target
     arguments: List<Pointee>
     types: List<AssociatedValue?>
     methods: Map<List<u8>, FunctionId>
@@ -258,7 +294,7 @@ extend Instance {
 
     fn scalar_associated_type(index: usize, span: Span): Scalar throws CheckError {
         let present(AssociatedValue.Resolved(Pointee.Scalar(scalar))) = self.types[index] else {
-            throw unsupported(span)
+            throw unsupported_reason(span, CheckReason.UnsupportedInterfaceAssociatedType)
         }
         scalar
     }
@@ -295,10 +331,19 @@ extend Interface {
         }
         for index in 0usize..self.parameters.len() {
             let parameter = self.parameters[index]
-            if index == arguments.len() && parameter.self_default { arguments.push(target.pointee()) }
+            if index == arguments.len(), let present(value) = parameter.default {
+                let argument = match value {
+                    InterfaceDefaultArgument.Self => target.pointee(),
+                    InterfaceDefaultArgument.Parameter(slot) => arguments[slot],
+                    InterfaceDefaultArgument.Scalar(scalar) => Pointee.Scalar(scalar),
+                    InterfaceDefaultArgument.Resolved(pointee) => pointee,
+                    InterfaceDefaultArgument.Deferred(_) => { throw unsupported_reason(span, CheckReason.UnsupportedInterfaceParameter) }
+                }
+                arguments.push(argument)
+            }
             if index < arguments.len() && (parameter.unsized_allowed || parameter.self_default) {
                 if let Pointee.Scalar(scalar) = arguments[index], !scalar.has_scalar_storage() && !scalar.is(Scalar.Unit) && !scalar.is(Scalar.Never) {
-                    throw unsupported(span)
+                    throw unsupported_reason(span, CheckReason.UnsupportedInterfaceParameter)
                 }
             }
         }
@@ -316,22 +361,22 @@ extend Interface {
                 shape.receiver_mode as u32 != Receiver.Static as u32) ||
             shape.receiver_annotation.is_present() || shape.region_binder.is_present() || shape.type_binder.is_present() ||
             shape.error.is_present() || shape.constraints.is_present() {
-            throw unsupported(member.span)
+            throw unsupported_reason(member.span, CheckReason.UnsupportedInterfaceMethodShape)
         }
         var parameters = List<usize>()
         for id in shape.parameters.as_slice() {
             let parameter = node(parsed, id)
-            if parameter.children.end - parameter.children.begin != 2u32 { throw unsupported(parameter.span) }
+            if parameter.children.end - parameter.children.begin != 2u32 { throw unsupported_reason(parameter.span, CheckReason.UnsupportedInterfaceMethodParameter) }
             if let present(operation) = parameter.operation {
                 let span = parsed.tokens[operation as usize].span
                 let mode = read bytes[span.begin as usize..span.end as usize]
-                if mode != b"read" && mode != b"mut" && mode != b"take" { throw unsupported(parameter.span) }
+                if mode != b"read" && mode != b"mut" && mode != b"take" { throw unsupported_reason(parameter.span, CheckReason.UnsupportedInterfaceMethodParameter) }
             }
             let annotation = node(parsed, child(parsed, parameter, 1u32))
             let spelling = try name(bytes, parsed, try type_identifier(parsed, annotation))
             if spelling.as_slice() == b"Self" { parameters.push(generics.len()) }
             else if let present(slot) = generics.get(spelling) { parameters.push(*slot) }
-            else { throw unsupported(annotation.span) }
+            else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedInterfaceMethodParameter) }
         }
         AbstractReadMethod(declaration, take shape, take parameters)
     }
@@ -346,10 +391,10 @@ extend Interface {
 
 fn type_identifier(read parsed: Parsed, annotation: SyntaxNode): SyntaxNode throws CheckError {
     if !annotation.kind.is(NodeKind.TypeName) || annotation.children.end - annotation.children.begin != 1u32 {
-        throw unsupported(annotation.span)
+        throw unsupported_reason(annotation.span, CheckReason.UnsupportedInterfaceType)
     }
     let identifier = node(parsed, child(parsed, annotation, 0u32))
-    if !identifier.kind.is(NodeKind.Name) { throw unsupported(identifier.span) }
+    if !identifier.kind.is(NodeKind.Name) { throw unsupported_reason(identifier.span, CheckReason.UnsupportedInterfaceType) }
     identifier
 }
 
@@ -393,7 +438,7 @@ fn application(read bytes: [u8], read parsed: Parsed, annotation: SyntaxNode
                 }
                 continue
             }
-            throw unsupported(argument.span)
+            throw unsupported_reason(argument.span, CheckReason.UnsupportedInterfaceType)
         }
     }
     (try name(bytes, parsed, try type_identifier(parsed, head)), take types, take equalities)
@@ -431,24 +476,24 @@ fn self_associated(read bytes: [u8], read parsed: Parsed, annotation: SyntaxNode
 fn method_signature(read bytes: [u8], read parsed: Parsed, item: SyntaxNode, definition: bool
 ): (bool, List<u8>, NodeId, List<NodeId>, Map<List<u8>, usize>) throws CheckError {
     if !item.kind.is(NodeKind.Function) || item.children.begin == item.children.end {
-        throw unsupported(item.span)
+        throw unsupported_reason(item.span, CheckReason.UnsupportedInterfaceMethodShape)
     }
     let modifier = node(parsed, child(parsed, item, 0u32))
     let static_method = modifier.kind.is(NodeKind.Modifier) &&
         read bytes[modifier.span.begin as usize..modifier.span.end as usize] == b"static"
     if !(static_method || modifier.kind.is(NodeKind.Name)) ||
         item.children.end - item.children.begin != 3u32 + (static_method as u32) + (definition as u32) {
-        throw unsupported(item.span)
+        throw unsupported_reason(item.span, CheckReason.UnsupportedInterfaceMethodShape)
     }
     let (spelling, result, ids, locals) = try signature_syntax(bytes, parsed, item, static_method as u32, 0u32, !static_method)
     for id in ids.as_slice() {
         let parameter = node(parsed, id)
         if parameter.children.end - parameter.children.begin != 2u32 {
-            throw unsupported(parameter.span)
+            throw unsupported_reason(parameter.span, CheckReason.UnsupportedInterfaceMethodParameter)
         }
         if let present(operation) = parameter.operation {
             let span = parsed.tokens[operation as usize].span
-            if read bytes[span.begin as usize..span.end as usize] != b"read" { throw unsupported(span) }
+            if read bytes[span.begin as usize..span.end as usize] != b"read" { throw unsupported_reason(span, CheckReason.UnsupportedInterfaceMethodParameter) }
         }
     }
     (!static_method, take spelling, result, take ids, take locals)
@@ -508,7 +553,7 @@ extend Table {
             read bytes[modifier.span.begin as usize..modifier.span.end as usize] == b"unsafe"
         if unsafe_interface { offset += 1u32 }
         let identifier = node(parsed, child(parsed, item, offset))
-        if !identifier.kind.is(NodeKind.Name) { throw unsupported(identifier.span) }
+        if !identifier.kind.is(NodeKind.Name) { throw unsupported_reason(identifier.span, CheckReason.UnsupportedInterfaceType) }
         offset += 1u32
         let parameter_list = node(parsed, child(parsed, item, offset))
         var generics = Map<List<u8>, usize>()
@@ -533,11 +578,11 @@ extend Table {
                         if defaulted {
                             throw CheckError(CheckPhase.Type, parameter.span, "required interface type parameter follows a defaulted parameter")
                         }
-                        type_parameters.push(InterfaceParameter(false, false, true, false))
+                        type_parameters.push(InterfaceParameter(false, false, true, false, none))
                         continue
                     }
                     if word != b"region" {
-                        throw unsupported(parameter.span)
+                        throw unsupported_reason(parameter.span, CheckReason.UnsupportedInterfaceParameter)
                     }
                     continue
                 }
@@ -550,8 +595,9 @@ extend Table {
                 var unsized_allowed = false
                 var self_default = false
                 var copy_bound = false
-                for position in 1u32..parameter.children.end - parameter.children.begin {
-                    let part = node(parsed, child(parsed, parameter, position))
+                var default: InterfaceDefaultArgument? = none
+                for part_index in 1u32..parameter.children.end - parameter.children.begin {
+                    let part = node(parsed, child(parsed, parameter, part_index))
                     if part.kind.is(NodeKind.Bounds) {
                         for bound_index in part.children.begin..part.children.end {
                             let bound = node(parsed, parsed.children[bound_index as usize])
@@ -561,22 +607,35 @@ extend Table {
                             } else if word == b"Copy" {
                                 copy_bound = true
                             } else if !bound.kind.is(NodeKind.TypeName) && !bound.kind.is(NodeKind.TypeApply) {
-                                throw unsupported(bound.span)
+                                throw unsupported_reason(bound.span, CheckReason.UnsupportedInterfaceBound)
                             }
                         }
                     } else if part.kind.is(NodeKind.DefaultType) {
                         let annotation = node(parsed, child(parsed, part, 0u32))
-                        let identifier = try type_identifier(parsed, annotation)
-                        if (try name(bytes, parsed, identifier)).as_slice() != b"Self" { throw unsupported(annotation.span) }
-                        self_default = true
-                    } else { throw unsupported(part.span) }
+                        if annotation.kind.is(NodeKind.TypeName) && annotation.children.end - annotation.children.begin == 1u32 {
+                            let identifier = try type_identifier(parsed, annotation)
+                            let spelling = try name(bytes, parsed, identifier)
+                            if spelling.as_slice() == b"Self" {
+                                self_default = true
+                                default = present(InterfaceDefaultArgument.Self)
+                            } else if let present(slot) = generics.get(spelling), *slot < type_parameters.len() {
+                                default = present(InterfaceDefaultArgument.Parameter(*slot))
+                            } else if let present(scalar) = primitive_scalar(spelling.as_slice()) {
+                                default = present(InterfaceDefaultArgument.Scalar(scalar))
+                            } else {
+                                default = present(InterfaceDefaultArgument.Deferred(child(parsed, part, 0u32)))
+                            }
+                        } else {
+                            default = present(InterfaceDefaultArgument.Deferred(child(parsed, part, 0u32)))
+                        }
+                    } else { throw unsupported_reason(part.span, CheckReason.UnsupportedInterfaceParameter) }
                 }
-                if defaulted && !self_default {
+                if defaulted && default.is_none() {
                     throw CheckError(CheckPhase.Type, parameter.span, "required interface type parameter follows a defaulted parameter")
                 }
-                defaulted = self_default
+                defaulted = default.is_present()
                 abstract_parameters = abstract_parameters || unsized_allowed || self_default
-                type_parameters.push(InterfaceParameter(unsized_allowed, self_default, false, copy_bound))
+                type_parameters.push(InterfaceParameter(unsized_allowed, self_default, false, copy_bound, default))
             }
             offset += 1u32
         }
@@ -591,7 +650,7 @@ extend Table {
                     let identifier = node(parsed, child(parsed, bound, 0u32))
                     let spelling = try name(bytes, parsed, identifier)
                     if spelling.as_slice() == b"Sized" { has_sized = true }
-                    if generics.contains_key(spelling) { throw unsupported(bound.span) }
+                    if generics.contains_key(spelling) { throw unsupported_reason(bound.span, CheckReason.UnsupportedInterfaceBound) }
                 }
                 parent_annotations.push(id)
             }
@@ -625,13 +684,14 @@ extend Table {
         }
         let members = node(parsed, child(parsed, item, offset))
         if !members.kind.is(NodeKind.Members) {
-            throw unsupported(members.span)
+            throw unsupported_reason(members.span, CheckReason.UnsupportedInterfaceImplementation)
         }
         var associated = Map<List<u8>, usize>()
         var associated_families = List<bool>()
         var associated_family_binders = List<NodeId?>()
         var associated_bounds = List<(usize, NodeId)>()
         var associated_defaults = List<NodeId?>()
+        var associated_default_values = List<AssociatedDefaultValue?>()
         for index in members.children.begin..members.children.end {
             let member = node(parsed, parsed.children[index as usize])
             if !member.kind.is(NodeKind.AssociatedType) { continue }
@@ -658,21 +718,31 @@ extend Table {
                 } else if part.kind.is(NodeKind.Constraints) {
                     offset += 1u32
                 } else if part.kind.is(NodeKind.DefaultType) {
-                    if part.children.end - part.children.begin != 1u32 { throw unsupported(part.span) }
+                    if part.children.end - part.children.begin != 1u32 { throw unsupported_reason(part.span, CheckReason.UnsupportedInterfaceAssociatedType) }
                     default_id = present(child(parsed, part, 0u32))
                     offset += 1u32
                 } else {
-                    throw unsupported(part.span)
+                    throw unsupported_reason(part.span, CheckReason.UnsupportedInterfaceAssociatedType)
                 }
             }
             let identifier = node(parsed, child(parsed, member, 0u32))
-            if !identifier.kind.is(NodeKind.Name) { throw unsupported(identifier.span) }
+            if !identifier.kind.is(NodeKind.Name) { throw unsupported_reason(identifier.span, CheckReason.UnsupportedInterfaceAssociatedType) }
             if associated.insert(try name(bytes, parsed, identifier), position).is_present() {
                 throw CheckError(CheckPhase.Name, member.span, "duplicate associated type declaration")
+            }
+            var default_value: AssociatedDefaultValue? = none
+            if let present(id) = default_id {
+                let value = node(parsed, id)
+                if value.kind.is(NodeKind.TypeName) && value.children.end - value.children.begin == 1u32 {
+                    let spelling = read bytes[value.span.begin as usize..value.span.end as usize]
+                    if spelling == b"Self" { default_value = present(AssociatedDefaultValue.Self) }
+                    else if let present(scalar) = primitive_scalar(spelling) { default_value = present(AssociatedDefaultValue.Scalar(scalar)) }
+                }
             }
             associated_families.push(family)
             associated_family_binders.push(family_binder)
             associated_defaults.push(default_id)
+            associated_default_values.push(default_value)
         }
         var methods = Map<List<u8>, Contract>()
         var typed_methods = Map<List<u8>, NodeId>()
@@ -791,7 +861,7 @@ extend Table {
             }
             if typed {
                 let shape = try method_shape(bytes, parsed, member)
-                if shape.attributes != 0u32 { throw unsupported(member.span) }
+                if shape.attributes != 0u32 { throw unsupported_reason(member.span, CheckReason.UnsupportedInterfaceMethodAttribute) }
                 if shape.receiver_mode as u32 == Receiver.Take as u32 {
                     let method = id
                     if shape.type_binder.is_present() {
@@ -808,7 +878,7 @@ extend Table {
             let (has_receiver, spelling, result, ids, _) = try method_signature(bytes, parsed, member, false)
             let annotation = node(parsed, result)
             let result_type = if let present(payload) = try receiver_borrow_payload(bytes, parsed, annotation) {
-                if !has_receiver || !generics.is_empty() { throw unsupported(annotation.span) }
+                if !has_receiver || !generics.is_empty() { throw unsupported_reason(annotation.span, CheckReason.UnsupportedInterfaceMethodResult) }
                 let slot = self.result_annotations.len()
                 self.result_annotations.push((payload, true))
                 ContractResult.ReceiverBorrow(slot)
@@ -828,7 +898,7 @@ extend Table {
                 let borrowed = parameter.operation.is_present()
                 if read bytes[annotation.span.begin as usize..annotation.span.end as usize] == b"Self" {
                     if borrowed {
-                        if !has_receiver { throw unsupported(parameter.span) }
+                        if !has_receiver { throw unsupported_reason(parameter.span, CheckReason.UnsupportedInterfaceMethodParameter) }
                         parameters.push(ContractParameter.ReadSelf)
                     } else {
                         parameters.push(if has_sized { ContractParameter.ValueSelf } else { ContractParameter.ReadSelf })
@@ -844,7 +914,7 @@ extend Table {
                         parameters.push(if borrowed { ContractParameter.ReadAssociated(slot) } else { ContractParameter.ImplicitAssociated(slot) })
                     },
                     ContractType.Concrete(scalar) => {
-                        if borrowed && !scalar.has_scalar_storage() { throw unsupported(parameter.span) }
+                        if borrowed && !scalar.has_scalar_storage() { throw unsupported_reason(parameter.span, CheckReason.UnsupportedInterfaceMethodParameter) }
                         parameters.push(if borrowed { ContractParameter.Read(scalar) } else { ContractParameter.Value(scalar) })
                     }
                 }
@@ -863,6 +933,7 @@ extend Table {
             take abstract_methods,
             take consuming_methods, take generic_methods, take associated, take associated_families, take associated_family_binders, take associated_bounds,
             take associated_defaults,
+            take associated_default_values,
             Map<InstanceKey, usize>(), Map<InstanceKey, usize>(),
             take parent_annotations, List<Parent>(), false, false, take method_declarations, take constants))
         (take spelling, index)
@@ -885,6 +956,13 @@ extend Table {
 
     pub fn instance_arguments(index: usize): read [Pointee] from self {
         self.instances[index].arguments.as_slice()
+    }
+
+    pub fn complete_instance_arguments(index: usize, target: Target, take supplied: List<Pointee>): List<Pointee>? {
+        let definition = read self.declarations[index]
+        var arguments = take supplied
+        if let failure(_) = capture definition.complete_arguments(target, mut arguments, Span(0u32, 0u32, 0u32)) { return none }
+        present(take arguments)
     }
 
     pub fn instance_parameter(interface_index: usize, instance_index: usize, read spelling: List<u8>): Pointee? {
@@ -917,16 +995,16 @@ extend Table {
     pub fn abstract_read_call(index: usize, read bytes: [u8], read parsed: Parsed, read method: AbstractReadMethod,
         value: SyntaxNode): NodeId throws CheckError {
         let definition = read self.declarations[index]
-        if !value.kind.is(NodeKind.Call) { throw unsupported(value.span) }
+        if !value.kind.is(NodeKind.Call) { throw unsupported_reason(value.span, CheckReason.UnsupportedInterfaceMethodBody) }
         let callee = node(parsed, child(parsed, value, 0u32))
-        if !callee.kind.is(NodeKind.Field) { throw unsupported(callee.span) }
+        if !callee.kind.is(NodeKind.Field) { throw unsupported_reason(callee.span, CheckReason.UnsupportedInterfaceMethodBody) }
         let subject = node(parsed, child(parsed, callee, 0u32))
         if !subject.kind.is(NodeKind.Name) || (try name(bytes, parsed, subject)).as_slice() != b"self" {
-            throw unsupported(subject.span)
+            throw unsupported_reason(subject.span, CheckReason.UnsupportedInterfaceMethodBody)
         }
         let member = node(parsed, child(parsed, callee, 1u32))
         let present(called) = definition.abstract_methods.get(try name(bytes, parsed, member)) else {
-            if !definition.parent_annotations.is_empty() { throw unsupported(member.span) }
+            if !definition.parent_annotations.is_empty() { throw unsupported_reason(member.span, CheckReason.UnsupportedInterfaceMethodBody) }
             throw CheckError(CheckPhase.Type, member.span, "method is not declared by this interface")
         }
         let arguments = node(parsed, child(parsed, value, 1u32))
@@ -935,7 +1013,7 @@ extend Table {
         }
         for position in 0usize..called.parameters.len() {
             let item = node(parsed, ungroup(parsed, child(parsed, arguments, position as u32)))
-            if !item.kind.is(NodeKind.Name) { throw unsupported(item.span) }
+            if !item.kind.is(NodeKind.Name) { throw unsupported_reason(item.span, CheckReason.UnsupportedInterfaceMethodBody) }
             let present(slot) = method.shape.locals.get(try name(bytes, parsed, item)) else {
                 throw CheckError(CheckPhase.Name, item.span, "unresolved default method argument")
             }
@@ -968,15 +1046,27 @@ extend Table {
     }
 
     pub fn instance_index_for(interface_index: usize, target: Target): usize? {
+        self.find_instance(interface_index, target, List<Pointee>())
+    }
+
+    pub fn find_instance(interface_index: usize, target: Target, take supplied: List<Pointee>): usize? {
         let definition = read self.declarations[interface_index]
-        var arguments = List<Pointee>()
-        for parameter in definition.parameters.as_slice() {
-            if parameter.self_default { arguments.push(target.pointee()) } else { return none }
-        }
+        var arguments = take supplied
+        if let failure(_) = capture definition.complete_arguments(target, mut arguments, Span(0u32, 0u32, 0u32)) { return none }
         let key = target.key(arguments.as_slice())
         if let present(index) = definition.ordinary.get(key) { return present(*index) }
         if let present(index) = definition.fallbacks.get(key) { return present(*index) }
         none
+    }
+
+    pub fn registered_instances(interface_index: usize): List<(Target, usize)> {
+        var instances = List<(Target, usize)>()
+        let definition = read self.declarations[interface_index]
+        var ordinary = definition.ordinary.values()
+        while let present(index) = ordinary.next() { instances.push((self.instances[*index].target, *index)) }
+        var fallbacks = definition.fallbacks.values()
+        while let present(index) = fallbacks.next() { instances.push((self.instances[*index].target, *index)) }
+        instances
     }
 
     pub fn witness_method(instance: usize, read name: List<u8>): FunctionId? {
@@ -992,24 +1082,30 @@ extend Table {
         let inst_idx = implementation.index
         self.instances[inst_idx].methods = take methods
         // Pull methods from same-module superinterfaces already registered for `target`.
-        var parent_indices = List<usize>()
+        var parent_indices = List<(usize, List<Pointee>)>()
         for edge in self.declarations[iface_idx].parents.as_slice() {
-            if edge.contract.module_index == owner_mod { parent_indices.push(edge.contract.index) }
+            if edge.contract.module_index == owner_mod,
+                let present(arguments) = parent_instance_arguments(edge, target, self.instances[inst_idx].arguments.as_slice(),
+                    self.declarations[iface_idx].parameters.len()) {
+                let owned = copy_interface_arguments(arguments.as_slice())
+                parent_indices.push((edge.contract.index, take owned))
+            }
         }
-        var visited = List<usize>()
+        var visited = Set<(usize, List<(usize, usize, usize)>)>()
         var cursor = 0usize
         while cursor < parent_indices.len() {
-            let p_idx = parent_indices[cursor]
+            let p_idx = parent_indices[cursor].0
+            let arguments = copy_interface_arguments(parent_indices[cursor].1.as_slice())
             cursor += 1usize
-            var seen = false
-            for v in visited.as_slice() { if v == p_idx { seen = true; break } }
-            if seen { continue }
-            let p_visited = p_idx
-            visited.push(p_visited)
+            if !visited.insert((p_idx, interface_argument_key(arguments))) { continue }
             for edge in self.declarations[p_idx].parents.as_slice() {
-                if edge.contract.module_index == owner_mod { parent_indices.push(edge.contract.index) }
+                if edge.contract.module_index == owner_mod,
+                    let present(next) = parent_instance_arguments(edge, target, arguments, self.declarations[p_idx].parameters.len()) {
+                    let owned = copy_interface_arguments(next.as_slice())
+                    parent_indices.push((edge.contract.index, take owned))
+                }
             }
-            if let present(p_inst) = self.instance_index_for(p_idx, target) {
+            if let present(p_inst) = self.find_instance(p_idx, target, copy_interface_arguments(arguments.as_slice())) {
                 var inherited = List<(List<u8>, FunctionId)>()
                 for entry in self.instances[p_inst].methods {
                     inherited.push((entry.key.as_slice().to_vec(), entry.value))
@@ -1033,15 +1129,40 @@ extend Table {
         if !own_methods.is_empty() {
             for sub_idx in 0usize..self.declarations.len() {
                 if sub_idx == iface_idx { continue }
-                var inherits = false
-                for edge in self.declarations[sub_idx].parents.as_slice() {
-                    if edge.contract.module_index == owner_mod && edge.contract.index == iface_idx {
-                        inherits = true
-                        break
+                let sub_instances = self.registered_instances(sub_idx)
+                for (sub_target, sub_inst) in sub_instances.as_slice() {
+                    if !same_associated_type(target.pointee(), sub_target.pointee()) { continue }
+                    var inherits = false
+                    var queue = List<(usize, List<Pointee>)>()
+                    for edge in self.declarations[sub_idx].parents.as_slice() {
+                        if edge.contract.module_index == owner_mod,
+                            let present(arguments) = parent_instance_arguments(edge, target, self.instances[sub_inst].arguments.as_slice(),
+                                self.declarations[sub_idx].parameters.len()) {
+                            let owned = copy_interface_arguments(arguments.as_slice())
+                            queue.push((edge.contract.index, take owned))
+                        }
                     }
-                }
-                if !inherits { continue }
-                if let present(sub_inst) = self.instance_index_for(sub_idx, target) {
+                    var seen = Set<(usize, List<(usize, usize, usize)>)>()
+                    var cursor = 0usize
+                    while cursor < queue.len() {
+                        let idx = queue[cursor].0
+                        let arguments = copy_interface_arguments(queue[cursor].1.as_slice())
+                        cursor += 1usize
+                        if !seen.insert((idx, interface_argument_key(arguments))) { continue }
+                        if idx == iface_idx && interface_argument_key(arguments) ==
+                            interface_argument_key(self.instances[inst_idx].arguments.as_slice()) {
+                            inherits = true
+                            break
+                        }
+                        for edge in self.declarations[idx].parents.as_slice() {
+                            if edge.contract.module_index == owner_mod,
+                                let present(next) = parent_instance_arguments(edge, target, arguments, self.declarations[idx].parameters.len()) {
+                                let owned = copy_interface_arguments(next.as_slice())
+                                queue.push((edge.contract.index, take owned))
+                            }
+                        }
+                    }
+                    if !inherits { continue }
                     for i in 0usize..own_methods.len() {
                         let _ = self.instances[sub_inst].inherited_methods.insert(own_methods[i].0.as_slice().to_vec(), own_methods[i].1)
                     }
@@ -1062,9 +1183,9 @@ extend Table {
         }
         let has_constraints = total == offset + 4u32 &&
             node(parsed, child(parsed, item, offset + 2u32)).kind.is(NodeKind.Constraints)
-        if total != offset + 3u32 && !has_constraints { throw unsupported(item.span) }
+        if total != offset + 3u32 && !has_constraints { throw unsupported_reason(item.span, CheckReason.UnsupportedInterfaceImplementation) }
         let members = node(parsed, child(parsed, item, total - 1u32))
-        if !members.kind.is(NodeKind.Members) { throw unsupported(members.span) }
+        if !members.kind.is(NodeKind.Members) { throw unsupported_reason(members.span, CheckReason.UnsupportedInterfaceImplementation) }
         let annotation = node(parsed, child(parsed, item, offset + 1u32))
         let (interface_index, supplied, app_equalities) = match take resolved {
             present((index, arguments)) => (index, take arguments, Map<List<u8>, NodeId>()),
@@ -1131,7 +1252,7 @@ extend Table {
                 throw CheckError(CheckPhase.Name, identifier.span, "duplicate associated type definition")
             }
             let count = member.children.end - member.children.begin
-            if count < 2u32 { throw unsupported(member.span) }
+            if count < 2u32 { throw unsupported_reason(member.span, CheckReason.UnsupportedInterfaceAssociatedType) }
             let binder = node(parsed, child(parsed, member, 1u32))
             let has_generics = binder.kind.is(NodeKind.GenericParameters)
             let is_region_family = if has_generics { try associated_region_binder(bytes, parsed, binder) } else { false }
@@ -1139,9 +1260,9 @@ extend Table {
                 throw CheckError(CheckPhase.Type, member.span, "associated family region parameter count does not match")
             }
             let offset = 1u32 + has_generics as u32
-            if count != offset + 1u32 { throw unsupported(member.span) }
+            if count != offset + 1u32 { throw unsupported_reason(member.span, CheckReason.UnsupportedInterfaceAssociatedType) }
             let value = node(parsed, child(parsed, member, offset))
-            if !value.kind.is(NodeKind.DefaultType) { throw unsupported(value.span) }
+            if !value.kind.is(NodeKind.DefaultType) { throw unsupported_reason(value.span, CheckReason.UnsupportedInterfaceAssociatedType) }
             let id = child(parsed, value, 0u32)
             let annotation = node(parsed, id)
             let associated = if let present(scalar) = primitive_scalar(read bytes[annotation.span.begin as usize..annotation.span.end as usize]) {
@@ -1163,7 +1284,7 @@ extend Table {
         let slot = index
         if fallback { let _ = definition.fallbacks.insert(take key, slot) }
         else { let _ = definition.ordinary.insert(take key, slot) }
-        self.instances.push(Instance(take arguments, take types, Map<List<u8>, FunctionId>(), Map<List<u8>, FunctionId>()))
+        self.instances.push(Instance(target, take arguments, take types, Map<List<u8>, FunctionId>(), Map<List<u8>, FunctionId>()))
         Implementation(InterfaceId(module_index, interface_index), target, index, members, item.span)
     }
 
@@ -1185,12 +1306,17 @@ extend Table {
             }
         }
         for slot in 0usize..types.len() {
-            if types[slot].is_none() { types[slot] = present(AssociatedValue.Resolved(Pointee.Scalar(Scalar.Unit))) }
+            if types[slot].is_none() {
+                let value = if let present(AssociatedDefaultValue.Self) = definition.associated_default_values[slot] { target.pointee() }
+                    else if let present(AssociatedDefaultValue.Scalar(scalar)) = definition.associated_default_values[slot] { Pointee.Scalar(scalar) }
+                    else { Pointee.Scalar(Scalar.Unit) }
+                types[slot] = present(AssociatedValue.Resolved(value))
+            }
         }
         let index = self.instances.len()
         let key_idx = index
         let _ = definition.ordinary.insert(take key, key_idx)
-        self.instances.push(Instance(take arguments, take types, Map<List<u8>, FunctionId>(), Map<List<u8>, FunctionId>()))
+        self.instances.push(Instance(target, take arguments, take types, Map<List<u8>, FunctionId>(), Map<List<u8>, FunctionId>()))
         present(index)
     }
 
@@ -1233,7 +1359,7 @@ extend Table {
             }
             let (has_receiver, method, result, ids, locals) = try method_signature(bytes, parsed, member, true)
             let body = child(parsed, member, member.children.end - member.children.begin - 1u32)
-            if !node(parsed, body).kind.is(NodeKind.Block) { throw unsupported(member.span) }
+            if !node(parsed, body).kind.is(NodeKind.Block) { throw unsupported_reason(member.span, CheckReason.UnsupportedInterfaceMethodBody) }
             let present(contract) = definition.methods.get(method) else {
                 throw CheckError(CheckPhase.Type, member.span, "method is not declared by this interface")
             }
@@ -1261,7 +1387,7 @@ extend Table {
             }
             var parameters = List<DataType>()
             if has_receiver {
-                let present(parameter) = receiver_type else { throw unsupported(member.span) }
+                let present(parameter) = receiver_type else { throw unsupported_reason(member.span, CheckReason.UnsupportedInterfaceMethodReceiver) }
                 parameters.push(parameter)
             }
             for position in 0usize..ids.len() {
@@ -1305,7 +1431,7 @@ extend Table {
                 if borrowed {
                     let place = if let present(place) = store.as_read_place(actual) { place }
                         else if actual.is_scalar(Scalar.Never) || store.enumeration_of(actual).is_present() { actual }
-                        else { throw unsupported(parameter.span) }
+                        else { throw unsupported_reason(parameter.span, CheckReason.UnsupportedInterfaceMethodParameter) }
                     parameters.push(place)
                 } else { parameters.push(actual) }
             }
@@ -1340,7 +1466,7 @@ extend Table {
             throw CheckError(CheckPhase.Type, span, "unsatisfied interface obligation: type does not implement this interface",
                 super.super.CheckReason.UnsatisfiedInterface)
         }
-        let present(function) = self.witness_method(instance, method) else { throw unsupported(span) }
+        let present(function) = self.witness_method(instance, method) else { throw unsupported_reason(span, CheckReason.UnsupportedInterfaceWitness) }
         function
     }
 
@@ -1352,7 +1478,7 @@ extend Table {
             let definition = read self.declarations[definition_index]
             // Abstract-read interfaces (`PartialEq`, `PartialOrd`) keep their methods, defaults included,
             // in `abstract_methods`; their instances witness them like typed ones.
-            if (!definition.parameters.is_empty() && !definition.parameters[0usize].self_default) ||
+            if (!definition.parameters.is_empty() && !definition.parameters[0usize].defaulted()) ||
                 !definition.typed_methods.contains_key(method) && !definition.abstract_methods.contains_key(method) { continue }
             var args = List<Pointee>()
             if !definition.parameters.is_empty() {
@@ -1381,7 +1507,7 @@ extend Table {
         var result: (NodeId, usize, usize)? = none
         for index in 0usize..self.declarations.len() {
             let definition = read self.declarations[index]
-            if (!definition.parameters.is_empty() && !definition.parameters[0usize].self_default) || definition.unsafe_interface { continue }
+            if (!definition.parameters.is_empty() && !definition.parameters[0usize].defaulted()) || definition.unsafe_interface { continue }
             let present(declaration) = definition.typed_methods.get(method) else { continue }
             var args = List<Pointee>()
             if !definition.parameters.is_empty() {
@@ -1441,7 +1567,7 @@ extend Table {
                 }
                 match_index
             } else {
-                if !definition.parameters.is_empty() && !definition.parameters[0usize].self_default { continue }
+                if !definition.parameters.is_empty() && !definition.parameters[0usize].defaulted() { continue }
                 let present(contract) = definition.methods.get(method) else { continue }
                 if !contract.has_receiver { continue }
                 var args = List<Pointee>()
@@ -1472,7 +1598,7 @@ extend Table {
         var count = 0usize
         for definition in self.declarations.as_slice() {
             if definition.unsafe_interface { continue }
-            if !definition.parameters.is_empty() && !definition.parameters[0usize].self_default { continue }
+            if !definition.parameters.is_empty() && !definition.parameters[0usize].defaulted() { continue }
             if !definition.typed_methods.contains_key(method) || definition.generic_methods.contains_key(method) { continue }
             var args = List<Pointee>()
             if !definition.parameters.is_empty() {
@@ -1533,7 +1659,7 @@ extend Table {
                 }
                 match_index
             } else {
-                if !definition.parameters.is_empty() && !definition.parameters[0usize].self_default { continue }
+                if !definition.parameters.is_empty() && !definition.parameters[0usize].defaulted() { continue }
                 let present(contract) = definition.methods.get(method) else { continue }
                 if !contract.has_receiver { continue }
                 var args = List<Pointee>()
@@ -1562,7 +1688,7 @@ extend Table {
 
     pub fn require_bare(index: usize, span: Span): Unit throws CheckError {
         let parameters = read self.declarations[index].parameters
-        if parameters.is_empty() || parameters[0usize].self_default { return }
+        if parameters.is_empty() || parameters[0usize].defaulted() { return }
         throw CheckError(CheckPhase.Type, span, "interface type argument count does not match")
     }
 
@@ -1573,12 +1699,40 @@ extend Table {
             throw CheckError(CheckPhase.Type, span, "interface type argument count does not match")
         }
         for position in supplied..parameters.len() {
-            if !parameters[position].self_default {
+            let present(default) = parameters[position].default else {
                 throw CheckError(CheckPhase.Type, span, "interface type argument count does not match")
             }
-            let slot = bound_slot
+            let slot = match default {
+                InterfaceDefaultArgument.Self => bound_slot,
+                InterfaceDefaultArgument.Parameter(slot) => if slot < arguments.len() { arguments[slot] } else { bound_slot },
+                InterfaceDefaultArgument.Scalar(_) | InterfaceDefaultArgument.Resolved(_) => bound_slot,
+                InterfaceDefaultArgument.Deferred(_) => { throw unsupported_reason(span, CheckReason.UnsupportedInterfaceParameter) }
+            }
             arguments.push(take slot)
         }
+    }
+
+    pub fn default_pointee(index: usize, position: usize): Pointee? {
+        let present(default) = self.declarations[index].parameters[position].default else { return none }
+        match default {
+            InterfaceDefaultArgument.Scalar(scalar) => present(Pointee.Scalar(scalar)),
+            InterfaceDefaultArgument.Resolved(pointee) => present(pointee),
+            _ => none
+        }
+    }
+
+    pub fn default_parameter(index: usize, position: usize): usize? {
+        let present(default) = self.declarations[index].parameters[position].default else { return none }
+        if let InterfaceDefaultArgument.Parameter(slot) = default { present(slot) } else { none }
+    }
+
+    pub fn default_annotation(index: usize, position: usize): NodeId? {
+        let present(default) = self.declarations[index].parameters[position].default else { return none }
+        if let InterfaceDefaultArgument.Deferred(id) = default { present(id) } else { none }
+    }
+
+    pub mut fn resolve_default(index: usize, position: usize, pointee: Pointee): Unit {
+        self.declarations[index].parameters[position].default = present(InterfaceDefaultArgument.Resolved(pointee))
     }
 
     pub fn accepts_unsized_argument(index: usize, position: usize): bool {
@@ -1606,11 +1760,11 @@ extend Table {
     }
 
     pub fn read_result(read contract: Contract, span: Span): DataType throws CheckError {
-        if !contract.has_receiver { throw unsupported(span) }
+        if !contract.has_receiver { throw unsupported_reason(span, CheckReason.UnsupportedInterfaceMethodReceiver) }
         match contract.result {
             ContractResult.Value(ContractType.Concrete(scalar)) => DataType.from_scalar(scalar),
             ContractResult.ReceiverBorrow(slot) | ContractResult.Nominal(slot) => self.nominal_results[slot],
-            _ => { throw unsupported(span) }
+            _ => { throw unsupported_reason(span, CheckReason.UnsupportedInterfaceMethodResult) }
         }
     }
 
@@ -1740,12 +1894,12 @@ extend Table {
     pub fn associated_equality(interface_index: usize, read bytes: [u8], read parsed: Parsed,
         argument: SyntaxNode): (usize, SyntaxNode) throws CheckError {
         if !argument.kind.is(NodeKind.TypeArgument) || argument.children.end - argument.children.begin != 2u32 {
-            throw unsupported(argument.span)
+            throw unsupported_reason(argument.span, CheckReason.UnsupportedInterfaceAssociatedType)
         }
         let member = node(parsed, child(parsed, argument, 0u32))
         let spelling = try name(bytes, parsed, member)
         let slot = try self.associated_index(interface_index, spelling, member.span)
-        if self.declarations[interface_index].associated_families[slot] { throw unsupported(member.span) }
+        if self.declarations[interface_index].associated_families[slot] { throw unsupported_reason(member.span, CheckReason.UnsupportedInterfaceAssociatedType) }
         (slot, node(parsed, child(parsed, argument, 1u32)))
     }
 
@@ -1770,7 +1924,7 @@ extend Table {
             throw CheckError(CheckPhase.Type, arguments.span, "associated family region argument count does not match")
         }
         let argument = node(parsed, child(parsed, arguments, 0u32))
-        let present(origin) = binder else { throw unsupported(argument.span) }
+        let present(origin) = binder else { throw unsupported_reason(argument.span, CheckReason.UnsupportedInterfaceAssociatedType) }
         if !argument.kind.is(NodeKind.TypeRegionArgument) || argument.children.end - argument.children.begin != 1u32 ||
             (try name(bytes, parsed, node(parsed, child(parsed, argument, 0u32)))) != (try name(bytes, parsed, node(parsed, origin))) {
             throw CheckError(CheckPhase.Region, argument.span, "associated family argument must name the declared region")
@@ -1823,7 +1977,7 @@ extend Table {
 
     pub fn scalar_annotation(read bytes: [u8], read parsed: Parsed, annotation: SyntaxNode): Scalar throws CheckError {
         if !annotation.kind.is(NodeKind.TypeProjection) { return try scalar_type(bytes, annotation) }
-        if annotation.children.end - annotation.children.begin != 3u32 { throw unsupported(annotation.span) }
+        if annotation.children.end - annotation.children.begin != 3u32 { throw unsupported_reason(annotation.span, CheckReason.UnsupportedInterfaceAssociatedType) }
         let scalar = try scalar_type(bytes, node(parsed, child(parsed, annotation, 0u32)))
         let interface_type = node(parsed, child(parsed, annotation, 1u32))
         let (spelling, supplied, _) = try application(bytes, parsed, interface_type)

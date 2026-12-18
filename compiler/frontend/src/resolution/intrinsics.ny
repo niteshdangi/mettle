@@ -4,22 +4,24 @@ import nylon_foundation.Span;
 import nylon_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode };
 import nylon_types.{ DataType, FieldType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement };
 import nylon_types.TypeIdentity;
-import super.super.{ Binding, Body, CheckError, CheckPhase, CheckedDefinition, ConstantType, Context, Fact, GenericArgument, NominalType, SourceFile, ValueType,
-    byte_input_source, child, has_byte_tail, name, node, require_type, scalar_type, unsupported };
+import super.super.{ Binding, Body, CheckError, CheckPhase, CheckReason, CheckedDefinition, ConstantType, Context, Fact, GenericArgument, NominalType, SourceFile, ValueType,
+    byte_input_source, child, has_byte_tail, name, node, require_type, scalar_type };
+import super.super.syntax_access.unsupported_reason;
 import super.super.types.type_resolution.copy_payload_from_pointee;
 import super.super.types.nominal_types.{ annotation_nominal, atomic_scalar, product_pointee };
 import super.super.types.layout_queries.{ field_layout, optional_payload_layout, outcome_layout };
 import super.super.declaration.declaration_syntax.generic_parameter;
 import super.super.generics.generic_bodies.body_helpers.{ generic_type_argument, require_call_safety }
-import super.name_lookup.{ declared_module, function_target, imported_module, module_target, shadows_library };
+import super.name_lookup.{ constant_target, declared_module, function_target, imported_module, module_target, shadows_library };
 import super.super.generics.specialization.call_arguments.{ generic_call_argument }
 import super.super.checking.places.{ cell_payload, checked_fact, checked_place, field_value_base, indexed_loan_base, loan_place, ungroup };
 import super.super.checking.loans.LoanMode;
 import super.super.checking.body_checking.{ check_body, expression };
+import super.super.checking.value_checks.is_immutable_static_decl;
 import super.super.declaration.constants.eval_nodes.scalar_expression;
 
 internal fn operator_span(read parsed: Parsed, item: SyntaxNode): Span throws CheckError {
-    let present(operation) = item.operation else { throw unsupported(item.span) }
+    let present(operation) = item.operation else { throw unsupported_reason(item.span, CheckReason.UnsupportedIntrinsic) }
     parsed.tokens[operation as usize].span
 }
 
@@ -156,9 +158,7 @@ internal fn atomic_pointer_initializer<region r>(read context: Context<region r>
         if bits == 0u128 { return nylon_types.StaticInitializer.AtomicNull(expected) }
         return nylon_types.StaticInitializer.AtomicAddress(expected, bits)
     }
-    let bits = try atomic_pointer_expression(context, arg_id, expected)
-    if bits == 0u128 { nylon_types.StaticInitializer.AtomicNull(expected) }
-    else { nylon_types.StaticInitializer.AtomicAddress(expected, bits) }
+    try atomic_pointer_expression(context, arg_id, expected)
 }
 
 // `expr as *T`: checks the pointee and evaluates the integer operand; absent for other casts.
@@ -177,14 +177,29 @@ fn atomic_cast_initializer<region r>(read context: Context<region r>, arg: Synta
 }
 
 // Any other initializer: a mutable or read pointer expression, else an integer address.
-fn atomic_pointer_expression<region r>(read context: Context<region r>, arg_id: NodeId, expected: Scalar): u128 throws CheckError {
+fn atomic_pointer_expression<region r>(read context: Context<region r>, arg_id: NodeId, expected: Scalar): nylon_types.StaticInitializer throws CheckError {
     let span = node(context.source.syntax, arg_id).span
     let parsed = read context.source.syntax
     let arg = node(parsed, ungroup(parsed, arg_id))
     if arg.kind.is(NodeKind.Call) {
         let callee = node(parsed, child(parsed, arg, 0u32))
-        if (try core_ptr_fn(context, callee, b"from_ref")) || (try core_ptr_fn(context, callee, b"from_mut")) {
-            throw CheckError(CheckPhase.Feature, span, "atomic static pointer relocation is not implemented")
+        let from_ref = try core_ptr_fn(context, callee, b"from_ref")
+        let from_mut = try core_ptr_fn(context, callee, b"from_mut")
+        if from_ref || from_mut {
+            let args = node(parsed, child(parsed, arg, 1u32))
+            if args.children.end - args.children.begin == 1u32 {
+                let target = node(parsed, ungroup(parsed, child(parsed, args, 0u32)))
+                if target.kind.is(NodeKind.Name),
+                    let present(index) = try constant_target(context, context.owner.module_index, try name(context.source.bytes.as_slice(), parsed, target), target.span),
+                    let ConstantType.StaticScalar(sc, slot) = context.constants[index].ty,
+                    sc.is(expected) && context.constants[index].is_static {
+                    if from_mut && (!context.constants[index].mutable || is_immutable_static_decl(context, context.constants[index])) {
+                        throw CheckError(CheckPhase.Ownership, target.span, "cannot borrow immutable static storage as mutable")
+                    }
+                    return nylon_types.StaticInitializer.AtomicRelocation(expected, slot)
+                }
+            }
+            throw CheckError(CheckPhase.Feature, span, "atomic static pointer relocation requires a named scalar static")
         }
     }
     let ptr_expected = ValueType.Store(context.types.store.thin_pointer_id(nylon_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(expected))))
@@ -197,7 +212,9 @@ fn atomic_pointer_expression<region r>(read context: Context<region r>, arg_id: 
         success(_) => { throw CheckError(CheckPhase.Feature, span, "atomic static pointer relocation is not implemented") },
         failure(_) => {}
     }
-    try scalar_expression(context, arg_id, Scalar.Usize)
+    let bits = try scalar_expression(context, arg_id, Scalar.Usize)
+    if bits == 0u128 { nylon_types.StaticInitializer.AtomicNull(expected) }
+    else { nylon_types.StaticInitializer.AtomicAddress(expected, bits) }
 }
 
 internal fn unsafe_cell_new_call<region r>(read context: Context<region r>, callee: SyntaxNode): bool throws CheckError {
@@ -340,7 +357,7 @@ internal fn check_pointer_method<region r>(read context: Context<region r>, mut 
     let pointer = if let present(value) = base {
         let pointer = match value {
             ValueType.Store(tid) => {
-                let present(pointer) = context.types.store.thin_pointer_parts(tid) else { throw unsupported(path.span) }
+                let present(pointer) = context.types.store.thin_pointer_parts(tid) else { throw unsupported_reason(path.span, CheckReason.UnsupportedPointerMethod) }
                 if !casts && !adds, let Pointee.Store(inner_tid) = pointer.pointee,
                     context.types.store.is_pointer(inner_tid) {
                     nylon_types.ThinPointer(pointer.access, Pointee.Scalar(Scalar.Usize))
@@ -350,22 +367,22 @@ internal fn check_pointer_method<region r>(read context: Context<region r>, mut 
             },
             ValueType.DoublePointer(access, _) => nylon_types.ThinPointer(access, Pointee.Scalar(Scalar.Usize)),
             ValueType.ErasedPointer(access, _) => {
-                if !casts { throw unsupported(path.span) }
+                if !casts { throw unsupported_reason(path.span, CheckReason.UnsupportedPointerMethod) }
                 nylon_types.ThinPointer(access, Pointee.Scalar(Scalar.U8))
             },
             ValueType.ByteSlicePointer(access) => {
-                if !casts && !adds { throw unsupported(path.span) }
+                if !casts && !adds { throw unsupported_reason(path.span, CheckReason.UnsupportedPointerMethod) }
                 nylon_types.ThinPointer(access, Pointee.Scalar(Scalar.U8))
             },
             ValueType.RawBytePointer(_, _) => {
-                if !casts && !adds { throw unsupported(path.span) }
+                if !casts && !adds { throw unsupported_reason(path.span, CheckReason.UnsupportedPointerMethod) }
                 nylon_types.ThinPointer(PointerAccess.Read, Pointee.Scalar(Scalar.U8))
             },
-            _ => { throw unsupported(path.span) }
+            _ => { throw unsupported_reason(path.span, CheckReason.UnsupportedPointerMethod) }
         }
         if !casts && !adds {
-            let present(scalar) = pointer.scalar() else { throw unsupported(path.span) }
-            if !scalar.has_scalar_storage() { throw unsupported(path.span) }
+            let present(scalar) = pointer.scalar() else { throw unsupported_reason(path.span, CheckReason.UnsupportedPointerMethod) }
+            if !scalar.has_scalar_storage() { throw unsupported_reason(path.span, CheckReason.UnsupportedPointerMethod) }
         }
         present(pointer)
     } else { none }
@@ -393,7 +410,7 @@ internal fn check_pointer_method<region r>(read context: Context<region r>, mut 
         let argument = node(parsed, child(parsed, types, 0u32))
         if !argument.kind.is(NodeKind.TypeArgument) || argument.operation.is_present() ||
             argument.children.end - argument.children.begin != 1u32 {
-            throw unsupported(argument.span)
+            throw unsupported_reason(argument.span, CheckReason.UnsupportedPointerCastTarget)
         }
         let inner = node(parsed, child(parsed, argument, 0u32))
         if inner.kind.is(NodeKind.TypeName) && inner.children.end - inner.children.begin == 1u32,
@@ -440,7 +457,7 @@ internal fn check_pointer_method<region r>(read context: Context<region r>, mut 
         } else if let success(pt) = capture product_pointee(context.sources, context.declarations, context.mounts,
             context.libraries, context.owner.module_index, none, inner) {
             present(pt)
-        } else { throw unsupported(argument.span) }
+        } else { throw unsupported_reason(argument.span, CheckReason.UnsupportedPointerCastTarget) }
     } else { none }
     let present(pointer) = pointer else { return none }
     if let present(pt) = target {
@@ -1091,7 +1108,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                 return true
             }
         }
-        throw unsupported(node(parsed, slice_id).span)
+        throw unsupported_reason(node(parsed, slice_id).span, CheckReason.UnsupportedIntrinsicOperand)
     }
     if callee.kind.is(NodeKind.GenericApply) && (try intrinsic_path(context, body, path, b"transmute_copy", scope, b"mem")) {
         if !body.unsafe_context {
@@ -1101,7 +1118,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
             throw CheckError(CheckPhase.Type, arguments.span, "primitive operation requires exactly one operand")
         }
         let types = node(parsed, child(parsed, callee, 1u32))
-        if types.children.end - types.children.begin != 1u32 { throw unsupported(types.span) }
+        if types.children.end - types.children.begin != 1u32 { throw unsupported_reason(types.span, CheckReason.UnsupportedIntrinsicTarget) }
         let target_node = try generic_type_argument(parsed, child(parsed, types, 0u32))
         let target_dt = try super.super.types.nominal_types.signature_type(context.types.store, context.sources, context.declarations, context.layouts,
             context.mounts, context.libraries, context.owner.module_index, target_node, true, true, false, false)
@@ -1134,6 +1151,20 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
             read bytes[outer.span.begin as usize..outer.span.begin as usize + 3usize] == b"mut"
         let inner = if has_mut { child(parsed, outer, 0u32) } else { operand }
         let inner_span = node(parsed, inner).span
+        let target = node(parsed, ungroup(parsed, inner))
+        if target.kind.is(NodeKind.Name), context.resolve(body, try name(bytes, parsed, target)).is_none(),
+            let present(index) = try constant_target(context, context.owner.module_index, try name(bytes, parsed, target), target.span),
+            let ConstantType.StaticScalar(sc, _) = context.constants[index].ty, context.constants[index].is_static {
+            if !context.constants[index].mutable || is_immutable_static_decl(context, context.constants[index]) {
+                throw CheckError(CheckPhase.Ownership, target.span, "cannot borrow immutable static storage as mutable")
+            }
+            let value = try expression(context, mut body, inner, reachable, false, false, none, false, false, true)
+            let res = if value.is_present() {
+                present(ValueType.Store(context.types.store.thin_pointer_id(nylon_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(sc)))))
+            } else { none }
+            body.record(id, Fact(res, present(Binding.Ext(18u8, 1u8, inner, NodeId(0u32), NodeId(0u32))), none))
+            return true
+        }
         var from_mut_indexed = false
         if let present(place) = try checked_place(context, mut body, inner) {
             try loan_place(mut body, place, inner, inner, inner_span, reachable, LoanMode.Exclusive)
@@ -1210,7 +1241,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
             present(ValueType.ReadByteProduct(_)) =>
                 throw CheckError(CheckPhase.Ownership, inner_span, "from_mut requires a mutable place"),
             none => none,
-            _ => throw unsupported(inner_span)
+            _ => throw unsupported_reason(inner_span, CheckReason.UnsupportedIntrinsicOperand)
         }
         body.record(id, Fact(result, present(Binding.Ext(18u8, 1u8, inner, NodeId(0u32), NodeId(0u32))), none))
         return true
@@ -1299,7 +1330,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
             let ann = try generic_type_argument(parsed, child(parsed, types, 0u32))
             let ga = try generic_call_argument(context, ann)
             let acc = if is_wpm { PointerAccess.Mut } else { PointerAccess.Read }
-            let GenericArgument.Store(tid) = ga else { throw unsupported(ann.span) }
+            let GenericArgument.Store(tid) = ga else { throw unsupported_reason(ann.span, CheckReason.UnsupportedPointerCreation) }
             let pt = if let present(cp) = context.types.store.optional_payload_of(DataType.Store(tid)) {
                 Pointee.from_optional(cp)
             } else if let present(p) = context.types.store.identity_pointee(TypeIdentity.Store(tid)) {
@@ -1310,10 +1341,10 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                     } else if context.types.store.is_pointer(inner_tid) {
                         Pointee.Scalar(Scalar.Usize)
                     } else {
-                        throw unsupported(ann.span)
+                        throw unsupported_reason(ann.span, CheckReason.UnsupportedPointerCreation)
                     }
                 } else { p }
-            } else { throw unsupported(ann.span) }
+            } else { throw unsupported_reason(ann.span, CheckReason.UnsupportedPointerCreation) }
             let res = if av.is_present() {
                 present(ValueType.Store(context.types.store.thin_pointer_id(nylon_types.ThinPointer(acc, pt))))
             } else { none }
@@ -1409,14 +1440,14 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                     body.record(id, Fact(result, present(Binding.Ext(18u8, 0u8, operand, NodeId(0u32), NodeId(0u32))), none))
                     return true
                 }
-                throw unsupported(node(parsed, operand).span)
+                throw unsupported_reason(node(parsed, operand).span, CheckReason.UnsupportedIntrinsicOperand)
             }
         }
         let result = if value.is_present() { present(ValueType.RawBytePointer(none, origin)) } else { none }
         body.record(id, Fact(result, present(Binding.ByteFromRef(operand)), none))
     } else {
         let types = node(parsed, child(parsed, callee, 1u32))
-        if types.children.end - types.children.begin != 1u32 { throw unsupported(types.span) }
+        if types.children.end - types.children.begin != 1u32 { throw unsupported_reason(types.span, CheckReason.UnsupportedIntrinsicTarget) }
         let pointer = try generic_type_argument(parsed, child(parsed, types, 0u32))
         if pointer.kind.is(NodeKind.TypeName) {
             let target_pt = try product_pointee(context.sources, context.declarations, context.mounts,
@@ -1437,18 +1468,18 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                         ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | ValueType.MutableBytes(_) => 16u64,
                         ValueType.TrackedSlice(_, _) => 16u64,
                         ValueType.Array(a) => {
-                            let present(lay) = a.hosted_layout() else { throw unsupported(node(parsed, operand).span) }
+                            let present(lay) = a.hosted_layout() else { throw unsupported_reason(node(parsed, operand).span, CheckReason.UnsupportedTransmuteLayout) }
                             lay.size
                         },
                         ValueType.Product(p) | ValueType.ReadProduct(p) => {
-                            let present(lay) = context.layouts[p.module_index][p.index].layout else { throw unsupported(node(parsed, operand).span) }
+                            let present(lay) = context.layouts[p.module_index][p.index].layout else { throw unsupported_reason(node(parsed, operand).span, CheckReason.UnsupportedTransmuteLayout) }
                             lay.size
                         },
                         ValueType.Enumeration(e) => {
                             let en = read context.declarations[e.module_index].enumerations[e.index]
                             if !en.has_payloads { en.representation.hosted_layout().size }
                             else if let present(lay) = en.payload_layout { lay.size }
-                            else { throw unsupported(node(parsed, operand).span) }
+                            else { throw unsupported_reason(node(parsed, operand).span, CheckReason.UnsupportedTransmuteLayout) }
                         },
                         ValueType.Optional(cp) => {
                             let lay = try optional_payload_layout(context.layouts, context.declarations, context.types.store, cp, node(parsed, operand).span)
@@ -1460,7 +1491,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                         },
                         ValueType.Store(tid) => {
                             let present(sl) = nylon_types.store.layout.object_layout(context.types.store, tid) else {
-                                throw unsupported(node(parsed, operand).span)
+                                throw unsupported_reason(node(parsed, operand).span, CheckReason.UnsupportedTransmuteLayout)
                             }
                             sl.size
                         },
@@ -1474,31 +1505,31 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                 body.record(id, Fact(result, present(Binding.Ext(3u8, 0u8, operand, NodeId(0u32), NodeId(0u32))), none))
                 return true
             }
-            let Pointee.Product(product) = target_pt else { throw unsupported(pointer.span) }
+            let Pointee.Product(product) = target_pt else { throw unsupported_reason(pointer.span, CheckReason.UnsupportedTransmuteTarget) }
             let parts = read context.layouts[product.module_index][product.index]
-            if !parts.value_eligible || parts.fields.len() != 2usize { throw unsupported(pointer.span) }
+            if !parts.value_eligible || parts.fields.len() != 2usize { throw unsupported_reason(pointer.span, CheckReason.UnsupportedTransmuteTarget) }
             let present(first_ptr) = context.types.store.field_pointer_of(parts.fields[0usize].field_type) else {
-                throw unsupported(pointer.span)
+                throw unsupported_reason(pointer.span, CheckReason.UnsupportedTransmuteTarget)
             }
             let Pointee.Scalar(Scalar.U8) = first_ptr.pointee else {
-                throw unsupported(pointer.span)
+                throw unsupported_reason(pointer.span, CheckReason.UnsupportedTransmuteTarget)
             }
             let access = first_ptr.access
             let pft1 = parts.fields[1usize].field_type.id()
-            if !DataType.Store(pft1).is_scalar(Scalar.Usize) { throw unsupported(pointer.span) }
+            if !DataType.Store(pft1).is_scalar(Scalar.Usize) { throw unsupported_reason(pointer.span, CheckReason.UnsupportedTransmuteTarget) }
             let value = try expression(context, mut body, operand, reachable)
             // Chained tests: the reference compiler cannot lower these nested patterns inside a tuple match.
             let valid = !value.is_present() || match access {
                 PointerAccess.Mut => if let present(ValueType.ByteSlicePointer(PointerAccess.Mut) | ValueType.MutableBytes(_)) = value { true } else { false },
                 PointerAccess.Read => if let present(ValueType.RawBytePointer(none, _) | ValueType.ByteSlicePointer(_) | ValueType.MutableBytes(_) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) = value { true } else { false }
             }
-            if !valid { throw unsupported(node(parsed, operand).span) }
+            if !valid { throw unsupported_reason(node(parsed, operand).span, CheckReason.UnsupportedTransmuteOperand) }
             let result = if value.is_present() { present(ValueType.Product(product)) } else { none }
             body.record(id, Fact(result, present(Binding.ByteParts(operand, product)), none))
             return true
         }
         if !pointer.kind.is(NodeKind.TypePointer) || pointer.children.end - pointer.children.begin != 1u32 {
-            throw unsupported(pointer.span)
+            throw unsupported_reason(pointer.span, CheckReason.UnsupportedTransmuteTarget)
         }
         let access = try operator_span(parsed, pointer)
         let acc_sp = read bytes[access.begin as usize..access.end as usize]
@@ -1515,7 +1546,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
             body.record(id, Fact(result, present(Binding.Ext(3u8, 0u8, operand, NodeId(0u32), NodeId(0u32))), none))
             return true
         }
-        if acc_sp != b"read" && acc_sp != b"mut" { throw unsupported(access) }
+        if acc_sp != b"read" && acc_sp != b"mut" { throw unsupported_reason(access, CheckReason.UnsupportedTransmuteTarget) }
         let acc = if acc_sp == b"mut" { PointerAccess.Mut } else { PointerAccess.Read }
         if inner.kind.is(NodeKind.TypeName) && inner.children.end - inner.children.begin == 1u32 {
             let leaf = node(parsed, child(parsed, inner, 0u32))
@@ -1533,7 +1564,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
             }
         }
         let Pointee.Product(product) = try product_pointee(context.sources, context.declarations, context.mounts,
-            context.libraries, context.owner.module_index, none, inner) else { throw unsupported(inner.span) }
+            context.libraries, context.owner.module_index, none, inner) else { throw unsupported_reason(inner.span, CheckReason.UnsupportedTransmuteTarget) }
         if !has_byte_tail(context.types.store, context.layouts[product.module_index][product.index]) {
             let value = try expression(context, mut body, operand, reachable)
             let result = if value.is_present() {
@@ -1553,10 +1584,10 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
                 if context.types.store.is_pointer(tid) {
                     throw CheckError(CheckPhase.Type, pointer.span, "thin pointer cannot supply byte-tail metadata")
                 }
-                throw unsupported(node(parsed, operand).span)
+                throw unsupported_reason(node(parsed, operand).span, CheckReason.UnsupportedTransmuteOperand)
             },
             none => none,
-            _ => { throw unsupported(node(parsed, operand).span) }
+            _ => { throw unsupported_reason(node(parsed, operand).span, CheckReason.UnsupportedTransmuteOperand) }
         }
         body.record(id, Fact(result, present(Binding.ByteTransmute(operand, product)), none))
     }

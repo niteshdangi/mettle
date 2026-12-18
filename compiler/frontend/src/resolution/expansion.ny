@@ -6,7 +6,8 @@ import nylon_foundation.{ Phase, Span }
 import nylon_syntax.{ Kind, NodeId, NodeKind, Parsed, SyntaxNode }
 import nylon_syntax.macros.{ Edit, Expansion, ExpansionError, Origin }
 import nylon_types.TypeStore
-import super.super.{ CheckError, CheckPhase, Declarations, MacroId, ModuleVisibility, SourceFile, SourceModule, child, declared_module, implicit_module, imported_module, module_step, name, node, parent_scope, source_file, unsupported, inside_module, visible_at }
+import super.super.{ CheckError, CheckPhase, CheckReason, Declarations, MacroId, ModuleVisibility, SourceFile, SourceModule, child, declared_module, implicit_module, imported_module, module_step, name, node, parent_scope, source_file, inside_module, visible_at }
+import super.super.syntax_access.unsupported_reason
 import super.derives.{ append_derives, append_member_extension }
 import super.imports.{ collect_scopes, macro_binding, parent_macro_access }
 import super.super.declaration.source_items.{ baseline_target_feature, cfg_attribute, module_declarations, recognized_target_feature }
@@ -44,7 +45,7 @@ fn invocation_target(read sources: List<SourceModule>, read declarations: List<D
             head = node(parsed, child(parsed, head, 0u32))
         }
     }
-    if !head.kind.is(NodeKind.Name) { throw unsupported(invocation.span) }
+    if !head.kind.is(NodeKind.Name) { throw unsupported_reason(invocation.span, CheckReason.UnsupportedMacroTarget) }
     let qualified = !components.is_empty()
     let selector = if qualified { components[0usize] } else { head }
     var scope = from
@@ -197,7 +198,7 @@ fn walk_node_macros(read source: SourceFile, root_id: NodeId, enclosing_block: S
 }
 
 fn append_member_assembly(read source: SourceFile, item: SyntaxNode, read features: List<String>,
-    debug_assertions: bool, mut calls: List<SyntaxNode>, mut local_macros: Map<List<u8>, List<LocalMacro>>,
+    debug_assertions: bool, target: nylon_types.target.Target, mut calls: List<SyntaxNode>, mut local_macros: Map<List<u8>, List<LocalMacro>>,
     mut removed_defs: List<Span>, mut detail: String): Unit throws CheckError {
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
@@ -213,7 +214,7 @@ fn append_member_assembly(read source: SourceFile, item: SyntaxNode, read featur
             if !attribute.kind.is(NodeKind.Attribute) { break }
             let identifier = node(parsed, child(parsed, attribute, 0u32))
             if read bytes[identifier.span.begin as usize..identifier.span.end as usize] == b"cfg" {
-                let included = try cfg_attribute(bytes, parsed, attribute, features, debug_assertions)
+                let included = try cfg_attribute(bytes, parsed, attribute, features, debug_assertions, target)
                 active = active && included
             }
         }
@@ -223,7 +224,7 @@ fn append_member_assembly(read source: SourceFile, item: SyntaxNode, read featur
 }
 
 fn select_assembly(read source: SourceFile, read bytes: [u8], read parsed: Parsed, invocation: SyntaxNode,
-    call: nylon_syntax.assembly.AssemblyCall): Span? throws CheckError {
+    call: nylon_syntax.assembly.AssemblyCall, target: nylon_types.target.Target): Span? throws CheckError {
     let arguments = nylon_syntax.assembly.arguments(bytes, parsed, call)
     if !arguments.diagnostics.issues.is_empty() {
         let issue = arguments.diagnostics.issues[0usize]
@@ -248,7 +249,7 @@ fn select_assembly(read source: SourceFile, read bytes: [u8], read parsed: Parse
         if leaf_name.as_slice() != b"global_asm" {
             throw CheckError(CheckPhase.Feature, call.span, "expected global_asm at module scope")
         }
-        let _ = try assembly.describe(source, invocation, true)
+        let _ = try assembly.describe(source, invocation, true, target)
         return none
     }
     let path = node(parsed, child(parsed, invocation, 0u32))
@@ -319,7 +320,8 @@ fn bool_macro_edit(span: Span, value: bool, mut detail: String): Edit throws Che
     }
 }
 
-fn feature_detector_edit(read bytes: [u8], read parsed: Parsed, invocation: SyntaxNode, mut detail: String): Edit? throws CheckError {
+fn feature_detector_edit(read bytes: [u8], read parsed: Parsed, invocation: SyntaxNode, target: nylon_types.target.Target,
+    mut detail: String): Edit? throws CheckError {
     let count = invocation.children.end - invocation.children.begin
     if count == 0u32 { return none }
     var head = node(parsed, child(parsed, invocation, 0u32))
@@ -358,10 +360,13 @@ fn feature_detector_edit(read bytes: [u8], read parsed: Parsed, invocation: Synt
     if !recognized_target_feature(feature) {
         throw CheckError(CheckPhase.Feature, tok.span, "unknown target feature")
     }
+    if is_aarch64 != target.is_aarch64() {
+        return present(try bool_macro_edit(invocation.span, false, mut detail))
+    }
     if is_aarch64 && !baseline_target_feature(feature) {
         throw CheckError(CheckPhase.Feature, invocation.span, "unsupported core feature detection: optional Darwin ARM64 features require a hosted detector")
     }
-    present(try bool_macro_edit(invocation.span, baseline_target_feature(feature), mut detail))
+    present(try bool_macro_edit(invocation.span, target.supports_feature(feature), mut detail))
 }
 
 fn resolve_local_macro(read source: SourceFile, read local_macros: Map<List<u8>, List<LocalMacro>>,
@@ -410,7 +415,7 @@ fn file_module_boundaries(read sources: List<SourceModule>, file: usize): List<(
     while let present(owner) = pending.pop() {
         for declaration in try module_declarations(sources, owner) {
             let present(body) = declaration.body else { continue }
-            let present(link) = declared_module(sources, owner, declaration.name) else { throw unsupported(declaration.span) }
+            let present(link) = declared_module(sources, owner, declaration.name) else { throw unsupported_reason(declaration.span, CheckReason.UnsupportedMacroOrigin) }
             let span = node(source.syntax, body).span
             boundaries.push((span.begin, link.index))
             boundaries.push((span.end, owner))
@@ -433,8 +438,8 @@ fn macro_reference_scopes(read sources: List<SourceModule>, file: usize, read or
     for origin in origins {
         if !origin.reference { continue }
         let authored = origin.spelling
-        let present(site) = origin.invocation else { throw unsupported(authored) }
-        if site.source as usize != file { throw unsupported(site) }
+        let present(site) = origin.invocation else { throw unsupported_reason(authored, CheckReason.UnsupportedMacroOrigin) }
+        if site.source as usize != file { throw unsupported_reason(site, CheckReason.UnsupportedMacroOrigin) }
         // A macro from another file resolves its names in that file's modules.
         let declared_in = authored.source as usize
         let cached = if let present(found) = boundary_file { found == declared_in } else { false }
@@ -623,7 +628,7 @@ pub fn expand_modules(read sources: List<SourceModule>, read mounts: List<Map<Li
             } else if item.kind.is(NodeKind.MacroInvocation) {
                 found.push(item)
             } else if item.kind.is(NodeKind.Extension) {
-                try append_member_assembly(source, item, features, debug_assertions, mut found, mut local_macros, mut removed_defs, mut detail)
+                try append_member_assembly(source, item, features, debug_assertions, scope.target_facts(), mut found, mut local_macros, mut removed_defs, mut detail)
             } else if item.kind.is(NodeKind.Function) || item.kind.is(NodeKind.Constructor) ||
                 item.kind.is(NodeKind.Constant) || item.kind.is(NodeKind.Static) {
                 try walk_node_macros(source, declaration.id, item.span, mut found, mut local_macros, mut removed_defs, mut detail)
@@ -668,7 +673,7 @@ pub fn expand_modules(read sources: List<SourceModule>, read mounts: List<Map<Li
                 continue
             }
             if builtin.is_none() {
-                let feat_opt = try feature_detector_edit(source.bytes.as_slice(), source.syntax, invocation, mut detail)
+                let feat_opt = try feature_detector_edit(source.bytes.as_slice(), source.syntax, invocation, sources[index].target_facts(), mut detail)
                 match take feat_opt {
                     present(edit) => {
                         file_edits[sources[index].file].push(take edit)
@@ -679,7 +684,7 @@ pub fn expand_modules(read sources: List<SourceModule>, read mounts: List<Map<Li
             }
             let present(target) = try invocation_target(sources, scopes, mounts[sources[index].package_index], libraries, index,
                 invocation, builtin.is_present(), mut detail) else {
-                if let present(arguments) = try select_assembly(source, source.bytes.as_slice(), source.syntax, invocation, builtin.or_panic()) {
+                if let present(arguments) = try select_assembly(source, source.bytes.as_slice(), source.syntax, invocation, builtin.or_panic(), sources[index].target_facts()) {
                     file_assembly[sources[index].file].push(arguments)
                 }
                 continue

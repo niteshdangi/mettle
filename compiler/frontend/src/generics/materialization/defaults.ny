@@ -7,7 +7,7 @@ import nylon_types.TypeIdentity
 import super.super.super.interface_solving.interface_conformance.generic_extensions.{ register_generic_implementations_for }
 import super.super.super.types.type_resolution.{ TypeBindings, TypeWork, intern_tuple, resolve_concrete_type, tuple_component_to_type_id }
 import super.super.super.types.layouts.{ LayoutWork, finish_product_layouts }
-import super.super.super.{ CheckError, Declarations, Enumeration, FunctionId, GenericArgument, InherentOwner, ProductApplications, ProductState, SourceModule, ValueType, child, name, node, source_file, unsupported }
+import super.super.super.{ CheckError, CheckReason, Declarations, Enumeration, FunctionId, GenericArgument, InherentOwner, ProductApplications, ProductState, SourceModule, ValueType, child, name, node, source_file, unsupported_reason }
 import super.super.super.types.type_registry.{ TypeRegistry, pointer_identity }
 import super.super.applications.{ intern_enum_application, intern_product_application }
 import super.super.super.declaration.declaration_syntax.{ thin_pointer_access }
@@ -147,7 +147,7 @@ internal fn materialize_unary_default(read sources: List<SourceModule>, mut decl
     var args = with_capacity<TypeIdentity>(param_count)
     var env = Map<List<u8>, TypeIdentity>()
     if let present(argument) = supplied {
-        let present(first) = argument.identity(mut registry.store) else { throw unsupported(span) }
+        let present(first) = argument.identity(mut registry.store) else { throw unsupported_reason(span, CheckReason.UnsupportedGenericTypeArgument) }
         let first_copy = first
         args.push(first)
         let first_name = declarations[origin.module_index].products[origin.index].parameters[0usize].name.as_slice().to_vec()
@@ -156,7 +156,7 @@ internal fn materialize_unary_default(read sources: List<SourceModule>, mut decl
     let start = args.len()
     for i in start..param_count {
         let present(def_ty) = declarations[origin.module_index].products[origin.index].parameters[i].default_type else {
-            throw unsupported(span)
+            throw unsupported_reason(span, CheckReason.MissingGenericDefaultArgument)
         }
         let resolved = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry, mut applications,
             env, TypeWork.Target(origin.module_index, def_ty, TypeBindings.Outer, 0usize, false))
@@ -191,7 +191,7 @@ internal fn materialize_multi_generic(read sources: List<SourceModule>, mut decl
         }
         for i in full.len()..param_count {
             let present(def_ty) = declarations[origin.module_index].products[origin.index].parameters[i].default_type else {
-                throw unsupported(span)
+                throw unsupported_reason(span, CheckReason.MissingGenericDefaultArgument)
             }
             let resolved = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry, mut applications,
                 env, TypeWork.Target(origin.module_index, def_ty, TypeBindings.Outer, 0usize, false))
@@ -211,7 +211,7 @@ internal fn materialize_unary_enum_default(read sources: List<SourceModule>, mut
     mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
     read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry, mut applications: ProductApplications,
     origin: EnumId, argument: GenericArgument, span: Span): Unit throws CheckError {
-    let present(first) = argument.identity(mut registry.store) else { throw unsupported(span) }
+    let present(first) = argument.identity(mut registry.store) else { throw unsupported_reason(span, CheckReason.UnsupportedGenericTypeArgument) }
     var names = List<List<u8>>()
     var defaults = List<SyntaxNode?>()
     for parameter in declarations[origin.module_index].enumerations[origin.index].parameters.as_slice() {
@@ -223,7 +223,7 @@ internal fn materialize_unary_enum_default(read sources: List<SourceModule>, mut
     var env = Map<List<u8>, TypeIdentity>()
     let _ = env.insert(names[0usize].as_slice().to_vec(), first_copy)
     for index in 1usize..names.len() {
-        let present(default_type) = defaults[index] else { throw unsupported(span) }
+        let present(default_type) = defaults[index] else { throw unsupported_reason(span, CheckReason.MissingGenericDefaultArgument) }
         let pointee = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry, mut applications,
             env, TypeWork.Target(origin.module_index, default_type, TypeBindings.Outer, 0usize, false))
         let identity = registry.store.identity_named(pointee)
@@ -250,7 +250,7 @@ internal fn materialize_multi_generic_enum(read sources: List<SourceModule>, mut
         }
         for i in full.len()..param_count {
             let present(def_ty) = declarations[origin.module_index].enumerations[origin.index].parameters[i].default_type else {
-                throw unsupported(span)
+                throw unsupported_reason(span, CheckReason.MissingGenericDefaultArgument)
             }
             let resolved = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry, mut applications,
                 env, TypeWork.Target(origin.module_index, def_ty, TypeBindings.Outer, 0usize, false))

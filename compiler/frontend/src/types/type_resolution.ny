@@ -6,10 +6,11 @@ import super.super.interface_solving.interfaces
 import nylon_syntax.{ IndexRange, NodeId, NodeKind, Parsed, SyntaxNode }
 import nylon_types.{ CallableSignature, DataType, EffectPayload, EnumId, FieldType, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeId, TypeIdentity }
 import nylon_types.store.records.AggregateKind
-import super.type_registry.{ TypeRegistry, pointer_identity, register_tuple_product }
+import super.type_registry.{ TypeRegistry, TypeScope, pointer_identity, register_tuple_product, resolve_type }
 import super.super.checking.store_support.scalar_to_store
 import super.super.declaration.declaration_syntax.literal_array_count
-import super.super.{ AliasId, AliasState, CheckError, CheckPhase, Declarations, FunctionId, Local, ModuleVisibility, NominalType, ProductApplications, ProductField, ProductHeader, ProductParameter, ProductState, SourceFile, SourceModule, ValueType, all_default_parameters, annotation_nominal, atomic_scalar_field, byte_slice_annotation, child, concrete_nominal, field_effect_payload, generic_type_argument, intern_enum_application, intern_product_application, intern_ref_cell, name, node, primitive_scalar, product_field_type, product_pointee, ref_cell_application, scalar_array_annotation, scalar_type, source_file, thin_pointer_access, unsupported }
+import super.super.{ AliasId, AliasState, CheckError, CheckPhase, CheckReason, Declarations, FunctionId, Local, ModuleVisibility, NominalType, ProductApplications, ProductField, ProductHeader, ProductParameter, ProductState, SourceFile, SourceModule, ValueType, all_default_parameters, annotation_nominal, atomic_scalar_field, byte_slice_annotation, child, concrete_nominal, field_effect_payload, generic_type_argument, intern_enum_application, intern_product_application, intern_ref_cell, name, node, primitive_scalar, product_field_type, product_pointee, ref_cell_application, scalar_array_annotation, scalar_type, source_file, thin_pointer_access }
+import super.super.syntax_access.unsupported_reason
 
 internal copy enum TypeBindings { Empty, Outer, Local(usize) }
 
@@ -94,7 +95,7 @@ internal fn effect_payload_read_eligible(payload: EffectPayload, read states: Li
 internal copy enum TypeWork {
     EnterAlias(AliasId, usize), LeaveAlias(AliasId), LeaveAliasBorrow(AliasId, PointerAccess),
     Target(usize, SyntaxNode, TypeBindings, usize, bool), Tuple(usize, SyntaxNode),
-    PushOptional(Span), PushTuplePointee, PushTupleOptional(Span), PushTuplePointer(PointerAccess), PushTupleText, PushTupleBorrowedText, FinishTupleOutcome(Span, bool, bool),
+    PushOptional(Span), PushOutcome(Span, bool, bool), PushTuplePointee, PushTupleOptional(Span), PushTuplePointer(PointerAccess), PushTupleText, PushTupleBorrowedText, FinishTupleOutcome(Span, bool, bool),
     Argument(ApplicationFrame), Bind(ApplicationFrame, TypeIdentity?), BindPointer(ApplicationFrame, PointerAccess), RefCell(usize)
 }
 
@@ -161,7 +162,7 @@ internal fn tuple_component_to_type_id(mut store: nylon_types.TypeStore, value: 
         ValueType.RegionProduct(product, backing) => store.region_product(product, backing).id(),
         ValueType.ExclusiveByteDescriptor(product, backing) => store.exclusive_byte_descriptor(product, backing).id(),
         ValueType.Store(tid) => tid,
-        _ => { throw unsupported(span) }
+        _ => { throw unsupported_reason(span, CheckReason.UnsupportedTypeComponent) }
     }
 }
 
@@ -171,8 +172,26 @@ fn pointee_to_tuple_id(mut store: nylon_types.TypeStore, value: Pointee, span: S
         Pointee.Product(id) => store.product_data(id).id(),
         Pointee.Enumeration(id) => store.enumeration_data(id).id(),
         Pointee.Store(id) => id,
-        _ => { throw unsupported(span) }
+        _ => { throw unsupported_reason(span, CheckReason.UnsupportedTypeComponent) }
     }
+}
+
+fn array_pointee(read sources: List<SourceModule>, read declarations: List<Declarations>,
+    read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry,
+    scope: usize, annotation: SyntaxNode, read substitutions: Map<List<u8>, TypeIdentity>): Pointee throws CheckError {
+    let source = source_file(sources, scope)
+    let parsed = read source.syntax
+    if let success(array) = capture scalar_array_annotation(source.bytes.as_slice(), parsed, annotation) {
+        return Pointee.Store(registry.store.array_data(array).id())
+    }
+    if substitutions.is_empty(), let present(tid) = declarations[scope].typed_annotations.get(annotation.span.begin) {
+        return Pointee.Store(*tid)
+    }
+    var types = TypeScope.empty()
+    for entry in substitutions { types.bind(entry.key.as_slice(), entry.value.id()) }
+    let tid = try resolve_type(sources, declarations, mounts, libraries, mut registry, scope, types, annotation)
+    if tid.is_unknown() { throw unsupported_reason(annotation.span, CheckReason.UnsupportedArrayField) }
+    Pointee.Store(tid)
 }
 
 internal fn copy_payload_copyable(read declarations: List<Declarations>, read applications: ProductApplications,
@@ -320,12 +339,12 @@ internal fn store_type_copyable_resolved(read declarations: List<Declarations>, 
 
 internal fn copy_payload_from_pointee(value: Pointee, span: Span): nylon_types.CopyPayload throws CheckError {
     match value {
-        Pointee.Scalar(Scalar.Never) => { throw unsupported(span) },
+        Pointee.Scalar(Scalar.Never) => { throw unsupported_reason(span, CheckReason.UnsupportedCopyPayload) },
         Pointee.Scalar(scalar) => nylon_types.CopyPayload.Scalar(scalar),
         Pointee.Product(id) => nylon_types.CopyPayload.Product(id),
         Pointee.Enumeration(id) => nylon_types.CopyPayload.Enumeration(id),
         Pointee.Store(id) => nylon_types.CopyPayload.Store(id),
-        _ => { throw unsupported(span) }
+        _ => { throw unsupported_reason(span, CheckReason.UnsupportedCopyPayload) }
     }
 }
 
@@ -333,14 +352,16 @@ fn optional_payload_from_pointee(mut store: nylon_types.TypeStore, value: Pointe
     if let present(inner) = value.optional_payload() {
         return nylon_types.CopyPayload.Store(store.optional_data(inner).id())
     }
+    if let Pointee.Array(array) = value { return nylon_types.CopyPayload.Store(store.array_data(array).id()) }
     try copy_payload_from_pointee(value, span)
 }
 
-fn effect_payload_from_pointee(value: Pointee, optional: bool, span: Span): EffectPayload throws CheckError {
+fn effect_payload_from_pointee(mut store: nylon_types.TypeStore, value: Pointee, optional: bool, span: Span): EffectPayload throws CheckError {
     if let present(inner) = value.optional_payload() {
-        if optional { throw unsupported(span) }
+        if optional { throw unsupported_reason(span, CheckReason.UnsupportedEffectPayload) }
         return inner.as_effect(true)
     }
+    if let Pointee.Array(array) = value { return nylon_types.CopyPayload.Store(store.array_data(array).id()).as_effect(optional) }
     let payload = try copy_payload_from_pointee(value, span)
     payload.as_effect(optional)
 }
@@ -374,7 +395,7 @@ internal fn intern_tuple(read sources: List<SourceModule>, read declarations: Li
             let header = if id.index < base { read declarations[id.module_index].products[id.index] }
                 else { read applications.pending[id.module_index][id.index - base] }
             if !header.regions.is_empty() {
-                throw unsupported(field_span)
+                throw unsupported_reason(field_span, CheckReason.UnsupportedTupleComponent)
             }
             name.extend_from_slice(header.name.as_slice())
             copyable = copyable && header.copyable
@@ -435,7 +456,7 @@ internal fn intern_tuple(read sources: List<SourceModule>, read declarations: Li
             if let PointerAccess.Mut = access { name.extend_from_slice(b"mut[u8]") }
             else { name.extend_from_slice(b"read[u8]") }
         } else if registry.store.array_of(dt).is_present() {
-            throw unsupported(tuple.span)
+            throw unsupported_reason(tuple.span, CheckReason.UnsupportedTupleComponent)
         } else {
             name.extend_from_slice(b"Store")
             copyable = copyable && store_type_copyable(declarations, applications, registry.store, tid)
@@ -485,6 +506,7 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
     var values = List<Pointee>()
     var tuple_components = List<TypeId>()
     var environments = List<ApplicationBindings>()
+    let empty_bindings = Map<List<u8>, TypeIdentity>()
     work.push(first)
     while let present(step) = work.pop() {
         match step {
@@ -552,6 +574,22 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                     let inner = node(parsed, child(parsed, annotation, 0u32))
                     work.push(TypeWork.PushOptional(annotation.span))
                     work.push(TypeWork.Target(scope, inner, bindings, depth, alias_rhs))
+                } else if annotation.kind.is(NodeKind.TypeOutcome) && annotation.children.end - annotation.children.begin == 2u32 {
+                    let arguments = node(parsed, child(parsed, annotation, 1u32))
+                    if arguments.children.end - arguments.children.begin != 2u32 { throw unsupported_reason(annotation.span, CheckReason.InvalidOutcomeArguments) }
+                    let ok = try generic_type_argument(parsed, child(parsed, arguments, 0u32))
+                    let err = try generic_type_argument(parsed, child(parsed, arguments, 1u32))
+                    let ok_optional = ok.kind.is(NodeKind.TypeOptional)
+                    let err_optional = err.kind.is(NodeKind.TypeOptional)
+                    let ok_target = if ok_optional { node(parsed, child(parsed, ok, 0u32)) } else { ok }
+                    let err_target = if err_optional { node(parsed, child(parsed, err, 0u32)) } else { err }
+                    work.push(TypeWork.PushOutcome(annotation.span, ok_optional, err_optional))
+                    work.push(TypeWork.Target(scope, err_target, bindings, depth, alias_rhs))
+                    work.push(TypeWork.Target(scope, ok_target, bindings, depth, alias_rhs))
+                } else if annotation.kind.is(NodeKind.TypeArray) && annotation.children.end - annotation.children.begin == 2u32 {
+                    let substitutions = if let TypeBindings.Local(index) = bindings { read environments[index].substitutions }
+                        else if let TypeBindings.Outer = bindings { read outer } else { read empty_bindings }
+                    values.push(try array_pointee(sources, declarations, package_mounts, libraries, mut registry, scope, annotation, substitutions))
                 } else if annotation.kind.is(NodeKind.TypeTuple) {
                     work.push(TypeWork.Tuple(scope, annotation))
                     var position = annotation.children.end
@@ -560,7 +598,7 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                         let member = node(parsed, parsed.children[position as usize])
                         if member.kind.is(NodeKind.TypeOutcome) {
                             let arguments = node(parsed, child(parsed, member, 1u32))
-                            if arguments.children.end - arguments.children.begin != 2u32 { throw unsupported(member.span) }
+                            if arguments.children.end - arguments.children.begin != 2u32 { throw unsupported_reason(member.span, CheckReason.UnsupportedEffectPayload) }
                             let ok_raw = try generic_type_argument(parsed, child(parsed, arguments, 0u32))
                             let err_raw = try generic_type_argument(parsed, child(parsed, arguments, 1u32))
                             let ok_opt = ok_raw.kind.is(NodeKind.TypeOptional)
@@ -649,20 +687,20 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                         throw CheckError(CheckPhase.Limit, annotation.span, "generic type expansion limit exceeded")
                     }
                     let base = node(parsed, child(parsed, annotation, 0u32))
-                    if !base.kind.is(NodeKind.TypeName) { throw unsupported(base.span) }
+                    if !base.kind.is(NodeKind.TypeName) { throw unsupported_reason(base.span, CheckReason.UnsupportedTypeApplication) }
                     let present(target) = try annotation_nominal(sources, declarations, package_mounts,
                         libraries, scope, base) else {
                         if alias_rhs {
                             throw CheckError(CheckPhase.Name, alias_declaration_span(sources, declarations, work, base.span),
                                 "unresolved type alias target")
                         }
-                        throw unsupported(base.span)
+                        throw unsupported_reason(base.span, CheckReason.UnsupportedTypeApplication)
                     }
                     if let NominalType.Alias(alias_id) = target {
                         // A generic alias: its target, read in the alias's module, with each type
                         // parameter bound to the written argument; region arguments are skipped.
                         let present(alias_parameters) = super.nominal_types.generic_alias_parameters(sources, declarations, alias_id) else {
-                            throw unsupported(base.span)
+                            throw unsupported_reason(base.span, CheckReason.UnsupportedTypeApplication)
                         }
                         let actuals = node(parsed, child(parsed, annotation, 1u32))
                         let alias_source = source_file(sources, alias_id.module_index)
@@ -710,7 +748,7 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                                     }
                                     if is_slice { registry.store.identity_slice(resolved) } else { registry.store.identity_named(resolved) }
                                 }
-                            if argument.is_unknown() { throw unsupported(actual.span) }
+                            if argument.is_unknown() { throw unsupported_reason(actual.span, CheckReason.UnsupportedTypeBinding) }
                             let parameter_name = try name(alias_source.bytes.as_slice(), alias_parsed, node(alias_parsed, child(alias_parsed, parameter, 0u32)))
                             let _ = substitutions.insert(take parameter_name, argument)
                         }
@@ -734,7 +772,7 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                                 values.push(Pointee.Product(origin))
                                 continue
                             }
-                            if header.parameters.is_empty() || header.c_layout { throw unsupported(base.span) }
+                            if header.parameters.is_empty() || header.c_layout { throw unsupported_reason(base.span, CheckReason.UnsupportedTypeApplication) }
                             (origin, false, header.parameters.len())
                         },
                         NominalType.Enumeration(origin) => {
@@ -743,10 +781,10 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                                 values.push(Pointee.Enumeration(origin))
                                 continue
                             }
-                            if header.parameters.is_empty() { throw unsupported(base.span) }
+                            if header.parameters.is_empty() { throw unsupported_reason(base.span, CheckReason.UnsupportedTypeApplication) }
                             (ProductId(origin.module_index, origin.index), true, header.parameters.len())
                         },
-                        _ => { throw unsupported(base.span) }
+                        _ => { throw unsupported_reason(base.span, CheckReason.UnsupportedTypeApplication) }
                     }
                     let actuals = node(parsed, child(parsed, annotation, 1u32))
                     var supplied_count = 0usize
@@ -774,7 +812,7 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                             } else { none }
                         }
                         if let present(value) = binding {
-                            let present(ty) = registry.store.identity_pointee(value) else { throw unsupported(annotation.span) }
+                            let present(ty) = registry.store.identity_pointee(value) else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedTypeBinding) }
                             values.push(ty)
                             continue
                         }
@@ -791,7 +829,7 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                             throw CheckError(CheckPhase.Name, alias_declaration_span(sources, declarations, work, annotation.span),
                                 "unresolved type alias target")
                         }
-                        throw unsupported(annotation.span)
+                        throw unsupported_reason(annotation.span, CheckReason.UnsupportedTypeApplication)
                     }
                     if let NominalType.Alias(id) = target {
                         if super.nominal_types.generic_alias_parameters(sources, declarations, id).is_present() {
@@ -861,10 +899,10 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                             capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
                                 mut applications, outer, TypeWork.Target(scope, inner_node, bindings, depth + 1usize, false))
                         }
-                        let success(payload) = resolved else { throw unsupported(annotation.span) }
+                        let success(payload) = resolved else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedTypePointer) }
                         pointer_identity(sources, declarations, libraries, mut registry, access, payload)
                     }
-                    if tid.is_unknown() { throw unsupported(annotation.span) }
+                    if tid.is_unknown() { throw unsupported_reason(annotation.span, CheckReason.UnsupportedTypePointer) }
                     values.push(Pointee.Store(tid))
                 } else {
                     values.push(try product_pointee(sources, declarations, package_mounts, libraries, scope, none, annotation))
@@ -873,6 +911,13 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
             TypeWork.PushOptional(span) => {
                 let value = values.pop().or_panic()
                 values.push(Pointee.Optional(try optional_payload_from_pointee(mut registry.store, value, span)))
+            },
+            TypeWork.PushOutcome(span, ok_optional, err_optional) => {
+                let err = values.pop().or_panic()
+                let ok = values.pop().or_panic()
+                let ok_payload = try effect_payload_from_pointee(mut registry.store, ok, ok_optional, span)
+                let err_payload = try effect_payload_from_pointee(mut registry.store, err, err_optional, span)
+                values.push(Pointee.Store(registry.store.outcome_data(OutcomeType(ok_payload, err_payload)).id()))
             },
             TypeWork.PushTuplePointee => {
                 let value = values.pop().or_panic()
@@ -886,7 +931,7 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
             TypeWork.PushTuplePointer(access) => {
                 let value = values.pop().or_panic()
                 let tid = pointer_identity(sources, declarations, libraries, mut registry, access, value)
-                if tid.is_unknown() { throw unsupported(Span(0u32, 0u32, 0u32)) }
+                if tid.is_unknown() { throw unsupported_reason(Span(0u32, 0u32, 0u32), CheckReason.UnsupportedTypePointer) }
                 tuple_components.push(tid)
             },
             TypeWork.PushTupleText => {
@@ -898,8 +943,8 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
             TypeWork.FinishTupleOutcome(span, ok_opt, err_opt) => {
                 let err_pointee = values.pop().or_panic()
                 let ok_pointee = values.pop().or_panic()
-                let ok = try effect_payload_from_pointee(ok_pointee, ok_opt, span)
-                let err = try effect_payload_from_pointee(err_pointee, err_opt, span)
+                let ok = try effect_payload_from_pointee(mut registry.store, ok_pointee, ok_opt, span)
+                let err = try effect_payload_from_pointee(mut registry.store, err_pointee, err_opt, span)
                 tuple_components.push(registry.store.outcome_data(OutcomeType(ok, err)).id())
             },
             TypeWork.Tuple(scope, tuple) => {
@@ -1007,10 +1052,10 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                                     capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
                                         mut applications, outer, TypeWork.Target(frame.scope, inner_node, frame.bindings, frame.depth + 1usize, false))
                                 }
-                                let success(payload) = resolved else { throw unsupported(actual.span) }
+                                let success(payload) = resolved else { throw unsupported_reason(actual.span, CheckReason.UnsupportedTypePointer) }
                                 pointer_identity(sources, declarations, libraries, mut registry, access, payload)
                             }
-                            if tid.is_unknown() { throw unsupported(actual.span) }
+                            if tid.is_unknown() { throw unsupported_reason(actual.span, CheckReason.UnsupportedTypePointer) }
                             work.push(TypeWork.Bind(frame, present(TypeIdentity.Store(tid))))
                         } else if byte_slice_annotation(source.bytes.as_slice(), parsed, actual) ||
                             actual.kind.is(NodeKind.TypeSlice) {
@@ -1028,8 +1073,8 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                                     capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
                                         mut applications, outer, TypeWork.Target(frame.scope, elem, frame.bindings, frame.depth, false))
                                 }
-                                let success(found) = resolved else { throw unsupported(actual.span) }
-                                if SliceElement.from_pointee(found).is_none() { throw unsupported(actual.span) }
+                                let success(found) = resolved else { throw unsupported_reason(actual.span, CheckReason.UnsupportedTypeBinding) }
+                                if SliceElement.from_pointee(found).is_none() { throw unsupported_reason(actual.span, CheckReason.UnsupportedTypeBinding) }
                                 element = found
                             }
                             work.push(TypeWork.Bind(frame, present(registry.store.identity_slice(element))))
@@ -1101,7 +1146,7 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
             },
             TypeWork.BindPointer(frame, access) => {
                 let tid = pointer_identity(sources, declarations, libraries, mut registry, access, values.pop().or_panic())
-                if tid.is_unknown() { throw unsupported(frame.actuals.span) }
+                if tid.is_unknown() { throw unsupported_reason(frame.actuals.span, CheckReason.UnsupportedTypePointer) }
                 let argument = TypeIdentity.Store(tid)
                 let stored = argument
                 let parameter = if frame.is_enum {

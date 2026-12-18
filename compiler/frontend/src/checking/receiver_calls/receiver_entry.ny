@@ -4,7 +4,7 @@ import core.text.Text
 import nylon_foundation.Span
 import nylon_syntax.{ NodeId, NodeKind, SyntaxNode }
 import nylon_types.{ DataType, EnumId, Pointee, Scalar, TypeIdentity }
-import super.super.super.{ Binding, CheckError, CheckPhase, ConstantType, Context, Body, Fact, FunctionId, InherentOwner, IntegerMethod, MutArgument, NominalType, ProductDemand, ValueType, checked_fact, checked_place, child, constant_target, consuming_operand, declared_module, enumeration, expression, field_value_base, inherent_instance_target, inherent_method_declaration, loan_place, module_target, name, node, operator_span, raw_witness_call, record_read_wrappers, scalar_witness_method, source_file, specialize_typed_call, take_owned_place, ungroup, unsupported }
+import super.super.super.{ Binding, CheckError, CheckPhase, CheckReason, ConstantType, Context, Body, Fact, FunctionId, InherentOwner, IntegerMethod, MutArgument, NominalType, ProductDemand, ValueType, checked_fact, checked_place, child, constant_target, consuming_operand, declared_module, enumeration, expression, field_value_base, inherent_instance_target, inherent_method_declaration, loan_place, module_target, name, node, operator_span, raw_witness_call, record_read_wrappers, scalar_witness_method, source_file, specialize_typed_call, take_owned_place, ungroup, unsupported_reason }
 import super.super.patterns.branch_joining.{ coerce_placeholder_value }
 import super.super.patterns.arm_bindings.{ enum_owner }
 import super.super.loans.LoanMode
@@ -31,15 +31,15 @@ internal fn partition_predicate<region r>(read context: Context<region r>, argum
     }
     let closure = node(parsed, ungroup(parsed, child(parsed, arguments, 0u32)))
     if !closure.kind.is(NodeKind.Closure) || closure.children.end - closure.children.begin != 3u32 {
-        throw unsupported(closure.span)
+        throw unsupported_reason(closure.span, CheckReason.UnsupportedPartitionPredicate)
     }
     let inputs = node(parsed, child(parsed, closure, 0u32))
-    if inputs.children.end - inputs.children.begin != 1u32 { throw unsupported(inputs.span) }
+    if inputs.children.end - inputs.children.begin != 1u32 { throw unsupported_reason(inputs.span, CheckReason.UnsupportedPartitionPredicate) }
     let parameter = node(parsed, child(parsed, inputs, 0u32))
-    let present(operation) = parameter.operation else { throw unsupported(parameter.span) }
+    let present(operation) = parameter.operation else { throw unsupported_reason(parameter.span, CheckReason.UnsupportedPartitionPredicate) }
     let mode = parsed.tokens[operation as usize].span
     if read bytes[mode.begin as usize..mode.end as usize] != b"read" ||
-        parameter.children.end - parameter.children.begin != 2u32 { throw unsupported(parameter.span) }
+        parameter.children.end - parameter.children.begin != 2u32 { throw unsupported_reason(parameter.span, CheckReason.UnsupportedPartitionPredicate) }
     let annotation = node(parsed, child(parsed, parameter, 1u32))
     let matches = if annotation.kind.is(NodeKind.TypeTuple), let Pointee.Product(product) = element {
         let header = read context.declarations[product.module_index].products[product.index]
@@ -72,7 +72,7 @@ internal fn partition_predicate<region r>(read context: Context<region r>, argum
                     store.byte_slice_pointer_of(DataType.Store(id)).is_none() &&
                     !store.is_text_data(DataType.Store(id)) && !store.is_callable(id) {
                     Pointee.Store(id)
-                } else { throw unsupported(field.span) }
+                } else { throw unsupported_reason(field.span, CheckReason.UnsupportedPatternType) }
                 matches = matches && actual.identity_key() == expected.identity_key()
             }
             matches
@@ -91,16 +91,16 @@ internal fn partition_predicate<region r>(read context: Context<region r>, argum
     }
     let block = node(parsed, child(parsed, closure, 2u32))
     if !block.kind.is(NodeKind.Block) || block.children.end - block.children.begin != 1u32 {
-        throw unsupported(block.span)
+        throw unsupported_reason(block.span, CheckReason.UnsupportedPartitionPredicate)
     }
     let predicate = child(parsed, block, 0u32)
     var pending = alloc.vec.from_array([predicate])
     while let present(id) = pending.pop() {
         let part = node(parsed, id)
-        if part.semicolon { throw unsupported(part.span) }
+        if part.semicolon { throw unsupported_reason(part.span, CheckReason.UnsupportedPartitionPredicate) }
         match part.kind {
             NodeKind.Name | NodeKind.Field | NodeKind.Group | NodeKind.Integer | NodeKind.Boolean | NodeKind.Binary => {},
-            _ => { throw unsupported(part.span) }
+            _ => { throw unsupported_reason(part.span, CheckReason.UnsupportedPartitionPredicate) }
         }
         for position in part.children.begin..part.children.end {
             let nested = parsed.children[position as usize]
@@ -229,7 +229,7 @@ fn inferred_enum_owner<region r>(read context: Context<region r>, mut body: Body
         }
     }
     body.product_demand = present(ProductDemand.MultiGenericEnum(context.owner.module_index, origin, take wanted, span))
-    throw unsupported(span)
+    throw unsupported_reason(span, CheckReason.GenericApplicationDemand)
 }
 
 internal fn check_receiver_call<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode,
@@ -282,7 +282,7 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
                         present(FunctionId(d.module_index, fi))
                     } else {
                         body.product_demand = present(ProductDemand.GenericMethod(map_prod, b"or_insert".to_vec(), callee.span))
-                        throw unsupported(callee.span)
+                        throw unsupported_reason(callee.span, CheckReason.GenericMethodDemand)
                     }
                     let res = if vv.is_present() {
                         if let present(t) = target_opt {
@@ -308,7 +308,8 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
     let atomic_method = spelling == b"load" || spelling == b"store" || spelling == b"swap" ||
         spelling == b"fetch_add" || spelling == b"fetch_sub" || spelling == b"fetch_not" || spelling == b"as_ptr" ||
         spelling == b"compare_exchange" || spelling == b"compare_exchange_weak" || scalar_atomic_mask_op(spelling).is_present()
-    let static_receiver = if !is_local_receiver && (spelling == b"load" || spelling == b"compare_exchange") && receiver_node.kind.is(NodeKind.Name) {
+    let static_receiver = if !is_local_receiver && (spelling == b"load" || spelling == b"store" || spelling == b"swap" ||
+        spelling == b"compare_exchange" || spelling == b"compare_exchange_weak" || scalar_atomic_mask_op(spelling).is_present()) && receiver_node.kind.is(NodeKind.Name) {
         if let present(constant) = try constant_target(context, context.owner.module_index,
             try name(bytes, parsed, receiver_node), receiver_node.span),
             let ConstantType.StaticAtomic(_, _) = context.constants[constant].ty { true } else { false }
@@ -352,7 +353,7 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
         context.declarations[owner.module_index].enumerations[owner.index].variant_indices.contains_key(try name(bytes, parsed, member)) {
         let enumeration = read context.declarations[owner.module_index].enumerations[owner.index]
         if !enumeration.has_payloads || (!enumeration.copyable && !enumeration.value_eligible && enumeration.payload_layout.is_none()) {
-            throw unsupported(callee.span)
+            throw unsupported_reason(callee.span, CheckReason.UnsupportedReceiverShape)
         }
         let present(ordinal) = enumeration.variant_indices.get(try name(bytes, parsed, member)) else {
             throw CheckError(CheckPhase.Name, member.span, "unknown enum variant")
@@ -609,7 +610,7 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
             }
             if taking && value_is_owned(context, input) && placed.is_present() {
                 let moved = try take_owned_place(context, mut body, base, base, reachable, true)
-                if moved.is_none() { throw unsupported(receiver_node.span) }
+                if moved.is_none() { throw unsupported_reason(receiver_node.span, CheckReason.UnsupportedReceiverMove) }
             } else if let present(place) = placed.as_view() {
                 try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Shared, false)
             }
@@ -627,7 +628,7 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
                     if explicit.is_present() { throw CheckError(CheckPhase.Ownership, receiver_node.span, "consuming enum method requires an owned receiver") }
                     if value_is_owned(context, input) && placed.is_present() {
                         let moved = try take_owned_place(context, mut body, base, base, reachable, true)
-                        if moved.is_none() { throw unsupported(receiver_node.span) }
+                        if moved.is_none() { throw unsupported_reason(receiver_node.span, CheckReason.UnsupportedReceiverMove) }
                     }
                 } else if let present(place) = placed.as_view() {
                     try loan_place(mut body, place, base, operand, receiver_node.span, reachable, LoanMode.Shared, false)
@@ -641,7 +642,7 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
             if target.is_none() && has_generic_enum_extension_member(context.types.store, context.sources, context.declarations,
                 context.package_mounts, context.libraries, enumeration, try name(bytes, parsed, member)) {
                 body.product_demand = present(ProductDemand.GenericEnumMethod(enumeration, try name(bytes, parsed, member), callee.span))
-                throw unsupported(callee.span)
+                throw unsupported_reason(callee.span, CheckReason.GenericMethodDemand)
             }
         } else if !body.required_constant && spelling == b"cmp" && arguments.children.end - arguments.children.begin == 1u32,
             let present(enumeration) = enum_input,
@@ -732,7 +733,7 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
             }
             instance = present(target)
         } else if explicit.is_present() {
-            throw unsupported(receiver_node.span)
+            throw unsupported_reason(receiver_node.span, CheckReason.UnsupportedReceiverAccess)
         } else {
             let attempt = capture check_non_nominal_receiver(context, mut body, item, id, callee, path, arguments,
                 member, receiver_node, receiver_id, operand, placed, input, reachable,
@@ -752,7 +753,7 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
                         if has_generic_scalar_member(context.types.store, context.sources, context.declarations,
                             context.package_mounts, context.libraries, scalar, member_name.as_slice().to_vec()) {
                             body.product_demand = present(ProductDemand.GenericScalarMethod(scalar, member_name, callee.span))
-                            throw unsupported(callee.span)
+                            throw unsupported_reason(callee.span, CheckReason.GenericMethodDemand)
                         }
                     }
                     throw problem

@@ -489,6 +489,23 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
         builder.emit_value(Operation.StaticAddress(StaticId(index)), builder.types.read_atomic_pointer(scalar), span)
         return
     }
+    if let present(Binding.StaticAggregate(index)) = fact.binding {
+        if item.kind.is(NodeKind.Assign) { return }
+        if item.kind.is(NodeKind.Field) {
+            let parent = try storage_place(mut builder, source, parsed, checked, expressions, signature, id)
+            let value = try builder.load(parent, span)
+            builder.values.push(value)
+            return
+        }
+        let present(value) = value_type(mut builder.types, fact) else { throw LoweringError.Inconsistent(span) }
+        let present(place) = builder.types.as_place(value) else { throw LoweringError.Inconsistent(span) }
+        builder.emit_value(Operation.StaticAddress(StaticId(index)), place, span)
+        if !item.kind.is(NodeKind.Name) { return }
+        let address = try builder.pop_value(span)
+        let loaded = try builder.load(address, span)
+        builder.values.push(loaded)
+        return
+    }
     if let present(Binding.OptionalCellArgument(source, payload)) = fact.binding {
         optional_cell_address(mut builder, source, payload, span)
         return
@@ -536,7 +553,7 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
             builder.work.push(Work.Evaluate(child(parsed, item, 0usize)))
         },
         NodeKind.Assembly => {
-            let success(spec) = take capture frontend.assembly.describe(source, item) else {
+            let success(spec) = take capture frontend.assembly.describe(source, item, false, builder.types.target()) else {
                 throw LoweringError.Inconsistent(span)
             }
             builder.work.push(Work.Assembly(id))

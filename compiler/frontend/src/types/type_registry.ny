@@ -15,11 +15,11 @@ import nylon_types.store.store.TypeStore;
 import nylon_types.store.numeric.builtin_type;
 import super.super.generics.seed_generics;
 import super.super.interface_solving.interfaces;
-import super.super.{ CheckError, CheckPhase, Declarations, NominalType, SourceModule, child, name, node, source_file, unsupported };
+import super.super.{ CheckError, CheckPhase, CheckReason, Declarations, NominalType, SourceModule, child, name, node, source_file, unsupported_reason };
 import super.super.resolution.imports.import_scope;
 import super.super.resolution.name_lookup.declared_module;
 import super.super.resolution.intrinsics.operator_span;
-import super.nominal_types.{ annotation_nominal, generic_alias_parameters, product_member };
+import super.nominal_types.{ annotation_nominal, enum_layout, generic_alias_parameters, product_member };
 
 // One generic environment: written names of type and const parameters with their store identities.
 pub type TypeScope { names: List<List<u8>>; types: List<TypeId>; bounds: List<(TypeId, interfaces.InterfaceId)> }
@@ -70,9 +70,13 @@ pub type TypeRegistry {
 
 extend TypeRegistry {
     pub static fn new(modules: usize): TypeRegistry {
+        TypeRegistry.for_target(modules, nylon_types.target.hosted_target())
+    }
+
+    pub static fn for_target(modules: usize, target: nylon_types.target.Target): TypeRegistry {
         var annotations = List<Map<u32, TypeId>>()
         for _ in 0usize..modules { annotations.push(Map<u32, TypeId>()) }
-        var store = TypeStore.new()
+        var store = TypeStore.for_target(target)
         store.intern_generic_params()
         TypeRegistry(take store, Map<(usize, usize), TypeId>(), Map<(usize, usize), TypeId>(),
             Map<(usize, usize), u32>(), take annotations, Map<(usize, usize), List<TypeId>>(),
@@ -174,6 +178,39 @@ pub fn declare_nominals(read sources: List<SourceModule>, read declarations: Lis
             if header.application.is_present() { continue }
             let ty = registry.store.declare_product(canonical_name(sources, owner, header.name.as_slice()), header.copyable,
                 AggregateKind.Enumeration)
+            let source = source_file(sources, owner)
+            let item = node(source.syntax, header.declaration)
+            var explicit_discriminant = false
+            for position in item.children.begin..item.children.end {
+                let variant = node(source.syntax, source.syntax.children[position as usize])
+                if !variant.kind.is(NodeKind.VariantDeclaration) || variant.children.begin == variant.children.end { continue }
+                if node(source.syntax, source.syntax.children[(variant.children.end - 1u32) as usize]).kind.is(NodeKind.DefaultValue) {
+                    explicit_discriminant = true
+                }
+            }
+            if let success((c, tag, transparent)) = capture enum_layout(source.bytes.as_slice(), source.syntax,
+                item, item.children.end - item.children.begin) {
+                if c || tag.is_present() || transparent || explicit_discriminant {
+                    var layout = nylon_types.store.records.ProductLayout.new()
+                    if c { layout.kind = LayoutKind.C }
+                    else if transparent { layout.kind = LayoutKind.Transparent }
+                    else if tag.is_present() { layout.kind = LayoutKind.Integer }
+                    if let present(span) = tag {
+                        if let present(scalar) = super.super.integers.integer_type(read source.bytes[span.begin as usize..span.end as usize]) {
+                            layout.tag = scalar_type(scalar)
+                        }
+                    }
+                    for variant in header.variants.as_slice() {
+                        let tag = if let present(tag) = header.representation.tag() { tag } else { Scalar.I32 }
+                        let bits = variant.discriminant_bits
+                        let negative = tag.is_signed() && bits > (tag.integer_mask() >> 1u32)
+                        let magnitude = if negative { tag.integer_mask() - bits + 1u128 } else { bits }
+                        layout.discriminants.push(nylon_types.store.records.NumericLiteral(magnitude as u64, (magnitude >> 64u32) as u64,
+                            List<u8>(), negative, none))
+                    }
+                    registry.store.set_product_layout(ty, take layout)
+                }
+            }
             { let copied0 = ty; let _ = registry.enumerations.insert((owner, index), copied0) }
             registry.store.register_native_enumeration(EnumId(owner, index), ty)
             var parameters = List<TypeId>()
@@ -249,16 +286,25 @@ pub fn define_nominals(read sources: List<SourceModule>, read declarations: List
                 var ordinal = 0usize
                 for position in variant.fields.begin..variant.fields.end {
                     let payload = node(parsed, parsed.children[position as usize])
-                    let payload_type = match capture resolve_type(sources, declarations, package_mounts, libraries, mut registry, owner, scope, payload) {
-                        success(ty) => ty,
-                        failure(_) => TypeId.unknown()
+                    let named = payload.kind.is(NodeKind.Members)
+                    let count = if named { (payload.children.end - payload.children.begin) as usize } else { 1usize }
+                    for index in 0usize..count {
+                        let (spelling, annotation) = if named {
+                            let member = node(parsed, child(parsed, payload, index as u32))
+                            let (spelling, annotation, _) = try product_member(bytes, parsed, member)
+                            (spelling, annotation)
+                        } else { (ordinal_text(ordinal), payload) }
+                        let payload_type = match capture resolve_type(sources, declarations, package_mounts, libraries, mut registry, owner, scope, annotation) {
+                            success(ty) => ty,
+                            failure(_) => TypeId.unknown()
+                        }
+                        members.push(fields.len() as u32)
+                        var field_name = variant.name.as_slice().to_vec()
+                        append(mut field_name, b".")
+                        append(mut field_name, spelling.as_slice())
+                        fields.push(TypeField(take field_name, payload_type))
+                        ordinal += 1usize
                     }
-                    members.push(fields.len() as u32)
-                    var field_name = variant.name.as_slice().to_vec()
-                    append(mut field_name, b".")
-                    append(mut field_name, ordinal_text(ordinal).as_slice())
-                    fields.push(TypeField(take field_name, payload_type))
-                    ordinal += 1usize
                 }
                 variants.push(VariantType(variant.name.as_slice().to_vec(), take members))
             }
@@ -803,7 +849,7 @@ fn library_product(read sources: List<SourceModule>, read declarations: List<Dec
         throw CheckError(CheckPhase.Name, span, "owner types require the alloc library")
     }
     let NominalType.Product(origin) = *found else { throw CheckError(CheckPhase.Name, span, "owner types require the alloc library") }
-    let present(ty) = registry.product_type(origin) else { throw unsupported(span) }
+    let present(ty) = registry.product_type(origin) else { throw unsupported_reason(span, CheckReason.MissingNominalTypeIdentity) }
     ty
 }
 
@@ -874,11 +920,11 @@ fn erased_interface(read sources: List<SourceModule>, read declarations: List<De
         path = node(parsed, child(parsed, bound, 0u32))
         arguments = present(node(parsed, child(parsed, bound, 1u32)))
     }
-    if !path.kind.is(NodeKind.TypeName) { throw unsupported(bound.span) }
+    if !path.kind.is(NodeKind.TypeName) { throw unsupported_reason(bound.span, CheckReason.InvalidErasedInterface) }
     let present(NominalType.Interface(contract)) = try annotation_nominal(sources, declarations, mounts, libraries, owner, path) else {
         throw CheckError(CheckPhase.Type, bound.span, "unknown interface bound")
     }
-    let present(number) = registry.interface_numbers.get((contract.module_index, contract.index)) else { throw unsupported(bound.span) }
+    let present(number) = registry.interface_numbers.get((contract.module_index, contract.index)) else { throw unsupported_reason(bound.span, CheckReason.InvalidErasedInterface) }
     let written_name = declarations[contract.module_index].interfaces.declaration_name(contract.index)
     var descriptor = ErasedType.new(canonical_name(sources, contract.module_index, written_name.as_slice()), *number)
     if let present(list) = arguments {
@@ -1051,7 +1097,7 @@ pub fn resolve_type(read sources: List<SourceModule>, read declarations: List<De
                 },
                 NominalType.Alias(alias_id) => {
                     // A generic alias: its target with each type parameter bound to the written argument.
-                    let present(alias_parameters) = generic_alias_parameters(sources, declarations, alias_id) else { throw unsupported(item.span) }
+                    let present(alias_parameters) = generic_alias_parameters(sources, declarations, alias_id) else { throw unsupported_reason(item.span, CheckReason.InvalidGenericAliasApplication) }
                     let no_params = List<TypeId>()
                     let written = try argument_types(sources, declarations, mounts, libraries, mut registry, owner, scope, arguments, no_params.as_slice())
                     let definition = source_file(sources, alias_id.module_index)
@@ -1075,7 +1121,7 @@ pub fn resolve_type(read sources: List<SourceModule>, read declarations: List<De
                     let target_node = node(alias_parsed, declarations[alias_id.module_index].aliases[alias_id.index].target)
                     return try resolve_type(sources, declarations, mounts, libraries, mut registry, alias_id.module_index, alias_scope, target_node)
                 },
-                _ => { throw unsupported(item.span) }
+                _ => { throw unsupported_reason(item.span, CheckReason.UnsupportedTypeApplication) }
             }
         },
         NodeKind.TypeName => {
@@ -1143,7 +1189,7 @@ pub fn resolve_type(read sources: List<SourceModule>, read declarations: List<De
                 }
             }
         },
-        _ => { throw unsupported(item.span) }
+        _ => { throw unsupported_reason(item.span, CheckReason.UnsupportedTypeNode) }
     }
 }
 
@@ -1183,9 +1229,9 @@ fn callable_annotation(read sources: List<SourceModule>, read declarations: List
         }
         break
     }
-    if cursor + 2u32 > item.children.end { throw unsupported(item.span) }
+    if cursor + 2u32 > item.children.end { throw unsupported_reason(item.span, CheckReason.InvalidCallableAnnotation) }
     let inputs = node(parsed, parsed.children[cursor as usize])
-    if !inputs.kind.is(NodeKind.TypeParameters) { throw unsupported(inputs.span) }
+    if !inputs.kind.is(NodeKind.TypeParameters) { throw unsupported_reason(inputs.span, CheckReason.InvalidCallableAnnotation) }
     for position in inputs.children.begin..inputs.children.end {
         let input = node(parsed, parsed.children[position as usize])
         if input.kind.is(NodeKind.TypeVariadic) { descriptor.variadic = true; continue }

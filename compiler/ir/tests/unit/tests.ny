@@ -240,12 +240,42 @@ fn reject_invalid_scalar_storage_operands(): Unit {
         let blocks = alloc.vec.from_array([Block(List<DataType>(), take instructions, Terminator.Return(0usize), span)])
         let functions = alloc.vec.from_array([Function(List<DataType>(), scalar, take blocks, span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
         let module_ir = Module(take functions, List<Product?>(), List<Enumeration?>())
-        let statics = alloc.vec.from_array([StaticStorage(nylon_types.StaticInitializer.Scalar(Scalar.I32, 0u128), span)])
+        let statics = alloc.vec.from_array([StaticStorage(nylon_types.StaticInitializer.Scalar(Scalar.I32, 0u128), span, List<(Scalar, u128)>())])
         let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none,
             List<nylon_types.CallableSignature>(), List<StaticArray>(), take statics, List<nylon_types.ErasedShape>(), take store)) else {
             core.panic.panic("verifier admitted invalid scalar storage operands")
         }
         let Violation.Operand = error.violation else { core.panic.panic("incorrect storage operand diagnostic") }
+    }
+}
+
+@test
+fn aggregate_static_unit_fields_must_have_zero_bits(): Unit throws InvalidIr {
+    let span = Span(1, 2, 3)
+    let id = ProductId(0usize, 0usize)
+    for mode in 0usize..3usize {
+        var store = nylon_types.TypeStore.new()
+        let tid = store.declare_product(b"Flag".to_vec(), true)
+        store.register_native_product(id, tid)
+        store.define_product(tid, alloc.vec.from_array([
+            nylon_types.store.records.TypeField.named(b"completed", TypeId.unit()),
+            nylon_types.store.records.TypeField.named(b"enabled", TypeId.bool())
+        ]))
+        let fields = alloc.vec.from_array([DataType.from_scalar(Scalar.Unit), DataType.from_scalar(Scalar.Bool)])
+        let products = alloc.vec.from_array([present(Product(take fields, span, false, none, true, none))])
+        let modules = alloc.vec.from_array([Module(List<Function>(), take products, List<Enumeration?>())])
+        var values = alloc.vec.from_array([(Scalar.Unit, if mode == 1usize { 1u128 } else { 0u128 })])
+        if mode != 2usize { values.push((Scalar.Bool, 1u128)) }
+        let statics = alloc.vec.from_array([StaticStorage(nylon_types.StaticInitializer.Aggregate(DataType.Store(tid)), span, take values)])
+        let result = capture verify(Program(take modules, none, List<CallableSignature>(), List<StaticArray>(),
+            take statics, List<nylon_types.ErasedShape>(), take store))
+        if mode == 0usize {
+            if let failure(error) = result { throw error }
+        } else {
+            let failure(error) = result else { panic("verifier admitted invalid aggregate static storage") }
+            let Violation.Operand = error.violation else { panic("incorrect aggregate static diagnostic") }
+            assert(error.span.begin == span.begin, "aggregate static diagnostic must retain its source")
+        }
     }
 }
 
@@ -273,7 +303,7 @@ fn reject_forged_atomic_operands(): Unit {
         let functions = alloc.vec.from_array([Function(List<DataType>(), DataType.from_scalar(Scalar.I32), take blocks,
             span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
         let modules = alloc.vec.from_array([Module(take functions, List<Product?>(), List<Enumeration?>())])
-        let statics = alloc.vec.from_array([StaticStorage(nylon_types.StaticInitializer.AtomicNull(Scalar.U8), span)])
+        let statics = alloc.vec.from_array([StaticStorage(nylon_types.StaticInitializer.AtomicNull(Scalar.U8), span, List<(Scalar, u128)>())])
         let failure(error) = capture verify(Program(take modules, none, List<CallableSignature>(),
             List<StaticArray>(), take statics, List<nylon_types.ErasedShape>(), take store)) else { panic("verifier admitted invalid atomic storage operands") }
         let Violation.Operand = error.violation else { panic("incorrect atomic storage operand diagnostic") }
@@ -560,6 +590,24 @@ fn reject_forward_value(): Unit {
     let Violation.Operand = error.violation else { core.panic.panic("incorrect IR rejection reason") }
     assert(error.span.source == 1 && error.span.begin == 2,
         "invalid operand lost its reason or source position")
+}
+
+@test
+fn global_callable_and_missing_entry_have_no_source(): Unit {
+    let contracts = alloc.vec.from_array([CallableSignature(List<DataType>(), DataType.from_scalar(Scalar.Never),
+        none, none, false, false, false)])
+    let failure(contract) = capture verify(Program(List<Module>(), none, take contracts, List<StaticArray>(),
+        List<StaticStorage>(), List<nylon_types.ErasedShape>(), nylon_types.TypeStore.new())) else {
+        panic("verifier admitted a Never callable result")
+    }
+    assert(contract.violation as u32 == Violation.CallTarget as u32 && !contract.span.has_source(),
+        "global callable failure must not point at source zero")
+    let failure(entry) = capture verify(Program(List<Module>(), present(FunctionId(0usize, 0usize)), List<CallableSignature>(),
+        List<StaticArray>(), List<StaticStorage>(), List<nylon_types.ErasedShape>(), nylon_types.TypeStore.new())) else {
+        panic("verifier admitted a missing entry")
+    }
+    assert(entry.violation as u32 == Violation.Entry as u32 && !entry.span.has_source(),
+        "missing entry must not point at source zero")
 }
 
 @test
@@ -1697,7 +1745,7 @@ fn optional_cell_consumes_its_replacement_and_projects_read_or_mut(): Unit throw
             false, false, none, none, none, alloc.vec.from_array([owner]))])
         let products = alloc.vec.from_array([present(Product(alloc.vec.from_array([scalar]), span, false, none, false, none))])
         let modules = alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())])
-        let statics = alloc.vec.from_array([StaticStorage(nylon_types.StaticInitializer.EmptyOptionalCell(id), span)])
+        let statics = alloc.vec.from_array([StaticStorage(nylon_types.StaticInitializer.EmptyOptionalCell(id), span, List<(Scalar, u128)>())])
         let result = capture verify(Program(take modules, none, List<CallableSignature>(), List<StaticArray>(), take statics, List<nylon_types.ErasedShape>(), take store))
         match take result {
             success(_) => { if mode == 1u32 { core.panic.panic("verifier admitted reuse of a consumed optional cell replacement") } },

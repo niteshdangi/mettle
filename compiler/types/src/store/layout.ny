@@ -3,7 +3,7 @@
 import alloc.hash_map.Map
 import alloc.vec.List
 import super.records.{ AggregateKind, LayoutKind, ParameterMode, PointerMetadata, TypeId }
-import super.numeric.{ integer_width, is_floating, is_integer, is_numeric }
+import super.numeric.{ integer_width_on, is_floating, is_integer, is_numeric }
 import super.store.TypeStore
 
 pub type ObjectLayout { pub size: u64; pub alignment: u64; pub fields: List<u64>; pub unaligned: bool }
@@ -71,9 +71,11 @@ extend<region r> LayoutWalk<region r> {
     mut fn visit(current: TypeId): ObjectLayout? {
         if let present(found) = self.summaries.get(current.index) { return present(found.duplicate()) }
         let types = self.types
+        let pointer_size = (types.pointer_bits / 8u32) as u64
+        let pointer_alignment = types.pointer_alignment
         var result = ObjectLayout.new()
         if is_integer(current) || current.same(TypeId.char()) || current.same(TypeId.bool()) {
-            let bytes = (integer_width(current) / 8u32) as u64
+            let bytes = (integer_width_on(current, types.pointer_bits) / 8u32) as u64
             result.size = max_u64(1u64, bytes)
             result.alignment = result.size
             return present(result)
@@ -85,8 +87,8 @@ extend<region r> LayoutWalk<region r> {
         }
         if current.same(TypeId.unit()) || current.same(TypeId.never()) { return present(result) }
         if types.is_function_pointer(current) {
-            result.size = 8u64
-            result.alignment = 8u64
+            result.size = pointer_size
+            result.alignment = pointer_alignment
             return present(result)
         }
         if types.is_slice(current) {
@@ -98,16 +100,16 @@ extend<region r> LayoutWalk<region r> {
         if types.is_view(current) || types.is_pointer(current) {
             let metadata = types.pointer_metadata(types.view(current).payload)
             if metadata_is(metadata, PointerMetadata.Dependent) { return none }
-            result.size = if metadata_is(metadata, PointerMetadata.ElementCount) { 16u64 }
-                else if metadata_is(metadata, PointerMetadata.Witness) { 24u64 } else { 8u64 }
-            result.alignment = 8u64
+            result.size = if metadata_is(metadata, PointerMetadata.ElementCount) { pointer_size * 2u64 }
+                else if metadata_is(metadata, PointerMetadata.Witness) { pointer_size * 3u64 } else { pointer_size }
+            result.alignment = pointer_alignment
             if metadata_is(metadata, PointerMetadata.ElementCount) {
                 result.fields.push(0u64)
-                result.fields.push(8u64)
+                { let copied = pointer_size; result.fields.push(copied) }
             } else if metadata_is(metadata, PointerMetadata.Witness) {
                 result.fields.push(0u64)
-                result.fields.push(8u64)
-                result.fields.push(16u64)
+                { let copied = pointer_size; result.fields.push(copied) }
+                { let copied = pointer_size * 2u64; result.fields.push(copied) }
             }
             return present(result)
         }

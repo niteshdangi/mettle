@@ -1,6 +1,6 @@
 import nylon_syntax.{ NodeId, SyntaxNode }
 import nylon_types.{ Pointee, PointerAccess, Scalar }
-import super.super.super.{ Binding, CheckError, CheckPhase, CheckedPlace, Context, Body, Fact, IntegerMethod, ValueType, child, expression, node, unsupported }
+import super.super.super.{ Binding, CheckError, CheckPhase, CheckReason, CheckedPlace, Context, Body, Fact, IntegerMethod, ValueType, child, expression, node, unsupported_reason }
 import super.super.store_support.{ require_value_type, store_deref_info, store_enum_id, store_product_id, store_scalar, value_is_non_scalar, value_scalar }
 import super.{ ReceiverCall }
 import alloc.vec.{ List }
@@ -74,7 +74,7 @@ pub parent fn check_non_nominal_receiver<region r>(read context: Context<region 
             return ReceiverCall.Checked(res)
         }
         body.product_demand = present(ProductDemand.TupleExpr(context.owner.module_index, id, alloc.vec.from_array([comp, comp]), item.span))
-        throw unsupported(item.span)
+        throw unsupported_reason(item.span, CheckReason.TupleDemand)
     }
     if !body.required_constant && spelling == b"bytes" && arguments.children.begin == arguments.children.end,
         let present(actual) = input,
@@ -159,7 +159,7 @@ pub parent fn check_non_nominal_receiver<region r>(read context: Context<region 
             } else if has_generic_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
                 context.libraries, p, b"clone".to_vec(), false) {
                 body.product_demand = present(ProductDemand.GenericMethod(p, b"clone".to_vec(), callee.span))
-                throw unsupported(callee.span)
+                throw unsupported_reason(callee.span, CheckReason.GenericMethodDemand)
             }
         }
         if let present(arg) = elem_arg, !owned_element || clone_fn.is_present(),
@@ -169,7 +169,7 @@ pub parent fn check_non_nominal_receiver<region r>(read context: Context<region 
             let NominalType.Product(list_origin) = *found_list {
             let present(list_inst) = dependent_product_instance(context.declarations, list_origin, arg) else {
                 body.product_demand = present(ProductDemand.UnaryDefault(list_origin, arg, callee.span))
-                throw unsupported(callee.span)
+                throw unsupported_reason(callee.span, CheckReason.GenericApplicationDemand)
             }
             let init_binding = if let present(push_d) = context.declarations[list_inst.module_index].inherent_methods.get((0u8, list_inst.index, b"push".to_vec())),
                 let present(push_idx) = context.declarations[push_d.module_index].definition_ids[push_d.index] {
@@ -178,7 +178,7 @@ pub parent fn check_non_nominal_receiver<region r>(read context: Context<region 
                 else { present(Binding.ToVec(push_fn, receiver_id)) }
             } else {
                 body.product_demand = present(ProductDemand.GenericMethod(list_inst, b"push".to_vec(), callee.span))
-                throw unsupported(callee.span)
+                throw unsupported_reason(callee.span, CheckReason.GenericMethodDemand)
             }
             let result = present(ValueType.Product(list_inst))
             body.record(id, Fact(result, init_binding, none))
@@ -303,7 +303,7 @@ pub parent fn check_non_nominal_receiver<region r>(read context: Context<region 
                     SliceElement.Enumeration(e) => Pointee.Enumeration(e),
                     SliceElement.Optional(cp) => Pointee.from_optional(cp),
                     SliceElement.Store(id) => Pointee.Store(id),
-                    SliceElement.Text => { throw unsupported(callee.span) }
+                    SliceElement.Text => { throw unsupported_reason(callee.span, CheckReason.UnsupportedSliceElement) }
                 }
             } else if let ValueType.Array(a) = actual { Pointee.Scalar(a.element) }
             else if actual_is_text || actual_is_bytes ||
@@ -315,7 +315,7 @@ pub parent fn check_non_nominal_receiver<region r>(read context: Context<region 
                 else if let present(p) = store_product_id(context, elem_tid) { Pointee.Product(p) }
                 else if let present(e) = store_enum_id(context, elem_tid) { Pointee.Enumeration(e) }
                 else { Pointee.Store(elem_tid) }
-            } else { throw unsupported(callee.span) }
+            } else { throw unsupported_reason(callee.span, CheckReason.UnsupportedReceiverShape) }
             let res = present(ValueType.Store(context.types.store.thin_pointer_id(nylon_types.ThinPointer(acc, pt))))
             body.record(id, Fact(res, present(Binding.Ext(18u8, 2u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
@@ -419,7 +419,7 @@ pub parent fn check_non_nominal_receiver<region r>(read context: Context<region 
                         try require_value_type(context, mut body, av, elem_vt, arg_span)
                     }
                 } else {
-                    throw unsupported(callee.span)
+                    throw unsupported_reason(callee.span, CheckReason.UnsupportedReceiverMethod)
                 }
             }
             if spelling == b"find" || spelling == b"rfind" {
@@ -617,7 +617,7 @@ pub parent fn check_non_nominal_receiver<region r>(read context: Context<region 
                 if val_is_txt {
                     let actual_backing = if let ValueType.Text(SliceBacking.Static) = value { SliceBacking.Static }
                         else if let ValueType.Text(SliceBacking.Parameter(i)) = value { SliceBacking.Parameter(i) } else { SliceBacking.Anonymous }
-                    let present(common) = backing.common(actual_backing) else { throw unsupported(item.span) }
+                    let present(common) = backing.common(actual_backing) else { throw unsupported_reason(item.span, CheckReason.UnsupportedSliceElement) }
                     backing = common
                 } else if !val_is_char {
                     throw CheckError(CheckPhase.Type, node(parsed, arg).span, "split pattern must be Text or char")
@@ -647,7 +647,7 @@ pub parent fn check_non_nominal_receiver<region r>(read context: Context<region 
             } else {
                 body.product_demand = present(ProductDemand.TupleExpr(context.owner.module_index, id,
                     alloc.vec.from_array([comp, comp]), item.span))
-                throw unsupported(item.span)
+                throw unsupported_reason(item.span, CheckReason.TupleDemand)
             }
             let res = if av.is_present() { present(ValueType.Optional(nylon_types.CopyPayload.Product(tuple_id))) } else { none }
             body.record(id, Fact(res, present(Binding.TextSplit(3u8, receiver_id, arg0)), none))
@@ -743,7 +743,7 @@ pub parent fn check_non_nominal_receiver<region r>(read context: Context<region 
                 ValueType.ByteSlicePointer(_) => true,
                 _ => actual.is_text() || actual.slice_element(context.types.store).is_present()
             }
-            if !measurable { throw unsupported(callee.span) }
+            if !measurable { throw unsupported_reason(callee.span, CheckReason.UnsupportedReceiverShape) }
         }
         let result = if input.is_present() {
             present(ValueType.Concrete(if empty { Scalar.Bool } else { Scalar.Usize }))
@@ -1139,9 +1139,9 @@ pub parent fn check_non_nominal_receiver<region r>(read context: Context<region 
             return ReceiverCall.Resolve(present(target), false)
         }
     }
-    let present(method) = integer_method else { throw unsupported(callee.span) }
+    let present(method) = integer_method else { throw unsupported_reason(callee.span, CheckReason.UnsupportedReceiverMethod) }
     let scalar = if let present(value) = input {
-        if value_is_non_scalar(context, value) { throw unsupported(callee.span) }
+        if value_is_non_scalar(context, value) { throw unsupported_reason(callee.span, CheckReason.UnsupportedReceiverShape) }
         let scalar = value_scalar(context, mut body, value).or(Scalar.I32)
         if scalar.integer_width() == 0u32 {
             throw CheckError(CheckPhase.Type, callee.span, "unresolved method for this receiver type")

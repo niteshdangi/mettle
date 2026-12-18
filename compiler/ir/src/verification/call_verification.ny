@@ -1,7 +1,7 @@
 import alloc.hash_map.{ Map }
 import alloc.vec.{ List }
 import nylon_foundation.{ Span }
-import nylon_types.{ AssemblyOperand, AssemblyPiece, CopyPayload, DataType, Pointee, PointerAccess, Scalar, SliceBacking, SliceElement }
+import nylon_types.{ AssemblyOperand, AssemblyPiece, AssemblyRegister, CopyPayload, DataType, Pointee, PointerAccess, Scalar, SliceBacking, SliceElement }
 import super.super.{ ArrayArgument, Assembly, Block, Function, FunctionId, InvalidIr, Product, Program, Violation, is_owned, product }
 import super.operands.{ compatible_operand, has_implementation, is_destructor, lookup, read_backing, verify_payload }
 
@@ -186,7 +186,23 @@ internal fn verify_erased_call(read program: Program, read values: List<DataType
     (signature.result, signature.error)
 }
 
-pub parent fn verify_assembly(read values: List<DataType>, read assembly: Assembly, span: Span): DataType throws InvalidIr {
+fn assembly_register_index(register: AssemblyRegister): u8? {
+    match register {
+        AssemblyRegister.Aarch64General(index) => present(index),
+        AssemblyRegister.Aarch64Vector(index) => present(index),
+        _ => none
+    }
+}
+
+fn same_assembly_register(left: AssemblyRegister, right: AssemblyRegister): bool {
+    if let present(a) = assembly_register_index(left), let present(b) = assembly_register_index(right) {
+        if a != 255u8 && b != 255u8 { return a == b && left.is_vector() == right.is_vector() }
+    }
+    left.is_vector() == right.is_vector()
+}
+
+pub parent fn verify_assembly(read program: Program, read values: List<DataType>, read assembly: Assembly, span: Span): DataType throws InvalidIr {
+    if program.types.target().is_aarch64() && assembly.options.att_syntax { throw InvalidIr(Violation.Operand, span) }
     if (assembly.options.pure && (assembly.outputs.is_empty() || (!assembly.options.nomem && !assembly.options.readonly))) ||
         (assembly.options.noreturn && !assembly.outputs.is_empty()) || (assembly.options.nomem && assembly.options.readonly) {
         throw InvalidIr(Violation.Operand, span)
@@ -194,6 +210,9 @@ pub parent fn verify_assembly(read values: List<DataType>, read assembly: Assemb
     var tied = List<bool>()
     for (scalar, register) in assembly.outputs.as_slice() {
         if !register.accepts(scalar) { throw InvalidIr(Violation.Operand, span) }
+        if program.types.target().is_aarch64(), let present(index) = assembly_register_index(register) {
+            if index > (if register.is_vector() { 31u8 } else { 30u8 }) && index != 255u8 { throw InvalidIr(Violation.Operand, span) }
+        }
         tied.push(false)
     }
     var used_inputs = List<bool>()
@@ -201,10 +220,14 @@ pub parent fn verify_assembly(read values: List<DataType>, read assembly: Assemb
         if value >= values.len() || !values[value].is_scalar(scalar) || !register.accepts(scalar) {
             throw InvalidIr(Violation.Operand, span)
         }
+        if program.types.target().is_aarch64(), let present(index) = assembly_register_index(register) {
+            if index > (if register.is_vector() { 31u8 } else { 30u8 }) && index != 255u8 { throw InvalidIr(Violation.Operand, span) }
+        }
         if let present(output) = target {
             if output >= assembly.outputs.len() || tied[output] { throw InvalidIr(Violation.Operand, span) }
             let (out_scalar, out_register) = assembly.outputs[output]
-            if !scalar.is(out_scalar) || register.is_vector() != out_register.is_vector() {
+            if !scalar.is(out_scalar) || (if program.types.target().is_aarch64() { !same_assembly_register(register, out_register) }
+                else { register.is_vector() != out_register.is_vector() }) {
                 throw InvalidIr(Violation.Operand, span)
             }
             tied[output] = true

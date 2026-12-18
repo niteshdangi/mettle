@@ -15,6 +15,10 @@ import super.value_helpers.{ address_value, child }
 internal fn stored_array_parts(read types: nylon_types.TypeStore, ty: DataType): (TypeId, u64)? {
     let DataType.Store(id) = ty else { return none }
     if let present(parts) = types.array_parts(id) { return present(parts) }
+    if types.is_view(id) {
+        let view = types.view(id)
+        if types.is_array(view.payload) { return types.array_parts(view.payload) }
+    }
     if let present(pointer) = types.pointer_of(ty), let Pointee.Store(inner) = pointer.pointee {
         return types.array_parts(inner)
     }
@@ -23,7 +27,8 @@ internal fn stored_array_parts(read types: nylon_types.TypeStore, ty: DataType):
 
 internal fn stored_array_index<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>,
     base: Value, index: Value, element: TypeId, count: u64, writable: bool, span: Span): Value throws LoweringError {
-    let address = if builder.types.pointer_of(base.value_type).is_present() || builder.types.stored_type(base.value_type).is_present() {
+    let address = if builder.types.pointer_of(base.value_type).is_present() || builder.types.stored_type(base.value_type).is_present() ||
+        (if let DataType.Store(id) = base.value_type { builder.types.is_view(id) && builder.types.is_array(builder.types.view(id).payload) } else { false }) {
         base
     } else { try address_value(mut builder, checked, base, span) }
     let elem_ty = if let present(scalar) = nylon_types.id_scalar(element) { DataType.from_scalar(scalar) }

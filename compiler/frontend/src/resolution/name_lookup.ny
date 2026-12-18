@@ -5,9 +5,10 @@ import nylon_foundation.Span;
 import nylon_syntax.{ NodeKind, SyntaxNode };
 import nylon_types.{ DataType, Pointee, ProductId, Scalar };
 import nylon_types.TypeIdentity;
-import super.super.{ AliasState, Body, CheckError, CheckPhase, Context, Declarations, FunctionDeclaration, FunctionId, GenericArgument,
+import super.super.{ AliasState, Body, CheckError, CheckPhase, CheckReason, Context, Declarations, FunctionDeclaration, FunctionId, GenericArgument,
     InherentOwner, ModuleLink, ModuleVisibility, NominalType, ProductDemand, SourceModule, ValueType, child, has_byte_tail, library_root, name, node,
-    owned_product_value, primitive_scalar, source_file, unsupported };
+    owned_product_value, primitive_scalar, source_file };
+import super.super.syntax_access.unsupported_reason;
 import super.super.declaration.declaration_syntax.enumeration;
 import super.super.generics.generic_bodies.body_helpers.{ dependent_product_parts }
 import super.intrinsics.{ intrinsic_root, macro_reference_scope };
@@ -109,7 +110,7 @@ internal fn module_target<region r>(read context: Context<region r>, read body: 
     }
     if !head.kind.is(NodeKind.Name) ||
         context.resolve(body, try name(context.source.bytes.as_slice(), parsed, head)).is_present() {
-        throw unsupported(span)
+        throw unsupported_reason(span, CheckReason.UnsupportedModuleTarget)
     }
     components.push(head)
     components.reverse()
@@ -286,7 +287,7 @@ internal fn generated_constructor<region r>(read context: Context<region r>, nom
                 }
             }
         }
-        if context.declarations[target.module_index].constructors.contains_key(target.index) { throw unsupported(span) }
+        if context.declarations[target.module_index].constructors.contains_key(target.index) { throw unsupported_reason(span, CheckReason.UnsupportedConstructorTarget) }
         var id = target
         if !context.declarations[target.module_index].products[target.index].parameters.is_empty(),
             let present(ValueType.Product(exp) | ValueType.RegionProduct(exp, _)) = expected_value,
@@ -373,7 +374,7 @@ internal fn generated_constructor<region r>(read context: Context<region r>, nom
         }
         let state = read context.layouts[id.module_index][id.index]
         if !state.value_eligible && state.region_field.is_none() && state.layout.is_none() &&
-            !owned_product_value(context.types.store, context.declarations, context.layouts, id) { throw unsupported(span) }
+            !owned_product_value(context.types.store, context.declarations, context.layouts, id) { throw unsupported_reason(span, CheckReason.UnsupportedProductValue) }
         present(id)
     } else { none }
 }
@@ -383,7 +384,7 @@ internal fn default_product<region r>(read context: Context<region r>, mut body:
     let scope = context.owner.module_index
     if let present(id) = context.declarations[scope].product_applications.get(span.begin) { return *id }
     body.product_demand = present(ProductDemand.DefaultProduct(scope, origin, span))
-    throw unsupported(span)
+    throw unsupported_reason(span, CheckReason.GenericProductDemand)
 }
 
 internal fn static_method_path<region r>(read context: Context<region r>, mut body: Body, callee: SyntaxNode,
@@ -436,7 +437,7 @@ internal fn static_method_path<region r>(read context: Context<region r>, mut bo
         if super.super.generics.materialization.extension_members.has_generic_extension_member(context.types.store, context.sources, context.declarations,
             context.package_mounts, context.libraries, actual, method_name, false) {
             body.product_demand = present(ProductDemand.GenericMethod(actual, take method_name, callee.span))
-            throw unsupported(callee.span)
+            throw unsupported_reason(callee.span, CheckReason.GenericMethodDemand)
         }
     }
     if scope == context.owner.module_index && spelling.as_slice() == b"Self" && product.is_none() &&

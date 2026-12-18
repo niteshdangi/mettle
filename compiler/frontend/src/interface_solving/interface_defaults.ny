@@ -2,7 +2,8 @@ import alloc.hash_map.{ Map }
 import alloc.vec.{ List }
 import nylon_syntax.{ NodeId, NodeKind, SyntaxNode }
 import nylon_types.{ DataType, EnumId, Pointee, ProductId, Scalar }
-import super.super.{ BinaryProductDemand, Body, CheckError, CheckPhase, Context, Declarations, Enumeration, FunctionDeclaration, GenericType, InherentOwner, NominalType, ProductDemand, ProductState, SourceFile, SourceModule, Specialization, SpecializationArguments, SpecializedEffect, ValueType, annotation_nominal, binary_product_key, child, enumeration, expression, function_attributes, generic_type_argument, inside_module, integer, name, node, nominal_bound, operator_span, owned_product_value, primitive_scalar, product_member, signature_type, source_file, take_owned_place, ungroup, unsupported, visible_inherent_method }
+import super.super.{ BinaryProductDemand, Body, CheckError, CheckPhase, CheckReason, Context, Declarations, Enumeration, FunctionDeclaration, GenericType, InherentOwner, NominalType, ProductDemand, ProductState, SourceFile, SourceModule, Specialization, SpecializationArguments, SpecializedEffect, ValueType, annotation_nominal, binary_product_key, child, enumeration, expression, function_attributes, generic_type_argument, inside_module, integer, name, node, nominal_bound, operator_span, owned_product_value, primitive_scalar, product_member, signature_type, source_file, take_owned_place, ungroup, visible_inherent_method }
+import super.super.syntax_access.{ unsupported_reason }
 import super.interfaces
 import super.super.checking.patterns.variant_matching.{ optional_pattern }
 import super.interface_signatures.{ consuming_associated_slot, consuming_result_origin, consuming_self_constraint, family_method_error, typed_interface_signature }
@@ -15,31 +16,31 @@ fn check_consuming_default(read sources: List<SourceModule>, read declarations: 
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
     let result = node(parsed, shape.result)
-    let present(body) = shape.body else { throw unsupported(result.span) }
+    let present(body) = shape.body else { throw unsupported_reason(result.span, CheckReason.UnsupportedConsumingDefaultBody) }
     let block = node(parsed, body)
-    if block.children.end - block.children.begin != 1u32 { throw unsupported(block.span) }
+    if block.children.end - block.children.begin != 1u32 { throw unsupported_reason(block.span, CheckReason.UnsupportedConsumingDefaultBody) }
     let call = node(parsed, child(parsed, block, 0u32))
-    if !call.kind.is(NodeKind.Call) || call.semicolon { throw unsupported(call.span) }
+    if !call.kind.is(NodeKind.Call) || call.semicolon { throw unsupported_reason(call.span, CheckReason.UnsupportedConsumingDefaultCall) }
     let callee = node(parsed, child(parsed, call, 0u32))
     let base = node(parsed, child(parsed, result, 0u32))
     if !callee.kind.is(NodeKind.Name) || base.children.end - base.children.begin != 1u32 ||
         read bytes[callee.span.begin as usize..callee.span.end as usize] != read bytes[base.span.begin as usize..base.span.end as usize] {
-        throw unsupported(callee.span)
+        throw unsupported_reason(callee.span, CheckReason.UnsupportedConsumingDefaultConstructor)
     }
     let arguments = node(parsed, child(parsed, call, 1u32))
-    if arguments.children.end - arguments.children.begin != 1u32 { throw unsupported(arguments.span) }
+    if arguments.children.end - arguments.children.begin != 1u32 { throw unsupported_reason(arguments.span, CheckReason.UnsupportedConsumingDefaultArgument) }
     let operand = node(parsed, child(parsed, arguments, 0u32))
     if !operand.kind.is(NodeKind.Name) ||
-        read bytes[operand.span.begin as usize..operand.span.end as usize] != b"self" { throw unsupported(operand.span) }
+        read bytes[operand.span.begin as usize..operand.span.end as usize] != b"self" { throw unsupported_reason(operand.span, CheckReason.UnsupportedConsumingDefaultArgument) }
     let wrapper = read declarations[origin.module_index].products[origin.index]
     let members = wrapper.members
-    if members.children.end - members.children.begin != 1u32 { throw unsupported(result.span) }
+    if members.children.end - members.children.begin != 1u32 { throw unsupported_reason(result.span, CheckReason.UnsupportedConsumingDefaultWrapper) }
     let definition = source_file(sources, origin.module_index)
     let field = node(definition.syntax, child(definition.syntax, members, 0u32))
     let (_, annotation, exported) = try product_member(definition.bytes.as_slice(), definition.syntax, field)
     let spelling = read definition.bytes.as_slice()[annotation.span.begin as usize..annotation.span.end as usize]
     if !annotation.kind.is(NodeKind.TypeName) || spelling != wrapper.parameters[0usize].name.as_slice() ||
-        (!exported && !inside_module(sources, owner, origin.module_index)) { throw unsupported(result.span) }
+        (!exported && !inside_module(sources, owner, origin.module_index)) { throw unsupported_reason(result.span, CheckReason.UnsupportedConsumingDefaultWrapper) }
 }
 
 fn binary_default_result(read sources: List<SourceModule>, read declarations: List<Declarations>,
@@ -53,17 +54,17 @@ fn binary_default_result(read sources: List<SourceModule>, read declarations: Li
     let base = node(parsed, child(parsed, result, 0u32))
     let arguments = node(parsed, child(parsed, result, 1u32))
     if base.children.end - base.children.begin != 1u32 ||
-        arguments.children.end - arguments.children.begin != 2u32 { throw unsupported(result.span) }
+        arguments.children.end - arguments.children.begin != 2u32 { throw unsupported_reason(result.span, CheckReason.UnsupportedBinaryDefaultResult) }
     let first = try generic_type_argument(parsed, child(parsed, arguments, 0u32))
     let second = try generic_type_argument(parsed, child(parsed, arguments, 1u32))
     if read bytes[first.span.begin as usize..first.span.end as usize] != b"Self" ||
-        read bytes[second.span.begin as usize..second.span.end as usize] != variable { throw unsupported(result.span) }
+        read bytes[second.span.begin as usize..second.span.end as usize] != variable { throw unsupported_reason(result.span, CheckReason.UnsupportedBinaryDefaultResult) }
     let present(NominalType.Product(origin)) = try annotation_nominal(sources, declarations,
-        mounts[sources[owner].package_index], libraries, owner, base) else { throw unsupported(base.span) }
+        mounts[sources[owner].package_index], libraries, owner, base) else { throw unsupported_reason(base.span, CheckReason.UnsupportedBinaryDefaultProduct) }
     let template = read declarations[origin.module_index].products[origin.index]
     let members = template.members
     if template.copyable || template.c_layout || template.destructor.is_present() ||
-        !template.regions.is_empty() || template.parameters.len() != 2usize { throw unsupported(result.span) }
+        !template.regions.is_empty() || template.parameters.len() != 2usize { throw unsupported_reason(result.span, CheckReason.UnsupportedBinaryDefaultProduct) }
     let target = source_file(sources, origin.module_index)
     let target_bytes = target.bytes.as_slice()
     for index in 0usize..2usize {
@@ -80,11 +81,11 @@ fn binary_default_result(read sources: List<SourceModule>, read declarations: Li
             }
         }
     }
-    if !expression.kind.is(NodeKind.Call) { throw unsupported(expression.span) }
+    if !expression.kind.is(NodeKind.Call) { throw unsupported_reason(expression.span, CheckReason.UnsupportedBinaryDefaultExpression) }
     let callee = node(parsed, child(parsed, expression, 0u32))
     if !callee.kind.is(NodeKind.Name) ||
         read bytes[callee.span.begin as usize..callee.span.end as usize] != read bytes[base.span.begin as usize..base.span.end as usize] {
-        throw unsupported(callee.span)
+        throw unsupported_reason(callee.span, CheckReason.UnsupportedBinaryDefaultExpression)
     }
     let operands = node(parsed, child(parsed, expression, 1u32))
     let count = members.children.end - members.children.begin
@@ -99,7 +100,7 @@ fn binary_default_result(read sources: List<SourceModule>, read declarations: Li
             throw CheckError(CheckPhase.Name, callee.span, "constructor has a private product field")
         }
         if !annotation.kind.is(NodeKind.TypeName) || annotation.children.end - annotation.children.begin != 1u32 {
-            throw unsupported(annotation.span)
+            throw unsupported_reason(annotation.span, CheckReason.UnsupportedBinaryDefaultField)
         }
         let spelling = read target_bytes[annotation.span.begin as usize..annotation.span.end as usize]
         let argument = node(parsed, child(parsed, operands, index))
@@ -114,8 +115,8 @@ fn binary_default_result(read sources: List<SourceModule>, read declarations: Li
             if moved[slot] { throw CheckError(CheckPhase.Ownership, argument.span, "generic binding has already been moved") }
             moved[slot] = true
         } else {
-            let present(scalar) = primitive_scalar(spelling) else { throw unsupported(annotation.span) }
-            if !(argument.kind.is(NodeKind.Integer) || argument.kind.is(NodeKind.Boolean)) { throw unsupported(argument.span) }
+            let present(scalar) = primitive_scalar(spelling) else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedBinaryDefaultField) }
+            if !(argument.kind.is(NodeKind.Integer) || argument.kind.is(NodeKind.Boolean)) { throw unsupported_reason(argument.span, CheckReason.UnsupportedBinaryDefaultLiteral) }
             try default_scalar_literal(source, argument, scalar)
         }
     }
@@ -131,33 +132,33 @@ fn consuming_generic_default(read sources: List<SourceModule>, read declarations
     let bytes = source.bytes.as_slice()
     try consuming_self_constraint(source, shape)
     let result = node(parsed, shape.result)
-    let present(binder) = shape.type_binder else { throw unsupported(result.span) }
+    let present(binder) = shape.type_binder else { throw unsupported_reason(result.span, CheckReason.UnsupportedConsumingGenericBinder) }
     let parameter = node(parsed, binder)
     if parameter.children.end - parameter.children.begin != 2u32 || shape.parameters.len() != 1usize {
-        throw unsupported(parameter.span)
+        throw unsupported_reason(parameter.span, CheckReason.UnsupportedConsumingGenericBinder)
     }
     let variable = node(parsed, child(parsed, parameter, 0u32)).span
     let bounds = node(parsed, child(parsed, parameter, 1u32))
     if !bounds.kind.is(NodeKind.Bounds) || bounds.children.end - bounds.children.begin != 1u32 {
-        throw unsupported(bounds.span)
+        throw unsupported_reason(bounds.span, CheckReason.UnsupportedConsumingGenericBound)
     }
     let contract = try nominal_bound(sources, declarations, mounts[sources[owner].package_index], libraries,
         owner, node(parsed, child(parsed, bounds, 0u32)))
-    if declarations[contract.module_index].interfaces.is_unsafe(contract.index) { throw unsupported(bounds.span) }
+    if declarations[contract.module_index].interfaces.is_unsafe(contract.index) { throw unsupported_reason(bounds.span, CheckReason.UnsupportedConsumingGenericBound) }
     let argument = node(parsed, shape.parameters[0usize])
-    let present(token) = argument.operation else { throw unsupported(argument.span) }
+    let present(token) = argument.operation else { throw unsupported_reason(argument.span, CheckReason.UnsupportedConsumingGenericParameter) }
     let mode = parsed.tokens[token as usize].span
     if argument.children.end - argument.children.begin != 2u32 ||
-        read bytes[mode.begin as usize..mode.end as usize] != b"take" { throw unsupported(argument.span) }
+        read bytes[mode.begin as usize..mode.end as usize] != b"take" { throw unsupported_reason(argument.span, CheckReason.UnsupportedConsumingGenericParameter) }
     let annotation = node(parsed, child(parsed, argument, 1u32))
     let variable_name = read bytes[variable.begin as usize..variable.end as usize]
     if !annotation.kind.is(NodeKind.TypeName) ||
-        variable_name != read bytes[annotation.span.begin as usize..annotation.span.end as usize] { throw unsupported(annotation.span) }
-    let present(body) = shape.body else { throw unsupported(result.span) }
+        variable_name != read bytes[annotation.span.begin as usize..annotation.span.end as usize] { throw unsupported_reason(annotation.span, CheckReason.UnsupportedConsumingGenericParameter) }
+    let present(body) = shape.body else { throw unsupported_reason(result.span, CheckReason.UnsupportedConsumingGenericBody) }
     let block = node(parsed, body)
-    if block.children.end - block.children.begin != 1u32 { throw unsupported(block.span) }
+    if block.children.end - block.children.begin != 1u32 { throw unsupported_reason(block.span, CheckReason.UnsupportedConsumingGenericBody) }
     let statement = node(parsed, child(parsed, block, 0u32))
-    if statement.semicolon { throw unsupported(statement.span) }
+    if statement.semicolon { throw unsupported_reason(statement.span, CheckReason.UnsupportedConsumingGenericBody) }
     let binding = node(parsed, child(parsed, argument, 0u32)).span
     if result.kind.is(NodeKind.TypeApply) {
         let origin = try binary_default_result(sources, declarations, mounts, libraries, definition, contract, result,
@@ -166,12 +167,12 @@ fn consuming_generic_default(read sources: List<SourceModule>, read declarations
     }
     if !result.kind.is(NodeKind.TypeName) ||
         variable_name != read bytes[result.span.begin as usize..result.span.end as usize] ||
-        !statement.kind.is(NodeKind.Unary) { throw unsupported(statement.span) }
+        !statement.kind.is(NodeKind.Unary) { throw unsupported_reason(statement.span, CheckReason.UnsupportedConsumingGenericResult) }
     let access = try operator_span(parsed, statement)
     let operand = node(parsed, child(parsed, statement, 0u32))
     if !operand.kind.is(NodeKind.Name) || read bytes[access.begin as usize..access.end as usize] != b"take" ||
         read bytes[operand.span.begin as usize..operand.span.end as usize] != read bytes[binding.begin as usize..binding.end as usize] {
-        throw unsupported(statement.span)
+        throw unsupported_reason(statement.span, CheckReason.UnsupportedConsumingGenericResult)
     }
     (contract, body, none)
 }
@@ -193,7 +194,7 @@ internal fn specialize_consuming_method<region r>(read context: Context<region r
     }
     let receiver_span = node(parsed, base).span
     if !owned_product_value(context.types.store, context.declarations, context.layouts, self_type) {
-        throw unsupported(receiver_span)
+        throw unsupported_reason(receiver_span, CheckReason.UnsupportedConsumingReceiver)
     }
     if !temporary && (try take_owned_place(context, mut body, base, base, reachable, true)).is_none() {
         throw CheckError(CheckPhase.Ownership, receiver_span, "cannot move out of a viewed place")
@@ -204,16 +205,16 @@ internal fn specialize_consuming_method<region r>(read context: Context<region r
     if actual.is_none() {
         return none
     }
-    let present(ValueType.Product(other_type)) = actual else { throw unsupported(span) }
-    if !owned_product_value(context.types.store, context.declarations, context.layouts, other_type) { throw unsupported(span) }
+    let present(ValueType.Product(other_type)) = actual else { throw unsupported_reason(span, CheckReason.UnsupportedConsumingArgument) }
+    if !owned_product_value(context.types.store, context.declarations, context.layouts, other_type) { throw unsupported_reason(span, CheckReason.UnsupportedConsumingArgument) }
     let _ = try context.declarations[contract.module_index].interfaces.read_instance(contract.index, other_type, span)
     let result = if let present(origin) = template {
         let key = binary_product_key(origin, Pointee.Product(self_type), Pointee.Product(other_type))
         let present(product) = context.declarations[origin.module_index].binary_product_instances.get(key) else {
             body.product_demand = present(ProductDemand.Binary(BinaryProductDemand(origin, self_type, other_type, span)))
-            throw unsupported(span)
+            throw unsupported_reason(span, CheckReason.UnsupportedConsumingProductDemand)
         }
-        if !owned_product_value(context.types.store, context.declarations, context.layouts, *product) { throw unsupported(span) }
+        if !owned_product_value(context.types.store, context.declarations, context.layouts, *product) { throw unsupported_reason(span, CheckReason.UnsupportedConsumingResultProduct) }
         *product
     } else { other_type }
     body.specializations.push(Specialization(id, FunctionDeclaration(definition.module_index, declaration.index as usize),
@@ -245,7 +246,7 @@ fn default_scalar_literal(read source: SourceFile, item: SyntaxNode, expected: S
         }
         return
     }
-    throw unsupported(item.span)
+    throw unsupported_reason(item.span, CheckReason.UnsupportedDefaultScalarLiteral)
 }
 
 fn default_parameter(read source: SourceFile, read shape: interfaces.MethodShape,
@@ -253,7 +254,7 @@ fn default_parameter(read source: SourceFile, read shape: interfaces.MethodShape
     let present(parameter) = shape.locals.get(try name(source.bytes.as_slice(), source.syntax, item)) else {
         throw CheckError(CheckPhase.Name, item.span, "unresolved default method argument")
     }
-    if *parameter == 0usize { throw unsupported(item.span) }
+    if *parameter == 0usize { throw unsupported_reason(item.span, CheckReason.UnsupportedDefaultSelfArgument) }
     if !parameters[*parameter - 1usize].is(expected) {
         throw CheckError(CheckPhase.Type, item.span, "argument does not match the parameter type")
     }
@@ -268,33 +269,33 @@ fn check_forward_argument(read store: nylon_types.TypeStore, read source: Source
             try default_parameter(source, shape, parameters, item, expected)
             return
         }
-        throw unsupported(item.span)
+        throw unsupported_reason(item.span, CheckReason.UnsupportedForwardDefaultArgument)
     }
     if let present(scalar) = expected.scalar() {
         try default_scalar_argument(source, shape, parameters, item, scalar)
         return
     }
-    let present(expected_enum) = store.enumeration_of(expected) else { throw unsupported(item.span) }
-    if !item.kind.is(NodeKind.Call) { throw unsupported(item.span) }
+    let present(expected_enum) = store.enumeration_of(expected) else { throw unsupported_reason(item.span, CheckReason.UnsupportedForwardDefaultArgument) }
+    if !item.kind.is(NodeKind.Call) { throw unsupported_reason(item.span, CheckReason.UnsupportedForwardDefaultEnumConstructor) }
     let callee = node(parsed, child(parsed, item, 0u32))
-    if !callee.kind.is(NodeKind.Field) { throw unsupported(callee.span) }
+    if !callee.kind.is(NodeKind.Field) { throw unsupported_reason(callee.span, CheckReason.UnsupportedForwardDefaultEnumConstructor) }
     let identifier = node(parsed, child(parsed, callee, 0u32))
-    if !identifier.kind.is(NodeKind.Name) { throw unsupported(identifier.span) }
+    if !identifier.kind.is(NodeKind.Name) { throw unsupported_reason(identifier.span, CheckReason.UnsupportedForwardDefaultEnumTarget) }
     let spelling = try name(bytes, parsed, identifier)
     if shape.locals.contains_key(spelling) || scope.names.contains_key(spelling) || scope.constant_names.contains_key(spelling) {
-        throw unsupported(identifier.span)
+        throw unsupported_reason(identifier.span, CheckReason.UnsupportedForwardDefaultEnumTarget)
     }
     let nominal = if let present(target) = scope.type_names.get(spelling) { present(*target) }
         else if let present(binding) = scope.imports.get(spelling), binding.function.is_none() && binding.constant.is_none() {
             binding.nominal
         } else { none }
-    let present(NominalType.Enumeration(actual_enum)) = nominal else { throw unsupported(identifier.span) }
+    let present(NominalType.Enumeration(actual_enum)) = nominal else { throw unsupported_reason(identifier.span, CheckReason.UnsupportedForwardDefaultEnumTarget) }
     if !actual_enum.is(expected_enum) {
         throw CheckError(CheckPhase.Type, item.span, "argument does not match the parameter type")
     }
     let enumeration = read declarations[actual_enum.module_index].enumerations[actual_enum.index]
     if !enumeration.copyable || !enumeration.regions.is_empty() || !enumeration.has_payloads {
-        throw unsupported(callee.span)
+        throw unsupported_reason(callee.span, CheckReason.UnsupportedForwardDefaultEnumTarget)
     }
     let member = node(parsed, child(parsed, callee, 1u32))
     let present(ordinal) = enumeration.variant_indices.get(try name(bytes, parsed, member)) else {
@@ -307,7 +308,7 @@ fn check_forward_argument(read store: nylon_types.TypeStore, read source: Source
     }
     for index in 0usize..fields.len() {
         let argument = node(parsed, child(parsed, arguments, index as u32))
-        let present(scalar) = fields[index].scalar() else { throw unsupported(argument.span) }
+        let present(scalar) = fields[index].scalar() else { throw unsupported_reason(argument.span, CheckReason.UnsupportedForwardDefaultEnumPayload) }
         try default_scalar_argument(source, shape, parameters, argument, scalar)
     }
 }
@@ -321,10 +322,10 @@ fn check_forwarding_default(read store: nylon_types.TypeStore, read sources: Lis
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
     let block = node(parsed, body)
-    if shape.region_binder.is_present() { throw unsupported(block.span) }
+    if shape.region_binder.is_present() { throw unsupported_reason(block.span, CheckReason.UnsupportedForwardDefaultBody) }
     let count = block.children.end - block.children.begin
     if count == 0u32 && result.is_scalar(Scalar.Unit) { return }
-    if count != 1u32 { throw unsupported(block.span) }
+    if count != 1u32 { throw unsupported_reason(block.span, CheckReason.UnsupportedForwardDefaultBody) }
     let statement = node(parsed, child(parsed, block, 0u32))
     if statement.kind.is(NodeKind.Boolean) && !statement.semicolon && result.is_scalar(Scalar.Bool) { return }
     let discard = statement.kind.is(NodeKind.Binding)
@@ -333,23 +334,23 @@ fn check_forwarding_default(read store: nylon_types.TypeStore, read sources: Lis
         if statement.children.end - statement.children.begin != 2u32 ||
             !node(parsed, child(parsed, statement, 0u32)).kind.is(NodeKind.PatternWildcard) ||
             read bytes[operation.begin as usize..operation.end as usize] != b"let" {
-            throw unsupported(statement.span)
+            throw unsupported_reason(statement.span, CheckReason.UnsupportedForwardDefaultBody)
         }
         node(parsed, child(parsed, statement, 1u32))
     } else {
-        if statement.semicolon { throw unsupported(statement.span) }
+        if statement.semicolon { throw unsupported_reason(statement.span, CheckReason.UnsupportedForwardDefaultBody) }
         statement
     }
     let propagates = expression.kind.is(NodeKind.Try)
     let call = if propagates { node(parsed, child(parsed, expression, 0u32)) } else { expression }
-    if !call.kind.is(NodeKind.Call) { throw unsupported(call.span) }
+    if !call.kind.is(NodeKind.Call) { throw unsupported_reason(call.span, CheckReason.UnsupportedForwardDefaultCall) }
     let callee = node(parsed, child(parsed, call, 0u32))
     if !callee.kind.is(NodeKind.Field) || shape.receiver_mode as u32 == interfaces.Receiver.Static as u32 {
-        throw unsupported(callee.span)
+        throw unsupported_reason(callee.span, CheckReason.UnsupportedForwardDefaultCall)
     }
     let subject = node(parsed, child(parsed, callee, 0u32))
     if !subject.kind.is(NodeKind.Name) || (try name(bytes, parsed, subject)).as_slice() != b"self" {
-        throw unsupported(subject.span)
+        throw unsupported_reason(subject.span, CheckReason.UnsupportedForwardDefaultReceiver)
     }
     let method = node(parsed, child(parsed, callee, 1u32))
     let method_name = try name(bytes, parsed, method)
@@ -383,7 +384,7 @@ fn check_forwarding_default(read store: nylon_types.TypeStore, read sources: Lis
     if called.receiver_mode as u32 == interfaces.Receiver.Static as u32 ||
         called.receiver_mode as u32 == interfaces.Receiver.Take as u32 || called.unsafe_call ||
         called.region_binder.is_present() {
-        throw unsupported(method.span)
+        throw unsupported_reason(method.span, CheckReason.UnsupportedForwardDefaultTarget)
     }
     if called.receiver_mode as u32 == interfaces.Receiver.Mut as u32 &&
         shape.receiver_mode as u32 != interfaces.Receiver.Mut as u32 {
@@ -391,7 +392,7 @@ fn check_forwarding_default(read store: nylon_types.TypeStore, read sources: Lis
     }
     let (expected, returned, called_error, result_source) = try typed_interface_signature(store, sources, declarations, layouts, mounts, libraries,
         called_owner, none, called)
-    if result_source.is_present() { throw unsupported(expression.span) }
+    if result_source.is_present() { throw unsupported_reason(expression.span, CheckReason.UnsupportedForwardDefaultResult) }
     if let present(effect) = called_error {
         if !propagates || error.is_none() || !effect.is(error.or_panic()) {
             throw CheckError(CheckPhase.Effects, expression.span, "propagated error must match the declared throws type")
@@ -404,7 +405,7 @@ fn check_forwarding_default(read store: nylon_types.TypeStore, read sources: Lis
     }
     if discard {
         if !returned.scalar().is_present() && store.enumeration_of(returned).is_none() {
-            throw unsupported(statement.span)
+            throw unsupported_reason(statement.span, CheckReason.UnsupportedForwardDefaultDiscard)
         }
     }
     let arguments = node(parsed, child(parsed, call, 1u32))
@@ -439,7 +440,7 @@ internal fn check_safe_typed_contracts(read store: nylon_types.TypeStore, read s
                 let _ = try function_attributes(source.bytes.as_slice(), source.syntax, member, shape.attributes)
                 if (try table.family_projection(index, source.bytes.as_slice(), source.syntax,
                     node(source.syntax, shape.result), shape.region_binder)).is_present() {
-                    if shape.body.is_present() { throw unsupported(member.span) }
+                    if shape.body.is_present() { throw unsupported_reason(member.span, CheckReason.UnsupportedFamilyDefaultBody) }
                     let _ = try family_method_error(store, sources, declarations, layouts, mounts, libraries, owner, shape)
                     continue
                 }
@@ -464,9 +465,9 @@ internal fn check_safe_typed_contracts(read store: nylon_types.TypeStore, read s
                 if result_source.is_present() {
                     if let present(body) = shape.body {
                         let block = node(source.syntax, body)
-                        if block.children.end - block.children.begin != 1u32 { throw unsupported(block.span) }
+                        if block.children.end - block.children.begin != 1u32 { throw unsupported_reason(block.span, CheckReason.UnsupportedSourcedDefaultBody) }
                         let statement = node(source.syntax, child(source.syntax, block, 0u32))
-                        if !statement.kind.is(NodeKind.Unary) || statement.semicolon { throw unsupported(statement.span) }
+                        if !statement.kind.is(NodeKind.Unary) || statement.semicolon { throw unsupported_reason(statement.span, CheckReason.UnsupportedSourcedDefaultBody) }
                         let access = try operator_span(source.syntax, statement)
                         let operand = node(source.syntax, ungroup(source.syntax, child(source.syntax, statement, 0u32)))
                         let bytes = source.bytes.as_slice()
@@ -492,11 +493,11 @@ fn check_abstract_enum_arm(read sources: List<SourceModule>, read declarations: 
     let bytes = source.bytes.as_slice()
     let value = node(parsed, ungroup(parsed, branch))
     if value.kind.is(NodeKind.Boolean) { return }
-    if !value.kind.is(NodeKind.Call) { throw unsupported(value.span) }
+    if !value.kind.is(NodeKind.Call) { throw unsupported_reason(value.span, CheckReason.UnsupportedAbstractEnumDefault) }
     let callee = node(parsed, child(parsed, value, 0u32))
-    if !callee.kind.is(NodeKind.Field) { throw unsupported(callee.span) }
+    if !callee.kind.is(NodeKind.Field) { throw unsupported_reason(callee.span, CheckReason.UnsupportedAbstractEnumDefault) }
     let subject = node(parsed, ungroup(parsed, child(parsed, callee, 0u32)))
-    if !subject.kind.is(NodeKind.Name) { throw unsupported(subject.span) }
+    if !subject.kind.is(NodeKind.Name) { throw unsupported_reason(subject.span, CheckReason.UnsupportedAbstractEnumDefault) }
     let present(pattern) = binding else {
         throw CheckError(CheckPhase.Name, subject.span, "unresolved default method value")
     }
@@ -508,14 +509,14 @@ fn check_abstract_enum_arm(read sources: List<SourceModule>, read declarations: 
         throw CheckError(CheckPhase.Type, member.span, "unknown enum receiver method")
     }
     let scope = read declarations[method.module_index]
-    let present(index) = scope.definition_ids[method.index] else { throw unsupported(member.span) }
+    let present(index) = scope.definition_ids[method.index] else { throw unsupported_reason(member.span, CheckReason.UnsupportedAbstractEnumMethod) }
     let function = read scope.functions[index]
     let arguments = node(parsed, child(parsed, value, 1u32))
     if (arguments.children.end - arguments.children.begin) as usize + 1usize != function.parameters.len() {
         throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
     }
     if arguments.children.begin != arguments.children.end || function.unsafe_call || function.error.is_present() {
-        throw unsupported(value.span)
+        throw unsupported_reason(value.span, CheckReason.UnsupportedAbstractEnumMethod)
     }
     if !function.result.is_scalar(Scalar.Bool) {
         throw CheckError(CheckPhase.Type, value.span, "default body does not match the declared result type")
@@ -534,7 +535,7 @@ fn check_abstract_optional_default(read sources: List<SourceModule>, read declar
         let pattern = node(parsed, child(parsed, arm, 0u32))
         let arity = pattern.children.end - pattern.children.begin
         if arm.children.end - arm.children.begin != 2u32 || !pattern.kind.is(NodeKind.PatternVariant) ||
-            arity == 0u32 { throw unsupported(pattern.span) }
+            arity == 0u32 { throw unsupported_reason(pattern.span, CheckReason.UnsupportedAbstractOptionalPattern) }
         let tag = node(parsed, child(parsed, pattern, 0u32)).span
         let spelling = read bytes[tag.begin as usize..tag.end as usize]
         let absent = try optional_pattern(spelling, arity, pattern.span)
@@ -547,7 +548,7 @@ fn check_abstract_optional_default(read sources: List<SourceModule>, read declar
             let payload = node(parsed, id)
             if payload.kind.is(NodeKind.Name) { present(id) }
             else if payload.kind.is(NodeKind.PatternWildcard) { none }
-            else { throw unsupported(payload.span) }
+            else { throw unsupported_reason(payload.span, CheckReason.UnsupportedAbstractOptionalPattern) }
         }
         try check_abstract_enum_arm(sources, declarations, owner, enumeration, binding, child(parsed, arm, 1u32))
     }
@@ -599,31 +600,31 @@ internal fn check_abstract_interface_defaults(read store: nylon_types.TypeStore,
                     read bytes[annotation.span.begin as usize..annotation.span.end as usize] == b"Self" { continue }
                 let result = try signature_type(store, sources, declarations, layouts, module_mounts, libraries, owner, annotation, true, true)
                 if !result.is_scalar(Scalar.Bool) && !result.is_scalar(Scalar.Unit) {
-                    let present(nylon_types.CopyPayload.Enumeration(_)) = store.optional_payload_of(result) else { throw unsupported(annotation.span) }
+                    let present(nylon_types.CopyPayload.Enumeration(_)) = store.optional_payload_of(result) else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedAbstractDefaultResult) }
                 }
                 let present(body) = method.shape.body else { continue }
                 let block = node(parsed, body)
-                if block.children.end - block.children.begin != 1u32 { throw unsupported(block.span) }
+                if block.children.end - block.children.begin != 1u32 { throw unsupported_reason(block.span, CheckReason.UnsupportedAbstractDefaultResult) }
                 let statement = child(parsed, block, 0u32)
                 let initial = node(parsed, statement)
-                if initial.semicolon { throw unsupported(initial.span) }
+                if initial.semicolon { throw unsupported_reason(initial.span, CheckReason.UnsupportedAbstractDefaultResult) }
                 var value = node(parsed, ungroup(parsed, statement))
                 if !result.is_scalar(Scalar.Bool) {
                     let sized_self = try self_passed_as_sized(store, bytes, parsed, declarations, owner, value)
                     if sized_self && result.is_scalar(Scalar.Unit) {
                         throw CheckError(CheckPhase.Type, value.span, "interface Self does not satisfy Sized")
                     }
-                    throw unsupported(value.span)
+                    throw unsupported_reason(value.span, CheckReason.UnsupportedAbstractDefaultResult)
                 }
                 while value.kind.is(NodeKind.Unary) {
                     let span = try operator_span(parsed, value)
-                    if read bytes[span.begin as usize..span.end as usize] != b"!" { throw unsupported(span) }
+                    if read bytes[span.begin as usize..span.end as usize] != b"!" { throw unsupported_reason(span, CheckReason.UnsupportedAbstractDefaultUnary) }
                     value = node(parsed, ungroup(parsed, child(parsed, value, 0u32)))
                 }
                 if value.kind.is(NodeKind.Boolean) { continue }
                 let matching = value.kind.is(NodeKind.Match)
                 let call = if matching {
-                    if value.operation.is_present() { throw unsupported(value.span) }
+                    if value.operation.is_present() { throw unsupported_reason(value.span, CheckReason.UnsupportedAbstractDefaultMatch) }
                     node(parsed, ungroup(parsed, child(parsed, value, 0u32)))
                 } else { value }
                 let returned = node(parsed, try table.abstract_read_call(index, bytes, parsed, method, call))

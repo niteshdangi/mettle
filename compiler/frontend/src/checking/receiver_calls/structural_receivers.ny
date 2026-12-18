@@ -2,7 +2,7 @@ import alloc.vec.List
 import core.text.Text
 import nylon_syntax.{ NodeId, NodeKind, SyntaxNode }
 import nylon_types.{ Pointee, Scalar, SliceBacking, TypeId }
-import super.super.super.{ Binding, CheckError, CheckPhase, CheckedPlace, Context, Body, Fact, FunctionId, InherentOwner, MutArgument, NominalType, ProductDemand, ValueType, checked_fact, checked_place, child, declared_module, enumeration, expression, inherent_method_declaration, loan_place, name, node, require_call_safety, specialize_typed_call, take_owned_place, ungroup, unsupported }
+import super.super.super.{ Binding, CheckError, CheckPhase, CheckReason, CheckedPlace, Context, Body, Fact, FunctionId, InherentOwner, MutArgument, NominalType, ProductDemand, ValueType, checked_fact, checked_place, child, declared_module, enumeration, expression, inherent_method_declaration, loan_place, name, node, require_call_safety, specialize_typed_call, take_owned_place, ungroup, unsupported_reason }
 import super.super.loans.LoanMode
 import super.super.store_support.{ copy_payload_to_store_id, is_mutable_slice_value, require_value_type, slice_element_to_pointee, store_is_text, store_unwrap_view, value_is_owned }
 import super.super.super.interface_solving.interfaces
@@ -87,13 +87,13 @@ pub parent fn structural_extension_call<region r>(read context: Context<region r
             InherentOwner.Optional(payload) => {
                 if has_generic_optional_extension_member(context.types.store, context.sources, context.declarations, payload, member_name) {
                     body.product_demand = present(ProductDemand.GenericOptionalMethod(payload, member_name, callee.span))
-                    throw unsupported(callee.span)
+                    throw unsupported_reason(callee.span, CheckReason.GenericMethodDemand)
                 }
             },
             InherentOwner.Outcome(outcome) => {
                 if has_generic_outcome_extension_member(context.types.store, context.sources, context.declarations, outcome, member_name) {
                     body.product_demand = present(ProductDemand.GenericOutcomeMethod(outcome, member_name, callee.span))
-                    throw unsupported(callee.span)
+                    throw unsupported_reason(callee.span, CheckReason.GenericMethodDemand)
                 }
             },
             _ => {}
@@ -110,7 +110,7 @@ pub parent fn structural_extension_call<region r>(read context: Context<region r
             }
             if value_is_owned(context, input) && placed.is_present() {
                 let moved = try take_owned_place(context, mut body, base, base, reachable, true)
-                if moved.is_none() { throw unsupported(receiver_node.span) }
+                if moved.is_none() { throw unsupported_reason(receiver_node.span, CheckReason.UnsupportedReceiverMove) }
             }
             value_receiver = true
         },
@@ -192,7 +192,7 @@ pub parent fn blanket_into_call<region r>(read context: Context<region r>, mut b
     }
     if value_is_owned(context, input) && placed.is_present() {
         let moved = try take_owned_place(context, mut body, base, base, reachable, true)
-        if moved.is_none() { throw unsupported(receiver_node.span) }
+        if moved.is_none() { throw unsupported_reason(receiver_node.span, CheckReason.UnsupportedReceiverMove) }
     }
     present(ReceiverCall.Resolve(present(function), true))
 }
@@ -256,7 +256,7 @@ pub parent fn generic_slice_target<region r>(read context: Context<region r>, mu
     let present(method) = try inherent_method_declaration(context, InherentOwner.Slice(element), member, true) else {
         if has_generic_slice_extension_member(context.types.store, context.sources, context.declarations, element, member_name) {
             body.product_demand = present(ProductDemand.GenericSliceMethod(element, member_name, callee.span))
-            throw unsupported(callee.span)
+            throw unsupported_reason(callee.span, CheckReason.GenericMethodDemand)
         }
         return none
     }

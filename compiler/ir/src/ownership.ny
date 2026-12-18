@@ -487,6 +487,20 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
                     let ea = ext.a
                     let eb = ext.b
                     let edt = ext.decode_type()
+                    if ek == 56u8 {
+                        if eb >= function.owned.len() { throw InvalidIr(Violation.Ownership, span) }
+                        let id = ProductId(ext.mod_idx, ext.type_idx)
+                        let present(item) = nominal_product(program, id) else { throw InvalidIr(Violation.Product, span) }
+                        if ext.c >= item.fields.len() { throw InvalidIr(Violation.Operand, span) }
+                        let present(payload) = program.types.optional_payload_of(item.fields[ext.c]) else { throw InvalidIr(Violation.Operand, span) }
+                        let root_ty = function.owned[eb].value_type
+                        if !is_owned(program, root_ty) || (!root_ty.is(item.fields[ext.c]) &&
+                            !root_ty.is(program.types.copy_value_type(payload))) {
+                            throw InvalidIr(Violation.Ownership, span)
+                        }
+                        state[eb] = 0u8
+                        generations[eb] = slot
+                    }
                     if ek == 6u8 || ek == 17u8 {
                         try consume_owned_value(mut values, mut consumed, eb, span)
                     }
@@ -496,7 +510,7 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
                     if ek == 3u8 || ek == 20u8 || ek == 21u8 || ek == 25u8 || ek == 26u8 {
                         try verify_owned_alias(aliases, state, generations, ea, span)
                         extend_unique_aliases(mut origin, aliases[ea])
-                    } else if ek == 4u8 || ek == 5u8 || ek == 6u8 || ek == 17u8 {
+                    } else if ek == 4u8 || ek == 5u8 || ek == 6u8 || ek == 17u8 || ek == 56u8 {
                         try verify_owned_alias(aliases, state, generations, ea, span)
                     }
                     if ek == 19u8 { try require_no_values(values, span) }

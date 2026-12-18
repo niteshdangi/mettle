@@ -1,7 +1,7 @@
 import alloc.vec.{ List }
 import nylon_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode }
 import nylon_types.{ Scalar }
-import super.super.super.{ source_file, CheckError, Constant, SourceModule, child, integer_type, name, node, unsupported }
+import super.super.super.{ source_file, CheckError, CheckReason, Constant, SourceModule, child, integer_type, name, node, unsupported_reason }
 import super.super.super.types.nominal_types.layout_representation
 import super.super.declaration_syntax.enum_discriminant
 import super.{ EvalValue }
@@ -303,7 +303,7 @@ pub parent fn find_enum_variant(read sources: List<SourceModule>, scope: usize, 
             sp.as_slice() == enum_name {
             let explicit = try layout_representation(bytes, parsed, item, decl.offset)
             let tag = if let present(span) = explicit {
-                let present(t) = integer_type(read bytes[span.begin as usize..span.end as usize]) else { throw unsupported(span) }
+                let present(t) = integer_type(read bytes[span.begin as usize..span.end as usize]) else { throw unsupported_reason(span, CheckReason.UnsupportedIntegerLiteral) }
                 t
             } else { Scalar.I32 }
             let mask = tag.integer_mask()

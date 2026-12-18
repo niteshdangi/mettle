@@ -5,7 +5,7 @@ import nylon_syntax.{ NodeId, NodeKind, SyntaxNode }
 import nylon_types.{ DataType, EffectPayload, EnumId, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement }
 import nylon_types.TypeIdentity
 import super.super.super.interface_solving.interfaces
-import super.super.super.{ Body, CheckError, CheckPhase, CheckedPlace, Context, Declarations, FunctionDeclaration, FunctionId, GenericArgument, GenericSignature, GenericType, NominalType, ProductState, SourceModule, Specialization, SpecializationArguments, SpecializedEffect, ValueType, child, name, node, primitive_scalar, require_type, source_file, unsupported }
+import super.super.super.{ Body, CheckError, CheckPhase, CheckReason, CheckedPlace, Context, Declarations, FunctionDeclaration, FunctionId, GenericArgument, GenericSignature, GenericType, NominalType, ProductState, SourceModule, Specialization, SpecializationArguments, SpecializedEffect, ValueType, child, name, node, primitive_scalar, require_type, source_file, unsupported_reason }
 import super.super.super.types.nominal_types.{ inherited_read_contract, read_product_type }
 import super.super.super.declaration.declaration_syntax.{ required_parameter_count }
 import super.super.generic_bodies.body_helpers.{ dependent_product_parts, generic_type_argument }
@@ -64,7 +64,7 @@ internal fn specialize_read_call<region r>(read context: Context<region r>, mut 
                             throw CheckError(CheckPhase.Type, node(parsed, id).span, "unsatisfied interface obligation: a by-value interface argument must be sized")
                         }
                         read_types.push(context.types.store.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous).or_panic())
-                    } else { throw unsupported(span) }
+                    } else { throw unsupported_reason(span, CheckReason.UnsupportedGenericInterfaceArgument) }
                 } else {
                     let val = try expression(context, mut body, argument, reachable && completes, true)
                     let present(value) = val else { completes = false; continue }
@@ -94,7 +94,7 @@ internal fn specialize_read_call<region r>(read context: Context<region r>, mut 
                             throw CheckError(CheckPhase.Type, node(parsed, id).span, "unsatisfied interface obligation: a by-value interface argument must be sized")
                         }
                         read_types.push(context.types.store.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous).or_panic())
-                    } else { throw unsupported(span) }
+                    } else { throw unsupported_reason(span, CheckReason.UnsupportedGenericInterfaceArgument) }
                 }
             },
             GenericType.Store(tid) => {
@@ -385,7 +385,7 @@ internal fn regional_generic_result<region r>(read context: Context<region r>, r
         }
     }
     if count != 1usize { return none }
-    if let SliceBacking.Temporary(_) = found { throw unsupported(span) }
+    if let SliceBacking.Temporary(_) = found { throw unsupported_reason(span, CheckReason.UnsupportedGenericRegionResult) }
     present(ValueType.RegionProduct(product, found))
 }
 

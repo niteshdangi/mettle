@@ -20,5 +20,5 @@ fn accepts<T, M: Mark<T>>(read item: M, read value: T): bool { item.accepts(valu
 fn main(): i32 {
     let box = Box(Good())
     let linked = Linked(Good(), 42)
-    if accepts(box, Good()) && accepts(linked, Good()) && box.accepts(Good()) { 0 } else { 1 }
+    if accepts(box, Good()) && accepts(linked, Good()) && box.accepts(Good()) && linked.accepts(Good()) { 0 } else { 1 }
 }

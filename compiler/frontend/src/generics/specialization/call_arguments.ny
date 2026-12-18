@@ -5,7 +5,7 @@ import nylon_types.{ DataType, EnumId, Pointee, PointerAccess, ProductId, Scalar
 import nylon_types.TypeIdentity
 import super.super.super.declaration.declaration_syntax.scalar_array_annotation
 import super.super.super.types.type_resolution.tuple_key_from_values
-import super.super.super.{ Binding, Body, CheckError, CheckPhase, Context, GenericArgument, NominalType, ValueType, child, has_byte_tail, name, node, primitive_scalar, unsupported }
+import super.super.super.{ Binding, Body, CheckError, CheckPhase, CheckReason, Context, GenericArgument, NominalType, ValueType, child, has_byte_tail, name, node, primitive_scalar, unsupported_reason }
 import super.super.super.types.nominal_types.{ annotation_nominal, product_pointee }
 import super.super.super.declaration.declaration_syntax.{ generic_parameter, thin_pointer_access }
 import super.super.generic_bodies.body_helpers.{ generic_type_argument }
@@ -38,7 +38,7 @@ internal fn generic_call_argument<region r>(read context: Context<region r>, ann
         let present(subs) = context.declarations[owner].member_substitutions.get(context.owner.index) {
         let sp = try name(bytes, parsed, node(parsed, child(parsed, annotation, 0u32)))
         if let present(ident) = subs.get(sp) {
-            let present(arg) = identity_to_generic_arg(context, *ident) else { throw unsupported(annotation.span) }
+            let present(arg) = identity_to_generic_arg(context, *ident) else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericTypeArgument) }
             return arg
         }
     }
@@ -124,7 +124,7 @@ internal fn generic_call_argument<region r>(read context: Context<region r>, ann
             }
         }
         if context.declarations[owner].member_substitutions.contains_key(context.owner.index) || !context.type_arguments.is_empty() {
-            throw unsupported(annotation.span)
+            throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericApplication)
         }
     }
     if annotation.kind.is(NodeKind.TypePointer) {
@@ -146,7 +146,7 @@ internal fn generic_call_argument<region r>(read context: Context<region r>, ann
         }
         let pt = try product_pointee(context.sources, context.declarations, context.mounts, context.libraries, owner, none, inner)
         let present(found) = context.types.store.find_thin_pointer(nylon_types.ThinPointer(acc, pt)) else {
-            throw unsupported(annotation.span)
+            throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericPointerArgument)
         }
         return GenericArgument.Store(found)
     }
@@ -171,12 +171,12 @@ internal fn generic_call_argument<region r>(read context: Context<region r>, ann
         if let present(tid) = context.declarations[owner].typed_annotations.get(annotation.span.begin) {
             return GenericArgument.Store(*tid)
         }
-        throw unsupported(element.span)
+        throw unsupported_reason(element.span, CheckReason.UnsupportedGenericSliceElement)
     }
     if annotation.kind.is(NodeKind.TypeOptional) {
         let inner = node(parsed, child(parsed, annotation, 0u32))
         let GenericArgument.Store(inner_id) = try generic_call_argument(context, inner) else {
-            throw unsupported(inner.span)
+            throw unsupported_reason(inner.span, CheckReason.UnsupportedGenericOptionalPayload)
         }
         let inner_ident = TypeIdentity.Store(inner_id)
         if context.types.store.identity_is_erased(inner_ident) || context.types.store.identity_is_text(inner_ident) ||
@@ -202,7 +202,7 @@ internal fn generic_call_argument<region r>(read context: Context<region r>, ann
         if let present(tid) = context.declarations[owner].typed_annotations.get(annotation.span.begin) {
             return GenericArgument.Store(*tid)
         }
-        throw unsupported(inner.span)
+        throw unsupported_reason(inner.span, CheckReason.UnsupportedGenericOptionalPayload)
     }
     if annotation.kind.is(NodeKind.TypeGroup) {
         return try generic_call_argument(context, node(parsed, child(parsed, annotation, 0u32)))
@@ -213,14 +213,14 @@ internal fn generic_call_argument<region r>(read context: Context<region r>, ann
         var components = List<ValueType>()
         for ci in annotation.children.begin..annotation.children.end {
             let component = try generic_call_argument(context, node(parsed, parsed.children[ci as usize]))
-            let GenericArgument.Store(ctid) = component else { throw unsupported(annotation.span) }
+            let GenericArgument.Store(ctid) = component else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericTuple) }
             components.push(ValueType.from_data(context.types.store, DataType.Store(ctid)))
         }
         if let present(key) = tuple_key_from_values(context.types.store, components.as_slice()),
             let present(found) = context.tuples.get(key) {
             return GenericArgument.Store(context.types.store.product_data(*found).id())
         }
-        throw unsupported(annotation.span)
+        throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericTuple)
     }
     if annotation.kind.is(NodeKind.TypeSources) || annotation.kind.is(NodeKind.TypeBorrow) {
         return GenericArgument.Store(context.types.store.thin_pointer_id(nylon_types.ThinPointer(PointerAccess.Read, Pointee.Scalar(Scalar.U8))))
@@ -245,7 +245,7 @@ internal fn generic_call_argument<region r>(read context: Context<region r>, ann
         return GenericArgument.Store(*tid)
     }
     let pt = try product_pointee(context.sources, context.declarations, context.mounts, context.libraries, owner, none, annotation)
-    let present(found) = context.types.store.find_identity_named(pt) else { throw unsupported(annotation.span) }
+    let present(found) = context.types.store.find_identity_named(pt) else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericTypeIdentity) }
     GenericArgument.Store(found.id())
 }
 
@@ -261,7 +261,7 @@ internal fn type_query_annotation(read parsed: Parsed, callee: SyntaxNode, argum
 }
 
 internal fn named_type_identity<region r>(read context: Context<region r>, annotation: SyntaxNode): TypeIdentity throws CheckError {
-    let present(identity) = (try generic_call_argument(context, annotation)).identity(context.types.store) else { throw unsupported(annotation.span) }
+    let present(identity) = (try generic_call_argument(context, annotation)).identity(context.types.store) else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericTypeIdentity) }
     identity
 }
 
@@ -280,7 +280,7 @@ internal fn checked_type_identity<region r>(read context: Context<region r>, ann
         let nominal = read context.declarations[id.module_index].enumerations[id.index]
         nominal.copyable && nominal.regions.is_empty() && !nominal.variants.is_empty()
     } else { true }
-    if !eligible { throw unsupported(annotation.span) }
+    if !eligible { throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericTypeIdentity) }
     identity
 }
 
@@ -391,7 +391,7 @@ internal fn specialize_call<region r>(read context: Context<region r>, mut body:
         if path.kind.is(NodeKind.Field) {
             module_index = try module_target(context, body, node(parsed, child(parsed, path, 0u32)), path.span)
             identifier = node(parsed, child(parsed, path, 1u32))
-        } else if !path.kind.is(NodeKind.Name) { throw unsupported(path.span) }
+        } else if !path.kind.is(NodeKind.Name) { throw unsupported_reason(path.span, CheckReason.UnsupportedGenericCallTarget) }
         let spelling = try name(bytes, parsed, identifier)
         if path.kind.is(NodeKind.Name) && context.resolve(body, spelling).is_present() {
             throw CheckError(CheckPhase.Type, path.span, "expression is not callable")
@@ -402,6 +402,6 @@ internal fn specialize_call<region r>(read context: Context<region r>, mut body:
     let present(generic) = header.generics.as_view() else {
         throw CheckError(CheckPhase.Type, path.span, "function does not take type arguments")
     }
-    if generic.implicit_read { throw unsupported(types.span) }
+    if generic.implicit_read { throw unsupported_reason(types.span, CheckReason.UnsupportedGenericImplicitReadCall) }
     try specialize_typed_call(context, mut body, id, declaration, generic, present(types), arguments, reachable, capturing, projecting, expected_value)
 }

@@ -410,7 +410,7 @@ fn function_needs_owned_flow(read program: Program, read function: Function, rea
                     is_owned(program, callee.result) ||
                         (if let present(err) = callee.error { is_owned(program, err) } else { false })
                 },
-                Operation.Ext(ext) => ext.kind == 5u8 && is_owned(program, ext.decode_type()),
+                Operation.Ext(ext) => ext.kind == 56u8 || (ext.kind == 5u8 && is_owned(program, ext.decode_type())),
                 _ => false
             }
             if touches { return true }
@@ -425,6 +425,33 @@ fn function_needs_owned_flow(read program: Program, read function: Function, rea
     false
 }
 
+fn valid_static_value(read program: Program, ty: DataType, read values: List<(Scalar, u128)>, mut index: usize): bool {
+    if let present(sc) = ty.scalar() {
+        if index >= values.len() || !values[index].0.is(sc) { return false }
+        let bits = values[index].1
+        index += 1usize
+        if sc.is(Scalar.Unit) { return bits == 0u128 }
+        if !sc.has_scalar_storage() { return false }
+        if sc.is(Scalar.Char) { return valid_character(bits) }
+        if sc.is_float() { return sc.is(Scalar.F64) || bits <= 0xffffffffu128 }
+        return bits <= (if sc.is(Scalar.Bool) { 1u128 } else { sc.integer_mask() })
+    }
+    if let present(id) = program.types.product_of(ty) {
+        let present(item) = product(program, id) else { return false }
+        for field in item.fields.as_slice() {
+            if !valid_static_value(program, field, values, mut index) { return false }
+        }
+        return true
+    }
+    if let present(array) = program.types.array_of(ty) {
+        for _ in 0usize..array.count {
+            if !valid_static_value(program, DataType.from_scalar(array.element), values, mut index) { return false }
+        }
+        return true
+    }
+    false
+}
+
 internal fn check_program(read program: Program, mut issues: List<InvalidIr>): Unit throws InvalidIr {
     for item in program.statics.as_slice() {
         let valid = match item.initializer {
@@ -435,6 +462,12 @@ internal fn check_program(read program: Program, mut issues: List<InvalidIr>): U
                 else { bits <= (if scalar.is(Scalar.Bool) { 1u128 } else { scalar.integer_mask() }) },
             nylon_types.StaticInitializer.AtomicNull(pointee) => pointee.has_scalar_storage(),
             nylon_types.StaticInitializer.AtomicAddress(pointee, bits) => pointee.has_scalar_storage() && bits <= Scalar.U64.integer_mask(),
+            nylon_types.StaticInitializer.AtomicRelocation(pointee, slot) => pointee.has_scalar_storage() && slot < program.statics.len(),
+            nylon_types.StaticInitializer.Aggregate(ty) => {
+                var index = 0usize
+                let valid = valid_static_value(program, ty, item.values, mut index)
+                valid && index == item.values.len()
+            },
             nylon_types.StaticInitializer.EmptyOptionalCell(payload) =>
                 product(program, payload).is_none() || is_owned(program, program.types.product_data(payload))
         }
@@ -455,23 +488,24 @@ internal fn check_program(read program: Program, mut issues: List<InvalidIr>): U
         }
     }
     for signature in program.callables.as_slice() {
+        // Global callable contracts carry no declaration span; references are checked at their use sites.
         if signature.result.is_scalar(Scalar.Never) ||
-            (if let present(CopyPayload.Scalar(Scalar.Never)) = signature.error { true } else { false }) { throw InvalidIr(Violation.CallTarget, Span(0, 0, 0)) }
+            (if let present(CopyPayload.Scalar(Scalar.Never)) = signature.error { true } else { false }) { throw InvalidIr(Violation.CallTarget, Span.no_source()) }
         for parameter in signature.parameters.as_slice() {
-            if let present((_, _)) = program.types.product_place(parameter) {} else if let present(_) = program.types.pointer_of(parameter) {} else if let present((_, _)) = program.types.scalar_place(parameter) {} else if program.types.product_of(parameter).is_present() || program.types.enumeration_of(parameter).is_present() {} else if program.types.byte_slice_pointer_of(parameter).is_present() {} else if program.types.read_byte_product_of(parameter).is_present() {} else if program.types.is_ordering(parameter) || program.types.read_atomic_of(parameter).is_present() || program.types.is_raw_byte_pointer(parameter) || program.types.optional_cell_of(parameter).is_present() || program.types.callable_of(parameter).is_present() || program.types.erased_of(parameter).is_present() || program.types.array_of(parameter).is_present() || program.types.outcome_of(parameter).is_present() { throw InvalidIr(Violation.CallTarget, Span(0, 0, 0)) } else if program.types.optional_payload_of(parameter).is_present() {} else if parameter.is_scalar(Scalar.Never) { throw InvalidIr(Violation.CallTarget, Span(0, 0, 0))             } else if let present(backing) = program.types.text_backing_of(parameter) {
+            if let present((_, _)) = program.types.product_place(parameter) {} else if let present(_) = program.types.pointer_of(parameter) {} else if let present((_, _)) = program.types.scalar_place(parameter) {} else if program.types.product_of(parameter).is_present() || program.types.enumeration_of(parameter).is_present() {} else if program.types.byte_slice_pointer_of(parameter).is_present() {} else if program.types.read_byte_product_of(parameter).is_present() {} else if program.types.is_ordering(parameter) || program.types.read_atomic_of(parameter).is_present() || program.types.is_raw_byte_pointer(parameter) || program.types.optional_cell_of(parameter).is_present() || program.types.callable_of(parameter).is_present() || program.types.erased_of(parameter).is_present() || program.types.array_of(parameter).is_present() || program.types.outcome_of(parameter).is_present() { throw InvalidIr(Violation.CallTarget, Span.no_source()) } else if program.types.optional_payload_of(parameter).is_present() {} else if parameter.is_scalar(Scalar.Never) { throw InvalidIr(Violation.CallTarget, Span.no_source())             } else if let present(backing) = program.types.text_backing_of(parameter) {
                 match backing {
                     SliceBacking.Anonymous | SliceBacking.Static => {},
-                    _ => { throw InvalidIr(Violation.CallTarget, Span(0, 0, 0)) }
+                    _ => { throw InvalidIr(Violation.CallTarget, Span.no_source()) }
                 }
             } else if program.types.region_product_of(parameter).is_present() || program.types.tracked_slice_of(parameter).is_present() {
             } else if program.types.mutable_bytes_of(parameter).is_present() || program.types.exclusive_byte_descriptor_of(parameter).is_present() {
-                throw InvalidIr(Violation.CallTarget, Span(0, 0, 0))
+                throw InvalidIr(Violation.CallTarget, Span.no_source())
             } else if let DataType.Store(id) = parameter {
                 if !program.types.contains(id) || nylon_types.store.layout.object_layout(program.types, id).is_none() {
-                    throw InvalidIr(Violation.CallTarget, Span(0, 0, 0))
+                    throw InvalidIr(Violation.CallTarget, Span.no_source())
                 }
             } else {
-                throw InvalidIr(Violation.CallTarget, Span(0, 0, 0))
+                throw InvalidIr(Violation.CallTarget, Span.no_source())
             }
         }
     }
@@ -545,7 +579,7 @@ internal fn check_program(read program: Program, mut issues: List<InvalidIr>): U
     }
     if let present(entry) = program.entry {
         let present(function) = lookup(program, entry) else {
-            throw InvalidIr(Violation.Entry, Span(0, 0, 0))
+            throw InvalidIr(Violation.Entry, Span.no_source())
         }
         if function.c_symbol.is_present() || function.error.is_present() || !function.parameters.is_empty() ||
             !function.result.is_scalar(Scalar.I32) {

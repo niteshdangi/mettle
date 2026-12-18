@@ -6,7 +6,8 @@ import nylon_types.{ Pointee, PointerAccess, ProductId, Scalar, TypeIdentity }
 import nylon_types.TypeStore
 import super.super.super.types.type_registry.TypeRegistry
 import super.super.super.types.nominal_types.ensure_field_type
-import super.super.super.{ ActiveItem, CheckError, CheckPhase, Declarations, Enumeration, Function, FunctionId, NominalType, ProductState, SourceModule, annotation_nominal, child, function_attributes, name, node, owned_product_value, parameter_annotation, product_pointee, signature_type, source_file, unsupported }
+import super.super.super.{ ActiveItem, CheckError, CheckPhase, CheckReason, Declarations, Enumeration, Function, FunctionId, NominalType, ProductState, SourceModule, annotation_nominal, child, function_attributes, name, node, owned_product_value, parameter_annotation, product_pointee, signature_type, source_file }
+import super.super.super.syntax_access.{ unsupported_reason }
 import super.super.interfaces
 import super.super.super.{ ProductApplications, sourced_borrow }
 import super.super.super.generics.materialization.application_flush.{ materialize_implementation_types }
@@ -57,12 +58,12 @@ internal fn implement_typed_interface(mut store: nylon_types.TypeStore, read sou
             if !required.is(result) || (error.is_present() && store.effect_payload(result).is_none()) { throw mismatch }
             let parameter = match implementation.target {
                 interfaces.Target.Scalar(scalar) => {
-                    if !scalar.has_scalar_storage() { throw unsupported(member.span) }
+                    if !scalar.has_scalar_storage() { throw unsupported_reason(member.span, CheckReason.UnsupportedWitnessScalarStorage) }
                     store.place(Pointee.Scalar(scalar), PointerAccess.Read)
                 },
                 interfaces.Target.Product(product) => {
                     let state = read layouts[product.module_index][product.index]
-                    if !state.value_eligible && !state.read_eligible && !owned_product_value(store, declarations, layouts, product) { throw unsupported(member.span) }
+                    if !state.value_eligible && !state.read_eligible && !owned_product_value(store, declarations, layouts, product) { throw unsupported_reason(member.span, CheckReason.UnsupportedWitnessProductStorage) }
                     store.place(Pointee.Product(product), PointerAccess.Read)
                 },
                 interfaces.Target.Enumeration(id) => store.enumeration_data(id)
@@ -70,7 +71,7 @@ internal fn implement_typed_interface(mut store: nylon_types.TypeStore, read sou
             (alloc.vec.from_array([parameter]), result, error, none)
         } else if let interfaces.Receiver.Take = expected.receiver_mode,
             let present(slot) = try consuming_associated_slot(expected_source, table, implementation.definition.index, expected) {
-            let interfaces.Target.Product(receiver_product) = implementation.target else { throw unsupported(member.span) }
+            let interfaces.Target.Product(receiver_product) = implementation.target else { throw unsupported_reason(member.span, CheckReason.UnsupportedWitnessAssociatedReceiver) }
             let present(annotation) = shape.receiver_annotation else { throw mismatch }
             let receiver_annotation = node(source.syntax, annotation)
             let module_mounts = read mounts[sources[owner].package_index]
@@ -83,10 +84,10 @@ internal fn implement_typed_interface(mut store: nylon_types.TypeStore, read sou
             let result = try signature_type(store, sources, declarations, layouts, module_mounts, libraries, owner,
                 annotation, true, true, false, true)
             let Pointee.Product(product) = table.associated_type(implementation.index, slot) else {
-                throw unsupported(annotation.span)
+                throw unsupported_reason(annotation.span, CheckReason.UnsupportedWitnessAssociatedResult)
             }
             if !result.is(store.product_data(product)) { throw mismatch }
-            if !owned_product_value(store, declarations, layouts, receiver_product) { throw unsupported(receiver_annotation.span) }
+            if !owned_product_value(store, declarations, layouts, receiver_product) { throw unsupported_reason(receiver_annotation.span, CheckReason.UnsupportedWitnessReceiverStorage) }
             (alloc.vec.from_array([store.product_data(receiver_product)]), result, none, none)
         } else {
             if expected.type_binder.is_present() { continue }
@@ -125,7 +126,7 @@ internal fn implement_typed_interface(mut store: nylon_types.TypeStore, read sou
             }
             (take arguments, result, error, result_source)
         }
-        let present(body) = shape.body else { throw unsupported(member.span) }
+        let present(body) = shape.body else { throw unsupported_reason(member.span, CheckReason.UnsupportedWitnessMethodBody) }
         if let present(binder_id) = shape.region_binder, shape.receiver_annotation.is_none() {
             let res_node = node(source.syntax, shape.result)
             if res_node.kind.is(NodeKind.TypeSources) && res_node.children.end - res_node.children.begin == 2u32 {
@@ -272,7 +273,7 @@ internal fn materialize_regional_witness(read sources: List<SourceModule>, mut d
     var scopes = core.mem.replace(mut declarations[owner].parameters, List<Map<List<u8>, usize>>())
     var defaults = List<InterfaceDefault>()
     let methods = {
-        let present(contracts) = declarations[contract.module_index].interfaces.typed_methods(contract.index) else { throw unsupported(span) }
+        let present(contracts) = declarations[contract.module_index].interfaces.typed_methods(contract.index) else { throw unsupported_reason(span, CheckReason.UnsupportedRegionalWitnessMethods) }
         try implement_typed_interface(mut registry.store, sources, declarations, layouts, mounts, libraries, owner, implementation,
             contracts, mut functions, mut scopes, mut defaults)
     }
@@ -344,49 +345,49 @@ internal fn materialize_interface_default(read store: nylon_types.TypeStore, rea
         method_name.as_slice(), target)
 }
 
-fn interface_inherits(read declarations: List<Declarations>, start_mod: usize, start_idx: usize,
-    ancestor: interfaces.InterfaceId): bool {
-    var queue = List<(usize, usize)>()
-    queue.push((start_mod, start_idx))
-    var seen = Set<(usize, usize)>()
-    var cursor = 0usize
-    while cursor < queue.len() {
-        let (cm, ci) = queue[cursor]
-        cursor += 1usize
-        if !seen.insert((cm, ci)) { continue }
-        for edge in declarations[cm].interfaces.parents(ci) {
-            if edge.contract.module_index == ancestor.module_index && edge.contract.index == ancestor.index {
-                return true
-            }
-            queue.push((edge.contract.module_index, edge.contract.index))
+fn ancestor_instances(read declarations: List<Declarations>, definition: interfaces.InterfaceId, target: interfaces.Target,
+    read arguments: [Pointee]): List<(interfaces.InterfaceId, List<Pointee>)> {
+    var ancestors = List<(interfaces.InterfaceId, List<Pointee>)>()
+    var queue = List<(interfaces.InterfaceId, List<Pointee>)>()
+    var seen = Set<(usize, usize, List<(usize, usize, usize)>)>()
+    for edge in declarations[definition.module_index].interfaces.parents(definition.index) {
+        if let present(resolved) = interfaces.parent_instance_arguments(edge, target, arguments,
+            declarations[definition.module_index].interfaces.self_slot(definition.index)) {
+            let owned = interfaces.copy_interface_arguments(resolved.as_slice())
+            queue.push((edge.contract, take owned))
         }
     }
-    false
+    var cursor = 0usize
+    while cursor < queue.len() {
+        let current = queue[cursor].0
+        let supplied = interfaces.copy_interface_arguments(queue[cursor].1.as_slice())
+        cursor += 1usize
+        if !seen.insert((current.module_index, current.index, interfaces.interface_argument_key(supplied))) { continue }
+        ancestors.push((current, interfaces.copy_interface_arguments(supplied.as_slice())))
+        for edge in declarations[current.module_index].interfaces.parents(current.index) {
+            if let present(resolved) = interfaces.parent_instance_arguments(edge, target, supplied,
+                declarations[current.module_index].interfaces.self_slot(current.index)) {
+                let owned = interfaces.copy_interface_arguments(resolved.as_slice())
+                queue.push((edge.contract, take owned))
+            }
+        }
+    }
+    ancestors
 }
 
-fn propagate_inherited_methods(mut declarations: List<Declarations>, definition: interfaces.InterfaceId,
-    instance: usize, target: interfaces.Target, read method_name: [u8], fn_id: FunctionId): Unit {
-    // 1. Pull methods from all ancestor interfaces for `target` into `(definition, instance)`.
+fn pull_inherited_methods(mut declarations: List<Declarations>, definition: interfaces.InterfaceId,
+    instance: usize, target: interfaces.Target): Unit {
     var inherited = List<(List<u8>, FunctionId)>()
-    var queue = List<(usize, usize)>()
-    for edge in declarations[definition.module_index].interfaces.parents(definition.index) {
-        queue.push((edge.contract.module_index, edge.contract.index))
-    }
-    var seen = Set<(usize, usize)>()
-    var cursor = 0usize
-    while cursor < queue.len() {
-        let (pm, pi) = queue[cursor]
-        cursor += 1usize
-        if !seen.insert((pm, pi)) { continue }
-        for edge in declarations[pm].interfaces.parents(pi) {
-            queue.push((edge.contract.module_index, edge.contract.index))
-        }
-        if let present(p_inst) = declarations[pm].interfaces.instance_index_for(pi, target) {
-            let p_methods = read declarations[pm].interfaces.instance_methods(p_inst)
+    let ancestors = ancestor_instances(declarations, definition, target,
+        declarations[definition.module_index].interfaces.instance_arguments(instance))
+    for (parent, arguments) in ancestors.as_slice() {
+        if let present(p_inst) = declarations[parent.module_index].interfaces.find_instance(parent.index, target,
+            interfaces.copy_interface_arguments(arguments.as_slice())) {
+            let p_methods = read declarations[parent.module_index].interfaces.instance_methods(p_inst)
             for entry in p_methods {
                 inherited.push((entry.key.as_slice().to_vec(), entry.value))
             }
-            let p_inherited = read declarations[pm].interfaces.instance_inherited_methods(p_inst)
+            let p_inherited = read declarations[parent.module_index].interfaces.instance_inherited_methods(p_inst)
             for entry in p_inherited {
                 inherited.push((entry.key.as_slice().to_vec(), entry.value))
             }
@@ -395,20 +396,51 @@ fn propagate_inherited_methods(mut declarations: List<Declarations>, definition:
     for i in 0usize..inherited.len() {
         declarations[definition.module_index].interfaces.add_inherited_method(instance, inherited[i].0.as_slice().to_vec(), inherited[i].1)
     }
-    // 2. Push `(method_name, fn_id)` to every subinterface instance of `target` inheriting `definition`.
+}
+
+fn propagate_inherited_methods(mut declarations: List<Declarations>, definition: interfaces.InterfaceId,
+    instance: usize, target: interfaces.Target, read method_name: [u8], fn_id: FunctionId): Unit {
+    pull_inherited_methods(mut declarations, definition, instance, target)
     var sub_targets = List<(usize, usize)>()
+    let expected = interfaces.interface_argument_key(declarations[definition.module_index].interfaces.instance_arguments(instance))
     for mod_idx in 0usize..declarations.len() {
         let count = declarations[mod_idx].interfaces.declaration_count()
         for sub_idx in 0usize..count {
             if mod_idx == definition.module_index && sub_idx == definition.index { continue }
-            if !interface_inherits(declarations, mod_idx, sub_idx, definition) { continue }
-            if let present(sub_inst) = declarations[mod_idx].interfaces.instance_index_for(sub_idx, target) {
-                sub_targets.push((mod_idx, sub_inst))
+            for (sub_target, sub_inst) in declarations[mod_idx].interfaces.registered_instances(sub_idx).as_slice() {
+                if !interfaces.same_associated_type(target.pointee(), sub_target.pointee()) { continue }
+                let sub_definition = interfaces.InterfaceId(mod_idx, sub_idx)
+                let ancestors = ancestor_instances(declarations, sub_definition, target,
+                    declarations[mod_idx].interfaces.instance_arguments(sub_inst))
+                for (ancestor, arguments) in ancestors.as_slice() {
+                    if ancestor.module_index == definition.module_index && ancestor.index == definition.index &&
+                        interfaces.interface_argument_key(arguments) == expected {
+                        sub_targets.push((mod_idx, sub_inst))
+                        break
+                    }
+                }
             }
         }
     }
     for (sub_mod, sub_inst) in sub_targets.as_slice() {
         declarations[sub_mod].interfaces.add_inherited_method(sub_inst, method_name.to_vec(), fn_id)
+    }
+}
+
+internal fn propagate_registered_methods(mut declarations: List<Declarations>): Unit {
+    for owner in 0usize..declarations.len() {
+        for index in 0usize..declarations[owner].interfaces.declaration_count() {
+            for (target, instance) in declarations[owner].interfaces.registered_instances(index).as_slice() {
+                let current = interfaces.InterfaceId(owner, index)
+                pull_inherited_methods(mut declarations, current, instance, target)
+                var methods = List<(List<u8>, FunctionId)>()
+                let registered = read declarations[owner].interfaces.instance_methods(instance)
+                for method in registered { methods.push((method.key.as_slice().to_vec(), method.value)) }
+                for (name, function) in methods.as_slice() {
+                    propagate_inherited_methods(mut declarations, current, instance, target, name, function)
+                }
+            }
+        }
     }
 }
 

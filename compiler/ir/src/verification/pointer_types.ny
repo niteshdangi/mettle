@@ -14,6 +14,7 @@ pub parent fn is_pointer_like(read program: Program, ty: DataType): bool {
             Pointee.Scalar(_) | Pointee.Array(_) => true,
             Pointee.Enumeration(_) => if let PointerAccess.Read = access { true } else { false },
             Pointee.Product(id) => !has_byte_tail(program, id),
+            Pointee.Store(id) => program.types.is_array(id),
             _ => false
         }
     }

@@ -1,6 +1,13 @@
 pub copy type Span { pub source: u32; pub begin: u32; pub end: u32 }
 pub const SOURCE_BYTES: usize = 4294967295usize
 
+extend Span {
+    // Source zero at offset zero is a valid empty input; absence has its own sentinel.
+    pub static fn no_source(): Span { Span(4294967295u32, 0u32, 0u32) }
+
+    pub fn has_source(): bool { self.source != 4294967295u32 }
+}
+
 pub fn invalid_utf8(read bytes: [u8]): usize? {
     var offset = 0usize
     while offset < bytes.len() {

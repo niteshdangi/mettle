@@ -1,23 +1,23 @@
 fn assignments(): bool {
-    var local = 12i32
-    local += 4
-    local -= 3
-    local *= 2
-    local /= 2
-    local %= 7
-    local <<= 2u32
-    local >>= 1u32
-    local |= 2
-    local &= 7
-    local ^= 1
-    local = 42
-    local == 42
+    var value = 12i32
+    value += 4
+    value -= 3
+    value *= 2
+    value /= 2
+    value %= 7
+    value <<= 2i32
+    value >>= 1i32
+    value |= 2
+    value &= 7
+    value ^= 1
+    value = 42
+    value == 42
 }
 
 fn indexed(mut values: [i32], index: usize): bool {
     values[index + 1usize] += 3
     values[index] = 4
-    values[index] <<= 1u32
+    values[index] <<= 1i32
     values[index] == 8 && values[index + 1usize] == 5
 }
 

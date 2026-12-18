@@ -21,7 +21,8 @@ pub fn integer_width(ty: TypeId): u32 {
         6u32 | 7u32 => 8u32,
         8u32 | 12u32 => 16u32,
         1u32 | 13u32 | 5u32 => 32u32,
-        9u32 | 14u32 | 11u32 | 16u32 => 64u32,
+        9u32 | 14u32 => 64u32,
+        11u32 | 16u32 => super.super.target.hosted_target().pointer_bits,
         10u32 | 15u32 => 128u32,
         2u32 => 1u32,
         _ => 0u32

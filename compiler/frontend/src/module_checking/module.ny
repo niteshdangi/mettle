@@ -22,12 +22,12 @@ import super.generics.obligations.{ check_generic_alias_bounds, check_generic_ex
 import super.checking.places.{ cell_payload }
 import super.checking.body_checking.{ expression }
 import super.declaration.declarations.{ check_foreign_symbols, resolve_defaults }
-import super.{ AliasId, AsyncKind, Binding, BodyFacts, CheckError, CheckPhase, CheckedConstantArray, CheckedModule, ConstantType, Context, DefinitionWork, Function, FunctionBodyState, FunctionId, FunctionQueryEntry, GenericArgument, InstanceQueryEntry, NominalType, Product, QueryCache, QuerySnapshot, QueryStats, ReportedError, SourceModule, source_file }
+import super.{ AliasId, AsyncKind, Binding, BodyFacts, CheckError, CheckPhase, CheckReason, CheckedConstantArray, CheckedModule, ConstantType, Context, DefinitionWork, Function, FunctionBodyState, FunctionId, FunctionQueryEntry, GenericArgument, InstanceQueryEntry, NominalType, Product, QueryCache, QuerySnapshot, QueryStats, ReportedError, SourceModule, source_file }
 import super.error_reporting.{ is_constant_fallback, is_several_errors, move_reported, record_error, several_errors }
 import super.opaque_results.{ check_opaque_results }
 import super.query_hashing.{ clone_fn_entry, clone_inst_entry, clone_spec_key }
 import super.result_inference.{ infer_async_results, infer_results, phase_time }
-import super.syntax_access.{ child, name, node, root_node, unsupported }
+import super.syntax_access.{ child, name, node, root_node, unsupported_reason }
 import nylon_types.{ Pointee, PointerAccess, SliceBacking, TypeIdentity }
 import super.interface_solving.interface_conformance.typed_witnesses.{ materialize_regional_witness }
 import super.types.nominal_types.{ signature_type }
@@ -103,9 +103,9 @@ internal fn check_modules_impl(read sources: List<SourceModule>, read mounts: Li
     executable: bool, mut detail: String, read libraries: Map<List<u8>, usize>,
     record_queries: bool, config_fingerprint: u64, read queries: QueryCache,
     recover: bool, mut reported: List<ReportedError>): (List<CheckedModule>, QuerySnapshot?, QueryStats, Set<(usize, usize)>, Map<(usize, usize), (usize, bool, usize, List<(usize, usize, usize)>)>) throws CheckError {
-    if sources.is_empty() { throw unsupported(Span(0, 0, 0)) }
+    if sources.is_empty() { throw unsupported_reason(Span(0, 0, 0), CheckReason.UnsupportedModuleInput) }
     var clock = std.time.now()
-    var registry = TypeRegistry.new(sources.len())
+    var registry = TypeRegistry.for_target(sources.len(), sources[0usize].target_facts())
     let (scopes, raw_constant_items) = try collect_scopes(mut registry.store, sources, mounts, libraries, false)
     phase_time("scopes", mut clock)
     var declarations = take scopes
@@ -216,13 +216,13 @@ internal fn check_modules_impl(read sources: List<SourceModule>, read mounts: Li
                         try materialize_unary_default(sources, mut declarations, mut product_states, mounts, libraries,
                             mut registry, mut applications, origin, present(argument), span, owner)
                         link_all(sources, declarations, libraries, mut registry)
-                        if dependent_product_instance(declarations, origin, argument).is_none() { throw unsupported(span) }
+                        if dependent_product_instance(declarations, origin, argument).is_none() { throw unsupported_reason(span, CheckReason.GenericApplicationDemand) }
                     },
                     present(ProductDemand.MultiGeneric(scope, origin, args, span)) => {
                         try materialize_multi_generic(sources, mut declarations, mut product_states, mounts, libraries,
                             mut registry, mut applications, scope, origin, take args, span)
                         link_all(sources, declarations, libraries, mut registry)
-                        if !declarations[scope].product_applications.contains_key(span.begin) { throw unsupported(span) }
+                        if !declarations[scope].product_applications.contains_key(span.begin) { throw unsupported_reason(span, CheckReason.GenericApplicationDemand) }
                     },
                     present(ProductDemand.MultiGenericEnum(scope, origin, args, span)) => {
                         try materialize_multi_generic_enum(sources, mut declarations, mut product_states, mounts, libraries,
@@ -239,42 +239,42 @@ internal fn check_modules_impl(read sources: List<SourceModule>, read mounts: Li
                             mut registry, mut applications, mut pending, product, name, false, span)
                         link_all(sources, declarations, libraries, mut registry)
                         let key = (0u8, product.index, name.as_slice().to_vec())
-                        if !declarations[product.module_index].inherent_methods.contains_key(key) { throw unsupported(span) }
+                        if !declarations[product.module_index].inherent_methods.contains_key(key) { throw unsupported_reason(span, CheckReason.GenericMethodDemand) }
                     },
                     present(ProductDemand.GenericEnumMethod(target, name, span)) => {
                         try materialize_generic_enum_member(sources, mut declarations, mut product_states, mounts, libraries,
                             mut registry, mut applications, mut pending, target, name, span)
                         link_all(sources, declarations, libraries, mut registry)
                         let key = (1u8, target.index, name.as_slice().to_vec())
-                        if !declarations[target.module_index].inherent_methods.contains_key(key) { throw unsupported(span) }
+                        if !declarations[target.module_index].inherent_methods.contains_key(key) { throw unsupported_reason(span, CheckReason.GenericMethodDemand) }
                     },
                     present(ProductDemand.GenericSliceMethod(element, name, span)) => {
                         try materialize_generic_slice_member(sources, mut declarations, mut product_states, mounts, libraries,
                             mut registry, mut applications, mut pending, element, name, span)
                         link_all(sources, declarations, libraries, mut registry)
                         let key = (4u8, element.index as usize, name.as_slice().to_vec())
-                        if !declarations[0usize].inherent_methods.contains_key(key) { throw unsupported(span) }
+                        if !declarations[0usize].inherent_methods.contains_key(key) { throw unsupported_reason(span, CheckReason.GenericMethodDemand) }
                     },
                     present(ProductDemand.GenericOptionalMethod(payload, name, span)) => {
                         try materialize_generic_optional_member(sources, mut declarations, mut product_states, mounts, libraries,
                             mut registry, mut applications, mut pending, payload, name, span)
                         link_all(sources, declarations, libraries, mut registry)
                         let key = (5u8, payload.index as usize, name.as_slice().to_vec())
-                        if !declarations[0usize].inherent_methods.contains_key(key) { throw unsupported(span) }
+                        if !declarations[0usize].inherent_methods.contains_key(key) { throw unsupported_reason(span, CheckReason.GenericMethodDemand) }
                     },
                     present(ProductDemand.GenericOutcomeMethod(outcome, name, span)) => {
                         try materialize_generic_outcome_member(sources, mut declarations, mut product_states, mounts, libraries,
                             mut registry, mut applications, mut pending, outcome, name, span)
                         link_all(sources, declarations, libraries, mut registry)
                         let key = (6u8, outcome.index as usize, name.as_slice().to_vec())
-                        if !declarations[0usize].inherent_methods.contains_key(key) { throw unsupported(span) }
+                        if !declarations[0usize].inherent_methods.contains_key(key) { throw unsupported_reason(span, CheckReason.GenericMethodDemand) }
                     },
                     present(ProductDemand.GenericScalarMethod(scalar, name, span)) => {
                         try materialize_generic_scalar_member(sources, mut declarations, mut product_states, mounts, libraries,
                             mut registry, mut applications, mut pending, scalar, name, span)
                         link_all(sources, declarations, libraries, mut registry)
                         let key = (2u8, scalar as usize, name.as_slice().to_vec())
-                        if !declarations[0usize].inherent_methods.contains_key(key) { throw unsupported(span) }
+                        if !declarations[0usize].inherent_methods.contains_key(key) { throw unsupported_reason(span, CheckReason.GenericMethodDemand) }
                     },
                     present(ProductDemand.GenericApplyProduct(scope, callee_id, span)) => {
                         let empty_env = Map<List<u8>, TypeIdentity>()
@@ -282,7 +282,7 @@ internal fn check_modules_impl(read sources: List<SourceModule>, read mounts: Li
                             mut registry, mut applications, scope, callee_id, span, empty_env)
                         link_all(sources, declarations, libraries, mut registry)
                         if !declarations[scope].product_applications.contains_key(span.begin) &&
-                            !declarations[scope].enum_applications.contains_key(span.begin) { throw unsupported(span) }
+                            !declarations[scope].enum_applications.contains_key(span.begin) { throw unsupported_reason(span, CheckReason.GenericApplicationDemand) }
                     },
                     present(ProductDemand.ArrayType(array, _)) => {
                         let _ = registry.store.array_data(array)
@@ -316,8 +316,8 @@ internal fn check_modules_impl(read sources: List<SourceModule>, read mounts: Li
     var deferred_helpers = List<(usize, usize, DataType, NodeId, usize)>()
     for cidx in 0usize..constant_items.len() {
         let constant = constant_items[cidx]
-        if let ConstantType.StaticProduct(ann_id, _) | ConstantType.Deferred(ann_id) = constant.ty, !constant.elements.is_present() {
-            let is_static_product = if let ConstantType.StaticProduct(_, _) = constant.ty { true } else { false }
+        if let ConstantType.StaticProduct(ann_id, _, _) | ConstantType.Deferred(ann_id) = constant.ty, !constant.elements.is_present() {
+            let is_static_product = if let ConstantType.StaticProduct(_, _, _) = constant.ty { true } else { false }
             let owner = constant.module_index
             let annotation = node(source_file(sources, owner).syntax, ann_id)
             let sig_res = capture signature_type(registry.store, sources, declarations, product_states,
@@ -414,7 +414,7 @@ internal fn check_modules_impl(read sources: List<SourceModule>, read mounts: Li
             initializers.push(BodyFacts.empty())
             continue
         }
-        if constant.elements.is_present() || (if let ConstantType.StaticAtomic(_, _) | ConstantType.StaticOptionalCell(_, _) | ConstantType.StaticProduct(_, _) | ConstantType.Deferred(_) = constant.ty { true } else { false }) {
+        if constant.elements.is_present() || (if let ConstantType.StaticAtomic(_, _) | ConstantType.StaticOptionalCell(_, _) | ConstantType.StaticProduct(_, _, _) | ConstantType.Deferred(_) = constant.ty { true } else { false }) {
             initializers.push(BodyFacts.empty())
             continue
         }
@@ -423,7 +423,7 @@ internal fn check_modules_impl(read sources: List<SourceModule>, read mounts: Li
             let annotation = node(source_file(sources, owner).syntax, id)
             let ty = try signature_type(registry.store, sources, declarations, product_states, mounts[sources[owner].package_index],
                 libraries, owner, annotation, true, true)
-            if !ty.is(registry.store.text_data(SliceBacking.Static)) { throw unsupported(annotation.span) }
+            if !ty.is(registry.store.text_data(SliceBacking.Static)) { throw unsupported_reason(annotation.span, CheckReason.UnsupportedStaticStorage) }
         }
         let definition = {
             let context = Context(source_file(sources, owner), read sources, FunctionId(owner, 0usize), read declarations,
@@ -469,7 +469,7 @@ internal fn check_modules_impl(read sources: List<SourceModule>, read mounts: Li
             }
         }
         let CheckedDefinition.Body(facts, _, _) = take definition else {
-            throw unsupported(node(source_file(sources, owner).syntax, constant.initializer).span)
+            throw unsupported_reason(node(source_file(sources, owner).syntax, constant.initializer).span, CheckReason.UnsupportedConstantValue)
         }
         var facts = take facts
         facts.resolve_pending(mut registry.store)
@@ -1272,17 +1272,19 @@ internal fn check_modules_impl(read sources: List<SourceModule>, read mounts: Li
     if !reported.is_empty() { throw several_errors(reported[0usize].error.span) }
     var constant_arrays = List<CheckedConstantArray>()
     var statics = List<(nylon_types.StaticInitializer, Span)>()
+    var static_values = List<List<(Scalar, u128)>>()
     for index in 0usize..constant_items.len() {
         let constant = constant_items[index]
         if let ConstantType.StaticScalar(scalar, _) = constant.ty {
             let span = node(source_file(sources, constant.module_index).syntax, constant.initializer).span
-            let present(constants.Value.Bits(bits)) = values[index] else { throw unsupported(span) }
+            let present(constants.Value.Bits(bits)) = values[index] else { throw unsupported_reason(span, CheckReason.UnsupportedConstantValue) }
             let static_init = if constant.mutable {
                 nylon_types.StaticInitializer.MutableScalar(scalar, bits)
             } else {
                 nylon_types.StaticInitializer.Scalar(scalar, bits)
             }
             statics.push((static_init, span))
+            static_values.push(List<(Scalar, u128)>())
         }
         if let ConstantType.StaticAtomic(scalar, _) = constant.ty {
             let owner = constant.module_index
@@ -1291,6 +1293,7 @@ internal fn check_modules_impl(read sources: List<SourceModule>, read mounts: Li
                 no_type_arguments.as_slice(), read applications.tuples, read registry)
             let initializer = try atomic_pointer_initializer(context, constant.initializer, scalar)
             statics.push((initializer, node(context.source.syntax, constant.initializer).span))
+            static_values.push(List<(Scalar, u128)>())
         }
         if let ConstantType.StaticOptionalCell(annotation, _) = constant.ty {
             let owner = constant.module_index
@@ -1300,13 +1303,22 @@ internal fn check_modules_impl(read sources: List<SourceModule>, read mounts: Li
             let payload = try cell_payload(context, owner, annotation)
             try empty_cell_initializer(context, constant.initializer)
             statics.push((nylon_types.StaticInitializer.EmptyOptionalCell(payload), node(context.source.syntax, constant.initializer).span))
+            static_values.push(List<(Scalar, u128)>())
         }
-        if let ConstantType.StaticProduct(annotation_id, decl_span) = constant.ty, !constant.mutable {
+        if let ConstantType.StaticProduct(annotation_id, decl_span, slot) = constant.ty {
             let owner = constant.module_index
             let context = Context(source_file(sources, owner), read sources, FunctionId(owner, 0usize), read declarations,
                 read product_states, read constant_items, read mounts[sources[owner].package_index], read mounts, read libraries,
                 no_type_arguments.as_slice(), read applications.tuples, read registry)
             let annotation = node(context.source.syntax, annotation_id)
+            if let present(storage) = slot {
+                if storage != statics.len() { panic("mutable aggregate static slot is out of order") }
+                let dt = try signature_type(registry.store, sources, declarations, product_states,
+                    mounts[sources[owner].package_index], libraries, owner, annotation, true, true, false, true)
+                let data = try constants.static_storage.static_aggregate(sources, constant_items, initializers, registry.store, index, dt)
+                statics.push((nylon_types.StaticInitializer.Aggregate(dt), annotation.span))
+                static_values.push(take data)
+            }
             let product = if let present(applied) = declarations[owner].product_applications.get(annotation.span.begin) {
                 present(*applied)
             } else {
@@ -1314,7 +1326,7 @@ internal fn check_modules_impl(read sources: List<SourceModule>, read mounts: Li
                 if let success(present(NominalType.Product(found))) = capture annotation_nominal(sources, declarations,
                     mounts[sources[owner].package_index], libraries, owner, head) { present(found) } else { none }
             }
-            if let present(product) = product {
+            if !constant.mutable, let present(product) = product {
                 let origin = if let present(app) = declarations[product.module_index].products[product.index].application.as_view() { app.origin } else { product }
                 let bare_unsafe_cell = if let present(core_root) = libraries.get(b"core".to_vec()),
                     let present(cell) = declared_module(sources, *core_root, b"cell".to_vec()),
@@ -1333,7 +1345,7 @@ internal fn check_modules_impl(read sources: List<SourceModule>, read mounts: Li
                 let present(value) = values[array.start] else { panic("missing evaluated array element") }
                 let constants.Value.Bits(bits) = value else {
                     let syntax = read source_file(sources, constant.module_index).syntax
-                    throw unsupported(node(syntax, constant_items[array.start].initializer).span)
+                    throw unsupported_reason(node(syntax, constant_items[array.start].initializer).span, CheckReason.UnsupportedConstantValue)
                 }
                 for _ in 0usize..array.count { elements.push(bits + 0u128) }
             } else {
@@ -1341,7 +1353,7 @@ internal fn check_modules_impl(read sources: List<SourceModule>, read mounts: Li
                     let present(value) = values[position] else { panic("missing evaluated array element") }
                     let constants.Value.Bits(bits) = value else {
                         let syntax = read source_file(sources, constant.module_index).syntax
-                        throw unsupported(node(syntax, constant_items[position].initializer).span)
+                        throw unsupported_reason(node(syntax, constant_items[position].initializer).span, CheckReason.UnsupportedConstantValue)
                     }
                     elements.push(bits)
                 }
@@ -1484,10 +1496,13 @@ internal fn check_modules_impl(read sources: List<SourceModule>, read mounts: Li
         let storage = if result.is_empty() {
             core.mem.replace(mut statics, List<(nylon_types.StaticInitializer, Span)>())
         } else { List<(nylon_types.StaticInitializer, Span)>() }
+        let storage_values = if result.is_empty() {
+            core.mem.replace(mut static_values, List<List<(Scalar, u128)>>())
+        } else { List<List<(Scalar, u128)>>() }
         let store = if result.is_empty() {
-            core.mem.replace(mut registry.store, nylon_types.TypeStore.new())
-        } else { nylon_types.TypeStore.new() }
-        result.push(CheckedModule(take arrays, take storage, take scope.callables, take functions, take products, take scope.enumerations,
+            core.mem.replace(mut registry.store, nylon_types.TypeStore.for_target(sources[0usize].target_facts()))
+        } else { nylon_types.TypeStore.for_target(sources[0usize].target_facts()) }
+        result.push(CheckedModule(take arrays, take storage, take storage_values, take scope.callables, take functions, take products, take scope.enumerations,
             take scope_bodies, take scope_states, take scope.async_functions, if result.is_empty() { entry } else { none }, take scope.erased_shapes, take store,
             Map<usize, FunctionId>(), take scope.closure_fn_envs))
     }

@@ -7,6 +7,7 @@ import alloc.hash_map.Map
 import alloc.string.{ String, from_text }
 import core.clone.Clone
 import core.text.Text
+import nylon_backend_llvm.{ Target, hosted_target, target_named, target_triple }
 import nylon_syntax.{ Kind, NodeKind, Parsed, SyntaxNode, Token, tokenize, parse, parse_expanded, node_name }
 import nylon_syntax.macros.Origin
 import nylon_syntax.reference_kind
@@ -289,7 +290,7 @@ fn write_check_error(mut out: Writer, read source: path.PathInput, read bytes: [
         try write_mapped_issue(mut out, display, bytes, line_starts(bytes), origins, error.span.begin as usize,
             phase, "a closure cannot capture a 'format' parameter")
     }
-    let message = if detail.is_empty() { error.message } else { read detail }
+    let message = if detail.is_empty() { error.message() } else { read detail }
     try write_mapped_issue(mut out, display, bytes, line_starts(bytes), origins, error.span.begin as usize, phase, message)
     try write_diagnostic_help(mut out, message)
 }
@@ -364,12 +365,18 @@ fn standalone_entry(read loaded: PackageSources, entryless: bool): bool {
 }
 
 fn check_source(read source: path.Path, read features: List<String>, read library_dir: path.Path,
-    debug_assertions: bool, report_gaps: bool, entryless: bool): i32 throws io.Error {
-    let present(loaded) = try load_single_graph(source, features, library_dir, debug_assertions) else { return 1 }
+    debug_assertions: bool, report_gaps: bool, entryless: bool, target: Target): i32 throws io.Error {
+    let present(loaded) = try load_single_graph(source, features, library_dir, debug_assertions, false, false, target) else { return 1 }
     try check_loaded(loaded, standalone_entry(loaded, entryless), report_gaps)
 }
 
 fn write_module_error(mut out: List<u8>, read loaded: PackageSources, index: usize, error: CheckError, read detail: Text = ""): Unit throws io.Error {
+    if !error.span.has_source() {
+        let message = if detail.is_empty() { error.message() } else { read detail }
+        let phase = check_phase_name(error.phase)
+        out.extend_from_slice(format(f"nylon: error[{phase}]: {message}\n").as_text().as_bytes())
+        return
+    }
     let file = loaded.sources[index].file
     let path = read loaded.paths[file]
     let origins = path.expansion.origins.as_slice()
@@ -383,7 +390,7 @@ fn write_module_error(mut out: List<u8>, read loaded: PackageSources, index: usi
         }
     }
     // The catch-all feature errors name the construct the checker or lowering stopped at.
-    if detail.is_empty() && generic_construct_message(error.message) {
+    if detail.is_empty() && generic_construct_message(error.message()) {
         let located = source_file(loaded.sources, file).bytes.as_slice()
         let limit = if (error.span.end as usize) < located.len() { error.span.end as usize } else { located.len() }
         var excerpt = List<u8>()
@@ -396,7 +403,7 @@ fn write_module_error(mut out: List<u8>, read loaded: PackageSources, index: usi
             at += 1usize
         }
         if at < limit { excerpt.push(b'.'); excerpt.push(b'.'); excerpt.push(b'.') }
-        var message = from_text(error.message)
+        var message = from_text(error.message())
         message.push_str(": `")
         message.push_str(alloc.string.from_utf8_lossy(excerpt.as_slice()).as_text())
         message.push_str("`")
@@ -418,6 +425,30 @@ fn report_module_error(read loaded: PackageSources, index: usize, error: CheckEr
     try out.write_all(sink.as_slice())
     try out.flush()
     1
+}
+
+fn write_internal_summary(mut out: List<u8>, read loaded: PackageSources, at: Span): Unit throws io.Error {
+    let index = at.source as usize
+    if index < loaded.sources.len() && index < loaded.paths.len() {
+        let file = loaded.sources[index].file
+        if file < loaded.sources.len() && file < loaded.paths.len() && loaded.sources[file].content.is_present() {
+            let path = read loaded.paths[file]
+            let origins = path.expansion.origins.as_slice()
+            let original = if origins.is_empty() { source_file(loaded.sources, file).bytes.as_slice() }
+                else { path.expansion.bytes.as_slice() }
+            if (at.begin as usize) <= original.len() && (origins.is_empty() || origins[0usize].start <= (at.begin as usize)) {
+                let canonical = capture fs.canonicalize(path.source.as_path())
+                let display = match read canonical {
+                    success(resolved) => resolved.as_path(),
+                    failure(_) => path.source.as_path()
+                }
+                try write_mapped_issue(mut out, display, original, line_starts(original), origins, at.begin as usize, "internal",
+                    "cached borrow summaries no longer match the program; clear the query cache and retry")
+                return
+            }
+        }
+    }
+    out.extend_from_slice(b"nylon: error[internal]: cached borrow summaries no longer match the program; clear the query cache and retry\n")
 }
 
 fn check_loaded(read loaded: PackageSources, executable: bool, report_gaps: bool): i32 throws io.Error {
@@ -459,8 +490,12 @@ fn write_compile_error(mut out: List<u8>, read loaded: PackageSources, error: Co
             CheckError(CheckPhase.Ownership, span, "borrow check failed")),
         CompileError.Lower(LoweringError.BorrowGap(gap)) => try write_module_error(mut out, loaded, gap.span.source as usize,
             CheckError(CheckPhase.Feature, gap.span, "borrow checker cannot translate this construct yet")),
-        CompileError.Lower(LoweringError.SummaryRemapMiss) => {
-            out.extend_from_slice(b"nylon: error[internal]: cached borrow summaries no longer match the program; clear the query cache and retry\n")
+        CompileError.Lower(LoweringError.SummaryRemapMiss(at)) => {
+            if let present(span) = at {
+                try write_internal_summary(mut out, loaded, span)
+            } else {
+                out.extend_from_slice(b"nylon: error[internal]: cached borrow summaries no longer match the program; clear the query cache and retry\n")
+            }
         },
         CompileError.Lower(LoweringError.Uninitialized(span)) => {
             let source = span.source
@@ -503,32 +538,32 @@ internal fn format_compile_error(read loaded: PackageSources, error: CompileErro
     take sink
 }
 
-fn check_graph(read graph: PackageGraph, read library_dir: path.Path, debug_assertions: bool, report_gaps: bool): i32 throws io.Error {
-    let present(loaded) = try load_graph(graph, library_dir, debug_assertions) else { return 1 }
+fn check_graph(read graph: PackageGraph, read library_dir: path.Path, debug_assertions: bool, report_gaps: bool, target: Target): i32 throws io.Error {
+    let present(loaded) = try load_graph(graph, library_dir, debug_assertions, false, false, target) else { return 1 }
     try check_loaded(loaded, !graph.packages[0].is_library, report_gaps)
 }
 
 fn check_input(read source: path.Path, read entry: Text, read options: ResolveOptions, package_options: bool,
-    read library_dir: path.Path, debug_assertions: bool, report_gaps: bool, entryless: bool): i32 throws io.Error {
+    read library_dir: path.Path, debug_assertions: bool, report_gaps: bool, entryless: bool, target: Target): i32 throws io.Error {
     if !package_input(source) {
         if package_options {
             io.eprint("nylon: error[package]: --entry, --no-default-features, --registry, --locked, --offline and --frozen need a package directory or nylon.pkg\n")
             return 2
         }
-        return try check_source(source, options.features, library_dir, debug_assertions, report_gaps, entryless)
+        return try check_source(source, options.features, library_dir, debug_assertions, report_gaps, entryless, target)
     }
     if entryless { return invalid_entryless() }
-    if source.is_dir() { return try check_package(source, entry, options, library_dir, debug_assertions, report_gaps) }
+    if source.is_dir() { return try check_package(source, entry, options, library_dir, debug_assertions, report_gaps, target) }
     if let present(parent) = source.parent() {
-        if !parent.as_os_str().is_empty() { return try check_package(parent, entry, options, library_dir, debug_assertions, report_gaps) }
+        if !parent.as_os_str().is_empty() { return try check_package(parent, entry, options, library_dir, debug_assertions, report_gaps, target) }
     }
-    try check_package(path.path_from_text("."), entry, options, library_dir, debug_assertions, report_gaps)
+    try check_package(path.path_from_text("."), entry, options, library_dir, debug_assertions, report_gaps, target)
 }
 
 fn check_package(read directory: path.Path, read entry: Text, read options: ResolveOptions,
-    read library_dir: path.Path, debug_assertions: bool, report_gaps: bool): i32 throws io.Error {
+    read library_dir: path.Path, debug_assertions: bool, report_gaps: bool, target: Target): i32 throws io.Error {
     match take capture resolve_with(directory, entry, options) {
-        success(graph) => { try check_graph(graph, library_dir, debug_assertions, report_gaps) },
+        success(graph) => { try check_graph(graph, library_dir, debug_assertions, report_gaps, target) },
         failure(error) => { try report_package_error(error) }
     }
 }
@@ -548,13 +583,20 @@ fn invalid_entryless(): i32 {
 }
 
 fn is_supported_target(read value: OsStr): bool {
-    value.same(os_str_from_text("x86_64-unknown-linux-gnu"))
+    if let present(text) = value.to_str() { target_named(text).is_present() } else { false }
 }
 
 fn supported_target(read value: OsStr): bool {
     if is_supported_target(value) { return true }
-    io.eprint("nylon: error[feature]: native compilation supports only the hosted x86_64-unknown-linux-gnu target\n")
+    let triple = target_triple()
+    io.eprint(f"nylon: error[feature]: unsupported target; native compilation supports {triple} and aarch64-unknown-linux-gnu\n")
     false
+}
+
+fn selected_target(read value: OsStr): Target? {
+    if let present(text) = value.to_str(), let present(target) = target_named(text) { return present(target) }
+    let _ = supported_target(value)
+    none
 }
 
 copy enum PackageOption { Accepted, Invalid, Other }
@@ -623,6 +665,7 @@ fn run_check(read args: env.ArgsOs): i32 throws io.Error {
     var libraries: usize? = none
     var debug: bool? = none
     var target_selected = false
+    var target = hosted_target()
     var report_gaps = false
     var entryless = false
     var package = PackageFlags(none, ResolveOptions(), false)
@@ -640,7 +683,8 @@ fn run_check(read args: env.ArgsOs): i32 throws io.Error {
         } else if arg.same(os_str_from_text("--target")) {
             position += 1usize
             if position == args.len() || target_selected { return check_usage() }
-            if !supported_target(args[position].as_os_str()) { return 1 }
+            let present(selected) = selected_target(args[position].as_os_str()) else { return 1 }
+            target = selected
             target_selected = true
         } else if arg.same(os_str_from_text("--profile")) {
             position += 1usize
@@ -673,18 +717,18 @@ fn run_check(read args: env.ArgsOs): i32 throws io.Error {
         else { default_library_dir() }
     let library_dir = library_buf.as_path()
     let entry = if let present(selected) = package.entry { args[selected].as_os_str().to_str().or_panic() } else { "main" }
-    try check_input(source, entry, package.options, package.package_only, library_dir, debug.or(true), report_gaps, entryless)
+    try check_input(source, entry, package.options, package.package_only, library_dir, debug.or(true), report_gaps, entryless, target)
 }
 
 fn load_build_input(read source: path.Path, read entry: Text, read options: ResolveOptions, read library_dir: path.Path,
-    debug_assertions: bool, harness_build: bool = false): PackageSources? throws io.Error {
+    debug_assertions: bool, harness_build: bool = false, target: Target = hosted_target()): PackageSources? throws io.Error {
     var emits = List<String>()
-    try load_build_input_emits(source, entry, options, library_dir, debug_assertions, mut emits, harness_build)
+    try load_build_input_emits(source, entry, options, library_dir, debug_assertions, mut emits, harness_build, target)
 }
 
 // Loads like `load_build_input` and also reports the package manifest's `emit` list.
 fn load_build_input_emits(read source: path.Path, read entry: Text, read options: ResolveOptions, read library_dir: path.Path,
-    debug_assertions: bool, mut emits: List<String>, harness_build: bool = false): PackageSources? throws io.Error {
+    debug_assertions: bool, mut emits: List<String>, harness_build: bool = false, target: Target = hosted_target()): PackageSources? throws io.Error {
     if package_input(source) {
         let directory = if source.is_dir() { source.to_path_buf() }
             else if let present(parent) = source.parent() {
@@ -695,9 +739,9 @@ fn load_build_input_emits(read source: path.Path, read entry: Text, read options
             failure(error) => { let _ = try report_package_error(error); return none }
         }
         for emit in graph.emits.as_slice() { emits.push(from_text(emit.as_text())) }
-        return try load_graph(graph, library_dir, debug_assertions, harness_build)
+        return try load_graph(graph, library_dir, debug_assertions, harness_build, false, target)
     }
-    try load_single_graph(source, options.features, library_dir, debug_assertions, harness_build)
+    try load_single_graph(source, options.features, library_dir, debug_assertions, harness_build, false, target)
 }
 
 fn invalid_arguments(): i32 {
@@ -780,6 +824,7 @@ fn clean_generated(read target: path.Path, dry_run: bool): i32 throws io.Error {
             if kind.is_symlink() || (!name.same(os_str_from_text("bin")) && !name.same(os_str_from_text("doc")) &&
                 !name.same(os_str_from_text("out")) && !name.same(os_str_from_text("macros")) &&
                 !name.same(os_str_from_text("package-work")) && !name.same(os_str_from_text("build-script")) &&
+                !name.same(os_str_from_text("host")) && !name.same(os_str_from_text("targets")) &&
                 !name.same(os_str_from_text("build-script.stdout"))) {
                 io.eprint("nylon: error[io]: unexpected output entry\n")
                 return 1

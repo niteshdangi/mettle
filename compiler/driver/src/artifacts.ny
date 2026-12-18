@@ -2,9 +2,9 @@ import std.{ env, fs, io, path, process, sys }
 import std.ffi.{ OsStr, os_str_from_text }
 import std.io.Writer
 import std.macros.format
-import alloc.string.new
+import alloc.string.{ String, from_text, new }
 import alloc.vec.List
-import nylon_backend_llvm.{ CallerSite, EmitError, LinkError, OptLevel, OverflowChecks, caller_spans, compile_object, compile_shared_library, compile_static_library, emit_error_message, emit_error_span, emit_ir, link_executable }
+import nylon_backend_llvm.{ CallerSite, EmitError, LinkError, OptLevel, OverflowChecks, Target, caller_spans, compile_object, compile_shared_library, compile_static_library, emit_error_location, emit_error_message, emit_ir, hosted_target, link_executable, sanitizer_spans }
 import nylon_foundation.Span
 import nylon_pipeline.{ ReportedError, compile_modules_reporting, source_file }
 import nylon_syntax.macros.Origin
@@ -48,6 +48,7 @@ fn report_tool_error(take error: LinkError, artifact: BuildArtifact): Unit {
     }
     match take error {
         LinkError.UnsupportedHost => io.eprint(f"nylon: error[feature]: cannot {output} outside a Linux x86-64 host\n"),
+        LinkError.UnsupportedTarget => io.eprint(f"nylon: error[feature]: cannot {output} for a cross-target without a target runtime and linker\n"),
         LinkError.Io(error) => {
             let reason = error.message()
             io.eprint(f"nylon: error[{phase}]: cannot {output}: {reason}\n")
@@ -59,9 +60,8 @@ fn report_tool_error(take error: LinkError, artifact: BuildArtifact): Unit {
 }
 
 fn report_emit_error(read loaded: PackageSources, error: EmitError): Unit throws io.Error {
-    let at = emit_error_span(error)
     let message = emit_error_message(error)
-    if (at.source as usize) < loaded.paths.len() {
+    if let present(at) = emit_error_location(error), (at.source as usize) < loaded.paths.len() {
         let module_path = read loaded.paths[at.source as usize]
         if !module_path.source.as_os_str().is_empty() && (at.source as usize) < loaded.sources.len() {
             let file = loaded.sources[at.source as usize].file
@@ -82,12 +82,54 @@ fn report_emit_error(read loaded: PackageSources, error: EmitError): Unit throws
     io.eprint(f"nylon: error[backend]: {message}\n")
 }
 
-pub parent fn runtime_archive(): path.PathBuf throws io.Error {
+pub parent fn runtime_archive(target: Target = hosted_target()): path.PathBuf throws io.Error {
+    if !target.is_hosted() {
+        if !target.native() { throw io.from_kind(io.ErrorKind.Unsupported) }
+        let present(configured) = take env.var_os(os_str_from_text("NYLON_RUNTIME_AARCH64")) else {
+            throw io.from_kind(io.ErrorKind.NotFound)
+        }
+        return path.path_from_os_str(configured.as_os_str()).to_path_buf()
+    }
     if let present(configured) = take env.var_os(os_str_from_text("NYLON_RUNTIME")) {
         return path.path_from_os_str(configured.as_os_str()).to_path_buf()
     }
+
     let executable = try env.current_exe()
     executable.parent().or_panic().join("libnylon_runtime.a")
+}
+
+fn loaded_target(read loaded: PackageSources): Target {
+    if loaded.sources.is_empty() { hosted_target() } else { loaded.sources[0usize].target_facts() }
+}
+
+fn require_runtime(target: Target): path.PathBuf? {
+    let runtime = match take capture runtime_archive(target) {
+        success(runtime) => take runtime,
+        failure(error) => {
+            let reason = error.message()
+            if !target.is_hosted() && error.kind().is(io.ErrorKind.NotFound) {
+                io.eprint("nylon: error[link]: cross-target runtime archive not found; set NYLON_RUNTIME_AARCH64 to the target archive\n")
+            } else { io.eprint(f"nylon: error[link]: cannot locate the runtime archive: {reason}\n") }
+            return none
+        }
+    }
+    match take capture fs.metadata(runtime.as_path()) {
+        success(info) => {
+            if info.is_file() { return present(take runtime) }
+            let shown = runtime.display()
+            io.eprint(f"nylon: error[link]: runtime archive is not a regular file: {shown}\n")
+        },
+        failure(error) => {
+            let reason = error.message()
+            let shown = runtime.display()
+            if error.kind().is(io.ErrorKind.NotFound) || error.kind().is(io.ErrorKind.NotADirectory) {
+                io.eprint(f"nylon: error[link]: runtime archive not found: {shown}\n")
+            } else {
+                io.eprint(f"nylon: error[link]: cannot access runtime archive {shown}: {reason}\n")
+            }
+        }
+    }
+    none
 }
 
 fn push_u32_le(mut out: List<u8>, value: usize): Unit {
@@ -124,9 +166,22 @@ fn write_package_archive(read destination: path.Path, read loaded: PackageSource
     try handle.sync_all()
 }
 
+fn effective_libraries(read loaded: PackageSources, read explicit: List<String>): List<String> {
+    var libraries = List<String>()
+    for library in loaded.link_libraries.as_slice() { libraries.push(from_text(library.as_text())) }
+    for library in explicit.as_slice() {
+        var found = false
+        for existing in libraries.as_slice() {
+            if existing.as_text() == library.as_text() { found = true; break }
+        }
+        if !found { libraries.push(from_text(library.as_text())) }
+    }
+    libraries
+}
+
 fn stage_artifact(read temporary: path.Path, read output: path.Path, read bytes: [u8],
     read native_ir: [u8], read loaded: PackageSources, opt: OptLevel,
-    artifact: BuildArtifact, read clang: path.Path): bool throws io.Error {
+    artifact: BuildArtifact, read clang: path.Path, read libraries: List<String>, sanitize: bool): bool throws io.Error {
     if let BuildArtifact.NativeIr = artifact {
         let staged = temporary.join("module.ir")
         {
@@ -184,7 +239,7 @@ fn stage_artifact(read temporary: path.Path, read output: path.Path, read bytes:
     }
     if let BuildArtifact.Package = artifact {
         let obj = temporary.join("package.o")
-        let built = capture compile_object(tool.as_path(), ir.as_path(), obj.as_path(), opt)
+        let built = capture compile_object(tool.as_path(), ir.as_path(), obj.as_path(), opt, loaded_target(loaded))
         match take built {
             success(_) => {},
             failure(error) => {
@@ -198,15 +253,17 @@ fn stage_artifact(read temporary: path.Path, read output: path.Path, read bytes:
         return true
     }
     let built = match artifact {
-        BuildArtifact.Object => capture compile_object(tool.as_path(), ir.as_path(), program.as_path(), opt),
-        BuildArtifact.StaticLibrary => capture compile_static_library(tool.as_path(), ir.as_path(), program.as_path(), opt),
+        BuildArtifact.Object => capture compile_object(tool.as_path(), ir.as_path(), program.as_path(), opt, loaded_target(loaded)),
+        BuildArtifact.StaticLibrary => capture compile_static_library(tool.as_path(), ir.as_path(), program.as_path(), opt, loaded_target(loaded)),
         BuildArtifact.SharedLibrary => {
-            let runtime = try runtime_archive()
-            capture compile_shared_library(tool.as_path(), ir.as_path(), program.as_path(), runtime.as_path(), opt)
+            let present(runtime) = take require_runtime(loaded_target(loaded)) else { return false }
+            let selected = effective_libraries(loaded, libraries)
+            capture compile_shared_library(tool.as_path(), ir.as_path(), program.as_path(), runtime.as_path(), opt, selected, sanitize, loaded_target(loaded))
         },
         _ => {
-            let runtime = try runtime_archive()
-            capture link_executable(tool.as_path(), ir.as_path(), program.as_path(), runtime.as_path(), opt)
+            let present(runtime) = take require_runtime(loaded_target(loaded)) else { return false }
+            let selected = effective_libraries(loaded, libraries)
+            capture link_executable(tool.as_path(), ir.as_path(), program.as_path(), runtime.as_path(), opt, selected, sanitize, loaded_target(loaded))
         }
     }
     match take built {
@@ -252,7 +309,7 @@ pub parent fn remove_work_directory(read directory: path.Path): Unit {
 
 fn publish_artifact(read output: path.Path, read bytes: [u8], read native_ir: [u8],
     read loaded: PackageSources, opt: OptLevel, artifact: BuildArtifact,
-    read clang: path.Path): i32 throws io.Error {
+    read clang: path.Path, read libraries: List<String>, sanitize: bool): i32 throws io.Error {
     let present(filename) = output.file_name() else {
         io.eprint("nylon: error[io]: build output must be a file path\n")
         return 1
@@ -260,7 +317,7 @@ fn publish_artifact(read output: path.Path, read bytes: [u8], read native_ir: [u
     let parent = output.parent().or_panic()
     let directory = if parent.as_os_str().is_empty() { path.path_from_text(".") } else { parent }
     let temporary = try create_work_directory(directory, filename)
-    let result = capture stage_artifact(temporary.as_path(), output, bytes, native_ir, loaded, opt, artifact, clang)
+    let result = capture stage_artifact(temporary.as_path(), output, bytes, native_ir, loaded, opt, artifact, clang, libraries, sanitize)
     remove_work_directory(temporary.as_path())
     match take result {
         failure(error) => {
@@ -339,7 +396,7 @@ fn resolve_caller_sites(read loaded: PackageSources, read spans: List<Span>): (L
 }
 
 pub parent fn build_llvm_targets(read loaded: PackageSources, read targets: [BuildOutput], checks: OverflowChecks,
-    opt: OptLevel, read clang: path.Path): i32 throws io.Error {
+    opt: OptLevel, read clang: path.Path, read libraries: List<String> = List<String>(), sanitize: bool = false): i32 throws io.Error {
     for target in targets {
         if !loaded.executable, let BuildArtifact.Executable = target.artifact {
             io.eprint("nylon: error[package]: a library entry cannot emit an executable\n")
@@ -367,7 +424,10 @@ pub parent fn build_llvm_targets(read loaded: PackageSources, read targets: [Bui
     }
     let native_ir = if needs_native_ir { format_native_ir(verified) } else { new() }
     let ir = if needs_llvm {
-        let spans = caller_spans(verified)
+        var spans = caller_spans(verified)
+        if sanitize {
+            for span in sanitizer_spans(verified, checks).as_slice() { spans.push(span) }
+        }
         let (paths, sites) = match take capture resolve_caller_sites(loaded, spans) {
             success(resolved) => take resolved,
             failure(error) => {
@@ -375,7 +435,7 @@ pub parent fn build_llvm_targets(read loaded: PackageSources, read targets: [Bui
                 return 1
             }
         }
-        match take capture emit_ir(verified, checks, paths, sites) {
+        match take capture emit_ir(verified, checks, paths, sites, sanitize) {
             success(ir) => take ir,
             failure(error) => {
                 try report_emit_error(loaded, error)
@@ -386,15 +446,15 @@ pub parent fn build_llvm_targets(read loaded: PackageSources, read targets: [Bui
     for target in targets {
         let bytes = if let BuildArtifact.NativeIr = target.artifact { native_ir.as_bytes() }
             else { ir.as_bytes() }
-        let status = try publish_artifact(target.path.as_path(), bytes, native_ir.as_bytes(), loaded, opt, target.artifact, clang)
+        let status = try publish_artifact(target.path.as_path(), bytes, native_ir.as_bytes(), loaded, opt, target.artifact, clang, libraries, sanitize)
         if status != 0 { return status }
     }
     0
 }
 
 pub parent fn build_llvm(read loaded: PackageSources, read output: path.Path, checks: OverflowChecks,
-    opt: OptLevel, artifact: BuildArtifact, read clang: path.Path): i32 throws io.Error {
+    opt: OptLevel, artifact: BuildArtifact, read clang: path.Path, read libraries: List<String> = List<String>(), sanitize: bool = false): i32 throws io.Error {
     var targets = List<BuildOutput>()
     targets.push(BuildOutput(artifact, output.to_path_buf()))
-    try build_llvm_targets(loaded, targets.as_slice(), checks, opt, clang)
+    try build_llvm_targets(loaded, targets.as_slice(), checks, opt, clang, libraries, sanitize)
 }

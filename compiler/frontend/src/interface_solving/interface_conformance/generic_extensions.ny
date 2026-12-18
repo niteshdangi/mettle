@@ -2,7 +2,7 @@ import alloc.hash_map.{ Map, Set }
 import alloc.vec.{ List }
 import nylon_foundation.Span
 import nylon_syntax.{ NodeId, NodeKind, SyntaxNode }
-import nylon_types.{ DataType, InlineHint, Pointee, PointerAccess, ProductId, Scalar, TypeIdentity }
+import nylon_types.{ DataType, EnumId, InlineHint, Pointee, PointerAccess, ProductId, Scalar, TypeIdentity }
 import nylon_types.store.records.TypeId
 import nylon_types.TypeStore
 import super.super.super.{ ActiveItem, Declarations, Enumeration, Function, FunctionId, NominalType, ProductState, SourceModule, annotation_nominal, child, declared_module, generic_type_argument, name, node, nominal_bound, product_pointee, source_file }
@@ -11,7 +11,7 @@ import super.{ AssociatedMarker, InterfaceDefault }
 import super.markers_bounds.{ pointee_satisfies_marker }
 import super.pattern_matching.{ collect_source_array_lengths, match_type_pattern, matches_pattern_default, resolve_pattern_pointee }
 import super.registration.{ core_interface_id }
-import super.typed_witnesses.{ materialize_interface_default }
+import super.typed_witnesses.{ materialize_interface_default, propagate_registered_methods }
 
 fn has_universal_read_implementation(read store: nylon_types.TypeStore, read sources: List<SourceModule>,
     read declarations: List<Declarations>, read mounts: List<Map<List<u8>, usize>>,
@@ -252,7 +252,7 @@ fn find_unbound_contract_array_const(read store: nylon_types.TypeStore, read sou
 
 fn finalize_generic_extension_witness(read store: nylon_types.TypeStore, read sources: List<SourceModule>,
     mut declarations: List<Declarations>, read mounts: List<Map<List<u8>, usize>>,
-    read libraries: Map<List<u8>, usize>, product: ProductId, ext_owner: usize,
+    read libraries: Map<List<u8>, usize>, target: interfaces.Target, ext_owner: usize,
     bound: interfaces.InterfaceId, contract: SyntaxNode, members: SyntaxNode, item_span: Span,
     read substitutions: Map<List<u8>, TypeIdentity>, read const_subs: Map<List<u8>, u64>,
     mut defaults: List<InterfaceDefault>): bool {
@@ -302,7 +302,7 @@ fn finalize_generic_extension_witness(read store: nylon_types.TypeStore, read so
         }
     }
     let present(witness) = declarations[bound.module_index].interfaces.register_generic_witness(bound.index,
-        interfaces.Target.Product(product), take supplied, assoc_values, item_span) else { return false }
+        target, take supplied, assoc_values, item_span) else { return false }
     let expected_source = source_file(sources, bound.module_index)
     if let present(contracts) = declarations[bound.module_index].interfaces.typed_methods(bound.index) {
         let entries_ordered = interfaces.source_ordered(contracts)
@@ -312,7 +312,7 @@ fn finalize_generic_extension_witness(read store: nylon_types.TypeStore, read so
             if let success(cshape) = capture interfaces.method_shape(expected_source.bytes.as_slice(), expected_source.syntax, cmember),
                 cshape.body.is_present() && cshape.type_binder.is_none() && cshape.region_binder.is_none() &&
                 cshape.constraints.is_none() && !overridden.contains(cshape.name) {
-                defaults.push(InterfaceDefault(bound, witness, interfaces.Target.Product(product), cid, true))
+                defaults.push(InterfaceDefault(bound, witness, target, cid, true))
             }
         }
     }
@@ -323,7 +323,7 @@ fn finalize_generic_extension_witness(read store: nylon_types.TypeStore, read so
             amethod.shape.body.is_present() && amethod.shape.type_binder.is_none() &&
             amethod.shape.region_binder.is_none() && amethod.shape.constraints.is_none() &&
             !overridden.contains(amethod.shape.name) {
-            defaults.push(InterfaceDefault(bound, witness, interfaces.Target.Product(product), amethod.declaration, true))
+            defaults.push(InterfaceDefault(bound, witness, target, amethod.declaration, true))
         }
     }
     true
@@ -331,7 +331,7 @@ fn finalize_generic_extension_witness(read store: nylon_types.TypeStore, read so
 
 fn try_register_generic_extension(read store: nylon_types.TypeStore, read sources: List<SourceModule>,
     mut declarations: List<Declarations>, read mounts: List<Map<List<u8>, usize>>,
-    read libraries: Map<List<u8>, usize>, product: ProductId, ext_owner: usize,
+    read libraries: Map<List<u8>, usize>, target: interfaces.Target, ext_owner: usize,
     extension: ActiveItem, mut defaults: List<InterfaceDefault>): bool {
     let source = source_file(sources, ext_owner)
     let parsed = read source.syntax
@@ -377,7 +377,8 @@ fn try_register_generic_extension(read store: nylon_types.TypeStore, read source
     var const_subs = Map<List<u8>, u64>()
     if target_node.kind.is(NodeKind.TypeApply) {
         let t_args = node(parsed, child(parsed, target_node, 1u32))
-        if let present(app) = declarations[product.module_index].products[product.index].application.as_view() {
+        if let interfaces.Target.Product(product) = target,
+            let present(app) = declarations[product.module_index].products[product.index].application.as_view() {
             var arg_i = 0usize
             for pos in t_args.children.begin..t_args.children.end {
                 let raw = node(parsed, parsed.children[pos as usize])
@@ -391,7 +392,24 @@ fn try_register_generic_extension(read store: nylon_types.TypeStore, read source
             let parameters = read declarations[app.origin.module_index].products[app.origin.index].parameters
             for remaining in arg_i..app.arguments.len() {
                 if remaining >= parameters.len() || !matches_pattern_default(store, sources, declarations, mounts, libraries,
-                    app.origin, parameters[remaining], app.arguments[remaining], substitutions) { return false }
+                    app.origin.module_index, parameters[remaining], app.arguments[remaining], substitutions) { return false }
+            }
+        } else if let interfaces.Target.Enumeration(enumeration) = target,
+            let present(app) = declarations[enumeration.module_index].enumerations[enumeration.index].application.as_view() {
+            var arg_i = 0usize
+            for pos in t_args.children.begin..t_args.children.end {
+                let raw = node(parsed, parsed.children[pos as usize])
+                if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
+                let success(pat) = capture generic_type_argument(parsed, parsed.children[pos as usize]) else { return false }
+                if arg_i >= app.arguments.len() { return false }
+                if !match_type_pattern(store, sources, declarations, mounts, libraries, ext_owner, param_names,
+                    pat, app.arguments[arg_i], mut substitutions, const_params, mut const_subs) { return false }
+                arg_i += 1usize
+            }
+            let parameters = read declarations[app.origin.module_index].enumerations[app.origin.index].parameters
+            for remaining in arg_i..app.arguments.len() {
+                if remaining >= parameters.len() || !matches_pattern_default(store, sources, declarations, mounts, libraries,
+                    app.origin.module_index, parameters[remaining], app.arguments[remaining], substitutions) { return false }
             }
         } else {
             // Regional non-generic nominal type (`Foo<region r>`): accept only when every type
@@ -406,6 +424,7 @@ fn try_register_generic_extension(read store: nylon_types.TypeStore, read source
                 let present(found) = declarations[io_mod.index].type_names.get(b"BufRead".to_vec()),
                 let NominalType.Interface(buf_read_id) = *found,
                 buf_read_id.module_index == bound.module_index && buf_read_id.index == bound.index,
+                let interfaces.Target.Product(product) = target,
                 declarations[product.module_index].products[product.index].name.as_slice() == b"SliceReader" {
                 return false
             }
@@ -449,7 +468,11 @@ fn try_register_generic_extension(read store: nylon_types.TypeStore, read source
                     }
                 }
                 let present(pt) = resolve_pattern_pointee(store, sources, declarations, mounts, libraries,
-                    ext_owner, substitutions, const_subs, subj) else { continue }
+                    ext_owner, substitutions, const_subs, subj) else {
+                    if subj.kind.is(NodeKind.TypeProjection) ||
+                        (subj.kind.is(NodeKind.TypeName) && subj.children.end - subj.children.begin == 2u32) { return false }
+                    continue
+                }
                 for bi in blist.children.begin..blist.children.end {
                     let bnode = node(parsed, parsed.children[bi as usize])
                     if !check_generic_bound_node(store, sources, declarations, mounts, libraries,
@@ -468,7 +491,7 @@ fn try_register_generic_extension(read store: nylon_types.TypeStore, read source
             var trial_const_subs = Map<List<u8>, u64>()
             let _ = trial_const_subs.insert(cname.as_slice().to_vec(), candidate_len)
             if finalize_generic_extension_witness(store, sources, mut declarations, mounts, libraries,
-                product, ext_owner, bound, contract, members, item.span, substitutions, trial_const_subs, mut defaults) {
+                target, ext_owner, bound, contract, members, item.span, substitutions, trial_const_subs, mut defaults) {
                 any_registered = true
             }
         }
@@ -502,7 +525,7 @@ fn try_register_generic_extension(read store: nylon_types.TypeStore, read source
                         !generic_parameter_bounds_match(store, sources, declarations, mounts, libraries, ext_owner,
                             gp_node, trial, trial_consts) { continue }
                     if finalize_generic_extension_witness(store, sources, mut declarations, mounts, libraries,
-                        product, ext_owner, bound, contract, members, item.span, trial, trial_consts, mut defaults) {
+                        target, ext_owner, bound, contract, members, item.span, trial, trial_consts, mut defaults) {
                         registered = true
                     }
                 }
@@ -511,7 +534,7 @@ fn try_register_generic_extension(read store: nylon_types.TypeStore, read source
         }
     }
     finalize_generic_extension_witness(store, sources, mut declarations, mounts, libraries,
-        product, ext_owner, bound, contract, members, item.span, substitutions, const_subs, mut defaults)
+        target, ext_owner, bound, contract, members, item.span, substitutions, const_subs, mut defaults)
 }
 
 fn register_blanket_owned_iterables(read sources: List<SourceModule>, mut declarations: List<Declarations>,
@@ -551,6 +574,7 @@ fn register_blanket_owned_iterable_for(read sources: List<SourceModule>, mut dec
 internal fn register_any_witnesses(read store: nylon_types.TypeStore, read sources: List<SourceModule>,
     mut declarations: List<Declarations>, read mounts: List<Map<List<u8>, usize>>,
     read libraries: Map<List<u8>, usize>): Unit {
+    propagate_registered_methods(mut declarations)
     let present(any_id) = core_interface_id(sources, declarations, libraries, b"any", b"Any") else { return }
     var any_erased = false
     for entry in declarations[0usize].erased_interfaces.as_slice() {
@@ -631,11 +655,9 @@ internal fn register_any_witnesses(read store: nylon_types.TypeStore, read sourc
     }
 }
 
-internal fn register_generic_implementations_for(read store: nylon_types.TypeStore, read sources: List<SourceModule>, mut declarations: List<Declarations>,
+fn register_generic_target_implementations_for(read store: nylon_types.TypeStore, read sources: List<SourceModule>, mut declarations: List<Declarations>,
     read layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
-    read libraries: Map<List<u8>, usize>, product: ProductId): Unit {
-    let present(app) = declarations[product.module_index].products[product.index].application.as_view() else { return }
-    let target_origin = app.origin
+    read libraries: Map<List<u8>, usize>, target: interfaces.Target, target_origin: (u8, usize, usize)): Unit {
     var work = List<(usize, ActiveItem)>()
     for owner in 0usize..sources.len() {
         if declarations[owner].generic_extensions.is_empty() { continue }
@@ -652,9 +674,14 @@ internal fn register_generic_implementations_for(read store: nylon_types.TypeSto
             let target_node = node(parsed, child(parsed, item, offset))
             let head = if target_node.kind.is(NodeKind.TypeApply) { node(parsed, child(parsed, target_node, 0u32)) } else { target_node }
             if !head.kind.is(NodeKind.TypeName) { continue }
-            let success(present(NominalType.Product(origin))) = capture annotation_nominal(sources, declarations,
+            let success(present(nominal)) = capture annotation_nominal(sources, declarations,
                 module_mounts, libraries, owner, head) else { continue }
-            if origin.is(target_origin) { work.push((owner, extension)) }
+            let origin = match nominal {
+                NominalType.Product(id) => (0u8, id.module_index, id.index),
+                NominalType.Enumeration(id) => (1u8, id.module_index, id.index),
+                _ => { continue }
+            }
+            if origin == target_origin { work.push((owner, extension)) }
         }
     }
     var pending_defaults = List<InterfaceDefault>()
@@ -662,7 +689,7 @@ internal fn register_generic_implementations_for(read store: nylon_types.TypeSto
         var changed = false
         for (ext_owner, extension) in work.as_slice() {
             if try_register_generic_extension(store, sources, mut declarations, mounts, libraries,
-                product, ext_owner, extension, mut pending_defaults) {
+                target, ext_owner, extension, mut pending_defaults) {
                 changed = true
             }
         }
@@ -671,13 +698,33 @@ internal fn register_generic_implementations_for(read store: nylon_types.TypeSto
     for req in pending_defaults.as_slice() {
         let _ = capture materialize_interface_default(store, sources, mut declarations, layouts, mounts, libraries, req)
     }
-    register_blanket_owned_iterable_for(sources, mut declarations, libraries, product)
+    if let interfaces.Target.Product(product) = target {
+        register_blanket_owned_iterable_for(sources, mut declarations, libraries, product)
+    }
+}
+
+internal fn register_generic_implementations_for(read store: nylon_types.TypeStore, read sources: List<SourceModule>, mut declarations: List<Declarations>,
+    read layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
+    read libraries: Map<List<u8>, usize>, product: ProductId): Unit {
+    let present(app) = declarations[product.module_index].products[product.index].application.as_view() else { return }
+    let origin = app.origin
+    register_generic_target_implementations_for(store, sources, mut declarations, layouts, mounts, libraries,
+        interfaces.Target.Product(product), (0u8, origin.module_index, origin.index))
+}
+
+internal fn register_generic_enum_implementations_for(read store: nylon_types.TypeStore, read sources: List<SourceModule>, mut declarations: List<Declarations>,
+    read layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
+    read libraries: Map<List<u8>, usize>, enumeration: EnumId): Unit {
+    let present(app) = declarations[enumeration.module_index].enumerations[enumeration.index].application.as_view() else { return }
+    let origin = app.origin
+    register_generic_target_implementations_for(store, sources, mut declarations, layouts, mounts, libraries,
+        interfaces.Target.Enumeration(enumeration), (1u8, origin.module_index, origin.index))
 }
 
 internal fn register_generic_implementations(read store: nylon_types.TypeStore, read sources: List<SourceModule>, mut declarations: List<Declarations>,
     read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
     mut defaults: List<InterfaceDefault>): Unit {
-    var by_origin = Map<(usize, usize), List<(usize, ActiveItem)>>()
+    var by_origin = Map<(u8, usize, usize), List<(usize, ActiveItem)>>()
     for owner in 0usize..sources.len() {
         let source = source_file(sources, owner)
         let parsed = read source.syntax
@@ -692,9 +739,13 @@ internal fn register_generic_implementations(read store: nylon_types.TypeStore, 
             let target_node = node(parsed, child(parsed, item, offset))
             let head = if target_node.kind.is(NodeKind.TypeApply) { node(parsed, child(parsed, target_node, 0u32)) } else { target_node }
             if !head.kind.is(NodeKind.TypeName) { continue }
-            let success(present(NominalType.Product(origin))) = capture annotation_nominal(sources, declarations,
+            let success(present(nominal)) = capture annotation_nominal(sources, declarations,
                 module_mounts, libraries, owner, head) else { continue }
-            let key = (origin.module_index, origin.index)
+            let key = match nominal {
+                NominalType.Product(origin) => (0u8, origin.module_index, origin.index),
+                NominalType.Enumeration(origin) => (1u8, origin.module_index, origin.index),
+                _ => { continue }
+            }
             var entries = match take by_origin.remove(key) {
                 present(existing) => take existing,
                 none => List<(usize, ActiveItem)>()
@@ -703,26 +754,38 @@ internal fn register_generic_implementations(read store: nylon_types.TypeStore, 
             let _ = by_origin.insert(key, take entries)
         }
     }
-    var work = List<(ProductId, usize, ActiveItem)>()
+    var work = List<(interfaces.Target, usize, ActiveItem)>()
     for owner in 0usize..declarations.len() {
         for idx in 0usize..declarations[owner].products.len() {
             let header = read declarations[owner].products[idx]
             let key = if let present(app) = header.application.as_view() {
-                (app.origin.module_index, app.origin.index)
+                (0u8, app.origin.module_index, app.origin.index)
             } else if header.parameters.is_empty() && !header.regions.is_empty() {
-                (owner, idx)
+                (0u8, owner, idx)
             } else { continue }
             let present(exts) = by_origin.get(key) else { continue }
             for (ext_owner, ext) in exts.as_slice() {
-                work.push((ProductId(owner, idx), ext_owner, ext))
+                work.push((interfaces.Target.Product(ProductId(owner, idx)), ext_owner, ext))
+            }
+        }
+        for idx in 0usize..declarations[owner].enumerations.len() {
+            let header = read declarations[owner].enumerations[idx]
+            let key = if let present(app) = header.application.as_view() {
+                (1u8, app.origin.module_index, app.origin.index)
+            } else if header.parameters.is_empty() && !header.regions.is_empty() {
+                (1u8, owner, idx)
+            } else { continue }
+            let present(exts) = by_origin.get(key) else { continue }
+            for (ext_owner, ext) in exts.as_slice() {
+                work.push((interfaces.Target.Enumeration(EnumId(owner, idx)), ext_owner, ext))
             }
         }
     }
     for _ in 0usize..3usize {
         var changed = false
-        for (product, ext_owner, extension) in work.as_slice() {
+        for (target, ext_owner, extension) in work.as_slice() {
             if try_register_generic_extension(store, sources, mut declarations, mounts, libraries,
-                product, ext_owner, extension, mut defaults) {
+                target, ext_owner, extension, mut defaults) {
                 changed = true
             }
         }

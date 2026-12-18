@@ -119,7 +119,8 @@ extend BorrowGap {
     }
 }
 
-pub copy enum LoweringError { Inconsistent(Span), Unsupported(Span, UnsupportedReason), Invalid(InvalidIr), Uninitialized(Span), DelayedBinding(Span, bool), Borrow(Span, LoanViolation), BorrowGap(BorrowGap), SummaryRemapMiss }
+// A remap miss identifies the first affected checked declaration when source is available.
+pub copy enum LoweringError { Inconsistent(Span), Unsupported(Span, UnsupportedReason), Invalid(InvalidIr), Uninitialized(Span), DelayedBinding(Span, bool), Borrow(Span, LoanViolation), BorrowGap(BorrowGap), SummaryRemapMiss(Span?) }
 
 copy type Value { slot: usize; value_type: DataType; root: usize? }
 
@@ -184,7 +185,7 @@ copy enum Work {
     PointerMethod(NodeId), PtrIntrinsic(NodeId), ListIndex(ProductId, NodeId, NodeId, bool, Span), ToVec(FunctionId, NodeId, Span), IntegerMethod(IntegerMethod, Span), IntegerBigEndianBytes(Span),
     SelectIf(NodeId), SelectIfOptional(NodeId, usize?), SelectOptionalOr(NodeId, Span), OptionalMember(nylon_types.ProductId, usize, Span), SelectMatch(NodeId), EnterReadArm(usize, usize), TestPattern(NodeId), SelectShort(NodeId, bool), SelectChain(NodeId, u32),
     IfClause(NodeId, NodeId, u32, u32, usize, usize?, usize), IfGuard(NodeId, NodeId, u32, u32, usize, usize?, usize),
-    GuardBranch(NodeId, usize, usize?, usize, Span, usize, usize?, (nylon_types.EnumId, usize, usize, NodeId, u32)?),
+    GuardBranch(NodeId, usize, usize?, usize, Span, usize, usize?, (nylon_types.EnumId, usize, usize, NodeId, u32)?, usize?),
     LoopBody(NodeId, NodeId?), LoopEnd(Span), Transfer(NodeId),
     WhileClause(NodeId, u32, u32), WhileGuard(NodeId, u32, u32), WhileSingle(NodeId, NodeId),
     ForStart(NodeId, NodeId), ForArray(NodeId, NodeId), ForWindows(NodeId), ForStep(Span, bool), ContinueLoop(Span),
@@ -225,6 +226,8 @@ type Builder<region r> {
     loops: List<LoopFrame>
     error_exit: usize?
     owned: List<OwnedRoot>
+    guard_bindings: List<List<(usize, usize)>>
+    guard_restores: Map<usize, (usize, usize?)>
     split_targets: Set<usize>
     split_locals: Map<usize, (usize, usize, usize)>
     field_tracks: Map<usize, (usize, usize)>

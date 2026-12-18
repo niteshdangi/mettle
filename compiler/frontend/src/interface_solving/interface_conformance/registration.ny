@@ -5,7 +5,8 @@ import nylon_syntax.{ NodeKind, SyntaxNode }
 import nylon_types.{ DataType, Pointee, Scalar }
 import nylon_types.TypeStore
 import super.super.super.declaration.declaration_syntax.scalar_array_annotation
-import super.super.super.{ CheckError, CheckPhase, Declarations, Enumeration, NominalType, ProductState, SourceModule, annotation_nominal, atomic_scalar_field, child, declared_module, generic_type_argument, has_byte_tail, inside_module, name, node, nominal_bound, owned_product_value, product_pointee, signature_type, source_file, unsupported }
+import super.super.super.{ CheckError, CheckPhase, CheckReason, Declarations, Enumeration, NominalType, ProductState, SourceModule, annotation_nominal, atomic_scalar_field, child, declared_module, generic_type_argument, has_byte_tail, inside_module, name, node, nominal_bound, owned_product_value, product_pointee, signature_type, source_file }
+import super.super.super.syntax_access.{ unsupported_reason }
 import super.super.interfaces
 import super.{ UnwindMarker }
 
@@ -84,7 +85,7 @@ internal fn require_interface_proof(read store: nylon_types.TypeStore, read sour
         try declarations[contract.module_index].interfaces.require_instance(contract.index, target, equalities, span, take positional)
         return
     }
-    if !equalities.is_empty() { throw unsupported(span) }
+    if !equalities.is_empty() { throw unsupported_reason(span, CheckReason.UnsupportedUnwindEqualities) }
     let interfaces.Target.Product(product) = target else { return }
     let bit = marker.bit()
     let core = *libraries.get(b"core".to_vec()).or_panic()
@@ -104,7 +105,7 @@ internal fn require_interface_proof(read store: nylon_types.TypeStore, read sour
         let state = read layouts[id.module_index][id.index]
         if state.layout.is_none() || header.application.is_present() || !header.regions.is_empty() ||
             !header.members.kind.is(NodeKind.Members) || inside_module(sources, id.module_index, core) {
-            throw unsupported(span)
+            throw unsupported_reason(span, CheckReason.UnsupportedUnwindProduct)
         }
         for field in state.fields.as_slice() {
             let ftid = field.field_type.id()
@@ -112,7 +113,7 @@ internal fn require_interface_proof(read store: nylon_types.TypeStore, read sour
             if dt.scalar().is_present() {
             } else if let present(child) = store.product_of(dt) {
                 pending.push(child)
-            } else { throw unsupported(span) }
+            } else { throw unsupported_reason(span, CheckReason.UnsupportedUnwindField) }
         }
     }
 }
@@ -122,7 +123,7 @@ internal fn interface_application(read sources: List<SourceModule>, read declara
     contract: SyntaxNode): (interfaces.InterfaceId, List<Pointee>) throws CheckError {
     let parsed = read source_file(sources, owner).syntax
     let head = if contract.kind.is(NodeKind.TypeApply) { node(parsed, child(parsed, contract, 0u32)) } else { contract }
-    if !head.kind.is(NodeKind.TypeName) { throw unsupported(head.span) }
+    if !head.kind.is(NodeKind.TypeName) { throw unsupported_reason(head.span, CheckReason.UnsupportedInterfaceApplicationHead) }
     let present(NominalType.Interface(bound)) = try annotation_nominal(sources, declarations,
         mounts, libraries, owner, head) else { throw CheckError(CheckPhase.Name, head.span, "unresolved interface") }
     var supplied = List<Pointee>()
@@ -214,7 +215,7 @@ internal fn register_nominal_implementations(read store: nylon_types.TypeStore, 
             let offset = extension.offset + (marked_unsafe as u32)
             let annotation = node(parsed, child(parsed, item, offset))
             if item.kind.is(NodeKind.NegativeExtension) {
-                if item.children.end - item.children.begin != offset + 2u32 { throw unsupported(item.span) }
+                if item.children.end - item.children.begin != offset + 2u32 { throw unsupported_reason(item.span, CheckReason.UnsupportedNegativeExtensionShape) }
                 let contract = node(parsed, child(parsed, item, offset + 1u32))
                 if contract.kind.is(NodeKind.TypeName) && contract.children.end - contract.children.begin == 1u32 {
                     let marker = read bytes[contract.span.begin as usize..contract.span.end as usize]
@@ -224,7 +225,7 @@ internal fn register_nominal_implementations(read store: nylon_types.TypeStore, 
                     }
                 }
                 let bound = try nominal_bound(sources, declarations, module_mounts, libraries, owner, contract)
-                let present(marker) = unwind_marker(sources, declarations, libraries, bound) else { throw unsupported(item.span) }
+                let present(marker) = unwind_marker(sources, declarations, libraries, bound) else { throw unsupported_reason(item.span, CheckReason.UnsupportedNegativeExtensionMarker) }
                 if marked_unsafe {
                     throw CheckError(CheckPhase.Type, item.span, "negative unwind marker declarations are safe")
                 }
@@ -237,7 +238,7 @@ internal fn register_nominal_implementations(read store: nylon_types.TypeStore, 
                 }
                 let header = mut declarations[product.module_index].products[product.index]
                 if header.application.is_present() || !header.parameters.is_empty() ||
-                    header.members.kind.is(NodeKind.TypeTuple) { throw unsupported(annotation.span) }
+                    header.members.kind.is(NodeKind.TypeTuple) { throw unsupported_reason(annotation.span, CheckReason.UnsupportedUnwindTarget) }
                 let bit = marker.bit()
                 if (header.unwind_denials & bit) != 0u8 {
                     throw CheckError(CheckPhase.Type, item.span, "overlapping unwind marker declarations")
@@ -248,7 +249,7 @@ internal fn register_nominal_implementations(read store: nylon_types.TypeStore, 
             let total = item.children.end - item.children.begin
             let has_constraints = total == offset + 4u32 &&
                 node(parsed, child(parsed, item, offset + 2u32)).kind.is(NodeKind.Constraints)
-            if total != offset + 3u32 && !has_constraints { throw unsupported(item.span) }
+            if total != offset + 3u32 && !has_constraints { throw unsupported_reason(item.span, CheckReason.UnsupportedNominalExtensionShape) }
             if annotation.kind.is(NodeKind.TypeSlice) || annotation.kind.is(NodeKind.TypeBorrow) { continue }
             if annotation.kind.is(NodeKind.TypeSources) && annotation.children.begin < annotation.children.end &&
                 node(parsed, child(parsed, annotation, 0u32)).kind.is(NodeKind.TypeBorrow) {
@@ -273,13 +274,13 @@ internal fn register_nominal_implementations(read store: nylon_types.TypeStore, 
                     let state = read layouts[product.module_index][product.index]
                     let tail = has_byte_tail(store, state)
                     if !state.value_eligible && !tail && state.layout.is_none() &&
-                        !owned_product_value(store, declarations, layouts, product) { throw unsupported(annotation.span) }
+                        !owned_product_value(store, declarations, layouts, product) { throw unsupported_reason(annotation.span, CheckReason.UnsupportedNominalExtensionTarget) }
                     (interfaces.Target.Product(product), present(product), tail,
                         sources[product.module_index].package_index == package_index)
                 },
                 Pointee.Enumeration(id) => (interfaces.Target.Enumeration(id), none, false,
                     sources[id.module_index].package_index == package_index),
-                _ => { throw unsupported(annotation.span) }
+                _ => { throw unsupported_reason(annotation.span, CheckReason.UnsupportedNominalExtensionTarget) }
             }
             let contract = node(parsed, child(parsed, item, offset + 1u32))
             if contract.kind.is(NodeKind.TypeName) && contract.children.end - contract.children.begin == 1u32 {
@@ -325,7 +326,7 @@ internal fn register_nominal_implementations(read store: nylon_types.TypeStore, 
                 if non_pointee_arg { continue }
             }
             let (bound, arguments) = try interface_application(sources, declarations, module_mounts, libraries, owner, contract)
-            if unwind_marker(sources, declarations, libraries, bound).is_present() { throw unsupported(contract.span) }
+            if unwind_marker(sources, declarations, libraries, bound).is_present() { throw unsupported_reason(contract.span, CheckReason.UnsupportedUnwindImplementation) }
             try require_implementation_owner(sources, libraries, package_index, owned_here, bound.module_index, item.span)
             let implementation = try declarations[bound.module_index].interfaces.register(bytes, parsed, extension,
                 target, bound.module_index, present((bound.index, take arguments)))
@@ -384,11 +385,11 @@ internal fn register_nominal_implementations(read store: nylon_types.TypeStore, 
                         let state = read layouts[id.module_index][id.index]
                         if !header.regions.is_empty() || state.region_field.is_present() ||
                             (!state.value_eligible && !owned_product_value(store, declarations, layouts, id)) {
-                            throw unsupported(annotation.span)
+                            throw unsupported_reason(annotation.span, CheckReason.UnsupportedAssociatedFamilyProduct)
                         }
                     } else if let Pointee.Enumeration(id) = ty {
                         let header = read declarations[id.module_index].enumerations[id.index]
-                        if !header.regions.is_empty() || !header.copyable { throw unsupported(annotation.span) }
+                        if !header.regions.is_empty() || !header.copyable { throw unsupported_reason(annotation.span, CheckReason.UnsupportedAssociatedFamilyEnumeration) }
                     }
                 }
                 declarations[definition.module_index].interfaces.resolve_associated_type(implementation.index, slot, ty)

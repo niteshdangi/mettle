@@ -7,12 +7,13 @@ import nylon_types.{ CopyPayload, DataType, EnumId, FieldType, Pointee, PointerA
 import nylon_types.TypeIdentity;
 import super.super.types.type_registry.{ TypeRegistry, pointer_identity, register_application_enum, register_application_product, register_tuple_product };
 import super.super.interface_solving.interface_signatures.consuming_result_origin;
-import super.super.types.type_resolution.{ TypeBindings, TypeWork, copy_payload_from_pointee, resolve_concrete_type };
+import super.super.types.type_resolution.{ TypeBindings, TypeWork, copy_payload_from_pointee, resolve_concrete_type, store_type_copyable };
 import super.super.declaration.constants;
 import super.super.interface_solving.interfaces;
-import super.super.{ AliasId, AliasState, CheckError, Constant, ConstantType, Declarations, EnumApplication, EnumVariant, Enumeration,
+import super.super.interface_solving.interface_conformance.registration.interface_application;
+import super.super.{ AliasId, AliasState, CheckError, CheckReason, Constant, ConstantType, Declarations, EnumApplication, EnumVariant, Enumeration,
     GenericType, ModuleVisibility, NominalType, ProductApplication, ProductApplications, ProductField, ProductHeader, ProductParameter,
-    SourceModule, child, name, node, primitive_scalar, source_file, unsupported };
+    SourceModule, child, name, node, primitive_scalar, source_file, unsupported_reason };
 import super.super.types.nominal_types.{ annotation_nominal, atomic_name, atomic_scalar_field, generic_alias_parameters, optional_cell_annotation,
     product_member, product_pointee, ref_cell_application, sourced_borrow };
 import super.super.declaration.declaration_syntax.{ contains_generic_parameter, enumeration, parameter_annotation, scalar_array_annotation, thin_pointer_access };
@@ -113,6 +114,7 @@ internal fn resolve_application_projection(read sources: List<SourceModule>, mut
     var arg_opt: TypeIdentity? = none
     var assoc_name = List<u8>()
     var contract_opt: interfaces.InterfaceId? = none
+    var supplied = List<Pointee>()
     if proj.kind.is(NodeKind.TypeProjection) && proj.children.end - proj.children.begin == 3u32 {
         let base = node(parsed, child(parsed, proj, 0u32))
         let iface_node = node(parsed, child(parsed, proj, 1u32))
@@ -124,11 +126,39 @@ internal fn resolve_application_projection(read sources: List<SourceModule>, mut
         let success(present(NominalType.Interface(contract))) = capture annotation_nominal(sources, declarations,
             module_mounts, libraries, owner, iface_head) else { return none }
         contract_opt = present(contract)
+        if iface_node.kind.is(NodeKind.TypeApply) {
+            let arguments = node(parsed, child(parsed, iface_node, 1u32))
+            for position in arguments.children.begin..arguments.children.end {
+                let raw = node(parsed, parsed.children[position as usize])
+                if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
+                let success(argument) = capture generic_type_argument(parsed, parsed.children[position as usize]) else { return none }
+                let success(pointee) = capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
+                    mut applications, substitutions, TypeWork.Target(owner, argument, TypeBindings.Empty, depth + 1usize, false)) else { return none }
+                supplied.push(pointee)
+            }
+        }
         if base.kind.is(NodeKind.TypeName) && base.children.end - base.children.begin == 1u32 {
             if let success(sp) = take capture name(bytes, parsed, node(parsed, child(parsed, base, 0u32))) {
                 if let present(found) = substitutions.get(sp) {
                     arg_opt = present(*found)
                 }
+            }
+            if arg_opt.is_none(),
+                let success(pointee) = capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
+                    mut applications, substitutions, TypeWork.Target(owner, base, TypeBindings.Empty, depth + 1usize, false)) {
+                arg_opt = present(registry.store.identity_named(pointee))
+            }
+        } else if base.kind.is(NodeKind.TypeProjection) || base.kind.is(NodeKind.TypeName) && base.children.end - base.children.begin == 2u32 {
+            if depth >= 32usize { return none }
+            if let present(dt) = resolve_application_projection(sources, mut declarations, mounts, libraries, mut registry,
+                mut applications, owner, substitutions, base, depth + 1usize) {
+                arg_opt = present(TypeIdentity.Store(dt.id()))
+            }
+        } else if base.kind.is(NodeKind.TypeApply) {
+            if depth >= 32usize { return none }
+            if let success(pointee) = capture resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
+                mut applications, substitutions, TypeWork.Target(owner, base, TypeBindings.Empty, depth + 1usize, false)) {
+                arg_opt = present(registry.store.identity_named(pointee))
             }
         }
     } else if proj.kind.is(NodeKind.TypeName) && proj.children.end - proj.children.begin == 2u32 {
@@ -198,7 +228,7 @@ internal fn resolve_application_projection(read sources: List<SourceModule>, mut
         if let present(contract) = contract_opt {
             let table = read declarations[contract.module_index].interfaces
             if let success(assoc_slot) = capture table.associated_index(contract.index, assoc_name, proj.span),
-                let success(instance) = capture table.erasure_instance(contract.index, target, proj.span) {
+                let present(instance) = table.find_instance(contract.index, target, interfaces.copy_interface_arguments(supplied.as_slice())) {
                 if !table.deferred_associated_type(instance, assoc_slot).is_present() &&
                     !table.deferred_associated_default(instance, assoc_slot).is_present() {
                     let pt = table.associated_type(instance, assoc_slot)
@@ -272,6 +302,12 @@ internal fn resolve_application_projection(read sources: List<SourceModule>, mut
                         ic.module_index == contract.module_index && ic.index == contract.index
                     } else { false }
                     if !matched_iface { continue }
+                    let success((_, implementation_arguments)) = capture interface_application(sources, declarations,
+                        ext_mounts, libraries, mod_idx, iface_ann) else { continue }
+                    let table = read declarations[contract.module_index].interfaces
+                    let present(requested) = table.complete_instance_arguments(contract.index, target, interfaces.copy_interface_arguments(supplied.as_slice())) else { continue }
+                    let present(implemented) = table.complete_instance_arguments(contract.index, target, take implementation_arguments) else { continue }
+                    if interfaces.interface_argument_key(requested) != interfaces.interface_argument_key(implemented) { continue }
                 }
                 let members = node(ext_parsed, child(ext_parsed, item, offset + 2u32))
                 if !members.kind.is(NodeKind.Members) { continue }
@@ -336,7 +372,7 @@ internal fn intern_enum_application(read sources: List<SourceModule>, read decla
     let template = read declarations[owner].enumerations[origin.index]
     var variants = with_capacity<EnumVariant>(template.variants.len())
     for variant in template.variants.as_slice() {
-        variants.push(EnumVariant(variant.name.as_slice().to_vec(), variant.discriminant_bits, variant.fields, List<DataType>()))
+        variants.push(EnumVariant(variant.name.as_slice().to_vec(), variant.discriminant_bits, variant.fields, List<DataType>(), variant.field_names.as_slice().to_vec()))
     }
     var variant_indices = Map<List<u8>, usize>()
     for ordinal in 0usize..variants.len() {
@@ -432,7 +468,7 @@ internal fn resolve_enum_application_variants(read sources: List<SourceModule>, 
                 }
             } else if is_application_projection(definition.bytes.as_slice(), parsed, substitutions, annotation) {
                 let present(proj_dt) = resolve_application_projection(sources, mut declarations, mounts, libraries, mut registry,
-                    mut applications, owner, substitutions, annotation, depth) else { throw unsupported(annotation.span) }
+                    mut applications, owner, substitutions, annotation, depth) else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericProjection) }
                 if let present(product) = registry.store.product_of(proj_dt) {
                     let base = declarations[product.module_index].products.len()
                     let p_copy = if product.index < base { declarations[product.module_index].products[product.index].copyable }
@@ -472,11 +508,11 @@ internal fn resolve_enum_application_variants(read sources: List<SourceModule>, 
                 } else if !ident.is_unknown() && !registry.store.identity_is_text(ident) &&
                     registry.store.identity_slice_element(ident).is_none() && !registry.store.identity_is_erased(ident) {
                     DataType.Store(ident.id())
-                } else { throw unsupported(annotation.span) }
+                } else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericVariantType) }
             } else {
                 match try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
                     mut applications, substitutions, TypeWork.Target(owner, annotation, TypeBindings.Outer, depth + 1usize, false)) {
-                    Pointee.Scalar(Scalar.Never) => { throw unsupported(annotation.span) },
+                    Pointee.Scalar(Scalar.Never) => { throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericVariantType) },
                     Pointee.Scalar(scalar) => DataType.from_scalar(scalar),
                     Pointee.Product(product) => {
                         let base = declarations[product.module_index].products.len()
@@ -492,7 +528,11 @@ internal fn resolve_enum_application_variants(read sources: List<SourceModule>, 
                         copyable = copyable && e_copy
                         registry.store.enumeration_data(enumeration)
                     },
-                    _ => { throw unsupported(annotation.span) }
+                    Pointee.Store(tid) => {
+                        copyable = copyable && store_type_copyable(declarations, applications, registry.store, tid)
+                        DataType.Store(tid)
+                    },
+                    _ => { throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericVariantType) }
                 }
             }
             types.push(ty)
@@ -730,11 +770,11 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                 } else {
                     match try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
                         mut applications, substitutions, TypeWork.Target(owner, pointee, TypeBindings.Outer, depth + 1usize, false)) {
-                        Pointee.Scalar(Scalar.Never) => { throw unsupported(inner.span) },
+                        Pointee.Scalar(Scalar.Never) => { throw unsupported_reason(inner.span, CheckReason.UnsupportedGenericOptionalField) },
                         Pointee.Scalar(scalar) => FieldType.Store(registry.store.optional_data(nylon_types.CopyPayload.Scalar(scalar)).id()),
                         Pointee.Product(product) => FieldType.Store(registry.store.optional_data(nylon_types.CopyPayload.ReadProduct(product)).id()),
                         Pointee.Enumeration(enumeration) => FieldType.Store(registry.store.optional_data(nylon_types.CopyPayload.Enumeration(enumeration)).id()),
-                        _ => { throw unsupported(inner.span) }
+                        _ => { throw unsupported_reason(inner.span, CheckReason.UnsupportedGenericOptionalField) }
                     }
                 }
             } else if inner.kind.is(NodeKind.TypeOptional) {
@@ -742,7 +782,7 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                 while inner2.kind.is(NodeKind.TypeGroup) { inner2 = node(definition.syntax, child(definition.syntax, inner2, 0u32)) }
                 let inner_dt: DataType = if is_application_projection(definition.bytes.as_slice(), definition.syntax, substitutions, inner2) {
                     let present(pdt) = resolve_application_projection(sources, mut declarations, mounts, libraries, mut registry,
-                        mut applications, owner, substitutions, inner2, depth) else { throw unsupported(inner2.span) }
+                        mut applications, owner, substitutions, inner2, depth) else { throw unsupported_reason(inner2.span, CheckReason.UnsupportedGenericProjection) }
                     registry.store.optional_data(data_type_to_copy_payload(registry.store, pdt))
                 } else if inner2.kind.is(NodeKind.TypeName) && inner2.children.end - inner2.children.begin == 1u32,
                     let present(argument) = substitutions.get((try name(definition.bytes.as_slice(), definition.syntax, node(definition.syntax, child(definition.syntax, inner2, 0u32))))) {
@@ -750,7 +790,7 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                     if let present(cp) = registry.store.identity_optional_payload(arg) { registry.store.optional_data(cp) }
                     else if let present(pt) = registry.store.identity_pointee(arg) {
                         registry.store.optional_data(try copy_payload_from_pointee(pt, inner2.span))
-                    } else { throw unsupported(inner2.span) }
+                    } else { throw unsupported_reason(inner2.span, CheckReason.UnsupportedGenericOptionalField) }
                 } else {
                     let pt = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
                         mut applications, substitutions, TypeWork.Target(owner, inner2, TypeBindings.Outer, depth + 1usize, false))
@@ -759,7 +799,7 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                 FieldType.Store(registry.store.optional_data(CopyPayload.Store(inner_dt.id())).id())
             } else if is_application_projection(definition.bytes.as_slice(), definition.syntax, substitutions, inner) {
                 let present(pdt) = resolve_application_projection(sources, mut declarations, mounts, libraries, mut registry,
-                    mut applications, owner, substitutions, inner, depth) else { throw unsupported(inner.span) }
+                    mut applications, owner, substitutions, inner, depth) else { throw unsupported_reason(inner.span, CheckReason.UnsupportedGenericProjection) }
                 FieldType.Store(registry.store.optional_data(data_type_to_copy_payload(registry.store, pdt)).id())
             } else if inner.kind.is(NodeKind.TypeName) && inner.children.end - inner.children.begin == 1u32,
                 let present(argument) = substitutions.get((try name(definition.bytes.as_slice(), definition.syntax, node(definition.syntax, child(definition.syntax, inner, 0u32))))) {
@@ -769,15 +809,15 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                 } else if let present(pointee) = registry.store.identity_pointee(arg) {
                     if let Pointee.Store(tid) = pointee, registry.store.is_pointer(tid) { FieldType.Store(tid) }
                     else { FieldType.Store(registry.store.optional_data(try copy_payload_from_pointee(pointee, inner.span)).id()) }
-                } else { throw unsupported(inner.span) }
+                } else { throw unsupported_reason(inner.span, CheckReason.UnsupportedGenericOptionalField) }
             } else {
                 match try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
                     mut applications, substitutions, TypeWork.Target(owner, inner, TypeBindings.Outer, depth + 1usize, false)) {
-                    Pointee.Scalar(Scalar.Never) => { throw unsupported(inner.span) },
+                    Pointee.Scalar(Scalar.Never) => { throw unsupported_reason(inner.span, CheckReason.UnsupportedGenericOptionalField) },
                     Pointee.Scalar(scalar) => FieldType.Store(registry.store.optional_data(nylon_types.CopyPayload.Scalar(scalar)).id()),
                     Pointee.Product(product) => FieldType.Store(registry.store.optional_data(nylon_types.CopyPayload.Product(product)).id()),
                     Pointee.Enumeration(enumeration) => FieldType.Store(registry.store.optional_data(nylon_types.CopyPayload.Enumeration(enumeration)).id()),
-                    _ => { throw unsupported(inner.span) }
+                    _ => { throw unsupported_reason(inner.span, CheckReason.UnsupportedGenericOptionalField) }
                 }
             }
         } else if let present((pointee, origin)) = try sourced_borrow(definition.bytes.as_slice(), definition.syntax, annotation, b"read") {
@@ -865,14 +905,20 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                 FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Mut, Pointee.Scalar(Scalar.U8)))
             }
         } else if annotation.kind.is(NodeKind.TypeArray) {
-            FieldType.Store(registry.store.array_data(try scalar_array_annotation(definition.bytes.as_slice(), definition.syntax, annotation)).id())
+            let pointee = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
+                mut applications, substitutions, TypeWork.Target(owner, annotation, TypeBindings.Outer, depth + 1usize, false))
+            match pointee {
+                Pointee.Array(array) => FieldType.Store(registry.store.array_data(array).id()),
+                Pointee.Store(tid) => FieldType.Store(tid),
+                _ => { throw unsupported_reason(annotation.span, CheckReason.UnsupportedArrayField) }
+            }
         } else if annotation.kind.is(NodeKind.TypeCallable) {
             FieldType.Store(pointer_identity(sources, declarations, libraries, mut registry, PointerAccess.Read, Pointee.Scalar(Scalar.U8)))
         } else if let present(scalar) = try atomic_scalar_field(sources, declarations, mounts[sources[owner].package_index], libraries, owner, annotation) {
             FieldType.Store(DataType.from_scalar(scalar).id())
         } else if is_application_projection(definition.bytes.as_slice(), definition.syntax, substitutions, annotation) {
             let present(pdt) = resolve_application_projection(sources, mut declarations, mounts, libraries, mut registry,
-                mut applications, owner, substitutions, annotation, depth) else { throw unsupported(annotation.span) }
+                mut applications, owner, substitutions, annotation, depth) else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericProjection) }
             FieldType.Store(pdt.id())
         } else if annotation.kind.is(NodeKind.TypeName) && annotation.children.end - annotation.children.begin == 1u32,
             let present(argument) = substitutions.get((try name(definition.bytes.as_slice(), definition.syntax, node(definition.syntax, child(definition.syntax, annotation, 0u32))))) {
@@ -890,7 +936,7 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                 }
             } else if arg.is_unknown() || registry.store.identity_is_text(arg) ||
                 registry.store.identity_slice_element(arg).is_present() || registry.store.identity_is_erased(arg) {
-                throw unsupported(annotation.span)
+                throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericFieldType)
             } else { FieldType.Store(arg.id()) }
         } else {
             match try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
@@ -917,6 +963,10 @@ internal fn resolve_application_fields(read sources: List<SourceModule>, mut dec
                 else { applications.enum_pending[e.module_index][e.index - base].copyable }
             } else { true }
             if !field_copy { applications.pending[owner][slot].copyable = false }
+        } else if applications.pending[owner][slot].copyable && annotation.kind.is(NodeKind.TypeArray) {
+            if !store_type_copyable(declarations, applications, registry.store, ty.id()) {
+                applications.pending[owner][slot].copyable = false
+            }
         }
         fields.push(ProductField(take spelling, ty, 0u64, exported, field_id))
     }
@@ -1171,7 +1221,7 @@ internal fn collect_product_applications(read sources: List<SourceModule>, mut d
     var static_payloads = with_capacity<List<SyntaxNode>>(sources.len())
     for _ in 0usize..sources.len() { static_payloads.push(List<SyntaxNode>()) }
     for item in constants.as_slice() {
-        if let ConstantType.StaticOptionalCell(payload, _) | ConstantType.Deferred(payload) | ConstantType.StaticProduct(payload, _) = item.ty {
+        if let ConstantType.StaticOptionalCell(payload, _) | ConstantType.Deferred(payload) | ConstantType.StaticProduct(payload, _, _) = item.ty {
             static_payloads[item.module_index].push(node(source_file(sources, item.module_index).syntax, payload))
         }
     }

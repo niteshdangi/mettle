@@ -2,7 +2,7 @@ import alloc.vec.List
 import nylon_foundation.{ Span }
 import nylon_syntax.{ Kind, NodeId, NodeKind, Parsed, SyntaxNode }
 import nylon_types.{ EnumId, Pointee }
-import super.super.super.{ Body, CheckError, CheckPhase, Context, ModuleVisibility, NominalType, ValueType, child, module_target, name, node, ungroup, unsupported, visible_at }
+import super.super.super.{ Body, CheckError, CheckPhase, CheckReason, Context, ModuleVisibility, NominalType, ValueType, child, module_target, name, node, ungroup, unsupported_reason, visible_at }
 import super.super.store_support.{ store_enum_id }
 
 // The binding in a match arm's pattern spelled like this name, if any.
@@ -142,7 +142,7 @@ internal fn enum_type<region r>(read context: Context<region r>, scope: usize, i
                     }
                 }
                 if generic_origin { return present(id) }
-                throw unsupported(identifier.span)
+                throw unsupported_reason(identifier.span, CheckReason.GenericApplicationDemand)
             }
             return present(id)
         }
@@ -151,7 +151,7 @@ internal fn enum_type<region r>(read context: Context<region r>, scope: usize, i
 }
 
 internal fn pattern_enum(value: ValueType?, span: Span): EnumId throws CheckError {
-    let present(ValueType.Enumeration(owner)) = value else { throw unsupported(span) }
+    let present(ValueType.Enumeration(owner)) = value else { throw unsupported_reason(span, CheckReason.UnsupportedPatternType) }
     owner
 }
 
@@ -160,5 +160,5 @@ internal fn pattern_enum_in_context<region r>(read context: Context<region r>, v
     if let present(ValueType.Store(tid)) = value, let present(owner) = store_enum_id(context, tid) {
         return owner
     }
-    throw unsupported(span)
+    throw unsupported_reason(span, CheckReason.UnsupportedPatternType)
 }

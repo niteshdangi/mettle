@@ -11,6 +11,8 @@ internal module eval_patterns;
 internal module eval_expressions;
 internal module eval_calls;
 internal module eval_nodes;
+internal module static_storage;
+internal module eval_places;
 
 pub copy enum Value { Bits(u128), Identity(TypeIdentity), Text(usize, Span) }
 

@@ -5,11 +5,12 @@ import nylon_frontend as frontend
 import nylon_ir.{ Comparison, Edge, ExtOp, Instruction, Operation, StaticId, Terminator }
 import nylon_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode }
 import nylon_types.{ CopyPayload, DataType, EnumId, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement }
-import super.{ Builder, LocalValue, LoweringError, UnsupportedReason, Value, Work, child, owns_value, value_type }
+import super.{ Builder, LocalValue, LoweringError, Operator, Value, Work, child, optional_operator, owns_value, value_type }
 import super.places.{ storage_place }
-import super.patterns.{ collect_pattern_bindings, dispatch_pattern, field_data_type, lower_nested_pattern, lower_tuple_pattern, nested_miss_edge, pattern_alternative, pattern_count }
+import super.patterns.{ collect_pattern_bindings, dispatch_pattern, field_data_type, lower_nested_pattern, lower_tuple_pattern, nested_miss_edge, pattern_alternative, pattern_count, pattern_field_at, pattern_field_nodes, pattern_field_slot, pattern_field_target }
 
 fn is_nested_subpattern(read parsed: Parsed, read expressions: BodyFacts, id: NodeId): bool {
+    let id = pattern_field_target(parsed, id)
     let pnode = parsed.nodes[id.index as usize]
     let slot = if let present(field) = expressions.expression(id), let present(Binding.Local(s)) = field.binding { present(s) } else { none }
     slot.is_none() && !pnode.kind.is(NodeKind.PatternWildcard) &&
@@ -31,6 +32,24 @@ fn arm_has_nested_subpattern(read parsed: Parsed, read expressions: BodyFacts, p
         if is_nested_subpattern(parsed, expressions, parsed.children[position as usize]) { return true }
     }
     false
+}
+
+fn arm_guard(read parsed: Parsed, arm: SyntaxNode): NodeId? {
+    if arm.children.end - arm.children.begin != 3u32 { return none }
+    let id = child(parsed, arm, 1usize)
+    present(if parsed.nodes[id.index as usize].kind.is(NodeKind.Guard) {
+        child(parsed, parsed.nodes[id.index as usize], 0usize)
+    } else { id })
+}
+
+fn drop_pattern_roots<region r>(mut builder: Builder<region r>, missed: usize?, at: Span): Unit {
+    var failed = missed
+    while let present(block) = failed {
+        let present(entry) = builder.guard_restores.get(block) else { break }
+        let (restore, root) = *entry
+        if let present(r) = root { builder.drop_value(Value(0usize, builder.owned[r].value_type, present(r)), at) }
+        failed = present(restore)
+    }
 }
 
 fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts, item: SyntaxNode,
@@ -65,7 +84,17 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
                 break
             }
             if let present(pf) = expressions.expression(pid) {
-                if let present(Binding.TaggedPattern(_, _)) = pf.binding {} else { simple_two = false; break }
+                if let present(Binding.TaggedPattern(_, binding)) = pf.binding {
+                    if binding.is_none() && parsed.nodes[pid.index as usize].children.end - parsed.nodes[pid.index as usize].children.begin >= 2u32 {
+                        let inner = parsed.nodes[child(parsed, parsed.nodes[pid.index as usize], 1usize).index as usize]
+                        if inner.kind.is(NodeKind.None) || inner.kind.is(NodeKind.PatternVariant) || inner.kind.is(NodeKind.PatternProduct) ||
+                            inner.kind.is(NodeKind.PatternOr) || inner.kind.is(NodeKind.PatternRange) || inner.kind.is(NodeKind.PatternAt) ||
+                            inner.kind.is(NodeKind.PatternArray) || inner.kind.is(NodeKind.PatternTuple) {
+                            simple_two = false
+                            break
+                        }
+                    }
+                } else { simple_two = false; break }
             }
         }
     }
@@ -112,7 +141,7 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
         } else {
             throw LoweringError.Inconsistent(item.span)
         }
-        var deferred = List<(NodeId, usize, List<usize>, List<(usize, usize)>)>()
+        var deferred = List<(NodeId, usize, List<usize>, List<(usize, usize)>, NodeId?, usize?, List<(usize, usize)>, usize?)>()
         if let present(block) = joined { builder.work.push(Work.Enter(block)) }
         if borrowed { builder.enter(pos_blk, 1usize) } else { builder.enter(pos_blk) }
         var pos_val = if let present(pr) = pos_root { Value(0usize, positive, present(pr)) } else { try builder.pop_value(item.span) }
@@ -124,12 +153,16 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
             let arm_count = arm.children.end - arm.children.begin
             let pattern_id = child(parsed, arm, 0usize)
             let branch_id = child(parsed, arm, (arm_count - 1u32) as usize)
+            let guard = arm_guard(parsed, arm)
             let pnode = parsed.nodes[pattern_id.index as usize]
             if pnode.kind.is(NodeKind.PatternWildcard) || pnode.kind.is(NodeKind.Name) {
                 var w_slots = List<usize>()
                 var w_types = List<DataType>()
                 var w_vals = List<usize>()
                 var w_owned = List<(usize, usize)>()
+                var w_guard_owned = List<(usize, usize)>()
+                var w_drop: usize? = none
+                let next = if guard.is_present() { present(builder.continuation(none, arm.span)) } else { none }
                 if let present(pf) = expressions.expression(pattern_id), let present(Binding.Local(slot)) = pf.binding {
                     let bound_whole = if let present(payload) = builder.types.optional_payload_of(input.value_type) {
                         if let present(r) = pos_val.root {
@@ -154,24 +187,35 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
                             try builder.pop_value(arm.span)
                         }
                     } else { pos_val }
-                    if let present(r) = bound_whole.root { w_owned.push((slot, r)) }
+                    if let present(r) = bound_whole.root {
+                        if guard.is_present() {
+                            let borrowed = try builder.read_value(bound_whole, arm.span)
+                            let copied_slot = slot
+                            w_slots.push(slot); w_types.push(borrowed.value_type); w_vals.push(borrowed.slot)
+                            w_guard_owned.push((copied_slot, r))
+                        } else { w_owned.push((slot, r)) }
+                    }
                     else { let pt = bound_whole.value_type; let ps = bound_whole.slot; w_slots.push(slot); w_types.push(pt); w_vals.push(ps) }
-                } else if pos_val.root.is_present() { builder.drop_value(Value(pos_val.slot, pos_val.value_type, pos_val.root), arm.span) }
+                } else if pos_val.root.is_present() {
+                    if guard.is_present() { w_drop = pos_val.root }
+                    else { builder.drop_value(Value(pos_val.slot, pos_val.value_type, pos_val.root), arm.span) }
+                }
                 let blk = builder.continuation(none, arm.span, false, take w_types)
                 let base_je = builder.edge(blk)
                 var full_args = take w_vals
                 for ex in base_je.arguments.as_slice() { full_args.push(ex) }
                 builder.close(Terminator.Jump(Edge(blk, take full_args)))
-                deferred.push((branch_id, blk, take w_slots, take w_owned))
-                pos_done = true
-                break
+                deferred.push((branch_id, blk, take w_slots, take w_owned, guard, next, take w_guard_owned, w_drop))
+                if let present(n) = next { builder.enter(n) } else { pos_done = true }
+                if pos_done { break }
+                continue
             }
             let alt_count = pattern_count(pnode)
             var matched_pos = false
             var pos_or_slots = List<usize>()
             var pos_or_types = List<DataType>()
             var pos_or_blk: usize? = none
-            if alt_count > 1u32 {
+            if alt_count > 1u32 && guard.is_none() {
                 collect_pattern_bindings(source, parsed, expressions, checked, mut builder.types, pattern_id, mut pos_or_slots, mut pos_or_types, borrowed, present(arm_id), present(input.value_type))
                 var any_owned = false
                 if !borrowed {
@@ -203,11 +247,16 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
                     (if let present(pf) = expressions.expression(sub_pat_id), let present(Binding.TaggedPattern(_, present(_)) | Binding.OptionalPattern(present(_))) = pf.binding { true } else { false }) ||
                     (if let present(inf) = expressions.expression(inner_id), let present(Binding.Local(_)) = inf.binding { true } else { false }) ||
                     inner_node.kind.is(NodeKind.Name)
-                let push_pos = !unconditional && pos_val.root.is_none()
+                let push_pos = (!unconditional || guard.is_present()) && pos_val.root.is_none()
                 if push_pos { builder.values.push(Value(pos_val.slot, pos_val.value_type, none)) }
-                let next_try = if unconditional { none } else { present(builder.continuation(none, sub_pat_node.span)) }
+                let next_try = if unconditional && guard.is_none() { none } else { present(builder.continuation(none, sub_pat_node.span)) }
+                var pos_guard_owned = List<(usize, usize)>()
+                var pos_drop: usize? = none
                 if inner_node.kind.is(NodeKind.PatternWildcard) {
-                    if pos_val.root.is_present() { builder.drop_value(Value(pos_val.slot, pos_val.value_type, pos_val.root), arm.span) }
+                    if pos_val.root.is_present() {
+                        if guard.is_present() { pos_drop = pos_val.root }
+                        else { builder.drop_value(Value(pos_val.slot, pos_val.value_type, pos_val.root), arm.span) }
+                    }
                 } else if let present(pf) = expressions.expression(sub_pat_id),
                     let present(Binding.TaggedPattern(_, present(slot)) | Binding.OptionalPattern(present(slot))) = pf.binding {
                     try builder.bind(expressions, slot, Value(pos_val.slot, pos_val.value_type, pos_val.root), arm.span)
@@ -265,28 +314,10 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
                         }
                     }
                     if !handled_outcome {
-                        var mismatch = next_try
-                        if let present(root) = pos_val.root, builder.types.optional_payload_of(pos_val.value_type).is_present(),
-                            let present(next) = next_try,
-                            inner_node.kind.is(NodeKind.PatternVariant) || inner_node.kind.is(NodeKind.None) {
-                            let active = inner_node.kind.is(NodeKind.PatternVariant) &&
-                                inner_node.children.end - inner_node.children.begin == 2u32
-                            if active {
-                                let payload = parsed.nodes[child(parsed, inner_node, 1usize).index as usize]
-                                if !payload.kind.is(NodeKind.Name) && !payload.kind.is(NodeKind.PatternWildcard) {
-                                    throw LoweringError.Unsupported(payload.span, UnsupportedReason.NestedOptionalPattern)
-                                }
-                            }
-                            builder.emit(Operation.OwnedOptionalPresent(root), Scalar.Bool, inner_node.span)
-                            let present_tag = try builder.pop_value(inner_node.span)
-                            let matching = builder.continuation(none, inner_node.span)
-                            builder.branch(present_tag.slot, if active { matching } else { next }, if active { next } else { matching })
-                            builder.enter(matching)
-                            mismatch = none
-                        }
-                        try lower_nested_pattern(mut builder, source, parsed, expressions, checked, inner_id, Value(pos_val.slot, pos_val.value_type, pos_val.root), mismatch, mark, present(arm_id))
+                        try lower_nested_pattern(mut builder, source, parsed, expressions, checked, inner_id, Value(pos_val.slot, pos_val.value_type, pos_val.root), next_try, mark, present(arm_id))
                     }
                 }
+                if guard.is_none() { drop_pattern_roots(mut builder, next_try, arm.span) }
                 if push_pos { let _ = builder.values.pop() }
                 if let present(join_or) = pos_or_blk {
                     var full_args = List<usize>()
@@ -305,7 +336,13 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
                     var arm_owned = List<(usize, usize)>()
                     for li in mark..builder.locals.len() {
                         if let present(r) = builder.locals[li].value.root {
-                            arm_owned.push((builder.locals[li].id, r))
+                            let owned_root = r + 0usize
+                            if guard.is_present() {
+                                let local_value = Value(builder.locals[li].value.slot, builder.locals[li].value.value_type, builder.locals[li].value.root)
+                                let borrowed = try builder.read_value(local_value, arm.span)
+                                arm_slots.push(builder.locals[li].id); arm_types.push(borrowed.value_type); arm_vals.push(borrowed.slot)
+                                pos_guard_owned.push((builder.locals[li].id, owned_root))
+                            } else { arm_owned.push((builder.locals[li].id, owned_root)) }
                         } else {
                             arm_slots.push(builder.locals[li].id)
                             arm_types.push(builder.locals[li].value.value_type)
@@ -318,7 +355,7 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
                     var full_args = take arm_vals
                     for ex in base_edge.arguments.as_slice() { full_args.push(ex) }
                     builder.close(Terminator.Jump(Edge(blk, take full_args)))
-                    deferred.push((branch_id, blk, take arm_slots, take arm_owned))
+                    deferred.push((branch_id, blk, take arm_slots, take arm_owned, guard, next_try, take pos_guard_owned, pos_drop))
                 }
                 if let present(nt) = next_try {
                     builder.enter(nt)
@@ -326,7 +363,7 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
                 } else { pos_done = true; break }
             }
             if let present(join_or) = pos_or_blk, matched_pos {
-                deferred.push((branch_id, join_or, take pos_or_slots, List<(usize, usize)>()))
+                deferred.push((branch_id, join_or, take pos_or_slots, List<(usize, usize)>(), none, none, List<(usize, usize)>(), none))
             }
             if !matched_pos { continue }
         }
@@ -346,6 +383,7 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
             let arm_count = arm.children.end - arm.children.begin
             let pattern_id = child(parsed, arm, 0usize)
             let branch_id = child(parsed, arm, (arm_count - 1u32) as usize)
+            let guard = arm_guard(parsed, arm)
             let pnode = parsed.nodes[pattern_id.index as usize]
             if pnode.kind.is(NodeKind.PatternWildcard) || pnode.kind.is(NodeKind.Name) || pnode.kind.is(NodeKind.None) ||
                 (pnode.kind.is(NodeKind.PatternVariant) && pnode.children.end - pnode.children.begin == 1u32) {
@@ -353,6 +391,9 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
                 var neg_types = List<DataType>()
                 var neg_vals = List<usize>()
                 var neg_owned = List<(usize, usize)>()
+                var neg_guard_owned = List<(usize, usize)>()
+                var neg_drop: usize? = none
+                let next = if guard.is_present() { present(builder.continuation(none, arm.span)) } else { none }
                 if let present(pf) = expressions.expression(pattern_id), let present(Binding.Local(slot)) = pf.binding {
                     if let present(nv) = neg_val {
                         let bound_whole = if let present(outcome) = builder.types.outcome_of(input.value_type) {
@@ -367,7 +408,14 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
                                 try builder.pop_value(arm.span)
                             }
                         } else { nv }
-                        if let present(r) = bound_whole.root { neg_owned.push((slot, r)) }
+                        if let present(r) = bound_whole.root {
+                            if guard.is_present() {
+                                let borrowed = try builder.read_value(bound_whole, arm.span)
+                                let copied_slot = slot
+                                neg_slots.push(slot); neg_types.push(borrowed.value_type); neg_vals.push(borrowed.slot)
+                                neg_guard_owned.push((copied_slot, r))
+                            } else { neg_owned.push((slot, r)) }
+                        }
                         else { neg_slots.push(slot); neg_types.push(bound_whole.value_type); neg_vals.push(bound_whole.slot) }
                     } else if let present(payload) = builder.types.optional_payload_of(input.value_type) {
                         builder.emit_value(Operation.ConstructOptional(payload, none), input.value_type, arm.span)
@@ -376,16 +424,20 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
                         if let present(r) = none_val.root { neg_owned.push((slot, r)) }
                         else { neg_slots.push(slot); neg_types.push(none_val.value_type); neg_vals.push(none_val.slot) }
                     }
-                } else if let present(nv) = neg_val, nv.root.is_present() { builder.drop_value(nv, arm.span) }
+                } else if let present(nv) = neg_val, nv.root.is_present() {
+                    if guard.is_present() { neg_drop = nv.root }
+                    else { builder.drop_value(nv, arm.span) }
+                }
                 let blk = builder.continuation(none, arm.span, false, take neg_types)
                 let base_edge = builder.edge(blk)
                 var full_args = take neg_vals
                 for ex in base_edge.arguments.as_slice() { full_args.push(ex) }
                 builder.close(Terminator.Jump(Edge(blk, take full_args)))
                 builder.leave_scope(mark, arm.span, false)
-                deferred.push((branch_id, blk, take neg_slots, take neg_owned))
-                neg_done = true
-                break
+                deferred.push((branch_id, blk, take neg_slots, take neg_owned, guard, next, take neg_guard_owned, neg_drop))
+                if let present(n) = next { builder.enter(n) } else { neg_done = true }
+                if neg_done { break }
+                continue
             }
             let alt_count = pattern_count(pnode)
             for ai in 0u32..alt_count {
@@ -407,11 +459,16 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
                             (if let present(pf) = expressions.expression(sub_pat_id), let present(Binding.TaggedPattern(true, present(_))) = pf.binding { true } else { false }) ||
                             (if let present(inf) = expressions.expression(inner_id), let present(Binding.Local(_)) = inf.binding { true } else { false }) ||
                             inner_node.kind.is(NodeKind.Name)
-                        let push_neg = !unconditional && nv.root.is_none()
+                        let push_neg = (!unconditional || guard.is_present()) && nv.root.is_none()
                         if push_neg { builder.values.push(Value(nv.slot, nv.value_type, none)) }
-                        let next_try = if unconditional { none } else { present(builder.continuation(none, sub_pat_node.span)) }
+                        let next_try = if unconditional && guard.is_none() { none } else { present(builder.continuation(none, sub_pat_node.span)) }
+                        var neg_guard_owned = List<(usize, usize)>()
+                        var neg_drop: usize? = none
                         if inner_node.kind.is(NodeKind.PatternWildcard) {
-                            if nv.root.is_present() { builder.drop_value(nv, arm.span) }
+                            if nv.root.is_present() {
+                                if guard.is_present() { neg_drop = nv.root }
+                                else { builder.drop_value(nv, arm.span) }
+                            }
                         } else if let present(pf) = expressions.expression(sub_pat_id),
                             let present(Binding.TaggedPattern(true, present(slot))) = pf.binding {
                             try builder.bind(expressions, slot, nv, arm.span)
@@ -469,6 +526,7 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
                                 try lower_nested_pattern(mut builder, source, parsed, expressions, checked, inner_id, nv, next_try, mark, present(arm_id))
                             }
                         }
+                        if guard.is_none() { drop_pattern_roots(mut builder, next_try, arm.span) }
                         if push_neg { let _ = builder.values.pop() }
                         var neg_slots = List<usize>()
                         var neg_types = List<DataType>()
@@ -476,7 +534,13 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
                         var neg_owned = List<(usize, usize)>()
                         for li in mark..builder.locals.len() {
                             if let present(r) = builder.locals[li].value.root {
-                                neg_owned.push((builder.locals[li].id, r))
+                                let owned_root = r + 0usize
+                                if guard.is_present() {
+                                    let local_value = Value(builder.locals[li].value.slot, builder.locals[li].value.value_type, builder.locals[li].value.root)
+                                    let borrowed = try builder.read_value(local_value, arm.span)
+                                    neg_slots.push(builder.locals[li].id); neg_types.push(borrowed.value_type); neg_vals.push(borrowed.slot)
+                                    neg_guard_owned.push((builder.locals[li].id, owned_root))
+                                } else { neg_owned.push((builder.locals[li].id, owned_root)) }
                             } else {
                                 neg_slots.push(builder.locals[li].id)
                                 neg_types.push(builder.locals[li].value.value_type)
@@ -489,7 +553,7 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
                         var full_args = take neg_vals
                         for ex in base_edge.arguments.as_slice() { full_args.push(ex) }
                         builder.close(Terminator.Jump(Edge(blk, take full_args)))
-                        deferred.push((branch_id, blk, take neg_slots, take neg_owned))
+                        deferred.push((branch_id, blk, take neg_slots, take neg_owned, guard, next_try, take neg_guard_owned, neg_drop))
                         if let present(nt) = next_try {
                             builder.enter(nt)
                             if push_neg { neg_val = present(try builder.pop_value(arm.span)) }
@@ -502,7 +566,7 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
                 let base_edge = builder.edge(blk)
                 builder.close(Terminator.Jump(take base_edge))
                 builder.leave_scope(mark, arm.span, false)
-                deferred.push((branch_id, blk, List<usize>(), List<(usize, usize)>()))
+                deferred.push((branch_id, blk, List<usize>(), List<(usize, usize)>(), none, none, List<(usize, usize)>(), none))
                 neg_done = true
                 break
             }
@@ -519,11 +583,23 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
                 builder.types.read_byte_product_of(rt).is_present() ||
                 builder.types.region_product_of(rt).is_present() || builder.types.mutable_bytes_of(rt).is_present()
         } else { false }
-        while let present((branch_id, blk, slots, owned_slots)) = deferred.pop() {
+        while let present((branch_id, blk, slots, owned_slots, guard, missed, guard_owned, guard_drop)) = deferred.pop() {
             if let present(join) = joined { builder.work.push(Work.Jump(join)) }
             if let present(root) = temporary { builder.work.push(Work.DropRoot(root, item.span)) }
             builder.work.push(if borrowed_result { Work.LeaveScopeKeep(mark) } else { Work.LeaveScope(mark, item.span) })
-            builder.work.push(Work.Evaluate(branch_id))
+            if let present(g) = guard, let present(m) = missed {
+                let bindings = if guard_owned.is_empty() { none } else {
+                    let index = builder.guard_bindings.len()
+                    var bindings_copy = List<(usize, usize)>()
+                    for (slot, root) in guard_owned.as_slice() { bindings_copy.push((slot, root)) }
+                    builder.guard_bindings.push(take bindings_copy)
+                    present(index)
+                }
+                builder.work.push(Work.GuardBranch(branch_id, m, none, mark, parsed.nodes[g.index as usize].span, 0usize, guard_drop, none, bindings))
+                builder.work.push(Work.Evaluate(g))
+            } else {
+                builder.work.push(Work.Evaluate(branch_id))
+            }
             for (slot, root) in owned_slots.as_slice() { builder.work.push(Work.BindOwnedPayload(present(slot), root, item.span)) }
             let prefix = slots.len()
             for slot in slots.as_slice() { builder.work.push(Work.BindPayload(slot, item.span)) }
@@ -653,22 +729,25 @@ fn branch_read_enum<region r>(mut builder: Builder<region r>, read checked: List
 }
 
 fn read_arm<region r>(mut builder: Builder<region r>, read parsed: Parsed, read expressions: BodyFacts, read checked: List<CheckedModule>,
-    owner: EnumId, ordinal: usize, pattern: NodeId, first: u32, span: Span): (usize, usize) throws LoweringError {
-    let end = parsed.nodes[pattern.index as usize].children.end
+    owner: EnumId, ordinal: usize, pattern: NodeId, first: u32, span: Span, mutable: bool): (usize, usize) throws LoweringError {
+    let item = parsed.nodes[pattern.index as usize]
     let vtypes = read checked[owner.module_index].enumerations[owner.index].variants[ordinal].types
-    var parameters = with_capacity<DataType>((end - first) as usize + builder.locals.len() + builder.values.len())
-    for position in first..end {
-        let fidx = (position - first) as usize
-        let id = parsed.children[position as usize]
+    let named = item.kind.is(NodeKind.PatternProduct)
+    let count = vtypes.len()
+    var parameters = with_capacity<DataType>(count + builder.locals.len() + builder.values.len())
+    for fidx in 0usize..count {
+        let id = if named { if let present(id) = pattern_field_at(parsed, expressions, pattern, first, fidx) { id } else { pattern } }
+            else { parsed.children[first as usize + fidx] }
         let ty = if fidx < vtypes.len() {
             let ft = vtypes[fidx]
-            if owns_value(checked, builder.types, ft) { builder.types.borrowed_field(ft) } else { ft }
+            if mutable, let present(place) = builder.types.as_place(ft) { place }
+            else if owns_value(checked, builder.types, ft) { builder.types.borrowed_field(ft) } else { ft }
         } else if let present(field) = expressions.expression(id), let present(t) = value_type(mut builder.types, field) {
             if owns_value(checked, builder.types, t) { builder.types.borrowed_field(t) } else { t }
         } else { throw LoweringError.Inconsistent(span) }
         parameters.push(ty)
     }
-    (builder.continuation(none, span, false, take parameters), (end - first) as usize)
+    (builder.continuation(none, span, false, take parameters), count)
 }
 
 fn lower_tuple_match<region r>(mut builder: Builder<region r>, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts,
@@ -986,7 +1065,7 @@ fn lower_tuple_match_values<region r>(mut builder: Builder<region r>, read sourc
     if let present(block) = joined { builder.work.push(Work.Enter(block)) }
     while let present((branch, blk, guard_opt, missed_opt, arm_slots)) = arms.pop() {
         if let present(guard_expr) = guard_opt, let present(missed_blk) = missed_opt {
-            builder.work.push(Work.GuardBranch(branch, missed_blk, joined, mark, parsed.nodes[guard_expr.index as usize].span, arity, none, none))
+            builder.work.push(Work.GuardBranch(branch, missed_blk, joined, mark, parsed.nodes[guard_expr.index as usize].span, arity, none, none, none))
             builder.work.push(Work.Evaluate(guard_expr))
         } else {
             if let present(join) = joined { builder.work.push(Work.Jump(join)) }
@@ -1024,6 +1103,7 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
     }
     let present(subject) = expressions.expression(scrutinee) else { throw LoweringError.Inconsistent(span) }
     let readonly = if let present(Binding.ReadMatchPlace(place)) = subject.binding { present(place) } else { none }
+    let mutable = if let present(Operator.Mut) = optional_operator(source, item) { true } else { false }
     let evaluated = if let present(Binding.ReadOptionalCell(storage, payload)) = subject.binding {
         present(try optional_cell_pointer(mut builder, storage, payload, span))
     } else if readonly.is_none() { present(try builder.pop_value(span)) } else { none }
@@ -1164,7 +1244,7 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
         if let present(block) = joined { builder.work.push(Work.Enter(block)) }
         while let present((branch, target, guard_opt, missed_opt, arm_slots)) = arms.pop() {
             if let present(guard_id) = guard_opt, let present(missed_blk) = missed_opt {
-                builder.work.push(Work.GuardBranch(branch, missed_blk, joined, mark, parsed.nodes[guard_id.index as usize].span, 1usize, none, none))
+                builder.work.push(Work.GuardBranch(branch, missed_blk, joined, mark, parsed.nodes[guard_id.index as usize].span, 1usize, none, none, none))
                 builder.work.push(Work.Evaluate(guard_id))
             } else {
                 if let present(block) = joined { builder.work.push(Work.Jump(block)) }
@@ -1208,8 +1288,8 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
                     if let present(fact) = expressions.expression(alternative),
                         let present(Binding.PayloadPattern(ordinal, first)) = fact.binding,
                         let present(owner) = fact.enumeration {
-                        let (target, fields) = try read_arm(mut builder, parsed, expressions, checked, owner, ordinal, alternative, first, arm.span)
-                        let address = try storage_place(mut builder, source, parsed, checked, expressions, signature, place)
+                        let (target, fields) = try read_arm(mut builder, parsed, expressions, checked, owner, ordinal, alternative, first, arm.span, mutable)
+                        let address = try storage_place(mut builder, source, parsed, checked, expressions, signature, place, mutable)
                         let missed = builder.continuation(none, arm.span)
                         let yes = builder.edge(target)
                         let no = builder.edge(missed)
@@ -1220,16 +1300,16 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
                         popped.reverse()
                         let base_idx = builder.locals.len()
                         for pi in 1usize..fields { builder.locals.push(LocalValue(1000000000usize, popped[pi])) }
-                        let end_a = parsed.nodes[alternative.index as usize].children.end
-                        for pa in first..end_a {
-                            let off = (pa - first) as usize
-                            let fid = parsed.children[pa as usize]
+                        let field_nodes = pattern_field_nodes(source, parsed, checked, owner, ordinal, alternative, first)
+                        for off in 0usize..field_nodes.len() {
                             let fv = if off == 0usize { popped[0usize] } else {
                                 let v = builder.locals[base_idx + off - 1usize].value
                                 builder.locals[base_idx + off - 1usize].value.root = none
                                 v
                             }
-                            try lower_nested_pattern(mut builder, source, parsed, expressions, checked, fid, fv, present(missed), mark, present(arm_id))
+                            if let present(fid) = field_nodes[off] {
+                                try lower_nested_pattern(mut builder, source, parsed, expressions, checked, fid, fv, present(missed), mark, present(arm_id))
+                            }
                         }
                         if fields > 1usize {
                             var write_i = base_idx
@@ -1267,8 +1347,8 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
             if let present(fact) = expressions.expression(pattern),
                 let present(Binding.PayloadPattern(ordinal, first)) = fact.binding,
                 let present(owner) = fact.enumeration {
-                let (target, fields) = try read_arm(mut builder, parsed, expressions, checked, owner, ordinal, pattern, first, arm.span)
-                let address = try storage_place(mut builder, source, parsed, checked, expressions, signature, place)
+                let (target, fields) = try read_arm(mut builder, parsed, expressions, checked, owner, ordinal, pattern, first, arm.span, mutable)
+                let address = try storage_place(mut builder, source, parsed, checked, expressions, signature, place, mutable)
                 let missed = builder.continuation(none, arm.span)
                 let yes = builder.edge(target)
                 let no = builder.edge(missed)
@@ -1306,7 +1386,7 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
                         let cur_slot = cur_input.slot
                         let cur_ty = cur_input.value_type
                         builder.values.push(Value(cur_slot, cur_ty, none))
-                        let (target, fields) = try read_arm(mut builder, parsed, expressions, checked, owner, ordinal, alternative, first, arm.span)
+                        let (target, fields) = try read_arm(mut builder, parsed, expressions, checked, owner, ordinal, alternative, first, arm.span, false)
                         let yes = builder.edge(target)
                         let missed = builder.continuation(none, arm.span)
                         let no = builder.edge(missed)
@@ -1318,16 +1398,16 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
                         popped.reverse()
                         let base_idx = builder.locals.len()
                         for pi in 1usize..fields { builder.locals.push(LocalValue(1000000000usize, popped[pi])) }
-                        let end_a = parsed.nodes[alternative.index as usize].children.end
-                        for pa in first..end_a {
-                            let off = (pa - first) as usize
-                            let fid = parsed.children[pa as usize]
+                        let field_nodes = pattern_field_nodes(source, parsed, checked, owner, ordinal, alternative, first)
+                        for off in 0usize..field_nodes.len() {
                             let fv = if off == 0usize { popped[0usize] } else {
                                 let v = builder.locals[base_idx + off - 1usize].value
                                 builder.locals[base_idx + off - 1usize].value.root = none
                                 v
                             }
-                            try lower_nested_pattern(mut builder, source, parsed, expressions, checked, fid, fv, present(missed), mark, present(arm_id))
+                            if let present(fid) = field_nodes[off] {
+                                try lower_nested_pattern(mut builder, source, parsed, expressions, checked, fid, fv, present(missed), mark, present(arm_id))
+                            }
                         }
                         if fields > 1usize {
                             var write_i = base_idx
@@ -1374,7 +1454,7 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
                 let cur_slot = input.slot
                 let cur_ty = input.value_type
                 if can_miss_rd { builder.values.push(Value(cur_slot, cur_ty, none)) }
-                let (target, fields) = try read_arm(mut builder, parsed, expressions, checked, owner, ordinal, pattern, first, arm.span)
+                let (target, fields) = try read_arm(mut builder, parsed, expressions, checked, owner, ordinal, pattern, first, arm.span, false)
                 let yes = builder.edge(target)
                 if !can_miss_rd { builder.values.push(Value(cur_slot, cur_ty, none)) }
                 let missed = builder.continuation(none, arm.span)
@@ -1408,7 +1488,6 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
         if let present(fact) = expressions.expression(pattern), let present(Binding.PayloadPattern(ordinal, first)) = fact.binding {
             let matched = builder.continuation(none, arm.span)
             let present(owner) = fact.enumeration else { throw LoweringError.Inconsistent(arm.span) }
-            let end = parsed.nodes[pattern.index as usize].children.end
             let vtypes = read checked[owner.module_index].enumerations[owner.index].variants[ordinal].types
             let input_root = input.root
             let has_nested_arm = arm_has_nested_subpattern(parsed, expressions, pattern, first)
@@ -1441,7 +1520,7 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
                     builder.emit_value(Operation.Ext(ExtOp.make(3u8, rd_ty, bv.slot)), rd_ty, arm.span)
                     let rd_v = try builder.pop_value(arm.span)
                     builder.values.push(input)
-                    let (target, fields) = try read_arm(mut builder, parsed, expressions, checked, owner, ordinal, pattern, first, arm.span)
+                    let (target, fields) = try read_arm(mut builder, parsed, expressions, checked, owner, ordinal, pattern, first, arm.span, false)
                     let yes = builder.edge(target)
                     let missed = builder.continuation(none, arm.span)
                     let no = builder.edge(missed)
@@ -1456,12 +1535,7 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
                 } else {
                     let yes = builder.edge(matched)
                     var owned_fields = List<usize?>()
-                    for position in first..end {
-                        let fidx = (position - first) as usize
-                        let id = parsed.children[position as usize]
-                        let ty = if fidx < vtypes.len() { vtypes[fidx] }
-                            else if let present(field) = expressions.expression(id), let present(t) = value_type(mut builder.types, field) { t }
-                            else { throw LoweringError.Inconsistent(arm.span) }
+                    for ty in vtypes.as_slice() {
                         if owns_value(checked, builder.types, ty) {
                             owned_fields.push(builder.new_root(ty).root)
                         } else {
@@ -1635,7 +1709,7 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
         let need_drop = drop_root.is_present()
         let has_bindings = payload.is_present() || !or_slots.is_empty() || !or_owned.is_empty()
         if let present(guard_expr) = guard_opt, let present(missed_blk) = missed_opt {
-            builder.work.push(Work.GuardBranch(branch, missed_blk, joined, mark, parsed.nodes[guard_expr.index as usize].span, pop_scrutinee as usize, if need_drop { drop_root } else { none }, consume_enum))
+            builder.work.push(Work.GuardBranch(branch, missed_blk, joined, mark, parsed.nodes[guard_expr.index as usize].span, pop_scrutinee as usize, if need_drop { drop_root } else { none }, consume_enum, none))
             builder.work.push(Work.Evaluate(guard_expr))
         } else {
             if let present(join) = joined { builder.work.push(Work.Jump(join)) }
@@ -1656,48 +1730,50 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
                 builder.work.push(Work.BindPayload(slot, pat_span))
             }
         } else if let present(first) = payload {
-            let end = parsed.nodes[pattern.index as usize].children.end
+            let present(fact) = expressions.expression(pattern) else { throw LoweringError.Inconsistent(pat_span) }
+            let fields = if let present(owner) = fact.enumeration, let present(Binding.PayloadPattern(ordinal, _)) = fact.binding {
+                pattern_field_nodes(source, parsed, checked, owner, ordinal, pattern, first)
+            } else {
+                var positional = List<NodeId?>()
+                for position in first..parsed.nodes[pattern.index as usize].children.end {
+                    positional.push(present(parsed.children[position as usize]))
+                }
+                positional
+            }
             if has_nested_arm {
                 var staged_slots = List<usize?>()
                 var staged_count = 0usize
-                for position in first..end {
-                    let offset = (position - first) as usize
-                    let raw_id = parsed.children[position as usize]
-                    let id = if parsed.nodes[raw_id.index as usize].kind.is(NodeKind.PatternField) &&
-                        parsed.nodes[raw_id.index as usize].children.end - parsed.nodes[raw_id.index as usize].children.begin >= 2u32 {
-                        parsed.children[(parsed.nodes[raw_id.index as usize].children.begin + 1u32) as usize]
-                    } else { raw_id }
-                    let slot = if let present(field) = expressions.expression(id), let present(Binding.Local(s)) = field.binding { present(s) } else { none }
+                for offset in 0usize..fields.len() {
+                    let raw = fields[offset]
+                    let slot = if let present(id) = raw { pattern_field_slot(parsed, expressions, id) } else { none }
                     let is_owned_f = offset < owned_fields.len() && owned_fields[offset].is_present()
                     if is_owned_f {
                         staged_slots.push(none)
-                    } else if is_nested_subpattern(parsed, expressions, id) || slot.is_present() || prefix == 0usize || prefix == (end - first) as usize {
+                    } else if (if let present(id) = raw { is_nested_subpattern(parsed, expressions, id) } else { false }) ||
+                        slot.is_present() || prefix == 0usize || prefix == fields.len() {
                         staged_slots.push(present(staged_count))
                         staged_count += 1usize
                     } else {
                         staged_slots.push(none)
                     }
                 }
-                var rev = end
-                while rev > first {
-                    rev -= 1u32
-                    let offset = (rev - first) as usize
-                    let raw_id = parsed.children[rev as usize]
-                    let id = if parsed.nodes[raw_id.index as usize].kind.is(NodeKind.PatternField) &&
-                        parsed.nodes[raw_id.index as usize].children.end - parsed.nodes[raw_id.index as usize].children.begin >= 2u32 {
-                        parsed.children[(parsed.nodes[raw_id.index as usize].children.begin + 1u32) as usize]
-                    } else { raw_id }
-                    let at = parsed.nodes[id.index as usize].span
-                    let slot = if let present(field) = expressions.expression(id), let present(Binding.Local(s)) = field.binding { present(s) } else { none }
-                    let is_nested = is_nested_subpattern(parsed, expressions, id)
+                var rev = fields.len()
+                while rev > 0usize {
+                    rev -= 1usize
+                    let offset = rev
+                    let raw = fields[offset]
+                    let at = if let present(id) = raw { parsed.nodes[id.index as usize].span } else { pat_span }
+                    let slot = if let present(id) = raw { pattern_field_slot(parsed, expressions, id) } else { none }
+                    let is_nested = if let present(id) = raw { is_nested_subpattern(parsed, expressions, id) } else { false }
                     if is_nested {
+                        let id = pattern_field_target(parsed, raw.or_panic())
                         let owned_r = if offset < owned_fields.len() { owned_fields[offset] } else { none }
                         builder.work.push(Work.BindNestedPattern(id, missed_opt, owned_r, mark, present(branch)))
                     } else if offset < owned_fields.len(), let present(root) = owned_fields[offset] {
                         builder.work.push(Work.BindOwnedPayload(slot, root, at))
                     } else if let present(index) = slot {
                         builder.work.push(Work.BindPayload(index, at))
-                    } else if prefix == 0usize || prefix == (end - first) as usize {
+                    } else if prefix == 0usize || prefix == fields.len() {
                         builder.work.push(Work.Discard(at))
                     }
                     if let present(st_idx) = staged_slots[offset] {
@@ -1708,20 +1784,15 @@ pub parent fn lower_match<region r>(mut builder: Builder<region r>, read source:
                     builder.work.push(Work.StageArmPayloads(staged_count, pat_span))
                 }
             } else {
-                for position in first..end {
-                    let offset = (position - first) as usize
-                    let raw_id = parsed.children[position as usize]
-                    let id = if parsed.nodes[raw_id.index as usize].kind.is(NodeKind.PatternField) &&
-                        parsed.nodes[raw_id.index as usize].children.end - parsed.nodes[raw_id.index as usize].children.begin >= 2u32 {
-                        parsed.children[(parsed.nodes[raw_id.index as usize].children.begin + 1u32) as usize]
-                    } else { raw_id }
-                    let at = parsed.nodes[id.index as usize].span
-                    let slot = if let present(field) = expressions.expression(id), let present(Binding.Local(s)) = field.binding { present(s) } else { none }
+                for offset in 0usize..fields.len() {
+                    let raw = fields[offset]
+                    let at = if let present(id) = raw { parsed.nodes[id.index as usize].span } else { pat_span }
+                    let slot = if let present(id) = raw { pattern_field_slot(parsed, expressions, id) } else { none }
                     if offset < owned_fields.len(), let present(root) = owned_fields[offset] {
                         builder.work.push(Work.BindOwnedPayload(slot, root, at))
                     } else if let present(index) = slot {
                         builder.work.push(Work.BindPayload(index, at))
-                    } else if prefix == 0usize || prefix == (end - first) as usize {
+                    } else if prefix == 0usize || prefix == fields.len() {
                         builder.work.push(Work.Discard(at))
                     }
                 }

@@ -496,8 +496,9 @@ pub parent fn verify_block(read program: Program, read layouts: List<List<Layout
                 match program.statics[id.index].initializer {
                     nylon_types.StaticInitializer.Scalar(scalar, _) => program.types.place(Pointee.Scalar(scalar), PointerAccess.Read),
                     nylon_types.StaticInitializer.MutableScalar(scalar, _) => program.types.place(Pointee.Scalar(scalar), PointerAccess.Mut),
-                    nylon_types.StaticInitializer.AtomicNull(scalar) | nylon_types.StaticInitializer.AtomicAddress(scalar, _) => program.types.read_atomic_pointer(scalar),
-                    nylon_types.StaticInitializer.EmptyOptionalCell(payload) => program.types.optional_cell(payload, PointerAccess.Read)
+                    nylon_types.StaticInitializer.AtomicNull(scalar) | nylon_types.StaticInitializer.AtomicAddress(scalar, _) | nylon_types.StaticInitializer.AtomicRelocation(scalar, _) => program.types.read_atomic_pointer(scalar),
+                    nylon_types.StaticInitializer.EmptyOptionalCell(payload) => program.types.optional_cell(payload, PointerAccess.Read),
+                    nylon_types.StaticInitializer.Aggregate(ty) => program.types.as_place(ty).or(ty)
                 }
             },
             Operation.ProjectOptionalCell(place) => {
@@ -941,7 +942,7 @@ pub parent fn verify_block(read program: Program, read layouts: List<List<Layout
                 let present(res) = program.types.find_optional_data(payload) else { throw InvalidIr(Violation.Operand, span) }
                 res
             },
-            Operation.InlineAssembly(assembly) => try verify_assembly(values, assembly, span),
+            Operation.InlineAssembly(assembly) => try verify_assembly(program, values, assembly, span),
             Operation.AssemblyOutput(source, output) => {
                 let start = block.parameters.len()
                 if source < start || source >= values.len() { throw InvalidIr(Violation.Operand, span) }

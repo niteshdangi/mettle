@@ -1,0 +1,11 @@
+name: "host-contexts"
+version: "0.1.0"
+features { ready: [] }
+dependencies {
+    helper { path: "../helper", features: ["target"], default_features: false }
+    genfn { path: "../genfn" }
+}
+"build-dependencies" {
+    helper { path: "../helper", features: ["host"], default_features: false }
+}
+build { script: "build.ny" }

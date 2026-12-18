@@ -12,7 +12,7 @@ import super.dispatch_lowering.{ expression }
 import super.operator_lowering.{ literal }
 import super.pattern_lowering.{ leave, pattern_bind }
 import super.place_lowering.{ fact_type, primitive_annotation }
-import super.signature_building.{ arity, canonical, node, reference, text, type_id }
+import super.signature_building.{ arity, canonical, declared_with, node, reference, text, type_id }
 import super.view_tracking.{ argument }
 
 fn copy_signature(read signature: Signature): Signature {
@@ -36,6 +36,56 @@ fn closure_references(read source: SourceFile, read facts: BodyFacts, root: Node
         for index in 0usize..arity(item) { pending.push(child(source.syntax, item, index)) }
     }
     references
+}
+
+pub parent fn closure_environment(mut state: Lowering, read source: SourceFile, read facts: BodyFacts,
+    mut types: nylon_types.TypeStore, id: NodeId, ty: TypeId): BorrowValue {
+    let item = node(source, id)
+    var operands = List<BorrowValue>()
+    if ty.is_unknown() || !types.is_product(ty) { return state.emit(BorrowOp.Construct, ty, ValueAccess.Owned, take operands, none, item.span) }
+    var taking = declared_with(source, item, Operator.Take)
+    var base_alias: Place? = none
+    if item.kind.is(NodeKind.Name), let present(fact) = facts.expression(id),
+        let present(Binding.ClosureConstruct(_)) = fact.binding {
+        base_alias = state.lookup(text(source, item.span))
+        for entry in facts.captures.as_slice() {
+            if entry.closure.index == id.index && entry.owned { taking = true; break }
+        }
+    }
+    let count = types.product(ty).fields.len()
+    for fi in 0usize..count {
+        let field = read types.product(ty).fields[fi]
+        let fty = field.ty
+        var found: Place? = none
+        if let present(base) = base_alias {
+            var projected = base.duplicate()
+            projected.project(Projection.field(fi as u32))
+            if state.place_type(types, projected).is_present() { found = present(take projected) }
+        }
+        if found.is_none() { found = state.lookup(field.name) }
+        if let present(place) = found {
+            var captured = place.duplicate()
+            let cap_ty = state.place_type(types, captured).or(TypeId.unknown())
+            let op = if types.is_view(fty) {
+                if !cap_ty.is_unknown() && types.is_view(cap_ty) &&
+                    types.view(cap_ty).payload.index == types.view(fty).payload.index {
+                    if taking { BorrowOp.Move } else {
+                        captured.project(Projection.dereference())
+                        if let ParameterMode.Mut = types.view(fty).mode { BorrowOp.ViewMut } else { BorrowOp.ViewRead }
+                    }
+                } else if let ParameterMode.Mut = types.view(fty).mode { BorrowOp.ViewMut } else { BorrowOp.ViewRead }
+            } else if !cap_ty.is_unknown() && types.is_view(cap_ty) && types.view(cap_ty).payload.index == fty.index {
+                captured.project(Projection.dereference())
+                BorrowOp.Load
+            } else if taking || !types.is_copy(fty) { BorrowOp.Move } else { BorrowOp.Load }
+            let value = state.emit(op, fty, ValueAccess.Owned, List<BorrowValue>(), present(take captured), item.span)
+            operands.push(value)
+        } else {
+            let value = state.emit(BorrowOp.Constant, fty, ValueAccess.Owned, List<BorrowValue>(), none, item.span)
+            operands.push(value)
+        }
+    }
+    state.emit(BorrowOp.Construct, ty, ValueAccess.Owned, take operands, none, item.span)
 }
 
 pub parent fn closure(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, read context: Context, mut types: nylon_types.TypeStore, id: NodeId): BorrowValue throws Unsupported {

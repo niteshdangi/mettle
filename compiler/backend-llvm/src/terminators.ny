@@ -1,7 +1,7 @@
 import alloc.string.{ String, new }
-import nylon_ir.{ Block, Function, Program, Terminator, enumeration }
+import nylon_ir.{ Block, Function, Operation, Program, Terminator, enumeration }
 import nylon_types.{ DataType, Scalar }
-import super.{ CallerArguments, EmitError, Value, append_data_type, append_enum_type, append_format, append_variant_type, append_product_to_fat_ptr, append_product_type, append_result_type, append_value, check_product_to_fat_ptr, is_byte_tail_product, is_llvm_ptr_slot, is_llvm_ptr_type, is_unit_type, lookup_function, needs_place_deref, needs_place_spill, slot_data_type, underlying_place_value, value_at }
+import super.{ CallerArguments, EmitError, Value, append_data_type, append_enum_type, append_format, append_variant_type, append_product_to_fat_ptr, append_product_type, append_result_type, append_value, check_product_to_fat_ptr, enum_scalar_storage, enum_tag, invalid_ir, is_byte_tail_product, is_llvm_ptr_slot, is_llvm_ptr_type, is_unit_type, llvm_type, lookup_function, needs_place_deref, needs_place_spill, require_optional, require_outcome, slot_data_type, underlying_place_value, value_at }
 import super.calls.{ append_call, append_erased_call, append_indirect_call }
 import super.edges.append_terminator_edge_derefs
 
@@ -90,7 +90,16 @@ pub parent fn append_terminator<region r>(mut out: String, mut allocas: String, 
     let tracking = signature.track_caller
     try append_terminator_edge_derefs(mut out, mut allocas, program, signature, block, block_id, base)
     match read block.terminator {
-        Terminator.Abort => out.push_str("  call void @llvm.trap()\n  unreachable\n"),
+        Terminator.Abort => {
+            let assembly_noreturn = if block.instructions.is_empty() { false } else {
+                match read block.instructions[block.instructions.len() - 1usize].operation {
+                    Operation.InlineAssembly(assembly) => assembly.options.noreturn,
+                    _ => false
+                }
+            }
+            if !assembly_noreturn { out.push_str("  call void @llvm.trap()\n") }
+            out.push_str("  unreachable\n")
+        },
         Terminator.Panic(message) => {
             let view = value_at(program, block, block_id, base, message)
             let panic_span = if !block.instructions.is_empty() { block.instructions[block.instructions.len() - 1usize].span } else { block.span }
@@ -123,7 +132,7 @@ pub parent fn append_terminator<region r>(mut out: String, mut allocas: String, 
                     try append_indirect_call(mut out, mut allocas, program, signature, block, block_id, base, operand, contract, arguments, none, span)
                     if contract < program.callables.len(), let present(error) = program.callables[contract].error {
                         let sig = read program.callables[contract]
-                        let res = if let present(o) = sig.outcome { program.types.find_outcome_data(o).or_panic() } else { sig.result }
+                        let res = if let present(o) = sig.outcome { try require_outcome(program, o, span) } else { sig.result }
                         present((res, program.types.copy_value_type(error)))
                     } else { none }
                 },
@@ -147,7 +156,7 @@ pub parent fn append_terminator<region r>(mut out: String, mut allocas: String, 
         Terminator.SwitchOutcome(outcome, value, succeeded, failed) => {
             let tagged = if is_llvm_ptr_slot(program, signature, block, value) {
                 append_format(mut out, f"  %sw.deref.{block_id} = load ")
-                append_data_type(mut out, program, program.types.find_outcome_data(outcome).or_panic())
+                append_data_type(mut out, program, try require_outcome(program, outcome, block.span))
                 out.push_str(", ptr ")
                 append_value(mut out, value_at(program, block, block_id, base, value))
                 out.push('\n')
@@ -165,12 +174,12 @@ pub parent fn append_terminator<region r>(mut out: String, mut allocas: String, 
                 let arm_label = if is_ok { "success" } else { "error" }
                 let payload = if is_ok { program.types.effect_value_type(outcome.ok) } else { program.types.effect_value_type(outcome.err) }
                 let target = if is_ok { success_root } else { failure_root }
-                let block = if is_ok { succeeded.block } else { failed.block }
+                let target_block = if is_ok { succeeded.block } else { failed.block }
                 append_format(mut out, f"owned.{arm_label}.{block_id}:\n")
                 if !is_unit_type(payload) {
                     let field = arm + 1usize
                     append_format(mut out, f"  %owned.payload.{arm_label}.{block_id} = getelementptr ")
-                    append_data_type(mut out, program, program.types.find_outcome_data(outcome).or_panic())
+                    append_data_type(mut out, program, try require_outcome(program, outcome, block.span))
                     append_format(mut out, f", ptr %root{root}, i32 0, i32 {field}\n  %invoke.{arm_label}.{block_id} = load ")
                     append_data_type(mut out, program, payload)
                     append_format(mut out, f", ptr %owned.payload.{arm_label}.{block_id}\n")
@@ -178,7 +187,7 @@ pub parent fn append_terminator<region r>(mut out: String, mut allocas: String, 
                         append_edge_owner(mut out, program, payload, is_ok, block_id, destination)
                     }
                 }
-                append_format(mut out, f"  br label %b{block}\n")
+                append_format(mut out, f"  br label %b{target_block}\n")
             }
         },
         Terminator.SwitchOwnedOptional(payload, root, destination, yes, no) => {
@@ -188,7 +197,7 @@ pub parent fn append_terminator<region r>(mut out: String, mut allocas: String, 
             append_format(mut out, f"  %optional.present.{block_id} = icmp eq i32 %invoke.tag.{block_id}, 1\n")
             append_format(mut out, f"  br i1 %optional.present.{block_id}, label %owned.success.{block_id}, label %b{no_block}\nowned.success.{block_id}:\n")
             append_format(mut out, f"  %owned.payload.success.{block_id} = getelementptr ")
-            append_data_type(mut out, program, program.types.find_optional_data(payload).or_panic())
+            append_data_type(mut out, program, try require_optional(program, payload, block.span))
             append_format(mut out, f", ptr %root{root}, i32 0, i32 1\n  %invoke.success.{block_id} = load ")
             let ty = program.types.copy_value_type(payload)
             append_data_type(mut out, program, ty)
@@ -197,7 +206,7 @@ pub parent fn append_terminator<region r>(mut out: String, mut allocas: String, 
             append_format(mut out, f"  br label %b{yes_block}\n")
         },
         Terminator.SwitchOptional(payload, value, yes, no) => {
-            let optional = program.types.find_optional_data(payload).or_panic()
+            let optional = try require_optional(program, payload, block.span)
             let raw_val = value_at(program, block, block_id, base, value)
             let deref = is_llvm_ptr_slot(program, signature, block, value)
             if deref {
@@ -229,21 +238,21 @@ pub parent fn append_terminator<region r>(mut out: String, mut allocas: String, 
         Terminator.BranchVariant(id, ordinal, operand, yes, no) => {
             let failed = no.block
             let succeeded = yes.block
-            let present(item) = enumeration(program, id) else {
-                append_format(mut out, f"  br label %b{failed}\n")
-                return
-            }
-            if ordinal >= item.variants.len() {
-                append_format(mut out, f"  br label %b{failed}\n")
-                return
-            }
+            let present(item) = enumeration(program, id) else { throw invalid_ir(block.span) }
+            if ordinal >= item.variants.len() { throw invalid_ir(block.span) }
             let variant = read item.variants[ordinal]
             let deref = is_llvm_ptr_slot(program, signature, block, operand)
             let value = value_at(program, block, block_id, base, operand)
             let owner = id.module_index
             let item_index = id.index
+            let tag = llvm_type(enum_tag(program, id))
+            let bits = program.types.enum_discriminant(id, ordinal)
             if deref {
-                append_format(mut out, f"  %variant.tag.{block_id} = load i32, ptr ")
+                append_format(mut out, f"  %variant.tag.{block_id} = load {tag}, ptr ")
+                append_value(mut out, value)
+                out.push('\n')
+            } else if enum_scalar_storage(program, id) {
+                append_format(mut out, f"  %variant.tag.{block_id} = add {tag} 0, ")
                 append_value(mut out, value)
                 out.push('\n')
             } else {
@@ -258,7 +267,7 @@ pub parent fn append_terminator<region r>(mut out: String, mut allocas: String, 
                 append_value(mut out, value)
                 append_format(mut out, f", ptr %enum.tmp.{owner}.{item_index}\n")
             }
-            append_format(mut out, f"  %variant.active.{block_id} = icmp eq i32 %variant.tag.{block_id}, {ordinal}\n")
+            append_format(mut out, f"  %variant.active.{block_id} = icmp eq {tag} %variant.tag.{block_id}, {bits}\n")
             append_format(mut out, f"  br i1 %variant.active.{block_id}, label %variant.ready.{block_id}, label %b{failed}\n")
             append_format(mut out, f"variant.ready.{block_id}:\n")
             for member in 0usize..variant.types.len() {
@@ -278,17 +287,13 @@ pub parent fn append_terminator<region r>(mut out: String, mut allocas: String, 
         Terminator.BranchOwnedVariant(id, ordinal, source, fields, yes, no) => {
             let failed = no.block
             let succeeded = yes.block
-            let present(item) = enumeration(program, id) else {
-                append_format(mut out, f"  br label %b{failed}\n")
-                return
-            }
-            if ordinal >= item.variants.len() {
-                append_format(mut out, f"  br label %b{failed}\n")
-                return
-            }
+            let present(item) = enumeration(program, id) else { throw invalid_ir(block.span) }
+            if ordinal >= item.variants.len() { throw invalid_ir(block.span) }
             let variant = read item.variants[ordinal]
-            append_format(mut out, f"  %variant.tag.{block_id} = load i32, ptr %root{source}\n")
-            append_format(mut out, f"  %variant.active.{block_id} = icmp eq i32 %variant.tag.{block_id}, {ordinal}\n")
+            let tag = llvm_type(enum_tag(program, id))
+            let bits = program.types.enum_discriminant(id, ordinal)
+            append_format(mut out, f"  %variant.tag.{block_id} = load {tag}, ptr %root{source}\n")
+            append_format(mut out, f"  %variant.active.{block_id} = icmp eq {tag} %variant.tag.{block_id}, {bits}\n")
             append_format(mut out, f"  br i1 %variant.active.{block_id}, label %variant.ready.{block_id}, label %b{failed}\n")
             append_format(mut out, f"variant.ready.{block_id}:\n")
             append_format(mut out, f"  store i1 false, ptr %live{source}\n")
@@ -330,27 +335,25 @@ pub parent fn append_terminator<region r>(mut out: String, mut allocas: String, 
         Terminator.BranchReadVariant(id, ordinal, operand, yes, no) => {
             let failed = no.block
             let succeeded = yes.block
-            let present(item) = enumeration(program, id) else {
-                append_format(mut out, f"  br label %b{failed}\n")
-                return
-            }
-            if ordinal >= item.variants.len() {
-                append_format(mut out, f"  br label %b{failed}\n")
-                return
-            }
+            let present(item) = enumeration(program, id) else { throw invalid_ir(block.span) }
+            if ordinal >= item.variants.len() { throw invalid_ir(block.span) }
             let variant = read item.variants[ordinal]
             let address = value_at(program, block, block_id, base, operand)
-            append_format(mut out, f"  %variant.tag.{block_id} = load i32, ptr ")
+            let tag = llvm_type(enum_tag(program, id))
+            let bits = program.types.enum_discriminant(id, ordinal)
+            append_format(mut out, f"  %variant.tag.{block_id} = load {tag}, ptr ")
             append_value(mut out, address)
             out.push_str("\n")
-            append_format(mut out, f"  %variant.active.{block_id} = icmp eq i32 %variant.tag.{block_id}, {ordinal}\n")
+            append_format(mut out, f"  %variant.active.{block_id} = icmp eq {tag} %variant.tag.{block_id}, {bits}\n")
             append_format(mut out, f"  br i1 %variant.active.{block_id}, label %variant.ready.{block_id}, label %b{failed}\n")
             append_format(mut out, f"variant.ready.{block_id}:\n")
             for member in 0usize..variant.types.len() {
                 let ty = variant.types[member]
                 if is_unit_type(ty) { continue }
                 let by_ref = if succeeded < signature.blocks.len() && member < signature.blocks[succeeded].parameters.len() {
-                    is_llvm_ptr_type(program, signature.blocks[succeeded].parameters[member]) && !is_llvm_ptr_type(program, ty)
+                    let parameter = signature.blocks[succeeded].parameters[member]
+                    (if let present(stored) = program.types.stored_type(parameter), !program.types.is_read_place(parameter) { stored.is(ty) } else { false }) ||
+                        (is_llvm_ptr_type(program, parameter) && !is_llvm_ptr_type(program, ty))
                 } else if let present(place_ty) = program.types.as_read_place(ty) {
                     nylon_ir.is_owned(program, ty) && is_llvm_ptr_type(program, place_ty)
                 } else { false }
@@ -384,13 +387,13 @@ pub parent fn append_terminator<region r>(mut out: String, mut allocas: String, 
             }
             if by_ref {
                 append_format(mut out, f"variant.ready.{block_id}:\n  %variant.field.{block_id}.0 = getelementptr ")
-                append_data_type(mut out, program, program.types.find_optional_data(nylon_types.CopyPayload.Product(id)).or_panic())
+                append_data_type(mut out, program, try require_optional(program, nylon_types.CopyPayload.Product(id), block.span))
                 out.push_str(", ptr ")
                 append_value(mut out, address)
                 append_format(mut out, f", i32 0, i32 1\n  br label %b{succeeded}\n")
             } else {
                 append_format(mut out, f"variant.ready.{block_id}:\n  %variant.address.{block_id}.0 = getelementptr ")
-                append_data_type(mut out, program, program.types.find_optional_data(nylon_types.CopyPayload.Product(id)).or_panic())
+                append_data_type(mut out, program, try require_optional(program, nylon_types.CopyPayload.Product(id), block.span))
                 out.push_str(", ptr ")
                 append_value(mut out, address)
                 append_format(mut out, f", i32 0, i32 1\n  %variant.field.{block_id}.0 = load ")

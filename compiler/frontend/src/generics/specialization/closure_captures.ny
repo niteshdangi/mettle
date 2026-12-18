@@ -61,7 +61,7 @@ pub parent fn closure_env_from_value<region r>(read context: Context<region r>, 
 pub parent fn alias_capture_source(read body: Body, id: NodeId): (bool, usize)? {
     let present(fact) = checked_fact(body, id) else { return none }
     match fact.binding {
-        present(Binding.Local(index) | Binding.TakeLocal(index)) => present((false, index)),
+        present(Binding.Local(index) | Binding.TakeLocal(index) | Binding.MutableAlias(index)) => present((false, index)),
         present(Binding.Parameter(index)) => present((true, index)),
         present(Binding.TakeOwned(parameter, index)) => present((parameter, index)),
         _ => none
@@ -75,7 +75,7 @@ pub parent fn alias_capture<region r>(read context: Context<region r>, read body
     let present((parameter, index)) = alias_capture_source(body, id) else { return none }
     if let present(found) = context.resolve(body, spelling) {
         let same = match found.binding {
-            Binding.Local(slot) => !parameter && slot == index,
+            Binding.Local(slot) | Binding.MutableAlias(slot) => !parameter && slot == index,
             Binding.Parameter(slot) => parameter && slot == index,
             _ => false
         }

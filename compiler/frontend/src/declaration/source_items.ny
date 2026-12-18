@@ -3,7 +3,8 @@ import alloc.string.String
 import alloc.vec.{ List, with_capacity }
 import nylon_foundation.Span
 import nylon_syntax.{ Kind, NodeId, NodeKind, Parsed, SyntaxNode }
-import super.super.{ ActiveItem, CheckError, CheckPhase, LibraryRoot, ModuleDeclaration, ModuleLink, ModuleVisibility, SourceFile, SourceModule, TestFunction, child, declared_module, integer, library_root, name, node, root_node, source_file, tracking_requires_native, unsupported }
+import super.super.{ ActiveItem, CheckError, CheckPhase, CheckReason, LibraryRoot, ModuleDeclaration, ModuleLink, ModuleVisibility, SourceFile, SourceModule, TestFunction, child, declared_module, integer, library_root, name, node, root_node, source_file, tracking_requires_native }
+import super.super.syntax_access.unsupported_reason
 import super.cfg
 
 // The symbol an item's @export_name or @link_name gives, after its leading attributes.
@@ -39,7 +40,7 @@ fn name_position(read parsed: Parsed, item: SyntaxNode, start: u32): u32? {
 }
 
 fn member_cfg_active(read bytes: [u8], read parsed: Parsed, member: SyntaxNode,
-    read features: List<String>, debug_assertions: bool): bool throws CheckError {
+    read features: List<String>, debug_assertions: bool, target: nylon_types.target.Target): bool throws CheckError {
     let count = member.children.end - member.children.begin
     var offset = 0u32
     var active = true
@@ -48,7 +49,7 @@ fn member_cfg_active(read bytes: [u8], read parsed: Parsed, member: SyntaxNode,
         if !attribute.kind.is(NodeKind.Attribute) { break }
         let identifier = node(parsed, child(parsed, attribute, 0u32))
         if read bytes[identifier.span.begin as usize..identifier.span.end as usize] == b"cfg" {
-            let included = try cfg_attribute(bytes, parsed, attribute, features, debug_assertions)
+            let included = try cfg_attribute(bytes, parsed, attribute, features, debug_assertions, target)
             active = active && included
         }
         offset += 1u32
@@ -165,7 +166,7 @@ fn same_storage_type(read bytes: [u8], read parsed: Parsed, read aliases: Map<Li
 // (semantics/machine_declarations.cpp), made before attributes this port cannot lower are rejected:
 // (symbol, keyword span, definition, type annotation node) per static with an external name.
 fn check_external_symbols(read bytes: [u8], read parsed: Parsed, read items: List<ActiveItem>,
-    read features: List<String>, debug_assertions: bool): Unit throws CheckError {
+    read features: List<String>, debug_assertions: bool, target: nylon_types.target.Target): Unit throws CheckError {
     let aliases = collect_local_aliases(bytes, parsed, items)
     var functions = List<List<u8>>()
     var statics = List<(List<u8>, Span, bool, NodeId)>()
@@ -185,7 +186,7 @@ fn check_external_symbols(read bytes: [u8], read parsed: Parsed, read items: Lis
                 if !members.kind.is(NodeKind.Members) { continue }
                 for position in members.children.begin..members.children.end {
                     let member = node(parsed, parsed.children[position as usize])
-                    if !try member_cfg_active(bytes, parsed, member, features, debug_assertions) { continue }
+                    if !try member_cfg_active(bytes, parsed, member, features, debug_assertions, target) { continue }
                     let (lead, linked) = attribute_symbol(bytes, parsed, member)
                     let present(at) = name_position(parsed, member, lead) else { continue }
                     let identifier = node(parsed, child(parsed, member, at)).span
@@ -304,7 +305,7 @@ fn method_exceeds_interface_features(read supers: Map<List<u8>, List<List<u8>>>,
 // interface_implementations.cpp): a destructor runs by implicit dispatch, which cannot establish
 // non-baseline features, and an interface method's implementation cannot require more than it.
 fn check_member_target_features(read bytes: [u8], read parsed: Parsed, read items: List<ActiveItem>,
-    read features: List<String>, debug_assertions: bool): Unit throws CheckError {
+    read features: List<String>, debug_assertions: bool, target: nylon_types.target.Target): Unit throws CheckError {
     var interface_supers = Map<List<u8>, List<List<u8>>>()
     var interface_methods = Map<List<u8>, Map<List<u8>, List<List<u8>>>>()
     for active_item in items.as_slice() {
@@ -330,7 +331,7 @@ fn check_member_target_features(read bytes: [u8], read parsed: Parsed, read item
             for position in child_node.children.begin..child_node.children.end {
                 let member = node(parsed, parsed.children[position as usize])
                 if !member.kind.is(NodeKind.Function) { continue }
-                if !try member_cfg_active(bytes, parsed, member, features, debug_assertions) { continue }
+                if !try member_cfg_active(bytes, parsed, member, features, debug_assertions, target) { continue }
                 if let present(at) = name_position(parsed, member, leading_attributes(parsed, member)) {
                     let identifier = node(parsed, child(parsed, member, at)).span
                     let mname = bytes[identifier.begin as usize..identifier.end as usize].to_vec()
@@ -368,7 +369,7 @@ fn check_member_target_features(read bytes: [u8], read parsed: Parsed, read item
             for position in members.children.begin..members.children.end {
                 let member = node(parsed, parsed.children[position as usize])
                 if !member.kind.is(NodeKind.Destructor) && !member.kind.is(NodeKind.Function) { continue }
-                if !try member_cfg_active(bytes, parsed, member, features, debug_assertions) { continue }
+                if !try member_cfg_active(bytes, parsed, member, features, debug_assertions, target) { continue }
                 let member_features = function_target_features(bytes, parsed, member)
                 var extended = false
                 for feature in member_features.as_slice() {
@@ -419,7 +420,7 @@ fn type_uses_destructor(read bytes: [u8], read parsed: Parsed, read aliases: Map
 // The seed's union declaration check (semantics/machine_declarations.cpp), for field types of
 // this file that declare a destructor.
 fn check_union_fields(read bytes: [u8], read parsed: Parsed, read items: List<ActiveItem>,
-    read features: List<String>, debug_assertions: bool): Unit throws CheckError {
+    read features: List<String>, debug_assertions: bool, target: nylon_types.target.Target): Unit throws CheckError {
     let aliases = collect_local_aliases(bytes, parsed, items)
     var destructor_products = Set<List<u8>>()
     for active_item in items.as_slice() {
@@ -429,14 +430,14 @@ fn check_union_fields(read bytes: [u8], read parsed: Parsed, read items: List<Ac
         var has_destructor = false
         for part in item.children.begin..item.children.end {
             let sub = node(parsed, parsed.children[part as usize])
-            if sub.kind.is(NodeKind.Destructor) && try member_cfg_active(bytes, parsed, sub, features, debug_assertions) {
+            if sub.kind.is(NodeKind.Destructor) && try member_cfg_active(bytes, parsed, sub, features, debug_assertions, target) {
                 has_destructor = true
                 break
             }
             if !sub.kind.is(NodeKind.Members) { continue }
             for pos in sub.children.begin..sub.children.end {
                 let member = node(parsed, parsed.children[pos as usize])
-                if member.kind.is(NodeKind.Destructor) && try member_cfg_active(bytes, parsed, member, features, debug_assertions) {
+                if member.kind.is(NodeKind.Destructor) && try member_cfg_active(bytes, parsed, member, features, debug_assertions, target) {
                     has_destructor = true
                     break
                 }
@@ -458,7 +459,7 @@ fn check_union_fields(read bytes: [u8], read parsed: Parsed, read items: List<Ac
             for position in members.children.begin..members.children.end {
                 let field = node(parsed, parsed.children[position as usize])
                 if !field.kind.is(NodeKind.FieldDeclaration) || field.children.end == field.children.begin { continue }
-                if !try member_cfg_active(bytes, parsed, field, features, debug_assertions) { continue }
+                if !try member_cfg_active(bytes, parsed, field, features, debug_assertions, target) { continue }
                 let annotation = parsed.children[(field.children.end - 1u32) as usize]
                 if type_uses_destructor(bytes, parsed, aliases, destructor_products, annotation, 0usize) {
                     throw CheckError(CheckPhase.Type, item_keyword_span(parsed, item, leading_attributes(parsed, item)),
@@ -470,7 +471,7 @@ fn check_union_fields(read bytes: [u8], read parsed: Parsed, read items: List<Ac
 }
 
 pub fn active_items(read bytes: [u8], read parsed: Parsed, read features: List<String>,
-    debug_assertions: bool = true, body: NodeId? = none): List<ActiveItem> throws CheckError {
+    debug_assertions: bool = true, body: NodeId? = none, target: nylon_types.target.Target = nylon_types.target.hosted_target()): List<ActiveItem> throws CheckError {
     let root = if let present(id) = body { node(parsed, id) } else { try root_node(parsed) }
     var items = List<ActiveItem>()
     for index in root.children.begin..root.children.end {
@@ -485,7 +486,7 @@ pub fn active_items(read bytes: [u8], read parsed: Parsed, read features: List<S
             let identifier = node(parsed, child(parsed, attribute, 0u32))
             let spelling = read bytes[identifier.span.begin as usize..identifier.span.end as usize]
             if spelling == b"cfg" {
-                let included = try cfg_attribute(bytes, parsed, attribute, features, debug_assertions)
+                let included = try cfg_attribute(bytes, parsed, attribute, features, debug_assertions, target)
                 active = active && included
             }
             offset += 1u32
@@ -497,13 +498,13 @@ pub fn active_items(read bytes: [u8], read parsed: Parsed, read features: List<S
             // predicates. Do not load files or expand their disabled items.
             let nested = child(parsed, item, count - 1u32)
             if node(parsed, nested).kind.is(NodeKind.ModuleBody) {
-                try validate_nested_cfg(bytes, parsed, nested, features, debug_assertions)
+                try validate_nested_cfg(bytes, parsed, nested, features, debug_assertions, target)
             }
         }
     }
-    try check_external_symbols(bytes, parsed, items, features, debug_assertions)
-    try check_member_target_features(bytes, parsed, items, features, debug_assertions)
-    try check_union_fields(bytes, parsed, items, features, debug_assertions)
+    try check_external_symbols(bytes, parsed, items, features, debug_assertions, target)
+    try check_member_target_features(bytes, parsed, items, features, debug_assertions, target)
+    try check_union_fields(bytes, parsed, items, features, debug_assertions, target)
     for active_item in items.as_slice() {
         let item = node(parsed, active_item.id)
         let offset = active_item.offset
@@ -556,7 +557,7 @@ pub fn active_items(read bytes: [u8], read parsed: Parsed, read features: List<S
             }
             if unsupported_attribute.is_none() { unsupported_attribute = present(attribute.span) }
         }
-        if let present(span) = unsupported_attribute { throw unsupported(span) }
+        if let present(span) = unsupported_attribute { throw unsupported_reason(span, CheckReason.UnsupportedItemAttribute) }
         if item.kind.is(NodeKind.Product) && offset > 0u32 {
             try check_packed_pinned_product(bytes, parsed, item, offset)
         }
@@ -571,7 +572,7 @@ pub fn active_items(read bytes: [u8], read parsed: Parsed, read features: List<S
 }
 
 fn validate_nested_cfg(read bytes: [u8], read parsed: Parsed, root: NodeId,
-    read features: List<String>, debug_assertions: bool): Unit throws CheckError {
+    read features: List<String>, debug_assertions: bool, target: nylon_types.target.Target): Unit throws CheckError {
     var pending = List<NodeId>()
     pending.push(root)
     while let present(id) = pending.pop() {
@@ -579,7 +580,7 @@ fn validate_nested_cfg(read bytes: [u8], read parsed: Parsed, root: NodeId,
         if item.kind.is(NodeKind.Attribute) {
             let ident = node(parsed, child(parsed, item, 0u32))
             if read bytes[ident.span.begin as usize..ident.span.end as usize] == b"cfg" {
-                let _ = try cfg_attribute(bytes, parsed, item, features, debug_assertions)
+                let _ = try cfg_attribute(bytes, parsed, item, features, debug_assertions, target)
             }
         } else {
             for i in item.children.begin..item.children.end {
@@ -891,7 +892,7 @@ pub fn prepare_test_functions(mut sources: List<SourceModule>, package_index: us
 }
 
 internal fn cfg_attribute(read bytes: [u8], read parsed: Parsed, attribute: SyntaxNode,
-    read features: List<String>, debug_assertions: bool): bool throws CheckError {
+    read features: List<String>, debug_assertions: bool, target: nylon_types.target.Target = nylon_types.target.hosted_target()): bool throws CheckError {
     if attribute.children.end - attribute.children.begin != 2u32 {
         throw CheckError(CheckPhase.Attribute, attribute.span, "cfg requires one predicate")
     }
@@ -900,7 +901,7 @@ internal fn cfg_attribute(read bytes: [u8], read parsed: Parsed, attribute: Synt
         throw CheckError(CheckPhase.Attribute, attribute.span, "cfg requires one predicate")
     }
     let tokens = read parsed.tokens.as_slice()[arguments.tokens.begin as usize..arguments.tokens.end as usize]
-    try cfg.included(bytes, tokens, features, debug_assertions, attribute.span)
+    try cfg.included(bytes, tokens, features, debug_assertions, attribute.span, target)
 }
 
 internal fn module_declaration(read source: SourceFile, item: SyntaxNode, offset: u32): ModuleDeclaration throws CheckError {
@@ -918,14 +919,14 @@ internal fn module_declaration(read source: SourceFile, item: SyntaxNode, offset
     let count = item.children.end - item.children.begin
     let body = if count == name_offset + 2u32 {
         let id = child(parsed, item, name_offset + 1u32)
-        if !node(parsed, id).kind.is(NodeKind.ModuleBody) { throw unsupported(item.span) }
+        if !node(parsed, id).kind.is(NodeKind.ModuleBody) { throw unsupported_reason(item.span, CheckReason.UnsupportedModuleDeclaration) }
         present(id)
     } else {
-        if count != name_offset + 1u32 { throw unsupported(item.span) }
+        if count != name_offset + 1u32 { throw unsupported_reason(item.span, CheckReason.UnsupportedModuleDeclaration) }
         none
     }
     let identifier = node(parsed, child(parsed, item, name_offset))
-    if !identifier.kind.is(NodeKind.Name) { throw unsupported(item.span) }
+    if !identifier.kind.is(NodeKind.Name) { throw unsupported_reason(item.span, CheckReason.UnsupportedModuleDeclaration) }
     ModuleDeclaration(try name(bytes, parsed, identifier), item.span, visibility, body)
 }
 
@@ -992,10 +993,10 @@ pub fn refresh_inline_items(mut sources: List<SourceModule>, file: usize, read f
         let declarations = try module_declarations(sources, owner)
         for declaration in take declarations {
             let present(body) = declaration.body else { continue }
-            let present(link) = declared_module(sources, owner, declaration.name) else { throw unsupported(declaration.span) }
-            if sources[link.index].file != file { throw unsupported(declaration.span) }
+            let present(link) = declared_module(sources, owner, declaration.name) else { throw unsupported_reason(declaration.span, CheckReason.UnsupportedInlineModule) }
+            if sources[link.index].file != file { throw unsupported_reason(declaration.span, CheckReason.UnsupportedInlineModule) }
             let source = source_file(sources, file)
-            let items = try active_items(source.bytes.as_slice(), source.syntax, features, debug_assertions, present(body))
+            let items = try active_items(source.bytes.as_slice(), source.syntax, features, debug_assertions, present(body), sources[owner].target_facts())
             sources[link.index].items = take items
             pending.push(link.index)
         }

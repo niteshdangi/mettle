@@ -6,10 +6,68 @@ import nylon_ir.{ ArrayArgument, Block, Function, FunctionId, Program }
 import nylon_types.{ DataType, ProductId, Scalar }
 import super.{ CallerArguments, EmitError, append_data_type, append_format, append_function_result_type, append_native_parameters, append_product_to_fat_ptr, append_product_type, append_result_slot, append_result_type, append_value, check_product_to_fat_ptr, data_layout, data_scalar, is_never_type, is_unit_type, llvm_type, lookup_function, needs_place_deref, needs_place_spill, slot_data_type, underlying_place_value, value_at }
 
-pub parent fn c_indirect_aggregate(read program: Program, value_type: DataType): ProductId? {
-    let present(id) = program.types.product_of(value_type) else { return none }
+copy type CMember { kind: u8; element: nylon_types.TypeId; lanes: u32 }
+
+fn same_c_member(left: CMember, right: CMember): bool {
+    left.kind == right.kind && left.lanes == right.lanes && left.element.same(right.element)
+}
+
+fn aarch64_member(read program: Program, ty: DataType, mut member: CMember?, mut count: usize,
+    mut active: List<ProductId>): bool {
+    if let present(id) = program.types.product_of(ty) {
+        for seen in active.as_slice() { if seen.is(id) { return false } }
+    }
+    if let DataType.Store(id) = ty, program.types.is_product(id), let present(vector) = program.types.product(id).vector {
+        let present(scalar) = super.store_scalar(vector.element) else { return false }
+        let bits = scalar.numeric_storage_width() * vector.lanes
+        if bits != 64u32 && bits != 128u32 { return false }
+        let found = CMember(3u8, vector.element, vector.lanes)
+        if let present(previous) = member { if !same_c_member(previous, found) { return false } }
+        else { member = present(found) }
+        count += 1usize
+        return count <= 4usize
+    }
+    let scalar_opt = if let present(scalar) = data_scalar(ty) { present(scalar) }
+        else if let DataType.Store(id) = ty { super.store_scalar(id) } else { none }
+    if let present(scalar) = scalar_opt {
+        if !scalar.is(Scalar.F32) && !scalar.is(Scalar.F64) { return false }
+        let found = CMember(if scalar.is(Scalar.F32) { 1u8 } else { 2u8 }, nylon_types.TypeId.unknown(), 0u32)
+        if let present(previous) = member { if !same_c_member(previous, found) { return false } }
+        else { member = present(found) }
+        count += 1usize
+        return count <= 4usize
+    }
+    let present(id) = program.types.product_of(ty) else { return false }
+    let present(item) = nylon_ir.nominal_product(program, id) else { return false }
+    if item.byte_tail || item.fields.is_empty() { return false }
+    active.push(id)
+    for field in item.fields.as_slice() {
+        if !aarch64_member(program, field, mut member, mut count, mut active) { return false }
+    }
+    let _ = active.pop()
+    true
+}
+
+fn aarch64_homogeneous(read program: Program, ty: DataType): bool {
+    let present(id) = program.types.product_of(ty) else { return false }
+    let present(item) = nylon_ir.nominal_product(program, id) else { return false }
+    if item.byte_tail || item.fields.is_empty() { return false }
+    var member: CMember? = none
+    var count = 0usize
+    var active = List<ProductId>()
+    active.push(id)
+    for field in item.fields.as_slice() {
+        if !aarch64_member(program, field, mut member, mut count, mut active) { return false }
+    }
+    count != 0usize && count <= 4usize
+}
+
+pub parent fn c_indirect_aggregate(read program: Program, value_type: DataType): DataType? {
+    if program.types.product_of(value_type).is_none() && program.types.enumeration_of(value_type).is_none() { return none }
     var layouts = Map<(usize, usize, usize), (u64, u64)>()
-    if data_layout(program, value_type, mut layouts).0 > 16u64 { present(id) } else { none }
+    if data_layout(program, value_type, mut layouts).0 <= 16u64 { return none }
+    if program.types.target().is_aarch64() && aarch64_homogeneous(program, value_type) { return none }
+    present(value_type)
 }
 
 pub parent fn c_indirect_parameters(read program: Program, read function: Function): bool {
@@ -23,7 +81,7 @@ fn c_extension(scalar: Scalar): read Text from static {
     let width = scalar.integer_width()
     if scalar.is(Scalar.Bool) || ((width == 8u32 || width == 16u32) && !scalar.is_signed()) { "zeroext" }
     else if width == 8u32 || width == 16u32 { "signext" }
-    // SysV x86-64 passes both 128-bit C integers as an unextended LLVM i128.
+    // Both supported Linux targets pass 128-bit C integers as an unextended LLVM i128.
     else { "" }
 }
 
@@ -37,9 +95,9 @@ pub parent fn append_c_result(mut out: String, read program: Program, value_type
 }
 
 pub parent fn append_c_parameter(mut out: String, read program: Program, value_type: DataType): Unit {
-    if let present(id) = c_indirect_aggregate(program, value_type) {
+    if let present(aggregate) = c_indirect_aggregate(program, value_type) {
         out.push_str("ptr byval(")
-        append_product_type(mut out, id)
+        append_data_type(mut out, program, aggregate)
         out.push_str(")")
         return
     }
@@ -78,8 +136,8 @@ fn append_c_formals(mut out: String, read program: Program, read function: Funct
     declaration: bool): Unit {
     out.push_str("(")
     var first = true
-    if let present(id) = c_indirect_aggregate(program, function.result) {
-        append_result_slot(mut out, id)
+    if let present(aggregate) = c_indirect_aggregate(program, function.result) {
+        append_result_slot(mut out, program, aggregate)
         first = false
     }
     for parameter in function.parameters.as_slice() {
@@ -146,9 +204,9 @@ pub parent fn append_call<region r>(mut out: String, mut allocas: String, read p
     let present(callee) = lookup_function(program, target) else { throw EmitError.InvalidIr(span) }
     let call_index = if let present(index) = result_index { index } else { base + block.instructions.len() }
     let c_result = if callee.c_symbol.is_present() { c_indirect_aggregate(program, callee.result) } else { none }
-    if let present(id) = c_result {
+    if let present(aggregate) = c_result {
         append_format(mut allocas, f"  %call.result.{block_id}.{call_index} = alloca ")
-        append_product_type(mut allocas, id)
+        append_data_type(mut allocas, program, aggregate)
         allocas.push_str("\n")
     }
     for array in arrays.as_slice() {
@@ -260,12 +318,12 @@ pub parent fn append_call<region r>(mut out: String, mut allocas: String, read p
         append_format(mut out, f" @nylon.{target_module}.{target_function}(")
     }
     var first_argument = true
-    if let present(id) = c_result {
-        append_result_slot(mut out, id)
+    if let present(aggregate) = c_result {
+        append_result_slot(mut out, program, aggregate)
         append_format(mut out, f"%call.result.{block_id}.{call_index}")
         first_argument = false
     } else if let present(id) = construction {
-        append_result_slot(mut out, id)
+        append_result_slot(mut out, program, program.types.product_data(id))
         append_format(mut out, f"%v{call_index}")
         first_argument = false
     }
@@ -326,9 +384,9 @@ pub parent fn append_call<region r>(mut out: String, mut allocas: String, read p
     out.push_str(")")
     if let present(symbol) = callee.c_symbol.as_view(), !symbol.unwind { out.push_str(" nounwind") }
     out.push_str("\n")
-    if let present(id) = c_result, let present(index) = result_index {
+    if let present(aggregate) = c_result, let present(index) = result_index {
         append_format(mut out, f"  %v{index} = load ")
-        append_product_type(mut out, id)
+        append_data_type(mut out, program, aggregate)
         append_format(mut out, f", ptr %call.result.{block_id}.{call_index}\n")
     }
     if array_result {
@@ -353,9 +411,9 @@ pub parent fn append_indirect_call(mut out: String, mut allocas: String, read pr
     let error = if let present(payload) = contract.error { present(program.types.copy_value_type(payload)) } else { none }
     let call_index = if let present(index) = result_index { index } else { base + block.instructions.len() }
     let c_result = if contract.c_abi { c_indirect_aggregate(program, result) } else { none }
-    if let present(id) = c_result {
+    if let present(aggregate) = c_result {
         append_format(mut allocas, f"  %icall.result.{block_id}.{call_index} = alloca ")
-        append_product_type(mut allocas, id)
+        append_data_type(mut allocas, program, aggregate)
         allocas.push_str("\n")
     }
     var deref_positions = List<u8>()
@@ -417,8 +475,8 @@ pub parent fn append_indirect_call(mut out: String, mut allocas: String, read pr
     append_value(mut out, value_at(program, block, block_id, base, target))
     out.push_str("(")
     var first = true
-    if let present(id) = c_result {
-        append_result_slot(mut out, id)
+    if let present(aggregate) = c_result {
+        append_result_slot(mut out, program, aggregate)
         append_format(mut out, f"%icall.result.{block_id}.{call_index}")
         first = false
     }
@@ -447,9 +505,9 @@ pub parent fn append_indirect_call(mut out: String, mut allocas: String, read pr
     out.push_str(")")
     if contract.c_abi && !contract.c_unwind { out.push_str(" nounwind") }
     out.push_str("\n")
-    if let present(id) = c_result, let present(index) = result_index {
+    if let present(aggregate) = c_result, let present(index) = result_index {
         append_format(mut out, f"  %v{index} = load ")
-        append_product_type(mut out, id)
+        append_data_type(mut out, program, aggregate)
         append_format(mut out, f", ptr %icall.result.{block_id}.{call_index}\n")
     }
 }

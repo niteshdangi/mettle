@@ -9,6 +9,7 @@ type Predicate<region r> {
     tokens: read [Token] from r
     features: read List<String> from r
     debug_assertions: bool
+    target: nylon_types.target.Target
     position: usize
     attribute: Span
 }
@@ -89,12 +90,12 @@ extend<region r> Predicate<region r> {
         }
         self.position += 1usize
         let value = read self.bytes[text.span.begin as usize + 1usize..text.span.end as usize - 1usize]
-        if name == b"target_os" { return value == b"linux" }
-        if name == b"target_arch" { return value == b"x86_64" }
+        if name == b"target_os" { return value == self.target.host_os.as_bytes() }
+        if name == b"target_arch" { return value == self.target.host_arch.as_bytes() }
         if name == b"target_family" { return value == b"unix" }
         if name == b"target_endian" { return value == b"little" }
-        if name == b"target_pointer_width" { return value == b"64" }
-        if name == b"target_feature" { return value == b"sse" || value == b"sse2" }
+        if name == b"target_pointer_width" { return value == if self.target.pointer_bits == 64u32 { b"64" } else { b"32" } }
+        if name == b"target_feature" { return self.target.supports_feature(value) }
         for feature in self.features.as_slice() {
             if feature.as_text().as_bytes() == value { return true }
         }
@@ -103,8 +104,8 @@ extend<region r> Predicate<region r> {
 }
 
 internal fn included(read bytes: [u8], read tokens: [Token], read features: List<String>,
-    debug_assertions: bool, span: Span): bool throws CheckError {
-    var predicate = Predicate(read bytes, read tokens, read features, debug_assertions, 0usize, span)
+    debug_assertions: bool, span: Span, target: nylon_types.target.Target): bool throws CheckError {
+    var predicate = Predicate(read bytes, read tokens, read features, debug_assertions, target, 0usize, span)
     if !predicate.consume(b"(") {
         throw CheckError(CheckPhase.Attribute, span, "cfg requires one predicate")
     }

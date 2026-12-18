@@ -1,19 +1,19 @@
 import std.{ env, fs, io, path, process }
 import std.ffi.os_str_from_text
-import std.io.Writer
+import std.io.{ Reader, Writer }
 import std.macros.format
 import alloc.hash_map.Map
 import alloc.string.{ String, from_text }
 import alloc.vec.List
 import core.cmp.Ordering
 import core.text.Text
-import nylon_backend_llvm.{ OptLevel, OverflowChecks }
+import nylon_backend_llvm.{ OptLevel, OverflowChecks, Target, hosted_target }
 import nylon_foundation.{ SOURCE_BYTES, Span }
-import nylon_packages.{ BlobError, CacheKey, ResolveOptions, StoreLimits, acquire_build_lease, cache_root, commit_project, materialize_entry, write_artifact }
+import nylon_packages.{ BlobError, CacheKey, ResolveOptions, Sha256, StoreLimits, acquire_build_lease, cache_root, commit_project, materialize_entry, write_artifact }
 import nylon_pipeline.{ ModuleLink, ModuleVisibility, SourceFile, active_items, prepare_test_functions, refresh_inline_items, source_file }
 import nylon_syntax.parse_expanded
 import nylon_syntax.macros.Origin
-import super.{ NYLON_VERSION, PackageFlags, PackageOption, entryless_option, file_identity, invalid_arguments, invalid_entryless, load_build_input_emits, package_input, report, report_module_error, standalone_entry, supported_target }
+import super.{ NYLON_VERSION, PackageFlags, PackageOption, entryless_option, file_identity, invalid_arguments, invalid_entryless, load_build_input_emits, package_input, report, report_module_error, standalone_entry, selected_target }
 import super.artifacts.{ BuildArtifact, BuildOutput, build_llvm, build_llvm_targets, create_work_directory, remove_work_directory, resolve_tool, runtime_archive }
 import super.harness
 import super.sources.{ PackageSources, regular_source }
@@ -26,8 +26,57 @@ fn build_usage(command: BuildCommand): i32 {
         io.eprint("usage: nylon bench [INPUT] [FILTER...] [--exact] [--include-ignored|--ignored] [--jobs N] [--format human|json] [build options]\n")
         return 2
     }
-    io.eprint("usage: nylon build [INPUT] [-o OUTPUT] [--standalone] [--entryless|--no-entry] [--target TRIPLE] [--library-dir PATH] [--emit executable|static|shared|object|llvm|ir|package] [--cc CXX] [--profile debug|release] [--overflow-checks on|off] [--entry NAME] [--features a,b] [--no-default-features] [--registry PATH] [--cache-dir PATH] [--locked|--offline|--frozen]\n")
+    io.eprint("usage: nylon build [INPUT] [-o OUTPUT] [--standalone] [--entryless|--no-entry] [--target TRIPLE] [--library-dir PATH] [--emit executable|static|shared|object|llvm|ir|package] [--cc CXX] [--profile debug|release] [--overflow-checks on|off] [--sanitize NAME] [--entry NAME] [--features a,b] [--no-default-features] [--registry PATH] [--cache-dir PATH] [--locked|--offline|--frozen]\n")
     2
+}
+
+fn sanitize_option(read bytes: [u8]): i32 {
+    if bytes.is_empty() {
+        io.eprint("nylon: error[option]: --sanitize requires a non-empty list\n")
+        return 2
+    }
+    var begin = 0usize
+    var end = 0usize
+    var address = false
+    var undefined = false
+    var thread = false
+    while end <= bytes.len() {
+        if end < bytes.len() && bytes[end] != b',' { end += 1usize; continue }
+        let item = read bytes[begin..end]
+        if item.is_empty() {
+            io.eprint("nylon: error[option]: --sanitize requires a non-empty list\n")
+            return 2
+        }
+        if item == b"address" {
+            if address { io.eprint("nylon: error[option]: duplicate sanitizer 'address'\n"); return 2 }
+            address = true
+        } else if item == b"undefined" {
+            if undefined { io.eprint("nylon: error[option]: duplicate sanitizer 'undefined'\n"); return 2 }
+            undefined = true
+        } else if item == b"thread" {
+            if thread { io.eprint("nylon: error[option]: duplicate sanitizer 'thread'\n"); return 2 }
+            thread = true
+        } else {
+            let name = String.from_utf8_lossy(item)
+            io.eprint(f"nylon: error[option]: unknown sanitizer '{name}'\n")
+            return 2
+        }
+        end += 1usize
+        begin = end
+    }
+    if undefined {
+        if address || thread {
+            io.eprint("nylon: error[feature]: --sanitize address/thread is not implemented for native builds\n")
+            return 1
+        }
+        return 0
+    }
+    if address && thread {
+        io.eprint("nylon: error[feature]: --sanitize address and thread cannot be combined\n")
+        return 1
+    }
+    io.eprint("nylon: error[feature]: --sanitize address/thread is not implemented for native builds\n")
+    1
 }
 
 fn execute_artifact(read program: path.Path, read args: env.ArgsOs, first: usize): i32 throws io.Error {
@@ -67,11 +116,11 @@ pub parent fn create_command_directory(): path.PathBuf? {
 }
 
 fn build_and_run(read loaded: PackageSources, checks: OverflowChecks, opt: OptLevel,
-    read clang: path.Path, read args: env.ArgsOs, first: usize): i32 throws io.Error {
+    read clang: path.Path, read args: env.ArgsOs, first: usize, sanitize: bool): i32 throws io.Error {
     let present(temporary) = take create_command_directory() else { return 1 }
     let program = temporary.join("nylon-program")
     let result = capture {
-        let code = try build_llvm(loaded, program.as_path(), checks, opt, BuildArtifact.Executable, clang)
+        let code = try build_llvm(loaded, program.as_path(), checks, opt, BuildArtifact.Executable, clang, List<String>(), sanitize)
         if code == 0 { try execute_artifact(program.as_path(), args, first) } else { code }
     }
     remove_work_directory(temporary.as_path())
@@ -257,6 +306,26 @@ fn add_stamp(mut key: CacheKey, read tag: Text, read file: path.Path): Unit {
     }
 }
 
+fn file_digest(read file: path.Path): String throws io.Error {
+    var input = try fs.open(file)
+    var hash = Sha256()
+    var buffer = [0u8; 16384]
+    loop {
+        let count = try input.read_some(mut buffer)
+        if count == 0usize { break }
+        hash.update(buffer[..count])
+    }
+    hash.finish()
+}
+
+fn add_content_stamp(mut key: CacheKey, read tag: Text, read file: path.Path): Unit {
+    key.add(tag.as_bytes())
+    match take capture file_digest(file) {
+        success(digest) => { key.add(digest.as_text().as_bytes()) },
+        failure(_) => { key.add("unreadable".as_bytes()) }
+    }
+}
+
 type ResolvedToolchain {
     clang: path.PathBuf?
     llvm_as: path.PathBuf?
@@ -423,18 +492,34 @@ fn add_source_content(mut key: CacheKey, read loaded: PackageSources, index: usi
 
 fn build_cache_key(read loaded: PackageSources, read output: path.Path, artifact: BuildArtifact,
     debug_assertions: bool, checked: bool, read toolchain: ResolvedToolchain, read entry: Text,
-    read features: List<String>): String {
-    var key = CacheKey("nylon-native-build-key-2")
+    read features: List<String>, sanitize: bool): String {
+    var key = CacheKey("nylon-native-build-key-3")
     key.add(NYLON_VERSION.as_bytes())
+    if !loaded.sources.is_empty() { key.add(loaded.sources[0usize].target_facts().triple.as_bytes()) }
+    let sanitizer = if sanitize { "ubsan" } else { "no-ubsan" }
+    key.add(sanitizer.as_bytes())
     match take capture env.current_exe() {
         success(executable) => { add_stamp(mut key, "compiler", executable.as_path()) },
         failure(_) => { key.add("compiler unknown".as_bytes()) }
     }
-    match take capture runtime_archive() {
-        success(runtime) => { add_stamp(mut key, "runtime", runtime.as_path()) },
-        failure(_) => { key.add("runtime unknown".as_bytes()) }
+    if let BuildArtifact.Executable | BuildArtifact.SharedLibrary = artifact {
+        let target = if loaded.sources.is_empty() { hosted_target() } else { loaded.sources[0usize].target_facts() }
+        match take capture runtime_archive(target) {
+            success(runtime) => {
+                key.add("runtime".as_bytes())
+                key.add(runtime.as_os_str().as_bytes())
+                add_tool_stamp(mut key, "runtime-file", runtime.as_path())
+                add_content_stamp(mut key, "runtime-content", runtime.as_path())
+            },
+            failure(_) => { key.add("runtime unknown".as_bytes()) }
+        }
     }
     key.add(artifact_name(artifact).as_bytes())
+    if let BuildArtifact.Executable | BuildArtifact.SharedLibrary = artifact {
+        key.add("link-libraries".as_bytes())
+        add_usize(mut key, loaded.link_libraries.len())
+        for library in loaded.link_libraries.as_slice() { key.add(library.as_text().as_bytes()) }
+    }
     let kind = if loaded.executable { "executable" } else { "library" }
     key.add(kind.as_bytes())
     let profile = if debug_assertions { "debug" } else { "release" }
@@ -442,7 +527,10 @@ fn build_cache_key(read loaded: PackageSources, read output: path.Path, artifact
     let overflow = if checked { "checks" } else { "wrap" }
     key.add(overflow.as_bytes())
     if let present(tool) = toolchain.clang.as_view() { add_tool_stamp(mut key, "clang", tool.as_path()) }
-    if let present(tool) = toolchain.llvm_as.as_view() { add_tool_stamp(mut key, "llvm-as", tool.as_path()) }
+    if let present(tool) = toolchain.llvm_as.as_view() {
+        add_tool_stamp(mut key, "llvm-as", tool.as_path())
+        add_content_stamp(mut key, "llvm-as-content", tool.as_path())
+    }
     if let present(tool) = toolchain.lld.as_view() { add_tool_stamp(mut key, "ld.lld", tool.as_path()) }
     if let present(tool) = toolchain.llvm_split.as_view() { add_tool_stamp(mut key, "llvm-split", tool.as_path()) }
     if let present(tool) = toolchain.archiver.as_view() { add_tool_stamp(mut key, "archiver", tool.as_path()) }
@@ -500,9 +588,12 @@ fn build_cache_key(read loaded: PackageSources, read output: path.Path, artifact
 // One project per root source and output-affecting configuration: a newer
 // build of it releases the entries of the build it replaces.
 fn build_project_identity(read root: path.Path, artifact: BuildArtifact, executable: bool,
-    debug_assertions: bool, checked: bool, read features: List<String>): String {
+    debug_assertions: bool, checked: bool, read features: List<String>, sanitize: bool, target: Target): String {
     var key = CacheKey("nylon-native-project-1")
     key.add(root.as_os_str().as_bytes())
+    key.add(target.triple.as_bytes())
+    let sanitizer = if sanitize { "ubsan" } else { "no-ubsan" }
+    key.add(sanitizer.as_bytes())
     let profile = if debug_assertions { "debug" } else { "release" }
     key.add(profile.as_bytes())
     key.add(artifact_name(artifact).as_bytes())
@@ -536,9 +627,9 @@ fn commit_cache_project(read root: path.Path, read project: String, read loaded:
 
 fn cached_build(read loaded: PackageSources, read output: path.Path, checks: OverflowChecks, opt: OptLevel,
     artifact: BuildArtifact, read clang: path.Path, read settings: CacheSettings, read directory: path.PathBuf?,
-    read key: String, read project: String): i32 throws io.Error {
+    read key: String, read project: String, sanitize: bool): i32 throws io.Error {
     let present(root) = take cache_root(directory) else {
-        return try build_llvm(loaded, output, checks, opt, artifact, clang)
+        return try build_llvm(loaded, output, checks, opt, artifact, clang, List<String>(), sanitize)
     }
     let short = key.as_text().split_at(12usize).0
     let lease = match take capture acquire_build_lease(root.as_path(), key.as_text()) {
@@ -547,7 +638,7 @@ fn cached_build(read loaded: PackageSources, read output: path.Path, checks: Ove
     }
     if lease.is_none() {
         if settings.explain { io.eprint("nylon: cache unavailable: could not acquire build lease\n") }
-        return try build_llvm(loaded, output, checks, opt, artifact, clang)
+        return try build_llvm(loaded, output, checks, opt, artifact, clang, List<String>(), sanitize)
     }
     match take capture materialize_entry(root.as_path(), key.as_text(), output) {
         success(true) => {
@@ -565,7 +656,7 @@ fn cached_build(read loaded: PackageSources, read output: path.Path, checks: Ove
             if settings.explain { io.eprint(f"nylon: cache miss {short}\n") }
         }
     }
-    let status = try build_llvm(loaded, output, checks, opt, artifact, clang)
+    let status = try build_llvm(loaded, output, checks, opt, artifact, clang, List<String>(), sanitize)
     if status != 0 { return status }
     let executable = if let BuildArtifact.Executable = artifact { true } else { false }
     let stored = match take capture write_artifact(root.as_path(), key.as_text(), output, executable) {
@@ -616,8 +707,10 @@ pub parent fn run_build(read args: env.ArgsOs, command: BuildCommand): i32 throw
     var libraries: usize? = none
     var debug: bool? = none
     var target_selected = false
+    var target = hosted_target()
     var entryless = false
     var override_checks: bool? = none
+    var sanitize = false
     var package = PackageFlags(none, ResolveOptions(), false)
     var bench_options = harness.BenchOptions(List<List<u8>>(), false, false, false, false, 1usize)
     var settings = CacheSettings(false, false, 0u64, 30u64)
@@ -709,7 +802,8 @@ pub parent fn run_build(read args: env.ArgsOs, command: BuildCommand): i32 throw
         } else if option.same(os_str_from_text("--target")) {
             index += 1usize
             if index == args.len() || target_selected { return build_usage(command) }
-            if !supported_target(args[index].as_os_str()) { return 1 }
+            let present(selected) = selected_target(args[index].as_os_str()) else { return 1 }
+            target = selected
             target_selected = true
         } else if option.same(os_str_from_text("--profile")) {
             index += 1usize
@@ -725,6 +819,23 @@ pub parent fn run_build(read args: env.ArgsOs, command: BuildCommand): i32 throw
             if value.same(os_str_from_text("on")) { override_checks = present(true) }
             else if value.same(os_str_from_text("off")) { override_checks = present(false) }
             else { return build_usage(command) }
+        } else if option.same(os_str_from_text("--sanitize")) {
+            if bench {
+                io.eprint("nylon: error[option]: --sanitize is supported only by build and run\n")
+                return 2
+            }
+            if sanitize {
+                io.eprint("nylon: error[option]: duplicate --sanitize option\n")
+                return 2
+            }
+            index += 1usize
+            if index == args.len() {
+                io.eprint("nylon: error[option]: --sanitize requires a non-empty list\n")
+                return 2
+            }
+            let status = sanitize_option(args[index].as_os_str().as_bytes())
+            if status != 0 { return status }
+            sanitize = true
         } else {
             if execute && option.same(os_str_from_text("--standalone")) { return build_usage(command) }
             match package.parse(args, mut index) {
@@ -746,6 +857,14 @@ pub parent fn run_build(read args: env.ArgsOs, command: BuildCommand): i32 throw
         index += 1usize
     }
     if bench_options.include_ignored && bench_options.only_ignored { return build_usage(command) }
+    if (execute || bench) && !target.is_hosted() {
+        io.eprint("nylon: error[feature]: running or benchmarking a cross-target program is unsupported\n")
+        return 1
+    }
+    if !target.native() {
+        io.eprint("nylon: error[feature]: native code generation supports only Linux targets\n")
+        return 1
+    }
     let source = if let present(selected) = input { path.path_from_os_str(args[selected].as_os_str()) }
         else { path.path_from_text(".") }
     if entryless && package_input(source) { return invalid_entryless() }
@@ -760,14 +879,14 @@ pub parent fn run_build(read args: env.ArgsOs, command: BuildCommand): i32 throw
     let entry = if let present(selected) = package.entry { args[selected].as_os_str().to_str().or_panic() } else { "main" }
     package.options.include_dev = bench
     var emits = List<String>()
-    let present(loaded_input) = take try load_build_input_emits(source, entry, package.options, library_dir, debug_assertions, mut emits, bench) else { return 1 }
+    let present(loaded_input) = take try load_build_input_emits(source, entry, package.options, library_dir, debug_assertions, mut emits, bench, target) else { return 1 }
     var loaded = take loaded_input
     let checked = if let present(value) = override_checks { value } else { debug_assertions }
     let checks = if checked { OverflowChecks.On } else { OverflowChecks.Off }
     let opt = if debug_assertions { OptLevel.Debug } else { OptLevel.Release }
     let clang = if let present(tool) = cc { path.path_from_os_str(args[tool].as_os_str()) }
         else { path.path_from_text("clang++") }
-    if execute { return try build_and_run(loaded, checks, opt, clang, args, first) }
+    if execute { return try build_and_run(loaded, checks, opt, clang, args, first, sanitize) }
     if bench { return try build_and_bench(take loaded, checks, opt, clang, debug_assertions, bench_options) }
     var requested = List<BuildArtifact>()
     if let present(selected) = emit {
@@ -822,21 +941,21 @@ pub parent fn run_build(read args: env.ArgsOs, command: BuildCommand): i32 throw
         return 1
     }
     if targets.len() > 1usize {
-        return try build_llvm_targets(loaded, targets.as_slice(), checks, opt, clang)
+        return try build_llvm_targets(loaded, targets.as_slice(), checks, opt, clang, List<String>(), sanitize)
     }
     let artifact = targets[0usize].artifact
     let cacheable = match artifact { BuildArtifact.Executable | BuildArtifact.Object => true, _ => false }
     if settings.disabled || !cacheable {
-        return try build_llvm(loaded, output_path, checks, opt, artifact, clang)
+        return try build_llvm(loaded, output_path, checks, opt, artifact, clang, List<String>(), sanitize)
     }
     let present(toolchain) = take resolve_toolchain(clang, artifact, debug_assertions) else {
-        return try build_llvm(loaded, output_path, checks, opt, artifact, clang)
+        return try build_llvm(loaded, output_path, checks, opt, artifact, clang, List<String>(), sanitize)
     }
     let active_clang = if let present(tool) = toolchain.clang.as_view() { tool.to_path_buf() } else { clang.to_path_buf() }
     let key = build_cache_key(loaded, output_path, artifact, debug_assertions, checked, toolchain, entry,
-        package.options.features)
+        package.options.features, sanitize)
     let root_source = if loaded.paths.is_empty() { source.to_path_buf() } else { loaded.paths[0usize].source.to_path_buf() }
     let project = build_project_identity(root_source.as_path(), artifact, loaded.executable, debug_assertions, checked,
-        package.options.features)
-    try cached_build(loaded, output_path, checks, opt, artifact, active_clang.as_path(), settings, package.options.cache_dir, key, project)
+        package.options.features, sanitize, target)
+    try cached_build(loaded, output_path, checks, opt, artifact, active_clang.as_path(), settings, package.options.cache_dir, key, project, sanitize)
 }

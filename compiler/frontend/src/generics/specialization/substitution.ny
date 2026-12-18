@@ -2,7 +2,7 @@ import alloc.vec.{ List }
 import nylon_syntax.{ NodeKind, SyntaxNode }
 import nylon_types.{ DataType, EffectPayload, OutcomeType, Pointee, PointerAccess, Scalar, SliceBacking, SliceElement }
 import nylon_types.TypeIdentity
-import super.super.super.{ CheckError, CheckPhase, Context, GenericArgument, GenericSignature, GenericType, ProductState, ValueType, child, node, source_file, unsupported }
+import super.super.super.{ CheckError, CheckPhase, CheckReason, Context, GenericArgument, GenericSignature, GenericType, ProductState, ValueType, child, node, source_file, unsupported_reason }
 import super.super.super.types.nominal_types.{ signature_type, thin_pointee }
 import super.super.super.declaration.declaration_syntax.{ generic_parameter }
 import super.super.generic_bodies.body_helpers.{ generic_type_argument }
@@ -222,19 +222,19 @@ internal fn generic_tuple_component<region r>(read context: Context<region r>, o
         if generic.bounds[slot].unsized {
             throw CheckError(CheckPhase.Type, component.span, "tuple component requires a sized type")
         }
-        if generic.bounds[slot].callback.is_present() { throw unsupported(component.span) }
+        if generic.bounds[slot].callback.is_present() { throw unsupported_reason(component.span, CheckReason.UnsupportedGenericTupleComponent) }
         return GenericType.Store(context.types.store.find_generic_param(slot).or_panic())
     }
     if component.kind.is(NodeKind.TypeOutcome) {
         let parsed = read source.syntax
         let arguments = node(parsed, child(parsed, component, 1u32))
-        if arguments.children.end - arguments.children.begin != 2u32 { throw unsupported(component.span) }
+        if arguments.children.end - arguments.children.begin != 2u32 { throw unsupported_reason(component.span, CheckReason.UnsupportedGenericTupleComponent) }
         let ok_node = try generic_type_argument(parsed, child(parsed, arguments, 0u32))
         let err_node = try generic_type_argument(parsed, child(parsed, arguments, 1u32))
         if let present(slot) = try generic_parameter(source.bytes.as_slice(), parsed, ok_node, generic.names) {
             let err = try signature_type(context.types.store, context.sources, context.declarations, context.layouts,
                 context.package_mounts[context.sources[owner].package_index], context.libraries, owner, err_node, true, false)
-            let present(err_payload) = context.types.store.effect_payload(err) else { throw unsupported(err_node.span) }
+            let present(err_payload) = context.types.store.effect_payload(err) else { throw unsupported_reason(err_node.span, CheckReason.UnsupportedGenericOutcome) }
             return GenericType.Outcome(slot, err_payload)
         }
     }
@@ -246,7 +246,7 @@ internal fn generic_tuple_component<region r>(read context: Context<region r>, o
     let resolved_comp = try signature_type(context.types.store, context.sources, context.declarations, context.layouts,
         context.package_mounts[context.sources[owner].package_index], context.libraries, owner, component, true, false)
     if context.types.store.is_ordering(resolved_comp) || context.types.store.read_atomic_of(resolved_comp).is_present() || context.types.store.byte_slice_pointer_of(resolved_comp).is_present() {
-        throw unsupported(component.span)
+        throw unsupported_reason(component.span, CheckReason.UnsupportedGenericTupleComponent)
     }
     GenericType.Store(resolved_comp.id())
 }

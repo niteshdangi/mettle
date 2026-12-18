@@ -1,7 +1,7 @@
 import nylon_foundation.Span
 import nylon_syntax.{ NodeId, NodeKind, SyntaxNode }
 import nylon_types.{ EffectPayload, OutcomeType, Pointee, PointerAccess, Scalar, SliceBacking, SliceElement }
-import super.super.super.{ Binding, CheckError, CheckPhase, CheckedPlace, Context, Body, Fact, FunctionId, ProductDemand, ValueType, checked_fact, checked_place, child, declared_module, enumeration, expression, has_generic_extension_member, loan_place, name, node, require_type, ungroup, unsupported }
+import super.super.super.{ Binding, CheckError, CheckPhase, CheckReason, CheckedPlace, Context, Body, Fact, FunctionId, ProductDemand, ValueType, checked_fact, checked_place, child, declared_module, enumeration, expression, has_generic_extension_member, loan_place, name, node, require_type, ungroup, unsupported_reason }
 import super.super.loans.LoanMode
 import super.super.places.{ indexed_loan_base }
 import super.super.store_support.{ require_value_type, store_product_id, store_unwrap_view, store_value_type, value_is_owned, value_scalar }
@@ -16,28 +16,39 @@ pub parent fn check_intrinsic_receiver<region r>(read context: Context<region r>
     let bytes = context.source.bytes.as_slice()
     let spelling = read bytes[member_span.begin as usize..member_span.end as usize]
     if let present(ValueType.AtomicPlace(pointee)) = input {
-        // Pointer mask operations take a usize mask and an ordering; their operands are checked
-        // before the missing lowering is reported.
-        if spelling == b"fetch_and" || spelling == b"fetch_or" || spelling == b"fetch_xor" {
+        if spelling == b"store" || spelling == b"swap" || spelling == b"fetch_and" || spelling == b"fetch_or" || spelling == b"fetch_xor" {
             if let present(LoanMode.Exclusive) = explicit {
                 throw CheckError(CheckPhase.Ownership, receiver_span, "atomic storage requires shared access")
             }
             if arguments.children.end - arguments.children.begin != 2u32 {
                 throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
             }
-            let mask_id = child(parsed, arguments, 0u32)
-            let mask = try expression(context, mut body, mask_id, reachable, false, false, present(ValueType.Concrete(Scalar.Usize)))
-            try require_type(context.types.store, mut body, mask, ValueType.Concrete(Scalar.Usize), node(parsed, mask_id).span)
+            let pointer = nylon_types.ThinPointer(PointerAccess.Mut, Pointee.Scalar(pointee))
+            let value_type = if spelling == b"store" || spelling == b"swap" { ValueType.Store(context.types.store.thin_pointer_id(pointer)) }
+                else { ValueType.Concrete(Scalar.Usize) }
+            let value_id = child(parsed, arguments, 0u32)
+            let value = try expression(context, mut body, value_id, reachable, false, false, present(value_type))
+            try require_type(context.types.store, mut body, value, value_type, node(parsed, value_id).span)
             let order_id = child(parsed, arguments, 1u32)
-            let order = try expression(context, mut body, order_id, reachable && mask.is_present(), false, false, present(ValueType.AtomicOrdering))
+            let order = try expression(context, mut body, order_id, reachable && value.is_present(), false, false, present(ValueType.AtomicOrdering))
             try require_type(context.types.store, mut body, order, ValueType.AtomicOrdering, node(parsed, order_id).span)
-            throw unsupported(member_span)
+            if spelling == b"store", let present(fact) = checked_fact(body, ungroup(parsed, order_id)),
+                let present(Binding.AtomicOrder(nylon_types.AtomicOrdering.Acquire | nylon_types.AtomicOrdering.AcqRel)) = fact.binding {
+                throw CheckError(CheckPhase.Type, node(parsed, order_id).span, "invalid ordering for atomic store")
+            }
+            let flag = if spelling == b"store" { 1u8 } else if spelling == b"swap" { 2u8 }
+                else if spelling == b"fetch_and" { 3u8 } else if spelling == b"fetch_or" { 4u8 } else { 5u8 }
+            let result = if value.is_present() && order.is_present() {
+                if flag == 1u8 { present(ValueType.Concrete(Scalar.Unit)) } else { present(ValueType.Store(context.types.store.thin_pointer_id(pointer))) }
+            } else { none }
+            body.record(id, Fact(result, present(Binding.AtomicPointerOp(flag, ungroup(parsed, receiver_id))), none))
+            return present(ReceiverCall.Checked(result))
         }
-        if spelling != b"load" && spelling != b"compare_exchange" { throw unsupported(member_span) }
+        if spelling != b"load" && spelling != b"compare_exchange" && spelling != b"compare_exchange_weak" { throw unsupported_reason(member_span, CheckReason.UnsupportedReceiverMethod) }
         if let present(LoanMode.Exclusive) = explicit {
             throw CheckError(CheckPhase.Ownership, receiver_span, "atomic storage requires shared access")
         }
-        let exchange = spelling == b"compare_exchange"
+        let exchange = spelling == b"compare_exchange" || spelling == b"compare_exchange_weak"
         let count = if exchange { 4u32 } else { 1u32 }
         if arguments.children.end - arguments.children.begin != count {
             throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
@@ -263,7 +274,7 @@ pub parent fn check_intrinsic_receiver<region r>(read context: Context<region r>
                     } else if has_generic_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
                         context.libraries, pp, b"clone".to_vec(), false) {
                         body.product_demand = present(ProductDemand.GenericMethod(pp, b"clone".to_vec(), receiver_span))
-                        throw unsupported(receiver_span)
+                        throw unsupported_reason(receiver_span, CheckReason.GenericMethodDemand)
                     }
                 }
             }
@@ -374,7 +385,7 @@ pub parent fn check_intrinsic_receiver<region r>(read context: Context<region r>
                         } else if has_generic_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
                             context.libraries, pp, b"clone".to_vec(), false) {
                             body.product_demand = present(ProductDemand.GenericMethod(pp, b"clone".to_vec(), receiver_span))
-                            throw unsupported(receiver_span)
+                            throw unsupported_reason(receiver_span, CheckReason.GenericMethodDemand)
                         }
                     }
                 }

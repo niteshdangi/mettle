@@ -6,8 +6,8 @@ import nylon_syntax.{ NodeKind, SyntaxNode };
 import nylon_types.{ DataType, EffectPayload, FieldType, ObjectLayout, OutcomeType, Pointee, PointerAccess, ProductLayout, Scalar, SliceBacking };
 import nylon_types.TypeIdentity;
 import nylon_types.{ TypeId, TypeStore };
-import super.super.{ Body, CheckError, CheckPhase, Context, Declarations, GenericArgument, GenericLayouts, LayoutValue, NominalType,
-    ProductState, child, const_array_count, has_byte_tail, name, node, source_file, unsupported };
+import super.super.{ Body, CheckError, CheckPhase, CheckReason, Context, Declarations, GenericArgument, GenericLayouts, LayoutValue, NominalType,
+    ProductState, child, const_array_count, has_byte_tail, name, node, source_file, unsupported_reason };
 import super.nominal_types.{ annotation_nominal, product_field_type, product_member, product_pointee, ref_cell_application };
 import super.type_resolution.copy_payload_from_pointee;
 import super.super.declaration.declaration_syntax.generic_parameter;
@@ -43,10 +43,10 @@ fn generic_layout_value<region r>(read context: Context<region r>, mut instances
     if annotation.kind.is(NodeKind.TypeApply) {
         let base = node(parsed, child(parsed, annotation, 0u32))
         let present(NominalType.Product(origin)) = try annotation_nominal(context.sources, context.declarations, mounts,
-            context.libraries, scope, base) else { throw unsupported(base.span) }
+            context.libraries, scope, base) else { throw unsupported_reason(base.span, CheckReason.UnsupportedGenericLayout) }
         let actuals = node(parsed, child(parsed, annotation, 1u32))
         let header = read context.declarations[origin.module_index].products[origin.index]
-        if header.parameters.is_empty() || !header.regions.is_empty() { throw unsupported(annotation.span) }
+        if header.parameters.is_empty() || !header.regions.is_empty() { throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericLayout) }
         if depth == 128usize {
             throw CheckError(CheckPhase.Limit, annotation.span, "generic type expansion limit exceeded")
         }
@@ -98,7 +98,7 @@ fn generic_layout_value<region r>(read context: Context<region r>, mut instances
                 let (_, field, _) = try product_member(defined.bytes.as_slice(), defined.syntax, member)
                 let (size, copyable) = if field.kind.is(NodeKind.TypePointer) {
                     let pointee = node(defined.syntax, child(defined.syntax, field, 0u32))
-                    if pointee.kind.is(NodeKind.TypeApply) { throw unsupported(pointee.span) }
+                    if pointee.kind.is(NodeKind.TypeApply) { throw unsupported_reason(pointee.span, CheckReason.UnsupportedGenericPointerLayout) }
                     let _ = try generic_layout_value(context, mut instances, origin.module_index, substitutions, pointee, depth + 1usize)
                     (ObjectLayout(8u64, 8u64), true)
                 } else {
@@ -106,7 +106,7 @@ fn generic_layout_value<region r>(read context: Context<region r>, mut instances
                     (value.layout, value.copyable)
                 }
                 if header.copyable && !copyable {
-                    throw unsupported(field.span)
+                    throw unsupported_reason(field.span, CheckReason.NonCopyGenericField)
                 }
                 if union_type {
                     let prior = layout.finish()
@@ -136,13 +136,13 @@ fn generic_layout_value<region r>(read context: Context<region r>, mut instances
         Pointee.Enumeration(id) => ((2usize, id.module_index, id.index), FieldType.Store(context.types.store.enumeration_data(id).id()),
             context.declarations[id.module_index].enumerations[id.index].copyable),
         Pointee.Array(array) => {
-            let present(array_data) = context.types.store.find_array_data(array) else { throw unsupported(annotation.span) }
+            let present(array_data) = context.types.store.find_array_data(array) else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedArrayLayout) }
             ((100usize, array.element as usize, array.count), FieldType.Store(array_data.id()), true)
         },
         Pointee.Store(id) => (pointee.identity_key(), FieldType.Store(id), context.types.store.is_copy(id)),
         other => {
             let payload = other.optional_payload().or_panic()
-            let present(optional_data) = context.types.store.find_optional_data(payload) else { throw unsupported(annotation.span) }
+            let present(optional_data) = context.types.store.find_optional_data(payload) else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedOptionalType) }
             (other.identity_key(), FieldType.Store(optional_data.id()),
                 optional_payload_copyable(context.declarations, context.types.store, payload))
         }
@@ -226,7 +226,7 @@ fn annotation_needs_drop<region r>(read context: Context<region r>, annotation: 
     }
     if current.kind.is(NodeKind.TypeOutcome) && current.children.end - current.children.begin == 2u32 {
         let arguments = node(parsed, child(parsed, current, 1u32))
-        if arguments.children.end - arguments.children.begin != 2u32 { throw unsupported(current.span) }
+        if arguments.children.end - arguments.children.begin != 2u32 { throw unsupported_reason(current.span, CheckReason.InvalidOutcomeArguments) }
         let ok_node = try generic_type_argument(parsed, child(parsed, arguments, 0u32))
         let err_node = try generic_type_argument(parsed, child(parsed, arguments, 1u32))
         return (try annotation_needs_drop(context, ok_node)) || (try annotation_needs_drop(context, err_node))
@@ -306,7 +306,7 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
     }
     let argument = node(parsed, child(parsed, generics, 0u32))
     if !argument.kind.is(NodeKind.TypeArgument) || argument.children.end - argument.children.begin != 1u32 {
-        throw unsupported(argument.span)
+        throw unsupported_reason(argument.span, CheckReason.UnsupportedLayoutArgument)
     }
     let annotation = node(parsed, child(parsed, argument, 0u32))
     if needs_drop {
@@ -351,7 +351,7 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
                                     if !en.has_payloads { en.representation.hosted_layout() }
                                     else if let present(el) = en.payload_layout { el }
                                     else if dynamic_val { ObjectLayout(0u64, 1u64) }
-                                    else { throw unsupported(annotation.span) }
+                                    else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedEnumerationLayout) }
                                 },
                                 Pointee.Store(id) => {
                                     if let present(sl) = nylon_types.store.layout.object_layout(store, id) {
@@ -397,7 +397,7 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
                         if !en.has_payloads { en.representation.hosted_layout() }
                         else if let present(el) = en.payload_layout { el }
                         else if dynamic_val { ObjectLayout(0u64, 1u64) }
-                        else { throw unsupported(annotation.span) }
+                        else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedEnumerationLayout) }
                     },
                     Pointee.Store(tid) => {
                         if let present(sl) = nylon_types.store.layout.object_layout(store, tid) {
@@ -449,7 +449,7 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
                         GenericArgument.Store(tid) => {
                             let ident = TypeIdentity.Store(tid)
                             if store.identity_erased_shape(ident).is_present() {
-                                throw unsupported(annotation.span)
+                                throw unsupported_reason(annotation.span, CheckReason.UnsupportedErasedLayout)
                             } else if store.identity_is_text(ident) || store.identity_slice_element(ident).is_present() {
                                 (ObjectLayout(16u64, 8u64), true)
                             } else if let present(cp) = store.identity_optional_payload(ident) {
@@ -467,7 +467,7 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
                                     Pointee.Enumeration(e) => {
                                         let en = read context.declarations[e.module_index].enumerations[e.index]
                                         let lay = if !en.has_payloads { en.representation.hosted_layout() } else {
-                                            let present(el) = en.payload_layout else { throw unsupported(annotation.span) }
+                                            let present(el) = en.payload_layout else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedEnumerationLayout) }
                                             el
                                         }
                                         (lay, en.copyable)
@@ -514,7 +514,7 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
                             Pointee.Enumeration(e) => {
                                 let en = read context.declarations[e.module_index].enumerations[e.index]
                                 let lay = if !en.has_payloads { en.representation.hosted_layout() } else {
-                                    let present(el) = en.payload_layout else { throw unsupported(annotation.span) }
+                                    let present(el) = en.payload_layout else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedEnumerationLayout) }
                                     el
                                 }
                                 ((2usize, e.module_index, e.index), lay, en.copyable)
@@ -538,19 +538,19 @@ internal fn object_layout<region r>(read context: Context<region r>, read body: 
             return present(if size { value.layout.size } else { value.layout.alignment })
         }
         let Pointee.Product(id) = try product_pointee(context.sources, context.declarations, context.mounts, context.libraries,
-            context.owner.module_index, none, callee) else { throw unsupported(annotation.span) }
+            context.owner.module_index, none, callee) else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedRegionLayout) }
         let count = context.declarations[id.module_index].products[id.index].regions.len()
-        if count == 0usize { throw unsupported(annotation.span) }
+        if count == 0usize { throw unsupported_reason(annotation.span, CheckReason.UnsupportedRegionLayout) }
         if arguments.children.end - arguments.children.begin != count as u32 {
             throw CheckError(CheckPhase.Type, arguments.span, "generic argument count does not match its region parameters")
         }
         for position in arguments.children.begin..arguments.children.end {
             let actual = node(parsed, parsed.children[position as usize])
             if !actual.kind.is(NodeKind.TypeRegionArgument) || actual.children.end - actual.children.begin != 1u32 {
-                throw unsupported(actual.span)
+                throw unsupported_reason(actual.span, CheckReason.UnsupportedRegionLayout)
             }
             let source = node(parsed, child(parsed, actual, 0u32)).span
-            if read bytes[source.begin as usize..source.end as usize] != b"static" { throw unsupported(source) }
+            if read bytes[source.begin as usize..source.end as usize] != b"static" { throw unsupported_reason(source, CheckReason.UnsupportedRegionLayout) }
         }
         FieldType.Store(context.types.store.product_data(id).id())
     } else {
@@ -614,7 +614,7 @@ internal fn field_layout(read layouts: List<List<ProductState>>, read declaratio
     if let present(target) = store.enumeration_of(dt) {
         let item = read declarations[target.module_index].enumerations[target.index]
         if !item.has_payloads { return item.representation.hosted_layout() }
-        let present(layout) = item.payload_layout else { throw unsupported(span) }
+        let present(layout) = item.payload_layout else { throw unsupported_reason(span, CheckReason.UnsupportedEnumerationLayout) }
         return layout
     }
     if let present(target) = store.product_of(dt) {
@@ -702,7 +702,7 @@ fn effect_payload_layout(read layouts: List<List<ProductState>>, read declaratio
                 let item = read declarations[target.module_index].enumerations[target.index]
                 if !item.has_payloads { item.representation.hosted_layout() }
                 else {
-                    let present(layout) = item.payload_layout else { throw unsupported(span) }
+                    let present(layout) = item.payload_layout else { throw unsupported_reason(span, CheckReason.UnsupportedEnumerationLayout) }
                     layout
                 }
             },

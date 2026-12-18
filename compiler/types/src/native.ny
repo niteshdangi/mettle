@@ -793,6 +793,24 @@ extend TypeStore {
         if let DataType.Store(ty) = value { self.native_enumeration(ty) } else { none }
     }
 
+    pub fn enum_discriminant(id: EnumId, ordinal: usize): u128 {
+        if let present(ty) = self.enumeration_id_type(id) {
+            let layout = read self.product(ty).layout
+            if ordinal < layout.discriminants.len() {
+                let value = read layout.discriminants[ordinal]
+                let magnitude = (value.high as u128 << 64u32) | value.low as u128
+                if value.negative {
+                    let width = super.store.numeric.integer_width(layout.tag)
+                    let mask = if width == 128u32 { 340282366920938463463374607431768211455u128 }
+                        else if width == 0u32 { 0u128 } else { (1u128 << width) - 1u128 }
+                    return mask - magnitude + 1u128
+                }
+                return magnitude
+            }
+        }
+        ordinal as u128
+    }
+
     pub fn slice_element_from_data(ty: DataType): SliceElement? {
         if let present(id) = self.product_of(ty) { return present(SliceElement.Product(id)) }
         if let present(id) = self.enumeration_of(ty) { return present(SliceElement.Enumeration(id)) }
@@ -1442,8 +1460,15 @@ extend TypeStore {
         if let present(id) = self.product_of(value) {
             return present(self.place(Pointee.Product(id), PointerAccess.Mut))
         }
+        if let present(id) = self.enumeration_of(value) {
+            return present(self.place(Pointee.Enumeration(id), PointerAccess.Mut))
+        }
         if let present(array) = self.array_of(value) {
             return present(self.place(Pointee.Array(array), PointerAccess.Mut))
+        }
+        if let DataType.Store(ty) = value, self.is_array(ty),
+            let present(place) = self.find_place(Pointee.Store(ty), PointerAccess.Mut) {
+            return present(DataType.Store(place))
         }
         if let DataType.Store(ty) = value, self.is_word_pointer(value),
             let present(place) = self.find_place(Pointee.Store(ty), PointerAccess.Mut) {
@@ -1465,6 +1490,10 @@ extend TypeStore {
         if let present(array) = self.array_of(value) {
             return present(self.place(Pointee.Array(array), PointerAccess.Read))
         }
+        if let DataType.Store(ty) = value, self.is_array(ty),
+            let present(place) = self.find_place(Pointee.Store(ty), PointerAccess.Read) {
+            return present(DataType.Store(place))
+        }
         none
     }
 
@@ -1475,8 +1504,8 @@ extend TypeStore {
             Pointee.Array(array) => self.find_array_data(array),
             Pointee.Scalar(scalar) => present(DataType.from_scalar(scalar)),
             Pointee.Product(id) => present(self.product_data(id)),
-            Pointee.Enumeration(id) => if let PointerAccess.Read = access { present(self.enumeration_data(id)) } else { none },
-            Pointee.Store(ty) => if self.is_word_pointer(DataType.Store(ty)) { present(DataType.Store(ty)) } else { none },
+            Pointee.Enumeration(id) => present(self.enumeration_data(id)),
+            Pointee.Store(ty) => if self.is_word_pointer(DataType.Store(ty)) || self.is_array(ty) { present(DataType.Store(ty)) } else { none },
             _ => none
         }
     }
@@ -1484,7 +1513,11 @@ extend TypeStore {
     pub fn is_read_place(value: DataType): bool {
         let present((pointee, access)) = self.place_of(value) else { return false }
         if let PointerAccess.Mut = access { return false }
-        match pointee { Pointee.Scalar(_) | Pointee.Product(_) | Pointee.Enumeration(_) | Pointee.Array(_) => true, _ => false }
+        match pointee {
+            Pointee.Scalar(_) | Pointee.Product(_) | Pointee.Enumeration(_) | Pointee.Array(_) => true,
+            Pointee.Store(ty) => self.is_array(ty),
+            _ => false
+        }
     }
 
     pub fn is_receiver_borrow(value: DataType): bool {
@@ -1503,7 +1536,9 @@ extend TypeStore {
             let abi = self.callable(value.id()).abi.as_slice()
             return abi == b"C" || abi == b"C-unwind"
         }
-        if self.product_of(value).is_present() { return super.store.layout.c_compatible(self, value.id()) }
+        if self.product_of(value).is_present() || self.enumeration_of(value).is_present() {
+            return super.store.layout.c_compatible(self, value.id())
+        }
         value.is_c_value()
     }
 

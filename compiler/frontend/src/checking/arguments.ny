@@ -7,8 +7,9 @@ import nylon_types.{ DataType, FieldType, Pointee, PointerAccess, ProductId, Sca
 import nylon_types.TypeIdentity;
 import super.patterns.branch_joining.{ coerce_placeholder_value }
 import super.loans.LoanMode;
-import super.super.{ ArrayOperand, Binding, Body, CellSource, CheckError, CheckPhase, ConstantType, Context, Fact, FunctionId, GenericArgument, GenericType, MutArgument,
-    NominalType, SourceFile, Specialization, SpecializationArguments, SpecializedEffect, ValueType, child, name, node, require_type, source_file, unsupported };
+import super.super.{ ArrayOperand, Binding, Body, CellSource, CheckError, CheckPhase, CheckReason, ConstantType, Context, Fact, FunctionId, GenericArgument, GenericType, MutArgument,
+    NominalType, SourceFile, Specialization, SpecializationArguments, SpecializedEffect, ValueType, child, name, node, require_type, source_file };
+import super.super.syntax_access.unsupported_reason
 import super.super.types.nominal_types.product_member;
 import super.super.generics.generic_bodies.body_helpers.{ dependent_constructor_field, require_call_safety }
 import super.super.resolution.name_lookup.{ constant_target, constructor_target, declared_module, function_target, inside_module };
@@ -105,15 +106,15 @@ internal fn format_argument<region r>(read context: Context<region r>, mut body:
             }
         }
         if hole_count > 0usize {
-            let present(msg_decl_idx) = functions.names.get(b"message".to_vec()) else { throw unsupported(item.span) }
-            let present(tf_decl_idx) = functions.names.get(b"text_field".to_vec()) else { throw unsupported(item.span) }
-            let present(piece_decl_idx) = functions.names.get(b"piece".to_vec()) else { throw unsupported(item.span) }
-            let present(rs_decl_idx) = functions.names.get(b"render_sized".to_vec()) else { throw unsupported(item.span) }
+            let present(msg_decl_idx) = functions.names.get(b"message".to_vec()) else { throw unsupported_reason(item.span, CheckReason.UnsupportedFormatProtocol) }
+            let present(tf_decl_idx) = functions.names.get(b"text_field".to_vec()) else { throw unsupported_reason(item.span, CheckReason.UnsupportedFormatProtocol) }
+            let present(piece_decl_idx) = functions.names.get(b"piece".to_vec()) else { throw unsupported_reason(item.span, CheckReason.UnsupportedFormatProtocol) }
+            let present(rs_decl_idx) = functions.names.get(b"render_sized".to_vec()) else { throw unsupported_reason(item.span, CheckReason.UnsupportedFormatProtocol) }
             let rs_decl = super.super.FunctionDeclaration(scope, *rs_decl_idx)
-            let present(msg_idx) = functions.definition_ids[*msg_decl_idx] else { throw unsupported(item.span) }
-            let present(tf_idx) = functions.definition_ids[*tf_decl_idx] else { throw unsupported(item.span) }
-            let present(piece_idx) = functions.definition_ids[*piece_decl_idx] else { throw unsupported(item.span) }
-            let present(field_prod) = context.types.store.product_of(functions.functions[tf_idx].result) else { throw unsupported(item.span) }
+            let present(msg_idx) = functions.definition_ids[*msg_decl_idx] else { throw unsupported_reason(item.span, CheckReason.UnsupportedFormatProtocol) }
+            let present(tf_idx) = functions.definition_ids[*tf_decl_idx] else { throw unsupported_reason(item.span, CheckReason.UnsupportedFormatProtocol) }
+            let present(piece_idx) = functions.definition_ids[*piece_decl_idx] else { throw unsupported_reason(item.span, CheckReason.UnsupportedFormatProtocol) }
+            let present(field_prod) = context.types.store.product_of(functions.functions[tf_idx].result) else { throw unsupported_reason(item.span, CheckReason.UnsupportedFormatProtocol) }
             let err_ty = if let present(found_err) = functions.type_names.get(b"Error".to_vec()),
                 let NominalType.Product(ep) = *found_err {
                 present(context.types.store.product_data(ep))
@@ -152,9 +153,9 @@ internal fn format_argument<region r>(read context: Context<region r>, mut body:
                             ValueType.Concrete(_) | ValueType.Enumeration(_) | ValueType.Optional(_) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) => {
                                 if let present(tid) = value_type_to_store_id(context.types.store, body.integers, val) {
                                     present(GenericArgument.Store(tid))
-                                } else { throw unsupported(node(parsed, hole_expr).span) }
+                                } else { throw unsupported_reason(node(parsed, hole_expr).span, CheckReason.UnsupportedFormatValue) }
                             },
-                            _ => throw unsupported(node(parsed, hole_expr).span)
+                            _ => throw unsupported_reason(node(parsed, hole_expr).span, CheckReason.UnsupportedFormatValue)
                         }
                         if let present(ga) = gen_arg {
                             body.specializations.push(Specialization(part_id, rs_decl,
@@ -172,14 +173,14 @@ internal fn format_argument<region r>(read context: Context<region r>, mut body:
             return value
         }
         let declaration = try function_target(context, scope, b"literal".to_vec(), item.span)
-        if declaration.module_index != scope { throw unsupported(item.span) }
-        let present(index) = functions.definition_ids[declaration.index] else { throw unsupported(item.span) }
+        if declaration.module_index != scope { throw unsupported_reason(item.span, CheckReason.UnsupportedFormatProtocol) }
+        let present(index) = functions.definition_ids[declaration.index] else { throw unsupported_reason(item.span, CheckReason.UnsupportedFormatProtocol) }
         let literal = read functions.functions[index]
         if !literal.exported || !literal.unsafe_call || literal.error.is_present() || literal.track_caller ||
             literal.parameters.len() != 1usize ||
             !(if let present(SliceBacking.Parameter(0usize)) = context.types.store.text_backing_of(literal.parameters[0usize]) { true } else { false }) ||
             !(if let present((msg, SliceBacking.Parameter(0usize))) = context.types.store.region_product_of(literal.result) { msg.is(message) } else { false }) {
-            throw unsupported(item.span)
+            throw unsupported_reason(item.span, CheckReason.UnsupportedFormatProtocol)
         }
         let value = present(ValueType.RegionProduct(message, SliceBacking.Static))
         body.record(cursor, Fact(value, present(Binding.FormatLiteral(FunctionId(scope, index))), none))
@@ -223,7 +224,7 @@ internal fn format_argument<region r>(read context: Context<region r>, mut body:
             for wrapper in wrappers.as_slice() { body.record(wrapper, Fact(present(result), none, none)) }
             return present(result)
         }
-        throw unsupported(item.span)
+        throw unsupported_reason(item.span, CheckReason.UnsupportedFormatChoice)
     }
     if item.kind.is(NodeKind.If) && item.children.end - item.children.begin == 3u32 {
         let cond_id = child(parsed, item, 0u32)
@@ -345,7 +346,7 @@ internal fn place_argument<region r>(read context: Context<region r>, mut body: 
         return actual
     }
     if infer_read && generic_direct_read(context, actual) {
-        if !projecting { throw unsupported(place.span) }
+        if !projecting { throw unsupported_reason(place.span, CheckReason.UnsupportedPlaceArgument) }
         record_read_wrappers(mut body, parsed, id, operand, actual)
         return actual
     }
@@ -429,7 +430,7 @@ internal fn call_argument_value<region r>(read context: Context<region r>, mut b
     }
     if let present(value) = actual, !matching_read && !store_unify(context, mut body, value, expected) {
         if let present(payload) = expected_opt, store_unify(context, mut body, value, ValueType.from_data(context.types.store, context.types.store.copy_value_type(payload))) {
-            throw unsupported(span)
+            throw unsupported_reason(span, CheckReason.UnsupportedOptionalArgument)
         }
         super.super.record_type_mismatch(mut body, expected, value, span)
         throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type")
@@ -482,14 +483,14 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
         present(product)
     } else { none }
     let exclusive = (if let present(SliceBacking.Anonymous) = context.types.store.mutable_bytes_of(parameter) { true } else { false }) || descriptor.is_present()
-    if exclusive && !scoped_bytes { throw unsupported(span) }
+    if exclusive && !scoped_bytes { throw unsupported_reason(span, CheckReason.UnsupportedScopedByteArgument) }
     if scoped_bytes && (exclusive || (if let present((SliceElement.Byte, SliceBacking.Anonymous)) = context.types.store.tracked_slice_of(parameter) { true } else { false })) {
         var operand = ungroup(parsed, argument)
         if let present(product) = descriptor {
             let call = node(parsed, operand)
-            if !call.kind.is(NodeKind.Call) { throw unsupported(call.span) }
+            if !call.kind.is(NodeKind.Call) { throw unsupported_reason(call.span, CheckReason.UnsupportedByteDescriptor) }
             let callee = node(parsed, child(parsed, call, 0u32))
-            if !callee.kind.is(NodeKind.Name) { throw unsupported(callee.span) }
+            if !callee.kind.is(NodeKind.Name) { throw unsupported_reason(callee.span, CheckReason.UnsupportedByteDescriptor) }
             let spelling = try name(context.source.bytes.as_slice(), parsed, callee)
             if let present(found) = try constructor_target(context, context.owner.module_index, spelling, callee.span), found.is(product) {
                 let arguments = node(parsed, child(parsed, call, 1u32))
@@ -535,7 +536,7 @@ internal fn call_argument<region r>(read context: Context<region r>, mut body: B
             let present(place) = try checked_place(context, mut body, base) {
             if let present(ValueType.Array(array)) = place.target.scalar, array.element.is(Scalar.U8) {
                 if let present(subscript) = range {
-                    if descriptor.is_present() { throw unsupported(subscript.span) }
+                    if descriptor.is_present() { throw unsupported_reason(subscript.span, CheckReason.UnsupportedByteDescriptor) }
                     let (bounds, result) = try check_slice_range(context, mut body, subscript, reachable, present(view))
                     try loan_place(mut body, place, argument, base, span, reachable && result.is_present(), mode)
                     body.record(argument, Fact(result, present(bounds), none))
@@ -814,14 +815,14 @@ internal fn raw_witness_call<region r>(read context: Context<region r>, mut body
             throw CheckError(CheckPhase.Type, member.span, "raw receiver method is ambiguous across interface bounds")
         }
         let instance = try table.read_instance(contract.index, pointee, member.span)
-        let present(selected) = table.witness_method(instance, method) else { throw unsupported(member.span) }
+        let present(selected) = table.witness_method(instance, method) else { throw unsupported_reason(member.span, CheckReason.UnsupportedWitnessCall) }
         target = present(selected)
     }
     let present(target) = target else { return false }
     let function = read context.declarations[target.module_index].functions[target.index]
     if !function.unsafe_call || function.c_symbol.is_present() || function.track_caller || function.error.is_present() ||
         !function.result.is_scalar(Scalar.Unit) || function.parameters.is_empty() ||
-        !function.parameters[0usize].is(context.types.store.place(Pointee.Product(pointee), PointerAccess.Mut)) { throw unsupported(member.span) }
+        !function.parameters[0usize].is(context.types.store.place(Pointee.Product(pointee), PointerAccess.Mut)) { throw unsupported_reason(member.span, CheckReason.UnsupportedWitnessCall) }
     try require_call_safety(true, body.unsafe_context, operator)
     if function.parameters.len() - 1usize != (arguments.children.end - arguments.children.begin) as usize {
         throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
@@ -838,9 +839,9 @@ internal fn raw_witness_call<region r>(read context: Context<region r>, mut body
 
 internal fn check_slice_range<region r>(read context: Context<region r>, mut body: Body, subscript: SyntaxNode,
     reachable: bool, base: ValueType?): (Binding, ValueType?) throws CheckError {
-    if body.required_constant { throw unsupported(subscript.span) }
+    if body.required_constant { throw unsupported_reason(subscript.span, CheckReason.UnsupportedRequiredConstant) }
     let parsed = read context.source.syntax
-    let present(operation) = subscript.operation else { throw unsupported(subscript.span) }
+    let present(operation) = subscript.operation else { throw unsupported_reason(subscript.span, CheckReason.UnsupportedRange) }
     let operator = parsed.tokens[operation as usize].span
     let inclusive = read context.source.bytes.as_slice()[operator.begin as usize..operator.end as usize] == b"..="
     var lower: NodeId? = none

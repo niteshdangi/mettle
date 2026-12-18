@@ -42,6 +42,18 @@ async fn regional_parameter<region r>(take value: Cursor<region r>): i32 {
     value.values[value.offset] + result
 }
 
+fn add_guard(take guard: Guard, value: i32): i32 { guard.value + value }
+fn borrow_guard(read guard: Guard, value: i32): i32 { guard.value + value }
+
+async fn owned_argument(log: ptr<mut i32>): i32 {
+    add_guard(Guard(log, 11), await Yield(false, 10))
+}
+
+async fn borrowed_argument(log: ptr<mut i32>): i32 {
+    let guard = Guard(log, 13)
+    borrow_guard(read guard, await Yield(false, 10))
+}
+
 fn poll<F: Future<Output = i32>>(take future: F): i32 {
     let waker = noop_waker()
     var slot = core.pin.pin(future)
@@ -63,7 +75,11 @@ fn main(): i32 {
         if poll(outcome_parameter(failure(3))) != 13 { return 6 }
         let values = [9]
         if poll(regional_parameter(Cursor(read values, 0usize))) != 19 { return 8 }
+        if poll(owned_argument(core.ptr.from_mut(mut dropped))) != 21 { return 9 }
+        if dropped != 3 { return 10 }
+        if poll(borrowed_argument(core.ptr.from_mut(mut dropped))) != 23 { return 11 }
+        if dropped != 4 { return 12 }
     }
-    if dropped != 2 { return 7 }
+    if dropped != 4 { return 7 }
     0
 }

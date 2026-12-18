@@ -1,20 +1,20 @@
 import alloc.vec.List
 import nylon_frontend.{ Binding, BodyFacts, SourceFile }
 import nylon_frontend as frontend
-import nylon_ir.borrow_ir.{ BorrowExit, BorrowOp, BorrowValue, Place, Projection, ValueAccess }
+import nylon_ir.borrow_ir.{ BorrowExit, BorrowOp, BorrowValue, Place, ValueAccess }
 import nylon_syntax.{ NodeId, NodeKind }
 import nylon_types.{ DataType }
 import nylon_types.store.records.{ AggregateKind, ParameterMode, TypeId }
 import super.super.{ Operator, child }
 import super.{ Context, DEPTH_LIMIT, Lowering, Unsupported }
 import super.builtin_calls.{ optional_member, unwrap_or }
-import super.closure_lowering.{ closure }
+import super.closure_lowering.{ closure, closure_environment }
 import super.invocations.{ call }
 import super.loop_lowering.{ aggregate, iterate, transfer }
 import super.operator_lowering.{ assign, binary, bind, braces, branch, literal, load, unary }
 import super.pattern_lowering.{ attempt, construct_variant, leave, matching, repeat }
 import super.place_lowering.{ binding_of, fact_type, index_place, lower_place }
-import super.signature_building.{ arity, declared_with, node, remap_cell_type, text, type_id }
+import super.signature_building.{ arity, node, remap_cell_type, text, type_id }
 import super.view_tracking.{ static_binding, static_item_name }
 
 fn dispatch(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, read context: Context,
@@ -70,34 +70,7 @@ fn dispatch(mut state: Lowering, read source: SourceFile, read facts: BodyFacts,
         NodeKind.Closure => {
             if let present(fact) = facts.expression(id), let present(Binding.ClosureConstruct(_)) = fact.binding {
                 let ty = fact_type(mut types, facts, id).or(TypeId.unknown())
-                var operands = List<BorrowValue>()
-                if !ty.is_unknown() && types.is_product(ty) {
-                    let taking = declared_with(source, item, Operator.Take)
-                    let fcount = types.product(ty).fields.len()
-                    for fi in 0usize..fcount {
-                        let fname = types.product(ty).fields[fi].name.as_slice().to_vec()
-                        let fty = types.product(ty).fields[fi].ty
-                        if let present(found_place) = state.lookup(fname) {
-                            var captured = found_place.duplicate()
-                            let cap_ty = state.place_type(types, captured).or(TypeId.unknown())
-                            let op = if types.is_view(fty) {
-                                if !cap_ty.is_unknown() && types.is_view(cap_ty) &&
-                                    types.view(cap_ty).payload.index == types.view(fty).payload.index {
-                                    if taking { BorrowOp.Move } else {
-                                        captured.project(Projection.dereference())
-                                        if let ParameterMode.Mut = types.view(fty).mode { BorrowOp.ViewMut } else { BorrowOp.ViewRead }
-                                    }
-                                } else if let ParameterMode.Mut = types.view(fty).mode { BorrowOp.ViewMut } else { BorrowOp.ViewRead }
-                            } else if taking || !types.is_copy(fty) { BorrowOp.Move } else { BorrowOp.Load }
-                            let val = state.emit(op, fty, ValueAccess.Owned, List<BorrowValue>(), present(take captured), item.span)
-                            operands.push(val)
-                        } else {
-                            let val = state.emit(BorrowOp.Constant, fty, ValueAccess.Owned, List<BorrowValue>(), none, item.span)
-                            operands.push(val)
-                        }
-                    }
-                }
-                return state.emit(BorrowOp.Construct, ty, ValueAccess.Owned, take operands, none, item.span)
+                return closure_environment(mut state, source, facts, mut types, id, ty)
             }
             return try closure(mut state, source, facts, context, mut types, id)
         },
@@ -201,7 +174,7 @@ fn dispatch(mut state: Lowering, read source: SourceFile, read facts: BodyFacts,
         NodeKind.Assembly => {
             var operands = List<BorrowValue>()
             let ty = fact_type(mut types, facts, id).or(type_id(DataType.from_scalar(nylon_types.Scalar.Unit)))
-            if let success(spec) = take capture frontend.assembly.describe(source, item) {
+            if let success(spec) = take capture frontend.assembly.describe(source, item, false, types.target()) {
                 for inp in 0usize..spec.inputs.len() {
                     let value = try expression(mut state, source, facts, context, mut types, spec.inputs[inp].0)
                     { let copied0 = value; operands.push(copied0) }
@@ -210,6 +183,7 @@ fn dispatch(mut state: Lowering, read source: SourceFile, read facts: BodyFacts,
                 let emitted = state.emit(BorrowOp.Assembly, asm_ty, ValueAccess.Owned, take operands, none, item.span)
                 for out_idx in 0usize..spec.outputs.len() {
                     let out_id = spec.outputs[out_idx].0
+                    if source.syntax.nodes[out_id.index as usize].kind.is(NodeKind.AssemblyDiscard) { continue }
                     state.exclusive = true
                     let out_place = try lower_place(mut state, source, facts, context, mut types, out_id)
                     state.exclusive = false
@@ -232,7 +206,7 @@ fn dispatch(mut state: Lowering, read source: SourceFile, read facts: BodyFacts,
                         let present(ty) = fact_type(mut types, facts, id) else { throw Unsupported(item.span, 2278u32) }
                         return construct_variant(mut state, ty, ordinal, List<BorrowValue>(), item.span)
                     },
-                    Binding.FunctionAddress(_) | Binding.Function(_) | Binding.Constant(_) | Binding.StaticScalar(_) | Binding.StaticAtomic(_) | Binding.EnumVariant(_) | Binding.TypeIdentity(_) | Binding.TypeName(_) => {
+                    Binding.FunctionAddress(_) | Binding.Function(_) | Binding.Constant(_) | Binding.StaticScalar(_) | Binding.StaticAtomic(_) | Binding.StaticAggregate(_) | Binding.EnumVariant(_) | Binding.TypeIdentity(_) | Binding.TypeName(_) => {
                         return try literal(mut state, facts, mut types, id, item.span)
                     },
                     _ => {}
@@ -251,6 +225,10 @@ fn dispatch(mut state: Lowering, read source: SourceFile, read facts: BodyFacts,
             throw Unsupported(item.span, 2290u32)
         },
         NodeKind.Name => {
+            if let present(fact) = facts.expression(id), let present(Binding.ClosureConstruct(_)) = fact.binding {
+                let ty = fact_type(mut types, facts, id).or(TypeId.unknown())
+                return closure_environment(mut state, source, facts, mut types, id, ty)
+            }
             let name = text(source, item.span)
             if let present(found) = state.lookup(name) {
                 return try load(mut state, facts, mut types, found.duplicate(), id, false, item.span)
@@ -264,7 +242,7 @@ fn dispatch(mut state: Lowering, read source: SourceFile, read facts: BodyFacts,
                         let present(ty) = fact_type(mut types, facts, id) else { throw Unsupported(item.span, 2303u32) }
                         return construct_variant(mut state, ty, ordinal, List<BorrowValue>(), item.span)
                     },
-                    Binding.StaticScalar(sid) | Binding.StaticAtomic(sid) => {
+                    Binding.StaticScalar(sid) | Binding.StaticAtomic(sid) | Binding.StaticAggregate(sid) => {
                         if let present(ty) = fact_type(mut types, facts, id) {
                             let loc = state.static_local(sid, ty, false, item.span)
                             return state.emit(BorrowOp.Load, ty, ValueAccess.Owned, List<BorrowValue>(), present(Place.of_local(loc)), item.span)
@@ -310,7 +288,7 @@ fn dispatch(mut state: Lowering, read source: SourceFile, read facts: BodyFacts,
                         let present(ty) = fact_type(mut types, facts, id) else { throw Unsupported(item.span, 2336u32) }
                         return construct_variant(mut state, ty, ordinal, List<BorrowValue>(), item.span)
                     },
-                    Binding.StaticScalar(sid) | Binding.StaticAtomic(sid) => {
+                    Binding.StaticScalar(sid) | Binding.StaticAtomic(sid) | Binding.StaticAggregate(sid) => {
                         if let present(ty) = fact_type(mut types, facts, id) {
                             let loc = state.static_local(sid, ty, false, item.span)
                             return state.emit(BorrowOp.Load, ty, ValueAccess.Owned, List<BorrowValue>(), present(Place.of_local(loc)), item.span)

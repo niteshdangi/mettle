@@ -32,6 +32,39 @@ def run_parser_fixtures(evidence, executable, native, directory, run, source, se
         actual = run([native, "check", str(package)], 1)
         assert "units/nylon.pkg" in actual.stderr and "error[" in actual.stderr, actual.stderr
         evidence["cases"].append({"name": "package-entry-syntax"})
+    if selected("check-native-host-tools"):
+        fixture = directory / "native-host-tools"
+        shutil.copytree(ROOT / "packages" / "proc-macro", fixture, dirs_exist_ok=True)
+        app = fixture / "app"
+        package = fixture / "genfn"
+        manifest = package / "nylon.pkg"
+        manifest.write_text(manifest.read_text().replace(
+            '    }\n}\n', '    }\n    inner { source: "macros/inner.ny", api: 1 }\n}\n'))
+        inner = package / "macros" / "inner.ny"
+        inner.write_text('fn main(): i32 {\n'
+                         '    std.io.print("nylon:text=answer\\n")\n'
+                         '    0\n}\n')
+        main = app / "src" / "main.ny"
+        main.write_text("make_fn!(inner!())\n\nfn main(): i32 { answer() - 41 }\n")
+        run([native, "check", str(app)])
+        inner.write_text('fn main(): i32 {\n'
+                         '    std.io.eprint("nested tool failure\\n")\n'
+                         '    7\n}\n')
+        failed = run([native, "check", str(app)], 1)
+        assert "error[macro]" in failed.stderr and "main.ny:1:" in failed.stderr, failed.stderr
+        assert "procedural macro 'inner!' failed:" in failed.stderr and "nested tool failure" in failed.stderr, failed.stderr
+        main.write_text("fn main(): i32 {\n"
+                        "    macro inner { () => { 42 }; }\n"
+                        "    inner!() - 42\n}\n")
+        run([native, "check", str(app)])
+        generated = directory / "native-generated-collision"
+        shutil.copytree(ROOT / "packages" / "build-script", generated, dirs_exist_ok=True)
+        app = generated / "app"
+        main = app / "src" / "main.ny"
+        main.write_text("module gen;\n" + main.read_text())
+        failed = run([native, "check", str(app)], 1)
+        assert "error[name]" in failed.stderr and "collides" in failed.stderr, failed.stderr
+        evidence["cases"].append({"name": "check-native-host-tools"})
     if selected("package-scalar-check"):
         import shutil
 
@@ -668,6 +701,182 @@ def run_parser_fixtures(evidence, executable, native, directory, run, source, se
         result = run(command, 1, env=llvm_env)
         assert "error[feature]" in result.stderr and output.read_bytes() == published, result.stderr
         evidence["cases"].append({"name": "build-scalar-llvm"})
+    if selected("build-native-toolchain-pinning"):
+        path = source("build-native-toolchain-pinning",
+                      "fn twice(n: i32): i32 { n + n }\nfn main(): i32 { twice(21) }\n")
+        output = directory / "pinned-program"
+        object_file = directory / "pinned-object.o"
+        archive = directory / "pinned-runtime.a"
+        shutil.copyfile(runtime, archive)
+        cache = directory / "pinned-cache"
+        cc = str(llvm / "clang++")
+        base = [native, "build", str(path), "--cc", cc, "--cache-dir", str(cache), "--explain"]
+        runtime_env = {**llvm_env, "NYLON_RUNTIME": str(archive)}
+        first = run([*base, "-o", str(output)], env=runtime_env)
+        assert "cache miss" in first.stderr and "cache stored" in first.stderr, first.stderr
+        run([str(output)], 42)
+        hit = run([*base, "-o", str(output)], env=runtime_env)
+        assert "cache hit" in hit.stderr, hit.stderr
+        # An unreferenced archive member keeps linking valid while changing the runtime bytes.
+        member = directory / "pinned-member.c"
+        member.write_text('const char gap24_pin_marker[] = "gap24_pin_marker_A";\n')
+        member_object = directory / "pinned-member.o"
+        run([cc, "-c", str(member), "-o", str(member_object)])
+        run([str(llvm / "llvm-ar"), "rcsD", str(archive), str(member_object)])
+        primed = run([*base, "-o", str(output)], env=runtime_env)
+        assert "cache miss" in primed.stderr and "cache stored" in primed.stderr, primed.stderr
+        assert "cache hit" in run([*base, "-o", str(output)], env=runtime_env).stderr
+        before = archive.stat()
+        contents = archive.read_bytes()
+        marker = b"gap24_pin_marker_A"
+        assert contents.count(marker) == 1
+        changed = contents.replace(marker, b"gap24_pin_marker_B")
+        archive.write_bytes(changed)
+        os.utime(archive, ns=(before.st_atime_ns, before.st_mtime_ns))
+        assert archive.stat().st_size == before.st_size and archive.stat().st_mtime_ns == before.st_mtime_ns
+        cold = run([*base, "-o", str(output)], env=runtime_env)
+        assert "cache miss" in cold.stderr and "cache stored" in cold.stderr, cold.stderr
+        run([str(output)], 42)
+        assert "cache hit" in run([*base, "-o", str(output)], env=runtime_env).stderr
+        preserved = output.read_bytes()
+        missing = directory / "missing-runtime.a"
+        failed = run([*base, "-o", str(output)], 1, env={**llvm_env, "NYLON_RUNTIME": str(missing)})
+        assert "error[link]" in failed.stderr and "runtime archive not found" in failed.stderr, failed.stderr
+        assert str(missing) in failed.stderr and output.read_bytes() == preserved, failed.stderr
+        directory_runtime = directory / "runtime-directory"
+        directory_runtime.mkdir()
+        failed = run([*base, "-o", str(output)], 1, env={**llvm_env, "NYLON_RUNTIME": str(directory_runtime)})
+        assert "runtime archive is not a regular file" in failed.stderr and output.read_bytes() == preserved, failed.stderr
+        object_args = [*base, "--emit", "object", "-o", str(object_file)]
+        run(object_args, env={**llvm_env, "NYLON_RUNTIME": str(missing)})
+        assert object_file.read_bytes()
+        assert "cache hit" in run(object_args, env={**llvm_env, "NYLON_RUNTIME": str(directory_runtime)}).stderr
+        shadow = directory / "pin-verifier-bin"
+        shadow.mkdir()
+        verifier = shadow / "llvm-as"
+        script = (f"#!/bin/sh\n# gap24 A\nexec \"{llvm / 'llvm-as'}\" \"$@\"\n").encode()
+        verifier.write_bytes(script)
+        verifier.chmod(0o700)
+        shadow_env = {**runtime_env, "PATH": os.pathsep.join((str(shadow), str(llvm), os.environ.get("PATH", "")))}
+        verifier_args = [*base, "--emit", "object", "-o", str(object_file)]
+        first = run(verifier_args, env=shadow_env)
+        assert "cache miss" in first.stderr and "cache stored" in first.stderr, first.stderr
+        assert "cache hit" in run(verifier_args, env=shadow_env).stderr
+        before = verifier.stat()
+        verifier.write_bytes(script.replace(b"# gap24 A", b"# gap24 B"))
+        os.utime(verifier, ns=(before.st_atime_ns, before.st_mtime_ns))
+        assert verifier.stat().st_size == before.st_size and verifier.stat().st_mtime_ns == before.st_mtime_ns
+        cold = run(verifier_args, env=shadow_env)
+        assert "cache miss" in cold.stderr and "cache stored" in cold.stderr, cold.stderr
+        assert "cache hit" in run(verifier_args, env=shadow_env).stderr
+        verifier.write_text("#!/bin/sh\nexit 7\n")
+        failed = run(verifier_args, 1, env=shadow_env)
+        assert "LLVM rejected the generated module" in failed.stderr, failed.stderr
+        assert "exit status: 7" in failed.stderr and object_file.read_bytes(), failed.stderr
+        evidence["cases"].append({"name": "build-native-toolchain-pinning"})
+    if selected("build-native-numeric-runtime"):
+        path = source("build-native-numeric-runtime",
+                      "fn divide(n: i32, d: i32): i32 { n / d }\n"
+                      "fn main(): i32 { divide(-2147483648, -1) }\n")
+        output = directory / "numeric-runtime"
+        for profile in ("debug", "release"):
+            run([native, "build", str(path), "--profile", profile, "-o", str(output)], env=llvm_env)
+            run([str(output)], -signal.SIGABRT)
+        path.write_text("fn add(n: i32): i32 { n + 1 }\nfn main(): i32 { add(2147483647) }\n")
+        for profile, checks, status in (("debug", "on", -signal.SIGABRT), ("release", "on", -signal.SIGABRT),
+                                         ("debug", "off", 0), ("release", "off", 0)):
+            run([native, "build", str(path), "--profile", profile, "--overflow-checks", checks,
+                 "-o", str(output)], env=llvm_env)
+            run([str(output)], status)
+        preserved = output.read_bytes()
+        rejected = run([executable, "build", str(path), "--sanitize", "undefined", "-o", str(output)], 1, env=llvm_env)
+        assert "error[feature]" in rejected.stderr and "nylon already checks integer overflow" in rejected.stderr, rejected.stderr
+        assert output.read_bytes() == preserved
+        for flags, code, message in ((["--sanitize"], 2, "requires a non-empty list"),
+                                     (["--sanitize", "undefined,undefined"], 2, "duplicate sanitizer"),
+                                     (["--sanitize", "unknown"], 2, "unknown sanitizer"),
+                                     (["--sanitize", "address"], 1, "not implemented for native builds")):
+            rejected = run([native, "build", str(path), *flags], code, env=llvm_env)
+            assert message in rejected.stderr, rejected.stderr
+        assert output.read_bytes() == preserved
+        llvm = directory / "native-ubsan.ll"
+        run([native, "build", str(path), "--emit", "llvm", "--overflow-checks", "off",
+             "--sanitize", "undefined", "-o", str(llvm)], env=llvm_env)
+        emitted = llvm.read_text()
+        assert "add i32" in emitted and "__ubsan_handle_add_overflow" not in emitted, emitted
+        for expression, message in (("n / d", "division by zero"), ("n % d", "division by zero"),
+                                    ("n / -1", "cannot be represented"), ("n % -1", "cannot be represented")):
+            path.write_text(f"fn calculate(n: i32, d: i32): i32 {{ {expression} }}\n"
+                            "fn main(): i32 { calculate(-2147483648, 0) }\n")
+            llvm = directory / "native-ubsan.ll"
+            run([native, "build", str(path), "--emit", "llvm", "--sanitize", "undefined",
+                 "-o", str(llvm)], env=llvm_env)
+            emitted = llvm.read_text()
+            assert "@__ubsan_handle_divrem_overflow" in emitted and "@nylon.ubsan.site." in emitted, emitted
+            assert "call void @nylon_rt_panic(i32 1)" in emitted, emitted
+            native_ir = directory / "native-ubsan.ir"
+            run([native, "build", str(path), "--emit", "ir", "-o", str(native_ir)], env=llvm_env)
+            plain_ir = native_ir.read_bytes()
+            run([native, "build", str(path), "--emit", "ir", "--sanitize", "undefined",
+                 "-o", str(native_ir)], env=llvm_env)
+            assert native_ir.read_bytes() == plain_ir and b"__ubsan" not in plain_ir
+            run([native, "build", str(path), "--overflow-checks", "off", "--sanitize", "undefined",
+                 "-o", str(output)], env=llvm_env)
+            report = run([str(output)], -signal.SIGABRT)
+            assert "runtime error:" in report.stderr and message in report.stderr, report.stderr
+            assert f"{path}:1:" in report.stderr, report.stderr
+        report = run([native, "run", str(path), "--sanitize", "undefined"], 128 + signal.SIGABRT, env=llvm_env)
+        assert "runtime error:" in report.stderr and "cannot be represented" in report.stderr, report.stderr
+        path.write_text("fn calculate(n: i32, d: i32): i32 { n << d }\n"
+                        "fn main(): i32 { calculate(1, 32) - 1 }\n")
+        llvm = directory / "native-ubsan.ll"
+        run([native, "build", str(path), "--emit", "llvm", "--sanitize", "undefined",
+             "-o", str(llvm)], env=llvm_env)
+        assert "@__ubsan_handle_shift_out_of_bounds" in llvm.read_text()
+        run([native, "build", str(path), "--overflow-checks", "on", "--sanitize", "undefined",
+             "-o", str(output)], env=llvm_env)
+        report = run([str(output)], -signal.SIGABRT)
+        assert "shift exponent" in report.stderr and f"{path}:1:" in report.stderr, report.stderr
+        run([native, "build", str(path), "--emit", "llvm", "--overflow-checks", "off", "--sanitize", "undefined",
+             "-o", str(llvm)], env=llvm_env)
+        assert "@__ubsan_handle_shift_out_of_bounds" not in llvm.read_text()
+        run([native, "build", str(path), "--overflow-checks", "off", "--sanitize", "undefined",
+             "-o", str(output)], env=llvm_env)
+        assert not run([str(output)]).stderr
+        evidence["cases"].append({"name": "build-native-numeric-runtime"})
+    if selected("build-native-link-libraries"):
+        package = directory / "native-link-libraries"
+        (package / "src").mkdir(parents=True)
+        (package / "nylon.pkg").write_text('name: "native-link-libraries"\nversion: "0.1.0"\n'
+                                           'build { script: "build.ny" }\n')
+        (package / "src" / "main.ny").write_text("fn main(): i32 { 42 }\n")
+        (package / "build.ny").write_text(
+            'fn main(): i32 { std.io.print("nylon:link-lib=m\\nnylon:link-lib=c++\\n"); 0 }\n')
+        tools = directory / "link-library-tools"
+        tools.mkdir()
+        clang = tools / "clang++"
+        clang.write_text("#!/bin/sh\nprintf '%s\\n' '---' \"$@\" >> \"$NYLON_TEST_LINK_ARGS\"\n"
+                         "exec \"$NYLON_TEST_CLANG\" \"$@\"\n")
+        clang.chmod(0o700)
+        (tools / "ld.lld").symlink_to(llvm / "ld.lld")
+        (tools / "llvm-split").symlink_to(llvm / "llvm-split")
+        log = directory / "link-library-arguments"
+        environment = {**llvm_env, "PATH": os.pathsep.join((str(tools), str(llvm), os.environ.get("PATH", ""))),
+                       "NYLON_TEST_CLANG": str(llvm / "clang++"), "NYLON_TEST_LINK_ARGS": str(log)}
+        output = directory / "native-link-libraries-program"
+        run([native, "build", str(package), "-o", str(output), "--cc", str(clang)], env=environment)
+        run([str(output)], 42)
+        object_file = directory / "native-link-libraries.o"
+        run([native, "build", str(package), "--emit", "object", "-o", str(object_file),
+             "--cc", str(clang), "--no-cache"], env=environment)
+        assert object_file.read_bytes()
+        commands = [chunk.splitlines() for chunk in log.read_text().split("---\n") if chunk]
+        target = next(chunk for chunk in commands if "-lm" in chunk and "-lc++" in chunk)
+        assert target.count("-lm") == target.count("-lc++") == 1, target
+        assert target.index("-pthread") < target.index("-lm") < target.index("-lc++"), target
+        object_args = next(chunk for chunk in commands if "-c" in chunk)
+        assert "-lm" not in object_args and "-lc++" not in object_args, object_args
+        evidence["cases"].append({"name": "build-native-link-libraries"})
     if selected("build-native-object-layout"):
         path = source("build-native-object-layout",
                       "@layout(C)\ncopy type Header { kind: u8; next: ptr<read Header>; data: Payload }\n"

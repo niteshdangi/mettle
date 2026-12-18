@@ -177,6 +177,10 @@ internal fn lower_assignment<region r>(mut builder: Builder<region r>, read sour
             let scalar = try right.scalar(at)
             builder.emit_value(Operation.StaticAddress(StaticId(slot)), builder.types.place(Pointee.Scalar(scalar), PointerAccess.Mut), at)
             try builder.pop_value(at)
+        } else if let present(Binding.StaticAggregate(slot)) = fact.binding {
+            let present(place) = builder.types.as_place(right.value_type) else { throw LoweringError.Inconsistent(at) }
+            builder.emit_value(Operation.StaticAddress(StaticId(slot)), place, at)
+            try builder.pop_value(at)
         } else if let present(Binding.ProjectPlace(_, member) | Binding.Project(_, member)) = fact.binding {
             var target = child(parsed, item, 0usize)
             while parsed.nodes[target.index as usize].kind.is(NodeKind.Group) {

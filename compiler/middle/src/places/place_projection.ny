@@ -6,7 +6,7 @@ import nylon_frontend as frontend
 import nylon_ir.{ ExtOp, Operation }
 import nylon_syntax.{ NodeId, NodeKind, Parsed }
 import nylon_types.{ DataType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement }
-import super.super.{ Builder, LoweringError, UnsupportedReason, child, owns_value, value_type }
+import super.super.{ Builder, LoweringError, UnsupportedReason, Work, child, owns_value, value_type }
 import super.super.lower_list_index
 import super.super.patterns.{ field_data_type, split_owned_product }
 import super.super.unions.{ is_union, union_load }
@@ -37,7 +37,31 @@ pub parent fn place_work_project<region r>(mut builder: Builder<region r>, read 
         if builder.types.region_product_of(input.value_type).is_present() {} else {
             if checked[product.module_index].products[product.index].destructor.is_present() {
                 let ty = try field_data_type(mut builder.types, field, span)
-                if owns_value(checked, builder.types, ty) { throw LoweringError.Unsupported(span, UnsupportedReason.OwnedFieldOfDestructor) }
+                if owns_value(checked, builder.types, ty) {
+                    var parent = id
+                    var position = builder.work.len()
+                    while position > 0usize {
+                        let task = builder.work[position - 1usize]
+                        let Work.Project(next) = task else { break }
+                        let next_node = parsed.nodes[next.index as usize]
+                        if next_node.kind.is(NodeKind.Field) {
+                            var base = child(parsed, next_node, 0usize)
+                            while parsed.nodes[base.index as usize].kind.is(NodeKind.Group) {
+                                base = child(parsed, parsed.nodes[base.index as usize], 0usize)
+                            }
+                            if base.index != parent.index { break }
+                            parent = next
+                            position -= 1usize
+                        } else { break }
+                    }
+                    if position == builder.work.len() { throw LoweringError.Unsupported(span, UnsupportedReason.OwnedFieldOfDestructor) }
+                    let projected = builder.types.borrowed_field(ty)
+                    if projected.is(ty) { throw LoweringError.Unsupported(span, UnsupportedReason.OwnedFieldOfDestructor) }
+                    let base = try builder.read_value(input, span)
+                    builder.emit_value(Operation.ProjectStorage(product, member, base.slot), projected, span)
+                    builder.work.insert(position, Work.DropRoot(root, span))
+                    return
+                }
                 let base = try builder.read_value(input, span)
                 builder.emit_value(Operation.LoadField(product, member, base.slot), result, span)
                 let selected = try builder.pop_value(span)

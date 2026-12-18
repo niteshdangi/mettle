@@ -323,7 +323,16 @@ pub parent fn verify_terminator(read program: Program, read function: Function, 
             }
             if yes.block == no.block { throw InvalidIr(Violation.BranchTarget, block.span) }
             var fields = List<DataType>()
-            for field in item.variants[variant].types.as_slice() { fields.push(read_variant_field(program, field)) }
+            let mutable = if let present((owner, access)) = program.types.enumeration_place(values[value]),
+                let PointerAccess.Mut = access { owner.is(id) } else { false }
+            for index in 0usize..item.variants[variant].types.len() {
+                let field = item.variants[variant].types[index]
+                let parameter = if mutable && yes.block < function.blocks.len() && index < function.blocks[yes.block].parameters.len() {
+                    present(function.blocks[yes.block].parameters[index])
+                } else { none }
+                if mutable, let present(place) = program.types.as_place(field), let present(actual) = parameter, actual.is(place) { fields.push(place) }
+                else { fields.push(read_variant_field(program, field)) }
+            }
             try verify_edge_fields(program, function, values, live, yes, block.span, fields.as_slice(), true)
             try verify_edge(program, function, values, live, no, block.span)
         },

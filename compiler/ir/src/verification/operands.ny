@@ -200,8 +200,13 @@ fn compatible_place(read types: nylon_types.TypeStore, expected: Pointee, access
             if let present(pointer) = actual_pointer { (read_expected || (if let PointerAccess.Mut = pointer.access { true } else { false })) && pointer.is_scalar_pointee(es) } else { false }
         },
         Pointee.Enumeration(ee) => {
-            if !read_expected { return false }
+            if !read_expected {
+                if let present(pointer) = actual_pointer { return if let Pointee.Enumeration(ae) = pointer.pointee,
+                    let PointerAccess.Mut = pointer.access { ee.is(ae) } else { false } }
+                return false
+            }
             if let present(ae) = types.enumeration_of(actual) { return ee.is(ae) }
+            if let present((ae, actual_access)) = types.enumeration_place(actual), let PointerAccess.Mut = actual_access { return ee.is(ae) }
             if let present(pointer) = actual_pointer { return if let Pointee.Enumeration(ae) = pointer.pointee { ee.is(ae) } else { false } }
             false
         },

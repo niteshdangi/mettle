@@ -141,6 +141,7 @@ internal fn report_borrows_with_queries(read sources: List<SourceModule>, mut ch
     var offsets = List<usize>()
     var program = lower_borrow_program_with_reused(sources, checked, mut store, mut gaps, reused_fns, mut offsets)
     var cached_summaries = List<FunctionEffects?>()
+    var remap_failure: Span? = none
     var remap_failed = false
     if !reused_fns.is_empty() {
         for _ in 0usize..program.functions.len() { cached_summaries.push(none) }
@@ -162,6 +163,7 @@ internal fn report_borrows_with_queries(read sources: List<SourceModule>, mut ch
                         cached_summaries[idx] = present(take eff)
                     },
                     none => {
+                        if !remap_failed { remap_failure = function_span(sources, m, checked[m].functions[f].declaration.index as usize) }
                         remap_failed = true
                     }
                 }
@@ -170,8 +172,8 @@ internal fn report_borrows_with_queries(read sources: List<SourceModule>, mut ch
     }
     if remap_failed {
         return_store(mut checked, take coro_saved, take store)
-        if report_gaps { reported.push(LoweringError.SummaryRemapMiss) }
-        throw LoweringError.SummaryRemapMiss
+        if report_gaps { reported.push(LoweringError.SummaryRemapMiss(remap_failure)) }
+        throw LoweringError.SummaryRemapMiss(remap_failure)
     }
     var out_summaries = List<FunctionEffects>()
     let errors = check_program_with_summaries(mut program, store, cached_summaries, mut out_summaries)
@@ -236,6 +238,10 @@ internal fn report_lowering_issue(read sources: List<SourceModule>, read kind: T
 }
 
 internal fn print_issue(read sources: List<SourceModule>, read kind: Text, code: u32, span: Span): Unit {
+    if !span.has_source() {
+        std.io.eprint(f"nylon: note: {kind} ({code})\n")
+        return
+    }
     let index = span.source as usize
     if index >= sources.len() || sources[index].content.is_none() {
         std.io.eprint(f"nylon: note: {kind} ({code}) at source {span.source}:{span.begin}\n")
@@ -254,16 +260,16 @@ internal fn print_issue(read sources: List<SourceModule>, read kind: Text, code:
     std.io.eprint(f"nylon: note: {kind} ({code}) at source {span.source} line {line}: {text}\n")
 }
 
-fn summary_span(read sources: List<SourceModule>): Span {
-    if sources.is_empty() { return Span(0u32, 0u32, 0u32) }
-    let file = sources[0usize].file
-    if file < sources.len(), let present(source) = sources[file].content.as_view() {
-        let parsed = read source.syntax
-        if let present(root) = parsed.root, (root.index as usize) < parsed.nodes.len() {
-            return parsed.nodes[root.index as usize].span
-        }
+internal fn function_span(read sources: List<SourceModule>, module_index: usize, declaration: usize): Span? {
+    if module_index >= sources.len() { return none }
+    let file = sources[module_index].file
+    if file >= sources.len() { return none }
+    let present(source) = sources[file].content.as_view() else { return none }
+    if declaration < source.syntax.nodes.len() {
+        let at = source.syntax.nodes[declaration].span
+        if at.has_source() { return present(at) }
     }
-    Span(file as u32, 0u32, 0u32)
+    none
 }
 
 internal fn report_lowering_error(read sources: List<SourceModule>, error: LoweringError): Unit {
@@ -273,7 +279,10 @@ internal fn report_lowering_error(read sources: List<SourceModule>, error: Lower
         LoweringError.Invalid(issue) => report_lowering_issue(sources, "invalid IR", issue.violation as u32, issue.span),
         LoweringError.Borrow(span, violation) => report_lowering_issue(sources, borrow_message(violation), 0u32, span),
         LoweringError.BorrowGap(gap) => report_lowering_issue(sources, "borrow checker gap", gap.code(), gap.span),
-        LoweringError.SummaryRemapMiss => print_issue(sources, "cached borrow summaries no longer match the program", 0u32, summary_span(sources)),
+        LoweringError.SummaryRemapMiss(at) => {
+            if let present(span) = at { print_issue(sources, "cached borrow summaries no longer match the program", 0u32, span) }
+            else { print_issue(sources, "cached borrow summaries no longer match the program", 0u32, Span.no_source()) }
+        },
         LoweringError.DelayedBinding(span, _) => report_lowering_issue(sources, "invalid delayed initialization", 0u32, span),
         LoweringError.Uninitialized(span) => report_lowering_issue(sources, "uninitialized value", 0u32, span)
     }

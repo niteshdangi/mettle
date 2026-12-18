@@ -3,11 +3,12 @@ import alloc.vec.{ List }
 import nylon_syntax.{ NodeId, NodeKind }
 import nylon_types.{ DataType, Pointee, PointerAccess, ProductId, Scalar }
 import nylon_types.TypeIdentity
-import super.super.super.{ Binding, Body, CallbackBound, CallbackOutput, CheckError, CheckPhase, ClosureCapture, ClosureCaptureSpec, ClosureDemand, Context, Fact, FunctionDeclaration, FunctionId, GenericArgument, ProductDemand, ValueType, child, name, node, primitive_scalar, source_file, take_owned_place, unsupported }
+import super.super.super.{ Binding, Body, CallbackBound, CallbackOutput, CheckError, CheckPhase, CheckReason, ClosureCapture, ClosureCaptureSpec, ClosureDemand, Context, Fact, FunctionDeclaration, FunctionId, GenericArgument, ProductDemand, ValueType, child, name, node, primitive_scalar, source_file, take_owned_place, unsupported_reason }
 import super.super.super.types.nominal_types.{ signature_type }
 import super.super.generic_bodies.body_helpers.{ require_call_safety }
 import super.super.super.resolution.name_lookup.{ function_target }
 import super.super.super.resolution.intrinsics.macro_reference_scope
+import super.super.super.resolution.intrinsics.operator_span
 import super.super.super.checking.places.{ checked_fact, ungroup }
 import super.super.super.checking.body_checking.expression
 import super.{ DirectCallbackTarget }
@@ -41,7 +42,7 @@ pub parent fn direct_callback_argument<region r>(read context: Context<region r>
     let expected_arity = (bound_inputs.children.end - bound_inputs.children.begin) as usize
     if item.kind.is(NodeKind.Closure) {
         let arity = item.children.end - item.children.begin
-        if arity < 2u32 || arity > 5u32 { throw unsupported(item.span) }
+        if arity < 2u32 || arity > 5u32 { throw unsupported_reason(item.span, CheckReason.UnsupportedGenericClosureShape) }
         let has_mode = node(parsed, child(parsed, item, 0u32)).kind.is(NodeKind.Modifier)
         let offset = has_mode as u32
         let mode_taking = taking
@@ -57,19 +58,19 @@ pub parent fn direct_callback_argument<region r>(read context: Context<region r>
             if mode_sp == b"take" { capture_taking = true }
             if mode_sp == b"take" && !taking { owned_capture_refused = true }
             if mode_sp != b"take" && mode_sp != b"mut" && mode_sp != b"read" && mode_sp != b"unsafe" {
-                throw unsupported(mode)
+                throw unsupported_reason(mode, CheckReason.UnsupportedGenericClosureMode)
             }
         }
         let parameters = node(parsed, child(parsed, item, offset))
         if !parameters.kind.is(NodeKind.Parameters) {
-            throw unsupported(item.span)
+            throw unsupported_reason(item.span, CheckReason.UnsupportedGenericClosureShape)
         }
         if (parameters.children.end - parameters.children.begin) as usize != expected_arity {
             throw CheckError(CheckPhase.Type, parameters.span, "callable parameter count does not match its bound")
         }
         let root_pos = arity - 1u32
         let root = child(parsed, item, root_pos).index
-        if !node(parsed, NodeId(root)).kind.is(NodeKind.Block) { throw unsupported(item.span) }
+        if !node(parsed, NodeId(root)).kind.is(NodeKind.Block) { throw unsupported_reason(item.span, CheckReason.UnsupportedGenericClosureShape) }
         var closure_locals = Set<List<u8>>()
         var param_names = List<List<u8>>()
         var param_types = List<DataType>()
@@ -151,8 +152,15 @@ pub parent fn direct_callback_argument<region r>(read context: Context<region r>
             }
             if part.kind.is(NodeKind.Assign) && part.children.end - part.children.begin >= 2u32 {
                 var lhs = child(parsed, part, 0u32)
-                while (node(parsed, lhs).kind.is(NodeKind.Field) || node(parsed, lhs).kind.is(NodeKind.Index)) && node(parsed, lhs).children.end > node(parsed, lhs).children.begin {
-                    lhs = child(parsed, node(parsed, lhs), 0u32)
+                loop {
+                    let place = node(parsed, lhs)
+                    if place.children.end == place.children.begin { break }
+                    if place.kind.is(NodeKind.Field) || place.kind.is(NodeKind.Index) || place.kind.is(NodeKind.Group) {
+                        lhs = child(parsed, place, 0u32)
+                    } else if place.kind.is(NodeKind.Unary), let success(op) = capture operator_span(parsed, place),
+                        read bytes[op.begin as usize..op.end as usize] == b"*" {
+                        lhs = child(parsed, place, 0u32)
+                    } else { break }
                 }
                 if node(parsed, lhs).kind.is(NodeKind.Name),
                     let success(wname) = take capture name(bytes, parsed, node(parsed, lhs)) {
@@ -192,20 +200,20 @@ pub parent fn direct_callback_argument<region r>(read context: Context<region r>
                 let invoke = read context.declarations[invoke_fn.module_index].functions[invoke_fn.index]
                 let by_value = invoke.parameters.is_empty() || !context.types.store.is_place(invoke.parameters[0usize])
                 let copyable = context.layouts[env_id.module_index][env_id.index].value_eligible
-                if (taking && !by_value) || (!taking && by_value && !copyable) { throw unsupported(node(parsed, argument_node).span) }
+                if (taking && !by_value) || (!taking && by_value && !copyable) { throw unsupported_reason(node(parsed, argument_node).span, CheckReason.UnsupportedGenericClosureEnvironment) }
             }
             for ci in 0usize..capture_nodes.len() {
                 let cap_name = read capture_nodes[ci].0
                 let cap_node = capture_nodes[ci].1
                 let (is_param, src_slot, cap_scalar) = if alias_closure.is_present() {
                     let present((alias_param, alias_slot, alias_scalar, _)) = alias_capture(context, body, cap_name, cap_node, capture_taking) else {
-                        throw unsupported(node(parsed, argument_node).span)
+                        throw unsupported_reason(node(parsed, argument_node).span, CheckReason.UnsupportedGenericClosureCapture)
                     }
                     (alias_param, alias_slot, alias_scalar)
                 } else {
                     let present(captured) = context.resolve(body, cap_name) else { continue }
                     match captured.binding {
-                        Binding.Local(idx) => (false, idx, captured.scalar),
+                        Binding.Local(idx) | Binding.MutableAlias(idx) => (false, idx, captured.scalar),
                         Binding.Parameter(idx) => (true, idx, captured.scalar),
                         _ => { continue }
                     }
@@ -239,15 +247,15 @@ pub parent fn direct_callback_argument<region r>(read context: Context<region r>
             let cap_node = capture_nodes[ci].1
             let (cap_scalar, cap_source_writable) = if alias_closure.is_present() {
                 let present((_, _, alias_scalar, alias_writable)) = alias_capture(context, body, cap_name, cap_node, capture_taking) else {
-                    throw unsupported(node(parsed, argument_node).span)
+                    throw unsupported_reason(node(parsed, argument_node).span, CheckReason.UnsupportedGenericClosureCapture)
                 }
                 (alias_scalar, alias_writable)
             } else {
                 let present(captured) = context.resolve(body, cap_name) else { continue }
                 (captured.scalar, captured.writable)
             }
-            let present(val) = cap_scalar else { throw unsupported(node(parsed, cap_node).span) }
-            let present(base_dt) = capture_data_type(context, mut body, val) else { throw unsupported(node(parsed, cap_node).span) }
+            let present(val) = cap_scalar else { throw unsupported_reason(node(parsed, cap_node).span, CheckReason.UnsupportedGenericClosureCapture) }
+            let present(base_dt) = capture_data_type(context, mut body, val) else { throw unsupported_reason(node(parsed, cap_node).span, CheckReason.UnsupportedGenericClosureCapture) }
             let is_owned = context.owns_value(cap_scalar)
             if owned_capture_refused && is_owned {
                 throw CheckError(CheckPhase.Type, item.span, "callable does not satisfy its declared invocation mode")
@@ -273,7 +281,7 @@ pub parent fn direct_callback_argument<region r>(read context: Context<region r>
             if annotation.kind.is(NodeKind.TypeApply) &&
                 context.declarations[owner].product_applications.get(annotation.span.begin).is_none() {
                 body.product_demand = present(ProductDemand.GenericApplyProduct(owner, annotation_id, annotation.span))
-                throw unsupported(annotation.span)
+                throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericProductDemand)
             }
             let sub_res: DataType? = if annotation.kind.is(NodeKind.TypeName) && annotation.children.end - annotation.children.begin == 1u32,
                 let present(subs) = context.declarations[owner].member_substitutions.get(context.owner.index),
@@ -298,7 +306,7 @@ pub parent fn direct_callback_argument<region r>(read context: Context<region r>
             }
         }
         body.closure_demand = present(ClosureDemand(operand, NodeId(root), result, none, take capture_specs, take param_names, take param_types, true, mode_taking))
-        throw unsupported(item.span)
+        throw unsupported_reason(item.span, CheckReason.UnsupportedGenericClosureDemand)
     }
     if item.kind.is(NodeKind.Name) {
         let spelling = try name(bytes, parsed, item)
@@ -306,14 +314,14 @@ pub parent fn direct_callback_argument<region r>(read context: Context<region r>
             let scope = macro_reference_scope(context.source, item.span.begin).or(owner)
             let declaration = try function_target(context, scope, spelling, item.span)
             let functions = read context.declarations[declaration.module_index]
-            let present(index) = functions.definition_ids[declaration.index] else { throw unsupported(item.span) }
+            let present(index) = functions.definition_ids[declaration.index] else { throw unsupported_reason(item.span, CheckReason.UnsupportedGenericCallbackTarget) }
             let target = read functions.functions[index]
             if target.parameters.len() != expected_arity {
                 throw CheckError(CheckPhase.Type, item.span, "callable parameter count does not match its bound")
             }
             try require_call_safety(target.unsafe_call, body.unsafe_context, item.span)
             if target.c_symbol.is_present() || target.track_caller {
-                throw unsupported(item.span)
+                throw unsupported_reason(item.span, CheckReason.UnsupportedGenericCallbackTarget)
             }
             return DirectCallbackTarget.Direct(FunctionId(declaration.module_index, index))
         }
@@ -333,12 +341,12 @@ pub parent fn direct_callback_argument<region r>(read context: Context<region r>
         }
         // The bound is called from safe generic code, so the pointer's type must not require more.
         if signature.unsafe_call || signature.c_abi || signature.error.is_present() || signature.outcome.is_present() {
-            throw unsupported(item.span)
+            throw unsupported_reason(item.span, CheckReason.UnsupportedGenericCallbackTarget)
         }
         let result = signature.result
         return DirectCallbackTarget.Value(context.types.store.callable_data(callable), result)
     }
-    throw unsupported(item.span)
+    throw unsupported_reason(item.span, CheckReason.UnsupportedGenericCallbackTarget)
 }
 
 // A generic field can store a closure just like a generic callable parameter. The

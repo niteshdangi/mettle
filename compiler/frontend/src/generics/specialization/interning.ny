@@ -6,8 +6,9 @@ import nylon_syntax.{ NodeId, NodeKind, SyntaxNode }
 import nylon_types.{ DataType, InlineHint, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement }
 import nylon_types.TypeIdentity
 import super.super.super.interface_solving.interfaces
-import super.super.super.{ CheckError, Declarations, DefaultArguments, DefinitionWork, Function, FunctionId, GenericArgument, GenericType, InherentOwner, NominalType, ProductState, SourceModule, Specialization, SpecializationArguments, child, name, node, primitive_scalar, ref_cell_instance, source_file, unsupported }
+import super.super.super.{ CheckError, CheckReason, Declarations, DefaultArguments, DefinitionWork, Function, FunctionId, GenericArgument, GenericType, InherentOwner, NominalType, ProductState, SourceModule, Specialization, SpecializationArguments, child, name, node, primitive_scalar, ref_cell_instance, source_file, unsupported_reason }
 import super.super.super.types.nominal_types.{ read_product_type }
+import super.super.super.declaration.declarations.default_helper_parameter
 import super.super.super.declaration.declaration_syntax.{ parameter_annotation, parameter_default, required_parameter_count, thin_pointer_access }
 import super.super.generic_bodies.body_helpers.{ dependent_product_parts, generic_type_argument }
 import super.super.super.resolution.name_lookup.{ same_type_identity }
@@ -61,7 +62,7 @@ internal fn intern_specialization(mut store: nylon_types.TypeStore, take request
             (take values, List<DataType>(), res_dt, error, source)
         },
         SpecializationArguments.ReadProducts(values) => {
-            let present(gen) = declarations[owner].function_headers[declaration].generics.as_view() else { throw unsupported(at) }
+            let present(gen) = declarations[owner].function_headers[declaration].generics.as_view() else { throw unsupported_reason(at, CheckReason.UnsupportedGenericSpecializationSignature) }
             let res_ty = match gen.result {
                 GenericType.Store(id) => DataType.Store(id),
                 _ => DataType.from_scalar(Scalar.Unit)
@@ -169,7 +170,7 @@ internal fn intern_specialization(mut store: nylon_types.TypeStore, take request
     }
     let (function, helpers) = {
         let header = read declarations[owner].function_headers[declaration]
-        let present(signature) = header.generics.as_view() else { throw unsupported(at) }
+        let present(signature) = header.generics.as_view() else { throw unsupported_reason(at, CheckReason.UnsupportedGenericSpecializationSignature) }
         let arguments = explicit.as_slice()
         var parameters = with_capacity<DataType>(signature.parameters.len() + (header.method_receiver.is_present() as usize))
         if let present(mr) = header.method_receiver, let InherentOwner.Product(self_prod) = mr.owner {
@@ -223,40 +224,40 @@ internal fn intern_specialization(mut store: nylon_types.TypeStore, take request
         for value in signature.parameters.as_slice() {
             let value_slot = parameters.len()
             if let GenericType.ReadInterface(_) = value {
-                if product_index >= read_types.len() { throw unsupported(at) }
+                if product_index >= read_types.len() { throw unsupported_reason(at, CheckReason.UnsupportedGenericSpecializationParameter) }
                 let rt = read_types[product_index]
                 parameters.push(rt)
                 product_index += 1usize
             } else if let GenericType.MutDependentProduct(origin, slot) = value {
-                if slot >= arguments.len() { throw unsupported(at) }
-                let present(product) = dependent_product_instance(declarations, origin, arguments[slot]) else { throw unsupported(at) }
+                if slot >= arguments.len() { throw unsupported_reason(at, CheckReason.UnsupportedGenericSpecializationParameter) }
+                let present(product) = dependent_product_instance(declarations, origin, arguments[slot]) else { throw unsupported_reason(at, CheckReason.UnsupportedGenericSpecializationParameter) }
                 parameters.push(store.place(Pointee.Product(product), PointerAccess.Mut))
             } else if let GenericType.Store(v_tid) = value, let present(slot) = store.read_generic_param_slot(v_tid) {
-                if slot >= arguments.len() { throw unsupported(at) }
-                let present(rt) = readonly_generic_type_mut(mut store, arguments[slot], layouts) else { throw unsupported(at) }
+                if slot >= arguments.len() { throw unsupported_reason(at, CheckReason.UnsupportedGenericSpecializationParameter) }
+                let present(rt) = readonly_generic_type_mut(mut store, arguments[slot], layouts) else { throw unsupported_reason(at, CheckReason.UnsupportedGenericSpecializationParameter) }
                 parameters.push(rt)
             } else if let GenericType.Store(v_tid) = value, let present((slot, _)) = store.read_slice_generic_param_of(v_tid) {
-                if slot >= arguments.len() { throw unsupported(at) }
-                let GenericArgument.Store(tid) = arguments[slot] else { throw unsupported(at) }
-                let present(pt) = store.identity_pointee(TypeIdentity.Store(tid)) else { throw unsupported(at) }
-                let present(se) = SliceElement.from_pointee(pt) else { throw unsupported(at) }
+                if slot >= arguments.len() { throw unsupported_reason(at, CheckReason.UnsupportedGenericSpecializationParameter) }
+                let GenericArgument.Store(tid) = arguments[slot] else { throw unsupported_reason(at, CheckReason.UnsupportedGenericSpecializationParameter) }
+                let present(pt) = store.identity_pointee(TypeIdentity.Store(tid)) else { throw unsupported_reason(at, CheckReason.UnsupportedGenericSpecializationParameter) }
+                let present(se) = SliceElement.from_pointee(pt) else { throw unsupported_reason(at, CheckReason.UnsupportedGenericSliceElement) }
                 parameters.push(store.backing_view(SliceBacking.Parameter(parameters.len()), se))
             } else if let GenericType.RefCellParameter(core, slot) = value {
-                if slot >= arguments.len() { throw unsupported(at) }
-                let present(rc) = ref_cell_instance(store, declarations, core, arguments[slot]) else { throw unsupported(at) }
+                if slot >= arguments.len() { throw unsupported_reason(at, CheckReason.UnsupportedGenericSpecializationParameter) }
+                let present(rc) = ref_cell_instance(store, declarations, core, arguments[slot]) else { throw unsupported_reason(at, CheckReason.UnsupportedGenericSpecializationParameter) }
                 parameters.push(store.optional_cell(rc, PointerAccess.Read))
             } else if let GenericType.FormatMessage(product) = value {
                 format_parameters.push(parameters.len())
                 let slot = parameters.len()
                 parameters.push(store.region_product(product, SliceBacking.Parameter(slot)))
             } else if let GenericType.DependentProduct2(origin, first, slot) = value {
-                if slot >= arguments.len() { throw unsupported(at) }
+                if slot >= arguments.len() { throw unsupported_reason(at, CheckReason.UnsupportedGenericSpecializationParameter) }
                 let present(prod) = dependent_product2_instance(store, declarations, origin, first, arguments[slot]) else {
-                    throw unsupported(at)
+                    throw unsupported_reason(at, CheckReason.UnsupportedGenericSpecializationParameter)
                 }
                 parameters.push(store.product_data(prod))
             } else if let present((origin, slot)) = dependent_product_parts(value) {
-                if slot >= arguments.len() { throw unsupported(at) }
+                if slot >= arguments.len() { throw unsupported_reason(at, CheckReason.UnsupportedGenericSpecializationParameter) }
                 let param_slot = parameters.len() - (header.method_receiver.is_present() as usize)
                 let is_read_param = param_slot < signature.takes.len() && !signature.takes[param_slot]
                 var resolved_prod: ProductId? = dependent_product_instance(declarations, origin, arguments[slot])
@@ -281,7 +282,7 @@ internal fn intern_specialization(mut store: nylon_types.TypeStore, take request
                     } else {
                         parameters.push(store.product_data(prod))
                     }
-                } else { throw unsupported(at) }
+                } else { throw unsupported_reason(at, CheckReason.UnsupportedGenericSpecializationParameter) }
             } else if let GenericType.Store(v_tid) = value, v_tid.same(nylon_types.store.records.TypeId.unit()) {
                 let param_slot = parameters.len() - (header.method_receiver.is_present() as usize)
                 var resolved_unit: DataType? = none
@@ -393,11 +394,11 @@ internal fn intern_specialization(mut store: nylon_types.TypeStore, take request
                 if let present(dt) = resolved_unit {
                     parameters.push(dt)
                 } else {
-                    let present(sub_ty) = substitute_mut(mut store, value, arguments, layouts) else { throw unsupported(at) }
+                    let present(sub_ty) = substitute_mut(mut store, value, arguments, layouts) else { throw unsupported_reason(at, CheckReason.UnsupportedGenericSpecializationSubstitution) }
                     parameters.push(sub_ty)
                 }
             } else {
-                let present(sub_ty) = substitute_mut(mut store, value, arguments, layouts) else { throw unsupported(at) }
+                let present(sub_ty) = substitute_mut(mut store, value, arguments, layouts) else { throw unsupported_reason(at, CheckReason.UnsupportedGenericSpecializationSubstitution) }
                 parameters.push(sub_ty)
             }
             // A by-value region product (`take x: R` at `R = SliceReader<region r>`).
@@ -432,8 +433,14 @@ internal fn intern_specialization(mut store: nylon_types.TypeStore, take request
             let result = if data_type.scalar().is_present() || store.optional_payload_of(data_type).is_present() { data_type }
                 else if let present(SliceBacking.Anonymous) = store.text_backing_of(data_type) { store.text_data(SliceBacking.Static) }
                 else if let present(SliceBacking.Static) = store.text_backing_of(data_type) { data_type }
-                else { throw unsupported(node(parsed, default_node).span) }
-            helpers.push(Function(default_node, default_node, result, List<DataType>(), false, 0usize,
+                else if let present((id, PointerAccess.Read)) = store.product_place(data_type) { store.product_data(id) }
+                else if store.product_of(data_type).is_present() || store.enumeration_of(data_type).is_present() { data_type }
+                else { throw unsupported_reason(node(parsed, default_node).span, CheckReason.UnsupportedGenericDefault) }
+            var earlier = with_capacity<DataType>(position + offset)
+            for p in 0usize..(position + offset) {
+                earlier.push(default_helper_parameter(mut store, declarations, layouts, parameters[p]))
+            }
+            helpers.push(Function(default_node, default_node, result, take earlier, false, 0usize,
                 InlineHint.Default, header.unsafe_call, false, none, error, none, none, List<usize>()))
         }
         let defaults = if helpers.is_empty() { none }

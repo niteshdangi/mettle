@@ -8,6 +8,7 @@ import super.{ EvalState, EvalValue }
 import super.arithmetic.{ checked_signed_bits, evaluated_binary, overflow, signed_number }
 import super.eval_nodes.{ eval_node }
 import super.eval_patterns.{ match_eval_pattern }
+import super.eval_places.{ local_place, read_local_place, write_local_place }
 import super.eval_values.{ clone_eval, contains_local_view, eval_bits, eval_equal, eval_to_public, is_aggregate_eval }
 import super.lookup.{ find_const_in_scope, find_enum_variant, resolve_env, resolve_module_step }
 
@@ -114,6 +115,10 @@ pub parent fn eval_field(read sources: List<SourceModule>, read declarations: Li
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
     let item = node(parsed, id)
+    if let present(place) = try local_place(sources, declarations, bodies, mut state, const_index, module_index,
+        id, mut env, mut returning, depth) {
+        return try read_local_place(env, place, item.span)
+    }
     let fact_opt = if let present(ci) = const_index, ci < bodies.len() { bodies[ci].expression(id) } else { none }
     if let present(fact) = fact_opt {
         if let present(Binding.Constant(target)) = fact.binding {
@@ -288,6 +293,10 @@ pub parent fn eval_index(read sources: List<SourceModule>, read declarations: Li
     let source = source_file(sources, module_index)
     let parsed = read source.syntax
     let item = node(parsed, id)
+    if let present(place) = try local_place(sources, declarations, bodies, mut state, const_index, module_index,
+        id, mut env, mut returning, depth) {
+        return try read_local_place(env, place, item.span)
+    }
     let fact_opt = if let present(ci) = const_index, ci < bodies.len() { bodies[ci].expression(id) } else { none }
     if let present(fact) = fact_opt, let present(Binding.ConstantArrayIndex(target)) = fact.binding {
         let idx_val = try eval_node(sources, declarations, bodies, mut state,
@@ -570,29 +579,34 @@ pub parent fn eval_assign(read sources: List<SourceModule>, read declarations: L
             return EvalValue.Unit
         }
     }
+    if let present(place) = try local_place(sources, declarations, bodies, mut state, const_index, module_index,
+        child(parsed, item, 0u32), mut env, mut returning, depth) {
+        if !returning.is_empty() { return EvalValue.Unit }
+        let current = if operator == b"=" { none } else { present(try read_local_place(env, place, lhs.span)) }
+        let rhs = try eval_node(sources, declarations, bodies, mut state,
+            const_index, module_index, child(parsed, item, 1u32), mut env, mut returning, depth)
+        if !returning.is_empty() { return EvalValue.Unit }
+        if operator == b"=" {
+            try write_local_place(mut env, place, take rhs, lhs.span)
+        } else {
+            let present(current) = current else { panic("missing compound assignment operand") }
+            let l_open = if let EvalValue.OpenInt(_) = current { true } else { false }
+            let r_open = if let EvalValue.OpenInt(_) = rhs { true } else { false }
+            let (ls, lbits) = try eval_bits(read current, item.span)
+            let (rs, rbits) = try eval_bits(read rhs, item.span)
+            let eff_ls = if l_open && !r_open { rs } else { ls }
+            let eff_rs = if r_open && !l_open { eff_ls } else { rs }
+            let op = read operator[0usize..operator.len() - 1usize]
+            let updated = try evaluated_binary(op, eff_ls, eff_rs, lbits, rbits, item.span, depth)
+            let value = if l_open && r_open { EvalValue.OpenInt(updated) } else { EvalValue.Bits(eff_ls, updated) }
+            try write_local_place(mut env, place, take value, lhs.span)
+        }
+        return EvalValue.Unit
+    }
     if !lhs.kind.is(NodeKind.Name) {
         throw CheckError(CheckPhase.Feature, lhs.span, "constant assignment requires a local variable")
     }
-    let spelling = try name(bytes, parsed, lhs)
-    let present(slot) = resolve_env(env, spelling.as_slice()) else {
-        throw CheckError(CheckPhase.Name, lhs.span, "unresolved local variable in constant")
-    }
-    let rhs = try eval_node(sources, declarations, bodies, mut state,
-        const_index, module_index, child(parsed, item, 1u32), mut env, mut returning, depth)
-    if operator == b"=" {
-        env[slot].1 = take rhs
-    } else {
-        let l_open = if let EvalValue.OpenInt(_) = env[slot].1 { true } else { false }
-        let r_open = if let EvalValue.OpenInt(_) = rhs { true } else { false }
-        let (ls, lbits) = try eval_bits(read env[slot].1, item.span)
-        let (rs, rbits) = try eval_bits(read rhs, item.span)
-        let eff_ls = if l_open && !r_open { rs } else { ls }
-        let eff_rs = if r_open && !l_open { eff_ls } else { rs }
-        let op = read operator[0usize..operator.len() - 1usize]
-        let updated = try evaluated_binary(op, eff_ls, eff_rs, lbits, rbits, item.span, depth)
-        env[slot].1 = if l_open && r_open { EvalValue.OpenInt(updated) } else { EvalValue.Bits(eff_ls, updated) }
-    }
-    EvalValue.Unit
+    throw CheckError(CheckPhase.Name, lhs.span, "unresolved local variable in constant")
 }
 
 pub parent fn eval_while(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
@@ -603,12 +617,14 @@ pub parent fn eval_while(read sources: List<SourceModule>, read declarations: Li
     let cond_id = child(parsed, item, 0u32)
     let body_id = child(parsed, item, 1u32)
     loop {
-        let cond = try eval_node(sources, declarations, bodies, mut state,
+        let mark = env.len()
+        let active = try eval_condition(sources, declarations, bodies, mut state,
             const_index, module_index, cond_id, mut env, mut returning, depth)
-        let (_, bits) = try eval_bits(read cond, item.span)
-        if bits == 0u128 { break }
+        if !returning.is_empty() || !active { break }
         let _ = try eval_node(sources, declarations, bodies, mut state,
             const_index, module_index, body_id, mut env, mut returning, depth)
+        env.truncate(mark)
+        if returning.len() == 3usize { returning.clear(); break }
         if returning.len() == 4usize { returning.clear(); continue }
         if !returning.is_empty() { break }
     }
@@ -645,10 +661,17 @@ pub parent fn eval_for(read sources: List<SourceModule>, read declarations: List
     let pat_id = child(parsed, item, offset)
     let iter_id = child(parsed, item, offset + 1u32)
     let body_id = child(parsed, item, offset + 2u32)
-    let iterable = node(parsed, iter_id)
+    var range_id = iter_id
+    var iterable = node(parsed, range_id)
+    while iterable.kind.is(NodeKind.Group) {
+        if state.steps == 0usize { throw CheckError(CheckPhase.Limit, iterable.span, "constant evaluation exceeded the step budget") }
+        state.steps -= 1usize
+        range_id = child(parsed, iterable, 0u32)
+        iterable = node(parsed, range_id)
+    }
     if iterable.kind.is(NodeKind.Range) {
         return try eval_for_range(sources, declarations, bodies, mut state, const_index, module_index,
-            iterable, pat_id, body_id, mut env, mut returning, depth)
+            item.span, iterable, pat_id, body_id, mut env, mut returning, depth)
     }
     let iter_val = try eval_node(sources, declarations, bodies, mut state,
         const_index, module_index, iter_id, mut env, mut returning, depth)
@@ -657,15 +680,15 @@ pub parent fn eval_for(read sources: List<SourceModule>, read declarations: List
         EvalValue.Array(elems) => {
             for ei in 0usize..elems.len() {
                 let mark = env.len()
-                if try match_eval_pattern(sources, source, module_index, pat_id, read elems[ei], mut env) {
-                    let _ = try eval_node(sources, declarations, bodies, mut state,
-                        const_index, module_index, body_id, mut env, mut returning, depth)
+                if !(try match_eval_pattern(sources, source, module_index, pat_id, read elems[ei], mut env)) {
+                    throw CheckError(CheckPhase.Constant, item.span, "refutable pattern in for loop")
                 }
+                let _ = try eval_node(sources, declarations, bodies, mut state,
+                    const_index, module_index, body_id, mut env, mut returning, depth)
                 env.truncate(mark)
                 if returning.len() == 3usize {
-                    let _ = returning.pop()
-                    let _ = returning.pop()
-                    return returning.pop().or(EvalValue.Unit)
+                    returning.clear()
+                    return EvalValue.Unit
                 }
                 if returning.len() == 4usize { returning.clear(); continue }
                 if !returning.is_empty() { break }
@@ -676,27 +699,29 @@ pub parent fn eval_for(read sources: List<SourceModule>, read declarations: List
             for byte in elems.as_slice() {
                 let mark = env.len()
                 let value = EvalValue.Bits(Scalar.U8, byte as u128)
-                if try match_eval_pattern(sources, source, module_index, pat_id, read value, mut env) {
-                    let _ = try eval_node(sources, declarations, bodies, mut state,
-                        const_index, module_index, body_id, mut env, mut returning, depth)
+                if !(try match_eval_pattern(sources, source, module_index, pat_id, read value, mut env)) {
+                    throw CheckError(CheckPhase.Constant, item.span, "refutable pattern in for loop")
                 }
+                let _ = try eval_node(sources, declarations, bodies, mut state,
+                    const_index, module_index, body_id, mut env, mut returning, depth)
                 env.truncate(mark)
                 if returning.len() == 3usize {
-                    let _ = returning.pop()
-                    let _ = returning.pop()
-                    return returning.pop().or(EvalValue.Unit)
+                    returning.clear()
+                    return EvalValue.Unit
                 }
                 if returning.len() == 4usize { returning.clear(); continue }
                 if !returning.is_empty() { break }
             }
             EvalValue.Unit
         },
+        EvalValue.Text(_, _) => throw CheckError(CheckPhase.Feature, iterable.span,
+            "text iteration is not supported in required constant evaluation"),
         _ => throw CheckError(CheckPhase.Feature, iterable.span, "unsupported for iterable in native required constant")
     }
 }
 
 fn eval_for_range(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
-    mut state: EvalState, const_index: usize?, module_index: usize, iterable: SyntaxNode, pat_id: NodeId, body_id: NodeId,
+    mut state: EvalState, const_index: usize?, module_index: usize, for_span: Span, iterable: SyntaxNode, pat_id: NodeId, body_id: NodeId,
     mut env: List<(List<u8>, EvalValue)>, mut returning: List<EvalValue>, depth: usize): EvalValue throws CheckError {
     let source = source_file(sources, module_index)
     let parsed = read source.syntax
@@ -733,14 +758,14 @@ fn eval_for_range(read sources: List<SourceModule>, read declarations: List<Cons
         state.steps -= 1usize
         let mark = env.len()
         let value = EvalValue.Bits(scalar, cursor)
-        if try match_eval_pattern(sources, source, module_index, pat_id, read value, mut env) {
-            let _ = try eval_node(sources, declarations, bodies, mut state, const_index, module_index, body_id, mut env, mut returning, depth)
+        if !(try match_eval_pattern(sources, source, module_index, pat_id, read value, mut env)) {
+            throw CheckError(CheckPhase.Constant, for_span, "refutable pattern in for loop")
         }
+        let _ = try eval_node(sources, declarations, bodies, mut state, const_index, module_index, body_id, mut env, mut returning, depth)
         env.truncate(mark)
         if returning.len() == 3usize {
-            let _ = returning.pop()
-            let _ = returning.pop()
-            return returning.pop().or(EvalValue.Unit)
+            returning.clear()
+            return EvalValue.Unit
         }
         if returning.len() == 4usize { returning.clear() }
         if !returning.is_empty() { break }
@@ -755,41 +780,13 @@ fn eval_for_range(read sources: List<SourceModule>, read declarations: List<Cons
 pub parent fn eval_if(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
     mut state: EvalState, const_index: usize?, module_index: usize, id: NodeId,
     mut env: List<(List<u8>, EvalValue)>, mut returning: List<EvalValue>, depth: usize): EvalValue throws CheckError {
-    let source = source_file(sources, module_index)
-    let parsed = read source.syntax
+    let parsed = read source_file(sources, module_index).syntax
     let item = node(parsed, id)
     let mark = env.len()
     let cond_id = child(parsed, item, 0u32)
-    let cond_node = node(parsed, cond_id)
-    var matched = true
-    if cond_node.kind.is(NodeKind.Conditions) {
-        for ci in cond_node.children.begin..cond_node.children.end {
-            let cid = parsed.children[ci as usize]
-            let cnode = node(parsed, cid)
-            if cnode.kind.is(NodeKind.Condition) {
-                let subj = try eval_node(sources, declarations, bodies, mut state,
-                    const_index, module_index, child(parsed, cnode, 1u32), mut env, mut returning, depth)
-                if !(try match_eval_pattern(sources, source, module_index, child(parsed, cnode, 0u32), read subj, mut env)) {
-                    matched = false
-                    break
-                }
-            } else {
-                let cv = try eval_node(sources, declarations, bodies, mut state,
-                    const_index, module_index, cid, mut env, mut returning, depth)
-                let (_, b) = try eval_bits(read cv, cnode.span)
-                if b == 0u128 { matched = false; break }
-            }
-        }
-    } else if cond_node.kind.is(NodeKind.Condition) {
-        let subj = try eval_node(sources, declarations, bodies, mut state,
-            const_index, module_index, child(parsed, cond_node, 1u32), mut env, mut returning, depth)
-        matched = try match_eval_pattern(sources, source, module_index, child(parsed, cond_node, 0u32), read subj, mut env)
-    } else {
-        let cv = try eval_node(sources, declarations, bodies, mut state,
-            const_index, module_index, cond_id, mut env, mut returning, depth)
-        let (_, b) = try eval_bits(read cv, cond_node.span)
-        matched = b != 0u128
-    }
+    let matched = try eval_condition(sources, declarations, bodies, mut state,
+        const_index, module_index, cond_id, mut env, mut returning, depth)
+    if !returning.is_empty() { env.truncate(mark); return EvalValue.Unit }
     let result = if matched {
         try eval_node(sources, declarations, bodies, mut state,
             const_index, module_index, child(parsed, item, 1u32), mut env, mut returning, depth)
@@ -801,6 +798,39 @@ pub parent fn eval_if(read sources: List<SourceModule>, read declarations: List<
     result
 }
 
+fn eval_condition(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
+    mut state: EvalState, const_index: usize?, module_index: usize, id: NodeId,
+    mut env: List<(List<u8>, EvalValue)>, mut returning: List<EvalValue>, depth: usize): bool throws CheckError {
+    let source = source_file(sources, module_index)
+    let parsed = read source.syntax
+    let cond_node = node(parsed, id)
+    let mark = env.len()
+    if cond_node.kind.is(NodeKind.Conditions) {
+        for ci in cond_node.children.begin..cond_node.children.end {
+            let cid = parsed.children[ci as usize]
+            if !(try eval_condition(sources, declarations, bodies, mut state,
+                const_index, module_index, cid, mut env, mut returning, depth)) {
+                env.truncate(mark)
+                return false
+            }
+        }
+        return true
+    }
+    if cond_node.kind.is(NodeKind.Condition) {
+        let subj = try eval_node(sources, declarations, bodies, mut state,
+            const_index, module_index, child(parsed, cond_node, 1u32), mut env, mut returning, depth)
+        if !returning.is_empty() { env.truncate(mark); return false }
+        let matched = try match_eval_pattern(sources, source, module_index, child(parsed, cond_node, 0u32), read subj, mut env)
+        if !matched { env.truncate(mark) }
+        return matched
+    }
+    let cv = try eval_node(sources, declarations, bodies, mut state,
+        const_index, module_index, id, mut env, mut returning, depth)
+    if !returning.is_empty() { env.truncate(mark); return false }
+    let (_, bits) = try eval_bits(read cv, cond_node.span)
+    bits != 0u128
+}
+
 pub parent fn eval_match(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
     mut state: EvalState, const_index: usize?, module_index: usize, id: NodeId,
     mut env: List<(List<u8>, EvalValue)>, mut returning: List<EvalValue>, depth: usize): EvalValue throws CheckError {
@@ -809,6 +839,7 @@ pub parent fn eval_match(read sources: List<SourceModule>, read declarations: Li
     let item = node(parsed, id)
     let subj = try eval_node(sources, declarations, bodies, mut state,
         const_index, module_index, child(parsed, item, 0u32), mut env, mut returning, depth)
+    if !returning.is_empty() { return EvalValue.Unit }
     for ai in (item.children.begin + 1u32)..item.children.end {
         let arm = node(parsed, parsed.children[ai as usize])
         if !arm.kind.is(NodeKind.Arm) { continue }
@@ -817,9 +848,12 @@ pub parent fn eval_match(read sources: List<SourceModule>, read declarations: Li
             let count = arm.children.end - arm.children.begin
             var guard_ok = true
             if count == 3u32 {
+                let guard = node(parsed, child(parsed, arm, 1u32))
+                let guard_id = if guard.kind.is(NodeKind.Guard) { child(parsed, guard, 0u32) } else { child(parsed, arm, 1u32) }
                 let gv = try eval_node(sources, declarations, bodies, mut state,
-                    const_index, module_index, child(parsed, arm, 1u32), mut env, mut returning, depth)
-                let (_, gb) = try eval_bits(read gv, node(parsed, child(parsed, arm, 1u32)).span)
+                    const_index, module_index, guard_id, mut env, mut returning, depth)
+                if !returning.is_empty() { env.truncate(mark); return EvalValue.Unit }
+                let (_, gb) = try eval_bits(read gv, guard.span)
                 guard_ok = gb != 0u128
             }
             if guard_ok {

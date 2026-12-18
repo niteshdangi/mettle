@@ -6,7 +6,7 @@ import nylon_types.store.records.AggregateKind
 import nylon_types.TypeIdentity
 import nylon_types.TypeStore
 import super.super.super.types.type_resolution.{ TypeBindings, TypeWork, resolve_concrete_type }
-import super.super.super.{ CheckError, Declarations, Enumeration, InherentOwner, NominalType, ProductApplications, ProductState, SourceModule, ValueType, child, name, node, primitive_scalar, source_file, unsupported }
+import super.super.super.{ CheckError, CheckReason, Declarations, Enumeration, InherentOwner, NominalType, ProductApplications, ProductState, SourceModule, ValueType, child, name, node, primitive_scalar, source_file, unsupported_reason }
 import super.super.super.types.nominal_types.{ annotation_nominal, signature_type }
 import super.super.super.types.type_registry.{ TypeRegistry }
 import super.super.applications.{ resolve_application_projection }
@@ -78,7 +78,7 @@ pub parent fn resolve_substituted_target_type(read sources: List<SourceModule>, 
                 registry.store.is_optional(*tid) {
                 return DataType.Store(*tid)
             }
-            if res.id().is_unknown() { throw unsupported(ann.span) }
+            if res.id().is_unknown() { throw unsupported_reason(ann.span, CheckReason.UnsupportedGenericOptionalPayload) }
             var comps = List<TypeId>()
             comps.push(res.id())
             DataType.Store(registry.store.structural(AggregateKind.Optional, take comps))

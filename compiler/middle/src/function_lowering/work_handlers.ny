@@ -6,11 +6,11 @@ import nylon_syntax.{ NodeKind }
 import nylon_types.{ CopyPayload, EnumId, Pointee, PointerAccess, ProductId, Scalar }
 import super.super.coercions.{ coerce_value_to }
 import super.super.places.{ storage_place }
-import super.super.patterns.{ field_data_type, nested_miss_edge, split_owned_product }
+import super.super.patterns.{ field_data_type, nested_miss_edge, pattern_field_nodes, pattern_field_slot, split_owned_product }
 import super.super.{ Builder, LocalEvent, LoweringError, Value, Work }
 import super.super.operand_helpers.{ parameter_value }
 import super.super.program_lowering.{ unsize_owner }
-import super.super.value_helpers.{ branch_view, child, owns_value, value_type }
+import super.super.value_helpers.{ branch_view, child, owns_value }
 import nylon_syntax.NodeId
 import nylon_syntax.Parsed
 import nylon_frontend.SourceFile
@@ -171,27 +171,36 @@ pub parent fn work_optional_member<region r>(mut builder: Builder<region r>, rea
     builder.enter(joined)
 }
 
-pub parent fn work_guard_branch<region r>(mut builder: Builder<region r>, owner: usize, read expressions: BodyFacts, read checked: List<CheckedModule>, read parsed: Parsed, branch: NodeId, missed: usize, joined: usize?, mark: usize, at: Span, pop_count: usize, guard_drop: usize?, consume_enum: (nylon_types.EnumId, usize, usize, NodeId, u32)?): Unit throws LoweringError {
+pub parent fn work_guard_branch<region r>(mut builder: Builder<region r>, owner: usize, read source: SourceFile, read expressions: BodyFacts, read checked: List<CheckedModule>, read parsed: Parsed, branch: NodeId, missed: usize, joined: usize?, mark: usize, at: Span, pop_count: usize, guard_drop: usize?, consume_enum: (nylon_types.EnumId, usize, usize, NodeId, u32)?, guard_bind: usize?): Unit throws LoweringError {
     let cond = try builder.pop_value(at)
     let body_blk = builder.continuation(none, at)
     let yes = builder.edge(body_blk)
-    let no = nested_miss_edge(mut builder, present(missed), mark, at)
+    var failed_block = missed
+    var guard_root = guard_drop
+    while true {
+        let present(entry) = builder.guard_restores.get(failed_block) else { break }
+        let (restore, root) = *entry
+        if let present(r) = root, guard_root.is_none() { guard_root = present(r) }
+        failed_block = restore
+    }
+    let no = nested_miss_edge(mut builder, present(failed_block), mark, at)
     builder.close(Terminator.Branch(cond.slot, take yes, take no))
     builder.enter(body_blk)
     for _ in 0usize..pop_count { let _ = try builder.pop_value(at) }
+    if let present(index) = guard_bind {
+        for (slot, root) in builder.guard_bindings[index].as_slice() {
+            let pos = try builder.local_position(slot, at)
+            builder.locals[pos].value = Value(0usize, builder.owned[root].value_type, present(root))
+        }
+    }
     if let present((owner, ordinal, source_root, pat_id, first)) = consume_enum {
         builder.leave_scope(mark, at, true)
         let owned_arm = builder.continuation(none, at)
         let pat_node = parsed.nodes[pat_id.index as usize]
-        let end = pat_node.children.end
         let vtypes = read checked[owner.module_index].enumerations[owner.index].variants[ordinal].types
+        let field_nodes = pattern_field_nodes(source, parsed, checked, owner, ordinal, pat_id, first)
         var owned_fields = List<usize?>()
-        for position in first..end {
-            let fidx = (position - first) as usize
-            let id = parsed.children[position as usize]
-            let ty = if fidx < vtypes.len() { vtypes[fidx] }
-                else if let present(field) = expressions.expression(id), let present(t) = value_type(builder.types, field) { t }
-                else { throw LoweringError.Inconsistent(at) }
+        for ty in vtypes.as_slice() {
             if owns_value(checked, builder.types, ty) {
                 owned_fields.push(builder.new_root(ty, none).root)
             } else {
@@ -210,11 +219,10 @@ pub parent fn work_guard_branch<region r>(mut builder: Builder<region r>, owner:
         if let present(j) = joined { builder.work.push(Work.Jump(j)) }
         builder.work.push(Work.LeaveScope(mark, at))
         builder.work.push(Work.Evaluate(branch))
-        for position in first..end {
-            let offset = (position - first) as usize
-            let id = parsed.children[position as usize]
-            let fat = parsed.nodes[id.index as usize].span
-            let slot = if let present(field) = expressions.expression(id), let present(Binding.Local(s)) = field.binding { present(s) } else { none }
+        for offset in 0usize..field_nodes.len() {
+            let raw = field_nodes[offset]
+            let fat = if let present(id) = raw { parsed.nodes[id.index as usize].span } else { pat_node.span }
+            let slot = if let present(id) = raw { pattern_field_slot(parsed, expressions, id) } else { none }
             if offset < saved_fields.len(), let present(root) = saved_fields[offset] {
                 builder.work.push(Work.BindOwnedPayload(slot, root, fat))
             } else if let present(index) = slot {
@@ -227,6 +235,6 @@ pub parent fn work_guard_branch<region r>(mut builder: Builder<region r>, owner:
         if let present(j) = joined { builder.work.push(Work.Jump(j)) }
         builder.work.push(Work.LeaveScope(mark, at))
         builder.work.push(Work.Evaluate(branch))
-        if let present(dr) = guard_drop { builder.work.push(Work.DropRoot(dr, at)) }
+        if let present(dr) = guard_root { builder.work.push(Work.DropRoot(dr, at)) }
     }
 }

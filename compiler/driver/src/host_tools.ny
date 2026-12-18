@@ -1,9 +1,13 @@
 import alloc.string.{ String, from_text }
 import alloc.vec.List
 import core.text.Text
+import nylon_backend_llvm.target_triple
 import nylon_packages.{ PackageGraph, ResolvedPackage }
 import nylon_syntax.Kind
-import std.path.PathBuf
+import std.{ fs, io, process, sys }
+import std.ffi.os_str_from_text
+import std.macros.format
+import std.path.{ Path, PathBuf }
 
 module tests;
 
@@ -23,9 +27,17 @@ pub parent type HostTool {
     pub parent features: List<String>
     pub parent dependencies: List<HostDependency>
     pub parent host: bool
+    pub parent target: String
 }
 
 pub parent type HostPlan { pub parent scripts: List<HostTool>; pub parent macros: List<HostTool> }
+
+pub parent type HostModule { pub parent name: String; pub parent source: PathBuf }
+pub parent type HostResult {
+    pub parent modules: List<HostModule>
+    pub parent features: List<String>
+    pub parent libraries: List<String>
+}
 
 extend HostTool {
     pub parent fn feature_list(): String {
@@ -39,20 +51,25 @@ extend HostTool {
 }
 
 fn host_tool_for(read package: ResolvedPackage, owner: usize, take name: String, take source: PathBuf,
-    is_macro: bool, take dependencies: List<HostDependency>): HostTool {
+    is_macro: bool, take dependencies: List<HostDependency>, read target: Text = target_triple()): HostTool {
     let directory = package.directory.to_path_buf()
-    let work = directory.join("build").join("nylon")
+    let host_target = target_triple()
+    let selected = if package.is_host || is_macro { from_text(host_target) } else { from_text(target) }
+    let base = directory.join("build").join("nylon")
+    let work = if is_macro || !package.is_host && selected.as_text().as_bytes() == host_target.as_bytes() { base }
+        else if package.is_host { base.join("host") }
+        else { base.join("targets").join(selected.as_text()) }
     let binary = if is_macro { work.join("macros").join(name.as_text()) } else { work.join("build-script") }
     let out = work.join("out")
     var features = List<String>()
     for feature in package.features.as_slice() { features.push(from_text(feature.as_text())) }
     HostTool(owner, take name, from_text(package.name.as_text()), from_text(package.version.as_text()),
         from_text(package.identity.as_text()), take directory, take source, take binary, take work, take out,
-        take features, take dependencies, package.is_host)
+        take features, take dependencies, package.is_host, take selected)
 }
 
 fn host_dependency(read name: Text, host: bool, read package: ResolvedPackage): HostDependency? {
-    if !host || !package.is_library { return none }
+    if !host || !package.is_host || !package.is_library { return none }
     var dependency_alias = from_text("")
     for byte in name.as_bytes() {
         dependency_alias.push(if byte == b'-' { '_' } else { core.char.from_u32(byte as u32).or_panic() })
@@ -60,7 +77,8 @@ fn host_dependency(read name: Text, host: bool, read package: ResolvedPackage): 
     present(HostDependency(take dependency_alias, package.module_root()))
 }
 
-fn host_tool(read graph: PackageGraph, owner: usize, take name: String, take source: PathBuf, is_macro: bool): HostTool {
+fn host_tool(read graph: PackageGraph, owner: usize, take name: String, take source: PathBuf,
+    is_macro: bool, read target: Text): HostTool {
     let package = read graph.packages[owner]
     var dependencies = List<HostDependency>()
     for edge in package.dependencies.as_slice() {
@@ -70,19 +88,19 @@ fn host_tool(read graph: PackageGraph, owner: usize, take name: String, take sou
             dependencies.push(mounted.or_panic())
         }
     }
-    host_tool_for(package, owner, take name, take source, is_macro, take dependencies)
+    host_tool_for(package, owner, take name, take source, is_macro, take dependencies, target)
 }
 
 // Constructs host-side paths and the host-only dependency surface, in graph order.
 // It does not create directories, compile programs or invoke external tools.
-pub parent fn plan_host_tools(read graph: PackageGraph): HostPlan {
+pub parent fn plan_host_tools(read graph: PackageGraph, read target: Text = target_triple()): HostPlan {
     var scripts = List<HostTool>()
     for script in graph.build_scripts.as_slice() {
-        scripts.push(host_tool(graph, script.package, from_text("build-script"), script.source.to_path_buf(), false))
+        scripts.push(host_tool(graph, script.package, from_text("build-script"), script.source.to_path_buf(), false, target))
     }
     var macros = List<HostTool>()
     for item in graph.macros.as_slice() {
-        macros.push(host_tool(graph, item.package, from_text(item.name.as_text()), item.source.to_path_buf(), true))
+        macros.push(host_tool(graph, item.package, from_text(item.name.as_text()), item.source.to_path_buf(), true, target))
     }
     HostPlan(take scripts, take macros)
 }
@@ -294,4 +312,114 @@ pub parent fn encode_macro_request(read name: Text, read tokens: [MacroToken]): 
         request.push('\n')
     }
     request
+}
+
+pub parent fn tool_error(read tool: HostTool, is_macro: bool, read message: Text): Unit {
+    let name = tool.name.as_text()
+    let package = tool.package_name.as_text()
+    let version = tool.version.as_text()
+    if is_macro { io.eprint(f"nylon: error[build]: procedural macro '{name}' of '{package}' {version}: {message}\n") }
+    else { io.eprint(f"nylon: error[build]: build script of '{package}' {version}: {message}\n") }
+}
+
+fn command(read tool: HostTool, read profile: Text, is_macro: bool): process.Command {
+    var command = process.command(tool.binary.as_os_str())
+    command.current_dir(tool.directory.as_path())
+    command.env(os_str_from_text("NYLON_PACKAGE_DIR"), tool.directory.as_os_str())
+    command.env(os_str_from_text("NYLON_PACKAGE_NAME"), os_str_from_text(tool.package_name.as_text()))
+    command.env(os_str_from_text("NYLON_PACKAGE_VERSION"), os_str_from_text(tool.version.as_text()))
+    command.env(os_str_from_text("NYLON_TARGET"), os_str_from_text(tool.target.as_text()))
+    command.env(os_str_from_text("NYLON_PROFILE"), os_str_from_text(profile))
+    if is_macro { command.env(os_str_from_text("NYLON_MACRO_API"), os_str_from_text("1.0")) }
+    else {
+        command.env(os_str_from_text("NYLON_OUT_DIR"), tool.out.as_os_str())
+        let features = tool.feature_list()
+        command.env(os_str_from_text("NYLON_FEATURES"), os_str_from_text(features.as_text()))
+    }
+    take command
+}
+
+fn descriptor(file: fs.File): sys.OwnedFd throws io.Error {
+    let fd = unsafe { sys.nylon_rt_dup(file.as_raw_fd()) }
+    if fd < 0 { throw io.last_os_error() }
+    unsafe { sys.OwnedFd.from_raw_fd(fd) }
+}
+
+fn process_failure(status: process.ExitStatus, is_macro: bool): String {
+    let present(code) = status.code() else {
+        return if is_macro { format(f"the program exited with {status}") } else { format(f"exited with {status}") }
+    }
+    if is_macro { format(f"the program exited with status {code}") } else { format(f"exited with status {code}") }
+}
+
+pub parent fn run_tool(read tool: HostTool, read profile: Text, is_macro: bool,
+    read request: [u8]): Outcome<List<u8>, String> throws io.Error {
+    let parent = tool.binary.parent().or_panic()
+    let stem = if is_macro { tool.name.as_text() } else { "build-script" }
+    let request_path = parent.join(format(f"{stem}.request").as_text())
+    let stdout_name = if is_macro { format(f"{stem}.response") } else { from_text("build-script.stdout") }
+    let stdout_path = parent.join(stdout_name.as_text())
+    let stderr_path = parent.join(format(f"{stem}.stderr").as_text())
+    let output = try fs.create(stdout_path)
+    var child = command(tool, profile, is_macro)
+    if is_macro {
+        try fs.write(request_path, request)
+        let input = try fs.open(request_path)
+        let errors = try fs.create(stderr_path)
+        let _ = child.stdin(process.Stdio.Descriptor(try descriptor(input)))
+        let _ = child.stderr(process.Stdio.Descriptor(try descriptor(errors)))
+    } else {
+        let _ = child.stdin(process.Stdio.Inherit)
+        let _ = child.stderr(process.Stdio.Inherit)
+    }
+    let _ = child.stdout(process.Stdio.Descriptor(try descriptor(output)))
+    let status = match take capture child.status() {
+        success(status) => status,
+        failure(error) => {
+            return failure(format(f"cannot run the program: {error.message()}"))
+        }
+    }
+    let output_bytes = try fs.read_bytes(stdout_path)
+    if is_macro && !status.succeeded() {
+        let error_bytes = try fs.read_bytes(stderr_path)
+        if !error_bytes.is_empty() {
+            let text = String.from_utf8_lossy(error_bytes.as_slice())
+            var message = process_failure(status, true)
+            message.push_str(": ")
+            message.push_str(text.as_text().trim_end())
+            return failure(take message)
+        }
+    }
+    if !status.succeeded() {
+        return failure(process_failure(status, is_macro))
+    }
+    success(take output_bytes)
+}
+
+pub parent fn generated_file(read tool: HostTool, read name: Text, read file: Text): PathBuf? {
+    let candidate = tool.out.join(file)
+    let source = match take capture fs.canonicalize(candidate) {
+        success(source) => source,
+        failure(_) => {
+            tool_error(tool, false, format(f"module '{name}' names a file the script did not generate: {file}").as_text())
+            return none
+        }
+    }
+    let out = match take capture fs.canonicalize(tool.out) {
+        success(out) => out,
+        failure(_) => {
+            tool_error(tool, false, format(f"cannot resolve output directory for module '{name}'").as_text())
+            return none
+        }
+    }
+    if !source.starts_with(out.as_path()) || !source.is_file() {
+        tool_error(tool, false, format(f"module '{name}' names a file the script did not generate: {file}").as_text())
+        return none
+    }
+    present(take source)
+}
+
+pub parent fn has_name(read names: List<String>, read name: Text): bool {
+    for item in names.as_slice() { if item.as_text() == name { return true } }
+    false
 }

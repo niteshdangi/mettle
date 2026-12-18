@@ -67,7 +67,7 @@ type Lowering {
 extend Lowering {
     mut fn block(): usize {
         self.function.blocks.push(BorrowBlock(List<BorrowInstruction>(),
-            BorrowTerminator(BorrowExit.None, none, 0usize, 0usize, Span(0u32, 0u32, 0u32))))
+            BorrowTerminator(BorrowExit.None, none, 0usize, 0usize, Span.no_source())))
         self.function.blocks.len() - 1usize
     }
 

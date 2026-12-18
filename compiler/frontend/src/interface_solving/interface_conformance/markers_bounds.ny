@@ -5,7 +5,8 @@ import nylon_syntax.{ NodeKind, SyntaxNode }
 import nylon_types.{ DataType, Pointee, PointerAccess, ProductId, Scalar }
 import nylon_types.store.records.TypeId
 import nylon_types.TypeStore
-import super.super.super.{ AssociatedEquality, AssociatedRequirement, CheckError, CheckPhase, Declarations, Enumeration, Function, FunctionId, NominalType, ProductState, SourceModule, annotation_nominal, child, function_attributes, name, node, nominal_bound, product_pointee, read_product_type, signature_type, source_file, unsupported }
+import super.super.super.{ AssociatedEquality, AssociatedRequirement, CheckError, CheckPhase, CheckReason, Declarations, Enumeration, Function, FunctionId, NominalType, ProductState, SourceModule, annotation_nominal, child, function_attributes, name, node, nominal_bound, product_pointee, read_product_type, signature_type, source_file }
+import super.super.super.syntax_access.{ unsupported_reason }
 import super.super.interfaces
 import super.{ AssociatedMarker, AssociatedMarkerRequirement, BorrowedAssociatedRequirement, InterfaceDefault }
 import super.registration.{ require_interface_proof }
@@ -159,9 +160,9 @@ internal fn check_associated_bounds(read store: nylon_types.TypeStore, read sour
                         requirements.push(AssociatedRequirement(slot, contract, Map<usize, AssociatedEquality>()))
                         continue
                     }
-                    if !bound.kind.is(NodeKind.TypeApply) { throw unsupported(bound.span) }
+                    if !bound.kind.is(NodeKind.TypeApply) { throw unsupported_reason(bound.span, CheckReason.UnsupportedAssociatedBound) }
                     let head = node(parsed, child(parsed, bound, 0u32))
-                    if !head.kind.is(NodeKind.TypeName) { throw unsupported(head.span) }
+                    if !head.kind.is(NodeKind.TypeName) { throw unsupported_reason(head.span, CheckReason.UnsupportedAssociatedBoundTarget) }
                     let present(NominalType.Interface(contract)) = try annotation_nominal(sources, declarations,
                         module_mounts, libraries, owner, head) else { throw CheckError(CheckPhase.Name, head.span, "unresolved interface") }
                     let required = read declarations[contract.module_index].interfaces
@@ -246,7 +247,7 @@ internal fn check_associated_bounds(read store: nylon_types.TypeStore, read sour
                     Pointee.Product(product) => interfaces.Target.Product(product),
                     Pointee.Scalar(scalar) => interfaces.Target.Scalar(scalar),
                     Pointee.Enumeration(id) => interfaces.Target.Enumeration(id),
-                    _ => { throw unsupported(implementation.span) }
+                    _ => { throw unsupported_reason(implementation.span, CheckReason.UnsupportedAssociatedRequirementTarget) }
                 }
                 var equalities = Map<usize, Pointee>()
                 for equality in requirement.equalities {

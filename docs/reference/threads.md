@@ -51,9 +51,12 @@ Success performs a read-modify-write. Failure performs only a load and cannot us
 Atomicity of individual operations does not combine a separate check and update into a transaction. Use one critical section or a conditional update that retries against the observed state.
 
 An `AtomicPtr<T>` static can initialize its storage to null or to a required
-`usize` address (including `core.ptr.without_provenance_mut<T>`). An address
-does not grant access to its pointee. Relocations from other static storage
-are not currently implemented for `AtomicPtr<T>` static initialization.
+`usize` address (including `core.ptr.without_provenance_mut<T>`), or to the
+address of a named scalar static of the matching type through `core.ptr.from_ref`
+or `core.ptr.from_mut`. An address does not grant access to its pointee.
+Pointer `store`, `swap` and `fetch_and`/`fetch_or`/`fetch_xor` use the same
+ordering rules as other atomics; masks operate on pointer bits without granting
+provenance to the resulting address.
 
 ## Related material
 

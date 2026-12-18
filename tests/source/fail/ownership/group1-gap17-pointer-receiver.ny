@@ -3,4 +3,4 @@ type Item { value: i32; fn peek_item(): i32 { self.value } }
 fn read_item(pointer: ptr<read Item>): i32 {
     pointer.peek_item()
 }
-fn main() {}
+fn main(): i32 { 0 }

@@ -2,8 +2,9 @@ import alloc.vec.{ List }
 import nylon_foundation.Span
 import nylon_syntax.{ NodeId, NodeKind, SyntaxNode }
 import nylon_types.{ DataType, EffectPayload, OutcomeType, Pointee, Scalar, SliceBacking, SliceElement }
-import super.super.super.{ ArrayOperand, Binding, Body, CheckError, CheckPhase, Context, Fact, FunctionId, ValueType }
-import super.super.super.{ call_argument, checked_fact, checked_place, child, expression, format_argument, loan_place, name, node, operator_span, product_pointee, readonly_array, record_read_wrappers, require_call_safety, source_file, thin_pointer_access, ungroup, unsupported }
+import super.super.super.{ ArrayOperand, Binding, Body, CheckError, CheckPhase, CheckReason, Context, Fact, FunctionId, ValueType }
+import super.super.super.{ call_argument, checked_fact, checked_place, child, expression, format_argument, loan_place, name, node, operator_span, product_pointee, readonly_array, record_read_wrappers, require_call_safety, source_file, thin_pointer_access, ungroup }
+import super.super.super.syntax_access.unsupported_reason
 import super.super.places.{ place_is_borrowed, safe_view_operand }
 import super.super.store_support.{ require_value_type, store_scalar, store_unwrap_view, value_is_owned }
 import super.super.loans.{ LoanMode }
@@ -42,7 +43,7 @@ pub parent fn check_direct_arguments<region r>(read context: Context<region r>, 
         if let present(initializer) = body.receiver_loan_initializer, initializer.index == id.index {
             true
         } else {
-            throw unsupported(span)
+            throw unsupported_reason(span, CheckReason.UnsupportedMutableResult)
         }
     } else { false }
     var result_value = ValueType.from_result(context.types.store, signature.result)
@@ -55,14 +56,14 @@ pub parent fn check_direct_arguments<region r>(read context: Context<region r>, 
         } else if context.types.store.mut_product_place(parameter).is_present() {
             mut_receiver_backing(context, body, base)
         } else {
-            let present(fact) = checked_fact(body, base) else { throw unsupported(span) }
-            let present(actual) = fact.scalar else { throw unsupported(span) }
+            let present(fact) = checked_fact(body, base) else { throw unsupported_reason(span, CheckReason.UnsupportedCallBacking) }
+            let present(actual) = fact.scalar else { throw unsupported_reason(span, CheckReason.UnsupportedCallBacking) }
             let present(backing) = call_backing_for_value(context.types.store, parameter, actual) else {
                 throw CheckError(CheckPhase.Type, span, "receiver does not match the region parameter type")
             }
             backing
         }
-        let present(resolved) = value_with_backing(result_value, backing) else { throw unsupported(span) }
+        let present(resolved) = value_with_backing(result_value, backing) else { throw unsupported_reason(span, CheckReason.UnsupportedCallBacking) }
         result_value = resolved
     } else if first == 1usize, signature.result_source.is_none() || signature.result_source == present(0usize),
         !signature.parameters.is_empty(),
@@ -249,7 +250,7 @@ pub parent fn check_direct_arguments<region r>(read context: Context<region r>, 
             let present(literal) = try readonly_array(context.source, argument) {
             if signature.error.is_present() || signature.result.is_scalar(Scalar.Never) ||
                 signature.c_symbol.is_present() || supplied != signature.parameters.len() {
-                throw unsupported(span)
+                throw unsupported_reason(span, CheckReason.UnsupportedArrayArgument)
             }
             let scoped = if let SliceBacking.Parameter(source) = origin {
                 if !scoped_argument || context.types.store.region_parameter_of(signature.result) != present(source) {
@@ -260,7 +261,7 @@ pub parent fn check_direct_arguments<region r>(read context: Context<region r>, 
             let array = node(parsed, literal)
             let count = (array.children.end - array.children.begin) as usize
             if count == 0usize { throw CheckError(CheckPhase.Type, array.span, "cannot infer element type of empty array") }
-            let present(layout) = context.layouts[product.module_index][product.index].layout else { throw unsupported(span) }
+            let present(layout) = context.layouts[product.module_index][product.index].layout else { throw unsupported_reason(span, CheckReason.UnsupportedArrayArgument) }
             if !layout.array_fits(count) {
                 throw CheckError(CheckPhase.Type, array.span, "array size exceeds target address space")
             }
@@ -275,7 +276,7 @@ pub parent fn check_direct_arguments<region r>(read context: Context<region r>, 
             }
             let tracked = if scoped {
                 let backing = SliceBacking.Temporary(literal.index)
-                let ValueType.RegionProduct(descriptor, _) = result_value else { throw unsupported(span) }
+                let ValueType.RegionProduct(descriptor, _) = result_value else { throw unsupported_reason(span, CheckReason.UnsupportedCallBacking) }
                 result_value = ValueType.RegionProduct(descriptor, backing)
                 ValueType.TrackedSlice(SliceElement.Product(product), backing)
             } else { ValueType.TrackedSlice(SliceElement.Product(product), SliceBacking.Anonymous) }
@@ -352,13 +353,13 @@ pub parent fn check_direct_arguments<region r>(read context: Context<region r>, 
                     throw CheckError(CheckPhase.Type, span, "argument does not match the region parameter type")
                 }
                 if let SliceBacking.Temporary(_) = backing, supplied != signature.parameters.len() {
-                    throw unsupported(span)
+                    throw unsupported_reason(span, CheckReason.UnsupportedCallBacking)
                 }
                 if value_region_parameter(result_value) == present(source) {
                     if let SliceBacking.Temporary(_) = backing, !scoped_argument {
                         throw CheckError(CheckPhase.Region, span, "array-backed result escapes the consuming call")
                     }
-                    let present(resolved) = value_with_backing(result_value, backing) else { throw unsupported(span) }
+                    let present(resolved) = value_with_backing(result_value, backing) else { throw unsupported_reason(span, CheckReason.UnsupportedCallBacking) }
                     result_value = resolved
                 }
             }
@@ -427,7 +428,7 @@ pub parent fn check_direct_arguments<region r>(read context: Context<region r>, 
         }
         if context.types.store.is_receiver_borrow(parameter) && value_region_parameter(result_value) == present(param_index) {
             let backing = try read_argument_backing(context, body, argument, span)
-            let present(resolved) = value_with_backing(result_value, backing) else { throw unsupported(span) }
+            let present(resolved) = value_with_backing(result_value, backing) else { throw unsupported_reason(span, CheckReason.UnsupportedCallBacking) }
             result_value = resolved
         }
     }
@@ -449,18 +450,18 @@ pub parent fn check_direct_arguments<region r>(read context: Context<region r>, 
         if reachable { try move_taken_copies(context, mut body, target, inputs) }
     }
     if mutable_result && reachable && completes {
-        let present(source) = origin else { throw unsupported(span) }
-        let present(actual) = body.view_arguments.get((id.index, source)) else { throw unsupported(span) }
+        let present(source) = origin else { throw unsupported_reason(span, CheckReason.UnsupportedMutableResult) }
+        let present(actual) = body.view_arguments.get((id.index, source)) else { throw unsupported_reason(span, CheckReason.UnsupportedMutableResult) }
         let argument = node(parsed, ungroup(parsed, *actual))
         let operand = if argument.kind.is(NodeKind.Unary) {
             let access = try operator_span(parsed, argument)
-            if read bytes[access.begin as usize..access.end as usize] != b"mut" { throw unsupported(access) }
+            if read bytes[access.begin as usize..access.end as usize] != b"mut" { throw unsupported_reason(access, CheckReason.UnsupportedMutableResult) }
             ungroup(parsed, child(parsed, argument, 0u32))
         } else if first == 1usize && source == 0usize { ungroup(parsed, *actual) }
-        else { throw unsupported(argument.span) }
-        let present(place) = try checked_place(context, mut body, operand) else { throw unsupported(argument.span) }
+        else { throw unsupported_reason(argument.span, CheckReason.UnsupportedMutableResult) }
+        let present(place) = try checked_place(context, mut body, operand) else { throw unsupported_reason(argument.span, CheckReason.UnsupportedMutableResult) }
         if !place.path.root.parameter && body.receiver_loan_locals.contains(place.path.root.index) {
-            throw unsupported(argument.span)
+            throw unsupported_reason(argument.span, CheckReason.UnsupportedMutableResult)
         }
         try loan_place(mut body, place, operand, operand, argument.span, reachable, LoanMode.Exclusive, false)
     }
@@ -471,13 +472,13 @@ pub parent fn check_direct_arguments<region r>(read context: Context<region r>, 
                     EffectPayload.Value(nylon_types.CopyPayload.Product(rp))
                 }
                 else if signature.result.is_scalar(Scalar.Never) { EffectPayload.Value(nylon_types.CopyPayload.Scalar(Scalar.Never)) }
-                else { throw unsupported(span) }
+                else { throw unsupported_reason(span, CheckReason.UnsupportedEffectPayload) }
             let err = if let present(p) = context.types.store.effect_payload(error) { p }
                 else if error.is_scalar(Scalar.Never) { EffectPayload.Value(nylon_types.CopyPayload.Scalar(Scalar.Unit)) }
                 else if let present((ep, _)) = context.types.store.region_product_of(error) {
                     EffectPayload.Value(nylon_types.CopyPayload.Product(ep))
                 }
-                else { throw unsupported(span) }
+                else { throw unsupported_reason(span, CheckReason.UnsupportedEffectPayload) }
             if let EffectPayload.BorrowedBytes = ok {
                 let diagnostic = CheckError(CheckPhase.Region, span, "capture of a borrowed receiver slice requires an immediate match")
                 let present(scoped) = body.scoped_slice_capture else { throw diagnostic }

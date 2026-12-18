@@ -2,7 +2,8 @@ import alloc.vec.List
 import nylon_foundation.{ Span }
 import nylon_syntax.{ NodeId, NodeKind, Parsed }
 import nylon_types.{ DataType, FieldType, ProductId, SliceBacking, SliceElement, TypeId }
-import super.super.super.{ Binding, Body, CheckError, CheckPhase, Context, Fact, ProductDemand, ValueType, checked_fact, child, integer, node, unsupported }
+import super.super.super.{ Binding, Body, CheckError, CheckPhase, CheckReason, Context, Fact, ProductDemand, ValueType, checked_fact, child, integer, node }
+import super.super.super.syntax_access.unsupported_reason
 import super.super.super.types.type_resolution.tuple_key_from_values
 import super.super.store_support.{ store_types_compatible, store_unify }
 import super.match_checks.{ static_bytes_field }
@@ -440,7 +441,7 @@ internal fn join_tuple_or_demand<region r>(read context: Context<region r>, mut 
                         (left.module_index, left_decl)
                     }
                     body.product_demand = present(ProductDemand.TupleExpr(target_mod, target_decl, take merged, span))
-                    throw unsupported(span)
+                    throw unsupported_reason(span, CheckReason.TupleDemand)
                 }
             }
         }

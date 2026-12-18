@@ -4,7 +4,7 @@ import nylon_foundation.{ Span }
 import nylon_syntax.{ NodeKind, Parsed, SyntaxNode }
 import nylon_types.{ EnumId }
 import super.super.super.interface_solving.interfaces
-import super.super.super.{ CheckError, CheckPhase, Context, Declarations, FunctionHeader, GenericBounds, GenericCapture, NominalType, GenericLocal, GenericLoop, GenericMoves, GenericSignature, GenericType, SourceModule, child, name, node, ProductDemand, scalar_type, source_file }
+import super.super.super.{ CheckError, CheckPhase, CheckReason, Context, Declarations, FunctionHeader, GenericBounds, GenericCapture, NominalType, GenericLocal, GenericLoop, GenericMoves, GenericSignature, GenericType, SourceModule, child, name, node, ProductDemand, scalar_type, source_file }
 import super.super.super.types.nominal_types.{ annotation_nominal, product_member }
 import super.super.super.declaration.declaration_syntax.{ contains_generic_parameter, parameter_annotation }
 import super.super.obligations.{ generic_obligations, has_resolved_obligations }
@@ -12,6 +12,36 @@ import super.super.specialization.substitution.{ generic_tuple_component }
 import super.body_helpers.{ require_generic_type }
 import super.generic_values.{ check_generic_value }
 import super.signatures.{ gt_scalar }
+
+fn generic_precheck_fallback(reason: CheckReason): bool {
+    if reason.is(CheckReason.Unsupported) || reason.is(CheckReason.GenericPrecheck) ||
+        reason.is(CheckReason.GenericArrayDemand) || reason.is(CheckReason.GenericOutcomeDemand) ||
+        reason.is(CheckReason.GenericProductDemand) || reason.is(CheckReason.GenericEnumerationDemand) ||
+        reason.is(CheckReason.GenericMethodDemand) || reason.is(CheckReason.GenericApplicationDemand) ||
+        reason.is(CheckReason.TupleDemand) || reason.is(CheckReason.GenericWitnessDemand) ||
+        reason.is(CheckReason.UnsupportedGenericArgument) || reason.is(CheckReason.UnsupportedGenericArray) ||
+        reason.is(CheckReason.UnsupportedGenericAssignment) || reason.is(CheckReason.UnsupportedGenericBinary) ||
+        reason.is(CheckReason.UnsupportedGenericBinding) || reason.is(CheckReason.UnsupportedGenericBody) ||
+        reason.is(CheckReason.UnsupportedGenericCall) || reason.is(CheckReason.UnsupportedGenericCallable) ||
+        reason.is(CheckReason.UnsupportedGenericCapture) || reason.is(CheckReason.UnsupportedGenericCast) ||
+        reason.is(CheckReason.UnsupportedGenericConstArray) || reason.is(CheckReason.UnsupportedGenericConstant) ||
+        reason.is(CheckReason.UnsupportedGenericConstructorField) || reason.is(CheckReason.UnsupportedGenericControlFlow) ||
+        reason.is(CheckReason.UnsupportedGenericEffectPayload) || reason.is(CheckReason.UnsupportedGenericEnumVariant) ||
+        reason.is(CheckReason.UnsupportedGenericFailure) || reason.is(CheckReason.UnsupportedGenericField) ||
+        reason.is(CheckReason.UnsupportedGenericFor) ||
+        reason.is(CheckReason.UnsupportedGenericIndex) || reason.is(CheckReason.UnsupportedGenericInterfaceArgument) ||
+        reason.is(CheckReason.UnsupportedGenericLetElse) ||
+        reason.is(CheckReason.UnsupportedGenericLoop) || reason.is(CheckReason.UnsupportedGenericMethod) ||
+        reason.is(CheckReason.UnsupportedGenericObligation) || reason.is(CheckReason.UnsupportedGenericOptional) ||
+        reason.is(CheckReason.UnsupportedGenericPattern) || reason.is(CheckReason.UnsupportedGenericPatternPayload) ||
+        reason.is(CheckReason.UnsupportedGenericProduct) || reason.is(CheckReason.UnsupportedGenericProjection) ||
+        reason.is(CheckReason.UnsupportedGenericRemap) || reason.is(CheckReason.UnsupportedGenericResult) ||
+        reason.is(CheckReason.UnsupportedGenericSliceArgument) || reason.is(CheckReason.UnsupportedGenericSliceElement) ||
+        reason.is(CheckReason.UnsupportedGenericTuple) || reason.is(CheckReason.UnsupportedGenericTypeArgument) ||
+        reason.is(CheckReason.UnsupportedGenericUnary) || reason.is(CheckReason.UnsupportedGenericValue) ||
+        reason.is(CheckReason.UnsupportedGenericView) { return true }
+    false
+}
 
 internal fn check_generic_body<region r>(read context: Context<region r>, read header: FunctionHeader, read signature: GenericSignature,
     read parameters: Map<List<u8>, usize>): ProductDemand? throws CheckError {
@@ -45,8 +75,7 @@ internal fn check_generic_body<region r>(read context: Context<region r>, read h
             if demand.is_present() { return take demand }
             // The generic pre-check covers only part of the language; a construct it cannot model yet
             // is still checked in full on each specialization, so it must not reject the program.
-            if error.reason.is(super.super.super.CheckReason.Unsupported) ||
-                error.reason.is(super.super.super.CheckReason.GenericPrecheck) { return none }
+            if generic_precheck_fallback(error.reason) { return none }
             throw error
         }
     }

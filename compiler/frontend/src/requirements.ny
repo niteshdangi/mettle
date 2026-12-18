@@ -1,9 +1,9 @@
 import core.text.{ Text }
 import nylon_foundation.Span
 import nylon_types.{ DataType, FieldType, Pointee, PointerAccess, Scalar, SliceBacking, SliceElement }
-import super.{ Body, CheckError, CheckPhase, ValueType }
+import super.{ Body, CheckError, CheckPhase, CheckReason, ValueType }
 import super.error_reporting.{ record_type_mismatch }
-import super.syntax_access.{ unsupported }
+import super.syntax_access.{ unsupported_reason }
 
 internal fn require_type(read store: nylon_types.TypeStore, mut body: Body, value: ValueType?, expected: ValueType, span: Span): Unit throws CheckError {
     let present(actual) = value else { return }
@@ -68,7 +68,7 @@ internal fn require_type(read store: nylon_types.TypeStore, mut body: Body, valu
         throw CheckError(CheckPhase.Type, span, "value does not match the expected Outcome type")
     }
     if let present(payload) = expected.optional(), body.integers.unify(actual, ValueType.from_data(store, store.copy_value_type(payload))) {
-        throw unsupported(span)
+        throw unsupported_reason(span, CheckReason.UnsupportedOptionalPayload)
     }
     if expected.optional().is_present() || actual.optional().is_present() {
         record_type_mismatch(mut body, expected, actual, span)
@@ -147,12 +147,12 @@ internal fn require_type(read store: nylon_types.TypeStore, mut body: Body, valu
     if let present(exp_scalar) = body.integers.known_or_default(expected), let present(got_scalar) = body.integers.known_or_default(actual) {
         record_type_mismatch(mut body, ValueType.Concrete(exp_scalar), ValueType.Concrete(got_scalar), span)
         let (message, reason) = match (exp_scalar, got_scalar) {
-            (Scalar.I32, Scalar.Bool) => ("expected i32, found bool", super.CheckReason.Legacy),
-            (Scalar.I32, Scalar.Unit) => ("expected i32, found Unit", super.CheckReason.Legacy),
-            (Scalar.Bool, Scalar.I32) => ("expected bool, found i32", super.CheckReason.Legacy),
-            (Scalar.Bool, Scalar.Unit) => ("expected bool, found Unit", super.CheckReason.Legacy),
-            (Scalar.Unit, Scalar.I32) => ("expected Unit, found i32", super.CheckReason.Legacy),
-            (Scalar.Unit, Scalar.Bool) => ("expected Unit, found bool", super.CheckReason.Legacy),
+            (Scalar.I32, Scalar.Bool) => ("expected i32, found bool", super.CheckReason.ScalarMismatch),
+            (Scalar.I32, Scalar.Unit) => ("expected i32, found Unit", super.CheckReason.ScalarMismatch),
+            (Scalar.Bool, Scalar.I32) => ("expected bool, found i32", super.CheckReason.ScalarMismatch),
+            (Scalar.Bool, Scalar.Unit) => ("expected bool, found Unit", super.CheckReason.ScalarMismatch),
+            (Scalar.Unit, Scalar.I32) => ("expected Unit, found i32", super.CheckReason.ScalarMismatch),
+            (Scalar.Unit, Scalar.Bool) => ("expected Unit, found bool", super.CheckReason.ScalarMismatch),
             _ => ("scalar type does not match the expected type", super.CheckReason.ScalarMismatch)
         }
         throw CheckError(CheckPhase.Type, span, message, reason)
@@ -181,14 +181,14 @@ internal fn value_field_type(read store: nylon_types.TypeStore, field: FieldType
     if let present((pointee, backing)) = store.field_slice_of(field) {
         return match backing {
             SliceBacking.Static => {
-                let Pointee.Scalar(Scalar.U8) = pointee else { throw unsupported(span) }
+                let Pointee.Scalar(Scalar.U8) = pointee else { throw unsupported_reason(span, CheckReason.UnsupportedSliceBacking) }
                 ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)
             },
             SliceBacking.Parameter(_) | SliceBacking.Anonymous => {
-                let present(element) = SliceElement.from_pointee(pointee) else { throw unsupported(span) }
+                let present(element) = SliceElement.from_pointee(pointee) else { throw unsupported_reason(span, CheckReason.UnsupportedSliceBacking) }
                 ValueType.TrackedSlice(element, SliceBacking.Anonymous)
             },
-            _ => throw unsupported(span)
+            _ => throw unsupported_reason(span, CheckReason.UnsupportedSliceBacking)
         }
     }
     let id = field.id()
@@ -207,7 +207,7 @@ internal fn value_field_type(read store: nylon_types.TypeStore, field: FieldType
         return match backing {
             SliceBacking.Static => ValueType.Text(SliceBacking.Static),
             SliceBacking.Anonymous | SliceBacking.Parameter(0usize) => ValueType.Text(SliceBacking.Anonymous),
-            _ => throw unsupported(span)
+            _ => throw unsupported_reason(span, CheckReason.UnsupportedTextBacking)
         }
     }
     if let present((element, backing)) = store.tracked_slice_of(dt) {

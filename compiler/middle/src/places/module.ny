@@ -198,6 +198,12 @@ pub parent fn storage_place<region r>(mut builder: Builder<region r>, read sourc
                 builder.emit_value(Operation.StaticAddress(StaticId(index)), builder.types.place(Pointee.Scalar(scalar), access), item.span)
                 break try builder.pop_value(item.span)
             },
+            present(Binding.StaticAggregate(index)) => {
+                let present(value) = value_type(mut builder.types, fact) else { throw LoweringError.Inconsistent(item.span) }
+                let present(place) = if writable { builder.types.as_place(value) } else { builder.types.as_read_place(value) } else { throw LoweringError.Inconsistent(item.span) }
+                builder.emit_value(Operation.StaticAddress(StaticId(index)), place, item.span)
+                break try builder.pop_value(item.span)
+            },
             present(Binding.Ext(15u8, 4u8, inner_id, _, _)) => {
                 let inner = try storage_place(mut builder, source, parsed, checked, expressions, signature, inner_id, writable)
                 let result = value_type(mut builder.types, fact)

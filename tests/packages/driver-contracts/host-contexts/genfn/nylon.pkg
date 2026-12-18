@@ -1,0 +1,7 @@
+name: "genfn"
+version: "0.1.0"
+features { target_only: [] }
+build { script: "build.ny" }
+macros {
+    make { source: "macros/make.ny", api: 1 }
+}

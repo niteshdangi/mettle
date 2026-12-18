@@ -3,7 +3,7 @@ import nylon_foundation.Span
 import nylon_syntax.{ NodeKind }
 import nylon_types.{ DataType, EffectPayload, Pointee, PointerAccess, Scalar, SliceBacking, SliceElement }
 import nylon_types.TypeIdentity
-import super.super.super.{ Body, CheckError, CheckPhase, Context, GenericArgument, GenericBounds, ProductState, ValueType, has_byte_tail, node, unsupported }
+import super.super.super.{ Body, CheckError, CheckPhase, CheckReason, Context, GenericArgument, GenericBounds, ProductState, ValueType, has_byte_tail, node, unsupported_reason }
 import super.super.super.types.nominal_types.{ read_product_type }
 import super.super.super.checking.store_support.{ copy_payload_to_store_id, store_scalar, value_type_to_store_id }
 import super.call_arguments.{ generic_call_argument }
@@ -43,12 +43,12 @@ pub parent fn generic_value_argument_mut(mut store: nylon_types.TypeStore, argum
 pub parent fn outcome_success_identity(read store: nylon_types.TypeStore, payload: EffectPayload, span: Span): GenericArgument throws CheckError {
     match payload {
         EffectPayload.Value(inner) =>
-            if let present(tid) = copy_payload_to_store_id(store, inner) { GenericArgument.Store(tid) } else { throw unsupported(span) },
+            if let present(tid) = copy_payload_to_store_id(store, inner) { GenericArgument.Store(tid) } else { throw unsupported_reason(span, CheckReason.UnsupportedGenericOutcome) },
         EffectPayload.Optional(inner) =>
-            if let present(dt) = store.find_optional_data(inner) { GenericArgument.Store(dt.id()) } else { throw unsupported(span) },
+            if let present(dt) = store.find_optional_data(inner) { GenericArgument.Store(dt.id()) } else { throw unsupported_reason(span, CheckReason.UnsupportedGenericOutcome) },
         EffectPayload.BorrowedBytes =>
-            if let present(id) = store.find_identity_slice(Pointee.Scalar(Scalar.U8)) { GenericArgument.Store(id.id()) } else { throw unsupported(span) },
-        EffectPayload.ByteSlicePointer(_) => throw unsupported(span)
+            if let present(id) = store.find_identity_slice(Pointee.Scalar(Scalar.U8)) { GenericArgument.Store(id.id()) } else { throw unsupported_reason(span, CheckReason.UnsupportedGenericOutcome) },
+        EffectPayload.ByteSlicePointer(_) => throw unsupported_reason(span, CheckReason.UnsupportedGenericOutcome)
     }
 }
 
@@ -131,7 +131,7 @@ internal fn specialized_body_result<region r>(read context: Context<region r>, d
         let candidate = DataType.Store(tid)
         // An application it cannot resolve comes back as a byte placeholder, which is no result.
         if !candidate.is_scalar(Scalar.U8) && !candidate.is_scalar(Scalar.Unit) &&
-            context.types.store.product_of(candidate).is_present() { return candidate }
+            (context.types.store.product_of(candidate).is_present() || context.types.store.enumeration_of(candidate).is_present()) { return candidate }
     }
     declared
 }

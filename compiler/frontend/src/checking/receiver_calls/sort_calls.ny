@@ -1,7 +1,7 @@
 import nylon_foundation.Span
 import nylon_syntax.{ NodeId, NodeKind, SyntaxNode }
 import nylon_types.{ DataType, Pointee, ProductId, Scalar, SliceElement }
-import super.super.super.{ Binding, CheckError, CheckPhase, Context, Body, Fact, FunctionId, GenericArgument, NominalType, ProductDemand, ValueType, child, declared_module, expression, name, node, require_type, ungroup, unsupported }
+import super.super.super.{ Binding, CheckError, CheckPhase, CheckReason, Context, Body, Fact, FunctionId, GenericArgument, NominalType, ProductDemand, ValueType, child, declared_module, expression, name, node, require_type, ungroup, unsupported_reason }
 import super.super.store_support.{ require_value_type, store_scalar, store_value_type }
 import super.super.super.types.nominal_types.{ product_pointee, signature_type }
 import super.{ ReceiverCall }
@@ -92,9 +92,9 @@ internal fn check_sort_call<region r>(read context: Context<region r>, mut body:
     }
     let inputs = node(parsed, child(parsed, closure, 0u32))
     let expected_params = if by_key { 1u32 } else { 2u32 }
-    if inputs.children.end - inputs.children.begin != expected_params { throw unsupported(inputs.span) }
+    if inputs.children.end - inputs.children.begin != expected_params { throw unsupported_reason(inputs.span, CheckReason.UnsupportedClosureShape) }
     let p0 = node(parsed, child(parsed, inputs, 0u32))
-    if p0.children.end - p0.children.begin != 2u32 { throw unsupported(p0.span) }
+    if p0.children.end - p0.children.begin != 2u32 { throw unsupported_reason(p0.span, CheckReason.UnsupportedClosureShape) }
     let elem_pt = if let present(pt) = known_elem {
         try validate_sort_param_annotation(context, p0, pt)
         pt
@@ -112,7 +112,7 @@ internal fn check_sort_call<region r>(read context: Context<region r>, mut body:
         Pointee.Product(p) => ValueType.ReadProduct(p),
         Pointee.Enumeration(e) => ValueType.Enumeration(e),
         Pointee.Store(tid) => store_value_type(context, tid),
-        _ => throw unsupported(closure.span)
+        _ => throw unsupported_reason(closure.span, CheckReason.UnsupportedSliceElement)
     }
     let closure_body = child(parsed, closure, 2u32)
     let mark = body.shadows.len()
@@ -122,7 +122,7 @@ internal fn check_sort_call<region r>(read context: Context<region r>, mut body:
     body.bind_local(take id0, super.super.super.Local(present(elem_vt), Binding.Local(slot_a), false))
     if !by_key {
         let p1 = node(parsed, child(parsed, inputs, 1u32))
-        if p1.children.end - p1.children.begin != 2u32 { throw unsupported(p1.span) }
+        if p1.children.end - p1.children.begin != 2u32 { throw unsupported_reason(p1.span, CheckReason.UnsupportedClosureShape) }
         try validate_sort_param_annotation(context, p1, elem_pt)
         let id1 = try name(bytes, parsed, node(parsed, child(parsed, p1, 0u32)))
         body.bind_local(take id1, super.super.super.Local(present(elem_vt), Binding.Local(slot_a + 1usize), false))
@@ -131,16 +131,16 @@ internal fn check_sort_call<region r>(read context: Context<region r>, mut body:
     if by_key {
         let ret_ann = node(parsed, child(parsed, closure, 1u32))
         let key_pt = try product_pointee(context.sources, context.declarations, context.mounts, context.libraries, context.owner.module_index, none, ret_ann)
-        let Pointee.Scalar(key_sc) = key_pt else { throw unsupported(ret_ann.span) }
+        let Pointee.Scalar(key_sc) = key_pt else { throw unsupported_reason(ret_ann.span, CheckReason.UnsupportedSortKey) }
         if cached { key_scalar = present(key_sc) }
         let exp_key = ValueType.Concrete(key_sc)
         let res_k = try expression(context, mut body, closure_body, reachable, false, false, present(exp_key))
         try require_value_type(context, mut body, res_k, exp_key, node(parsed, closure_body).span)
     } else {
-        let present(core_root) = context.libraries.get(b"core".to_vec()) else { throw unsupported(closure.span) }
-        let present(cmp_mod) = declared_module(context.sources, *core_root, b"cmp".to_vec()) else { throw unsupported(closure.span) }
-        let present(found_ord) = context.declarations[cmp_mod.index].type_names.get(b"Ordering".to_vec()) else { throw unsupported(closure.span) }
-        let NominalType.Enumeration(ord_id) = *found_ord else { throw unsupported(closure.span) }
+        let present(core_root) = context.libraries.get(b"core".to_vec()) else { throw unsupported_reason(closure.span, CheckReason.UnsupportedReceiverMethod) }
+        let present(cmp_mod) = declared_module(context.sources, *core_root, b"cmp".to_vec()) else { throw unsupported_reason(closure.span, CheckReason.UnsupportedReceiverMethod) }
+        let present(found_ord) = context.declarations[cmp_mod.index].type_names.get(b"Ordering".to_vec()) else { throw unsupported_reason(closure.span, CheckReason.UnsupportedReceiverMethod) }
+        let NominalType.Enumeration(ord_id) = *found_ord else { throw unsupported_reason(closure.span, CheckReason.UnsupportedReceiverMethod) }
         let ret_ann = node(parsed, child(parsed, closure, 1u32))
         let ret_matches = match capture product_pointee(context.sources, context.declarations, context.mounts, context.libraries, context.owner.module_index, none, ret_ann) {
             success(Pointee.Enumeration(ret_enum)) => ret_enum.is(ord_id),
@@ -181,15 +181,15 @@ pub parent fn check_retain_call<region r>(read context: Context<region r>, mut b
         throw CheckError(CheckPhase.Type, closure.span, "retain predicate must be a closure")
     }
     let inputs = node(parsed, child(parsed, closure, 0u32))
-    if inputs.children.end - inputs.children.begin != 1u32 { throw unsupported(inputs.span) }
+    if inputs.children.end - inputs.children.begin != 1u32 { throw unsupported_reason(inputs.span, CheckReason.UnsupportedClosureShape) }
     let p0 = node(parsed, child(parsed, inputs, 0u32))
-    if p0.children.begin == p0.children.end { throw unsupported(p0.span) }
+    if p0.children.begin == p0.children.end { throw unsupported_reason(p0.span, CheckReason.UnsupportedClosureShape) }
     let elem_vt = match elem_pt {
         Pointee.Scalar(s) => ValueType.Concrete(s),
         Pointee.Product(p) => if is_mut { ValueType.Product(p) } else { ValueType.ReadProduct(p) },
         Pointee.Enumeration(e) => ValueType.Enumeration(e),
         Pointee.Store(tid) => store_value_type(context, tid),
-        _ => throw unsupported(closure.span)
+        _ => throw unsupported_reason(closure.span, CheckReason.UnsupportedSliceElement)
     }
     let closure_body = child(parsed, closure, 2u32)
     let mark = body.shadows.len()
@@ -218,14 +218,14 @@ pub parent fn check_resize_with_call<region r>(read context: Context<region r>, 
         throw CheckError(CheckPhase.Type, closure.span, "resize_with generator must be a closure")
     }
     let inputs = node(parsed, child(parsed, closure, 0u32))
-    if inputs.children.begin != inputs.children.end { throw unsupported(inputs.span) }
+    if inputs.children.begin != inputs.children.end { throw unsupported_reason(inputs.span, CheckReason.UnsupportedClosureShape) }
     let present(push_decl) = context.declarations[product.module_index].inherent_methods.get((0u8, product.index, b"push".to_vec())) else {
         body.product_demand = present(ProductDemand.GenericMethod(product, b"push".to_vec(), callee_span))
-        throw unsupported(callee_span)
+        throw unsupported_reason(callee_span, CheckReason.GenericMethodDemand)
     }
     let present(push_idx) = context.declarations[push_decl.module_index].definition_ids[push_decl.index] else {
         body.product_demand = present(ProductDemand.GenericMethod(product, b"push".to_vec(), callee_span))
-        throw unsupported(callee_span)
+        throw unsupported_reason(callee_span, CheckReason.GenericMethodDemand)
     }
     let push_fn = FunctionId(push_decl.module_index, push_idx)
     let elem_vt = ValueType.from_data(context.types.store, context.types.store.pointee_value_type(elem_pt))
@@ -247,7 +247,7 @@ pub parent fn check_partition_call<region r>(read context: Context<region r>, mu
         SliceElement.Product(product) => (Pointee.Product(product), ValueType.ReadProduct(product)),
         SliceElement.Enumeration(id) => (Pointee.Enumeration(id), ValueType.Enumeration(id)),
         SliceElement.Store(tid) => (Pointee.Store(tid), store_value_type(context, tid)),
-        _ => { throw unsupported(arguments.span) }
+        _ => { throw unsupported_reason(arguments.span, CheckReason.UnsupportedSliceElement) }
     }
     let (parameter, predicate) = try partition_predicate(context, arguments, pointee)
     let mark = body.shadows.len()

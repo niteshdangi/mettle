@@ -1,8 +1,8 @@
 import alloc.vec.{ List }
 import nylon_syntax.{ NodeId, NodeKind, SyntaxNode }
 import nylon_types.{ DataType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeIdentity }
-import super.super.super.super.{ Binding, Body, CheckError, CheckPhase, Context, Fact, FunctionDeclaration, FunctionId, GenericArgument, InherentOwner, NominalType, ProductDemand, Specialization, SpecializationArguments, SpecializedEffect, ValueType }
-import super.super.super.super.{ call_argument, checked_fact, checked_place, child, constructor_target, declared_module, dependent_product_instance, expression, function_target, generated_constructor, has_generic_extension_member, inherent_method_declaration, loan_place, macro_reference_scope, module_target, name, node, primitive_scalar, scalar_witness_method, source_file, specialize_read_call, take_owned_place, ungroup, unsupported, value_field_type, visible_at, visible_nominal }
+import super.super.super.super.{ Binding, Body, CheckError, CheckPhase, CheckReason, Context, Fact, FunctionDeclaration, FunctionId, GenericArgument, InherentOwner, NominalType, ProductDemand, Specialization, SpecializationArguments, SpecializedEffect, ValueType }
+import super.super.super.super.{ call_argument, checked_fact, checked_place, child, constructor_target, declared_module, dependent_product_instance, expression, function_target, generated_constructor, has_generic_extension_member, inherent_method_declaration, loan_place, macro_reference_scope, module_target, name, node, primitive_scalar, scalar_witness_method, source_file, specialize_read_call, take_owned_place, ungroup, unsupported_reason, value_field_type, visible_at, visible_nominal }
 import super.super.super.super.types.nominal_types.{ annotation_nominal, product_member }
 import super.super.super.super.generics.materialization.extension_members.{ has_generic_enum_extension_member }
 import super.super.super.patterns.branch_joining.{ coerce_placeholder_value }
@@ -26,7 +26,10 @@ pub parent fn resolve_target_projection<region r>(read context: Context<region r
     let parsed = read context.source.syntax
     let scope = context.owner.module_index
     let base_id = child(parsed, callee, 0u32)
-    let base = node(parsed, base_id)
+    var base = node(parsed, base_id)
+    if base.kind.is(NodeKind.TypeGroup) && base.children.end - base.children.begin == 1u32 {
+        base = node(parsed, child(parsed, base, 0u32))
+    }
     let target = if base.kind.is(NodeKind.GenericApply) {
         // A generic enumeration base is materialized into enum_applications, not product_applications.
         if let present(enum_ref) = context.declarations[scope].enum_applications.get(base.span.begin) {
@@ -34,9 +37,22 @@ pub parent fn resolve_target_projection<region r>(read context: Context<region r
         } else {
             let present(product_ref) = context.declarations[scope].product_applications.get(base.span.begin) else {
                 body.product_demand = present(ProductDemand.GenericApplyProduct(scope, base_id, base.span))
-                throw unsupported(base.span)
+                throw unsupported_reason(base.span, CheckReason.UnsupportedCallMaterialization)
             }
             interfaces.Target.Product(*product_ref)
+        }
+    } else if base.kind.is(NodeKind.TypeProjection) {
+        let present(substitutions) = context.declarations[scope].member_substitutions.get(context.owner.index) else {
+            throw unsupported_reason(base.span, CheckReason.UnsupportedCallInterfaceTarget)
+        }
+        let present(pt) = super.super.super.super.interface_solving.interface_conformance.pattern_matching.pattern_projection_pointee(
+            context.types.store, context.sources, context.declarations, context.package_mounts, context.libraries,
+            scope, substitutions, base) else { throw unsupported_reason(base.span, CheckReason.UnsupportedCallInterfaceTarget) }
+        match pt {
+            Pointee.Product(p) => interfaces.Target.Product(p),
+            Pointee.Enumeration(e) => interfaces.Target.Enumeration(e),
+            Pointee.Scalar(s) => interfaces.Target.Scalar(s),
+            _ => { throw unsupported_reason(base.span, CheckReason.UnsupportedCallInterfaceTarget) }
         }
     } else if base.kind.is(NodeKind.Field) {
         let m_idx = try module_target(context, body, node(parsed, child(parsed, base, 0u32)), base.span)
@@ -44,24 +60,24 @@ pub parent fn resolve_target_projection<region r>(read context: Context<region r
         match try visible_nominal(context, m_idx, try name(bytes, parsed, id_node), base.span) {
             present(NominalType.Product(product)) => interfaces.Target.Product(product),
             present(NominalType.Enumeration(id)) => interfaces.Target.Enumeration(id),
-            _ => throw unsupported(base.span)
+            _ => throw unsupported_reason(base.span, CheckReason.UnsupportedCallInterfaceTarget)
         }
-    } else if !base.kind.is(NodeKind.Name) { throw unsupported(base.span) }
+    } else if !base.kind.is(NodeKind.Name) { throw unsupported_reason(base.span, CheckReason.UnsupportedCallShape) }
     else {
     let base_bytes = read bytes[base.span.begin as usize..base.span.end as usize]
     if base_bytes == b"Self" {
         if body.required_constant || context.owner.index >= context.declarations[scope].functions.len() {
-            throw unsupported(base.span)
+            throw unsupported_reason(base.span, CheckReason.UnsupportedCallInterfaceTarget)
         }
         let fn_params = read context.declarations[scope].functions[context.owner.index].parameters
-        if fn_params.is_empty() { throw unsupported(base.span) }
+        if fn_params.is_empty() { throw unsupported_reason(base.span, CheckReason.UnsupportedCallInterfaceTarget) }
         if let present((p, _)) = context.types.store.product_place(fn_params[0usize]) { interfaces.Target.Product(p) } else if let present((s, _)) = context.types.store.scalar_place(fn_params[0usize]) { interfaces.Target.Scalar(s) } else if let present((e, place_access)) = context.types.store.enumeration_place(fn_params[0usize]), let PointerAccess.Read = place_access { interfaces.Target.Enumeration(e) } else if let present(s) = fn_params[0usize].scalar() { interfaces.Target.Scalar(s) } else if let present(p) = context.types.store.product_of(fn_params[0usize]) { interfaces.Target.Product(p) } else if let present(e) = context.types.store.enumeration_of(fn_params[0usize]) { interfaces.Target.Enumeration(e)             } else if let present(p) = context.types.store.read_byte_product_of(fn_params[0usize]) { interfaces.Target.Product(p) } else {
             let tid = fn_params[0usize].id()
             let (inner, _, _) = store_unwrap_view(context, tid)
             if let present(p) = store_product_id(context, inner) { interfaces.Target.Product(p) }
             else if let present(s) = store_scalar(inner) { interfaces.Target.Scalar(s) }
             else if let present(e) = store_enum_id(context, inner) { interfaces.Target.Enumeration(e) }
-            else { throw unsupported(base.span) }
+            else { throw unsupported_reason(base.span, CheckReason.UnsupportedCallInterfaceTarget) }
         }
     } else if let present(subs) = context.declarations[scope].member_substitutions.get(context.owner.index),
         let present(ident) = subs.get(base_bytes.to_vec()) {
@@ -223,15 +239,15 @@ pub parent fn resolve_target_projection<region r>(read context: Context<region r
                             if let present(dp) = default_pid { interfaces.Target.Product(dp) }
                             else {
                                 body.product_demand = present(ProductDemand.DefaultProduct(scope, product, base.span))
-                                throw unsupported(base.span)
+                                throw unsupported_reason(base.span, CheckReason.UnsupportedCallMaterialization)
                             }
                         } else { interfaces.Target.Product(product) }
                     } else { interfaces.Target.Product(product) }
                 },
                 NominalType.Enumeration(enumeration) => interfaces.Target.Enumeration(enumeration),
-                _ => throw unsupported(base.span)
+                _ => throw unsupported_reason(base.span, CheckReason.UnsupportedCallInterfaceTarget)
             }
-        } else { throw unsupported(base.span) }
+        } else { throw unsupported_reason(base.span, CheckReason.UnsupportedCallInterfaceTarget) }
     }
     }
     let annotation = node(parsed, child(parsed, callee, 1u32))
@@ -253,7 +269,7 @@ pub parent fn resolve_target_projection<region r>(read context: Context<region r
                 context.declarations[scope].product_applications.get(arg_node.span.begin).is_none() &&
                 context.declarations[scope].enum_applications.get(arg_node.span.begin).is_none() {
                 body.product_demand = present(ProductDemand.GenericApplyProduct(scope, arg_id, arg_node.span))
-                throw unsupported(arg_node.span)
+                throw unsupported_reason(arg_node.span, CheckReason.UnsupportedCallMaterialization)
             }
         }
     }
@@ -315,7 +331,7 @@ pub parent fn resolve_target_projection<region r>(read context: Context<region r
                         } else if has_generic_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
                             context.libraries, p, method.as_slice().to_vec(), false) {
                             body.product_demand = present(ProductDemand.GenericMethod(p, method.as_slice().to_vec(), callee.span))
-                            throw unsupported(callee.span)
+                            throw unsupported_reason(callee.span, CheckReason.UnsupportedCallMaterialization)
                         } else { none }
                     } else if let interfaces.Target.Product(p) = target,
                         let success(_) = capture context.declarations[contract.module_index].interfaces.read_instance(contract.index, p, callee.span) {
@@ -325,7 +341,7 @@ pub parent fn resolve_target_projection<region r>(read context: Context<region r
                         } else if has_generic_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
                             context.libraries, p, method.as_slice().to_vec(), false) {
                             body.product_demand = present(ProductDemand.GenericMethod(p, method.as_slice().to_vec(), callee.span))
-                            throw unsupported(callee.span)
+                            throw unsupported_reason(callee.span, CheckReason.UnsupportedCallMaterialization)
                         } else { none }
                     } else { none }
                 }
@@ -380,6 +396,12 @@ pub parent fn resolve_target_projection<region r>(read context: Context<region r
     }
     let resolved_target = if let present(fn_id) = selected_target { fn_id }
     else if method.as_slice() == b"clone" && arguments.children.end - arguments.children.begin == 1u32 {
+        // Derive qualifies field calls so an inherent clone cannot stand in for the interface.
+        if annotation.kind.is(NodeKind.TypeName) &&
+            read bytes[annotation.span.begin as usize..annotation.span.end as usize] == b"core.clone.Clone" {
+            let (contract, supplied) = try contextual_interface_application(context, annotation)
+            let _ = try context.declarations[contract.module_index].interfaces.select(contract.index, target, take supplied, method, callee.span)
+        }
         let clone_fn = if let interfaces.Target.Product(p) = target {
             if let present(d) = context.declarations[p.module_index].inherent_methods.get((0u8, p.index, b"clone".to_vec())),
                 let present(fi) = context.declarations[d.module_index].definition_ids[d.index] {
@@ -387,7 +409,7 @@ pub parent fn resolve_target_projection<region r>(read context: Context<region r
             } else if has_generic_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
                 context.libraries, p, b"clone".to_vec(), false) {
                 body.product_demand = present(ProductDemand.GenericMethod(p, b"clone".to_vec(), callee.span))
-                throw unsupported(callee.span)
+                throw unsupported_reason(callee.span, CheckReason.UnsupportedCallMaterialization)
             } else { none }
         } else { none }
         if let present(fn_id) = clone_fn { fn_id }
@@ -476,7 +498,7 @@ pub parent fn resolve_target_generic_field<region r>(read context: Context<regio
     } else {
         let present(product_ref) = context.declarations[scope].product_applications.get(base_node.span.begin) else {
             body.product_demand = present(ProductDemand.GenericApplyProduct(scope, base_id, base_node.span))
-            throw unsupported(base_node.span)
+            throw unsupported_reason(base_node.span, CheckReason.UnsupportedCallMaterialization)
         }
         InherentOwner.Product(*product_ref)
     }
@@ -486,16 +508,16 @@ pub parent fn resolve_target_generic_field<region r>(read context: Context<regio
             if has_generic_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
                 context.libraries, product, method_name, false) {
                 body.product_demand = present(ProductDemand.GenericMethod(product, take method_name, callee.span))
-                throw unsupported(callee.span)
+                throw unsupported_reason(callee.span, CheckReason.UnsupportedCallMaterialization)
             }
         } else if let InherentOwner.Enumeration(enumeration) = method_owner {
             if has_generic_enum_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
                 context.libraries, enumeration, method_name) {
                 body.product_demand = present(ProductDemand.GenericEnumMethod(enumeration, take method_name, callee.span))
-                throw unsupported(callee.span)
+                throw unsupported_reason(callee.span, CheckReason.UnsupportedCallMaterialization)
             }
         }
-        throw unsupported(callee.span)
+        throw unsupported_reason(callee.span, CheckReason.UnsupportedCallMethod)
     }
     let present(index) = context.declarations[method.module_index].definition_ids[method.index] else {
         let header = read context.declarations[method.module_index].function_headers[method.index]
@@ -514,7 +536,7 @@ pub parent fn resolve_target_generic_field<region r>(read context: Context<regio
             body.record(id, Fact(value, none, none))
             return DirectCallTarget.Checked(value)
         }
-        throw unsupported(callee.span)
+        throw unsupported_reason(callee.span, CheckReason.UnsupportedCallMethod)
     }
     if body.required_constant && !is_const_function(context, method) {
         throw CheckError(CheckPhase.Constant, callee.span, "only const functions can be called in a constant expression")
@@ -567,7 +589,7 @@ pub parent fn resolve_target_default<region r>(read context: Context<region r>, 
         module_index = try module_target(context, body, node(parsed, child(parsed, callee, 0)), callee.span)
         identifier_node = node(parsed, child(parsed, callee, 1))
     } else if !callee.kind.is(NodeKind.Name) {
-        throw unsupported(callee.span)
+        throw unsupported_reason(callee.span, CheckReason.UnsupportedCallShape)
     }
     let identifier = try name(bytes, parsed, identifier_node)
     if callee.kind.is(NodeKind.Name) && context.resolve(body, identifier).is_present() {
@@ -611,7 +633,7 @@ pub parent fn resolve_target_default<region r>(read context: Context<region r>, 
         has_generic_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
             context.libraries, product, b"".to_vec(), true) {
         body.product_demand = present(ProductDemand.GenericConstructor(product, callee.span))
-        throw unsupported(callee.span)
+        throw unsupported_reason(callee.span, CheckReason.UnsupportedCallMaterialization)
     }
     var first_value: ValueType? = none
     var inferred_product: ProductId? = none
@@ -632,7 +654,7 @@ pub parent fn resolve_target_default<region r>(read context: Context<region r>, 
                             inferred_product = dependent_product_instance(context.declarations, target, identity)
                             if inferred_product.is_none() {
                                 body.product_demand = present(ProductDemand.UnaryDefault(target, identity, callee.span))
-                                throw unsupported(callee.span)
+                                throw unsupported_reason(callee.span, CheckReason.UnsupportedCallMaterialization)
                             }
                             break
                         }
@@ -656,17 +678,17 @@ pub parent fn resolve_target_default<region r>(read context: Context<region r>, 
                         } else {
                             first_value = try expression(context, mut body, argument, reachable, false, false, none)
                         }
-                        let present(value) = first_value else { throw unsupported(annotation.span) }
+                        let present(value) = first_value else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedCallOperand) }
                         let identity = if let ValueType.Integer(_) = value {
                             GenericArgument.Store(DataType.from_scalar(body.integers.known(value).or(Scalar.I32)).id())
                         } else {
-                            let present(found) = generic_arg_from_value(context, mut body, value) else { throw unsupported(callee.span) }
+                            let present(found) = generic_arg_from_value(context, mut body, value) else { throw unsupported_reason(callee.span, CheckReason.UnsupportedCallOperand) }
                             found
                         }
                         inferred_product = dependent_product_instance(context.declarations, target, identity)
                         if inferred_product.is_none() {
                             body.product_demand = present(ProductDemand.UnaryDefault(target, identity, callee.span))
-                            throw unsupported(callee.span)
+                            throw unsupported_reason(callee.span, CheckReason.UnsupportedCallMaterialization)
                         }
                     } else if annotation.kind.is(NodeKind.TypePointer) {
                         let pointee = node(source.syntax, child(source.syntax, annotation, 0u32)).span
@@ -678,7 +700,7 @@ pub parent fn resolve_target_default<region r>(read context: Context<region r>, 
                                 inferred_product = dependent_product_instance(context.declarations, target, identity)
                                 if inferred_product.is_none() {
                                     body.product_demand = present(ProductDemand.UnaryDefault(target, identity, callee.span))
-                                    throw unsupported(callee.span)
+                                    throw unsupported_reason(callee.span, CheckReason.UnsupportedCallMaterialization)
                                 }
                             } else if let present(ValueType.Store(tid)) = actual,
                                 let present((pt_tid, _)) = context.types.store.pointee_of(tid) {
@@ -686,7 +708,7 @@ pub parent fn resolve_target_default<region r>(read context: Context<region r>, 
                                 inferred_product = dependent_product_instance(context.declarations, target, identity)
                                 if inferred_product.is_none() {
                                     body.product_demand = present(ProductDemand.UnaryDefault(target, identity, callee.span))
-                                    throw unsupported(callee.span)
+                                    throw unsupported_reason(callee.span, CheckReason.UnsupportedCallMaterialization)
                                 }
                             }
                         }
@@ -705,7 +727,7 @@ pub parent fn resolve_target_default<region r>(read context: Context<region r>, 
                         inferred_product = dependent_product_instance(context.declarations, target, identity)
                         if inferred_product.is_none() {
                             body.product_demand = present(ProductDemand.UnaryDefault(target, identity, callee.span))
-                            throw unsupported(callee.span)
+                            throw unsupported_reason(callee.span, CheckReason.UnsupportedCallMaterialization)
                         }
                     }
                 }
@@ -869,7 +891,7 @@ pub parent fn resolve_target_default<region r>(read context: Context<region r>, 
                 }
                 if found_id.is_none() {
                     body.product_demand = present(ProductDemand.MultiGeneric(context.owner.module_index, target, take wanted, callee.span))
-                    throw unsupported(callee.span)
+                    throw unsupported_reason(callee.span, CheckReason.UnsupportedCallMaterialization)
                 }
                 found_id
             } else { nominal }
@@ -936,17 +958,17 @@ pub parent fn resolve_target_default<region r>(read context: Context<region r>, 
             var operand = ungroup(parsed, argument)
             let outer = node(parsed, operand)
             if outer.kind.is(NodeKind.Unary) { operand = ungroup(parsed, child(parsed, outer, 0u32)) }
-            let present(place) = try checked_place(context, mut body, operand) else { throw unsupported(span) }
-            if place.borrowed_field || !place.path.root.parameter || !place.path.fields.is_empty() { throw unsupported(span) }
+            let present(place) = try checked_place(context, mut body, operand) else { throw unsupported_reason(span, CheckReason.UnsupportedCallBacking) }
+            if place.borrowed_field || !place.path.root.parameter || !place.path.fields.is_empty() { throw unsupported_reason(span, CheckReason.UnsupportedCallBacking) }
             let param_idx = place.path.root.index
             if body.required_constant || context.owner.index >= context.declarations[context.owner.module_index].functions.len() {
-                throw unsupported(span)
+                throw unsupported_reason(span, CheckReason.UnsupportedCallBacking)
             }
             let parameter = context.declarations[context.owner.module_index].functions[context.owner.index].parameters[param_idx]
-            let present(writer_prod) = context.types.store.mut_product_place(parameter) else { throw unsupported(span) }
+            let present(writer_prod) = context.types.store.mut_product_place(parameter) else { throw unsupported_reason(span, CheckReason.UnsupportedCallBacking) }
             try loan_place(mut body, place, argument, operand, span, reachable && completes, LoanMode.Exclusive)
             let sink_scope = sink_id.module_index
-            let present(sw_decl_idx) = context.declarations[sink_scope].names.get(b"sink_write".to_vec()) else { throw unsupported(span) }
+            let present(sw_decl_idx) = context.declarations[sink_scope].names.get(b"sink_write".to_vec()) else { throw unsupported_reason(span, CheckReason.UnsupportedCallTarget) }
             let sw_decl = super.super.super.super.FunctionDeclaration(sink_scope, *sw_decl_idx)
             let err_ty = if let present(found_err) = context.declarations[sink_scope].type_names.get(b"Error".to_vec()),
                 let NominalType.Product(ep) = *found_err {
@@ -957,7 +979,7 @@ pub parent fn resolve_target_default<region r>(read context: Context<region r>, 
                 SpecializationArguments.Explicit(alloc.vec.from_array([GenericArgument.Store(context.types.store.product_data(writer_prod).id())]),
                     present(DataType.from_scalar(Scalar.Unit)), err_ty, none, none),
                 SpecializedEffect.ErasedWriteSink(sink_id, param_idx)))
-            let present(common) = backing.common(SliceBacking.Parameter(param_idx)) else { throw unsupported(span) }
+            let present(common) = backing.common(SliceBacking.Parameter(param_idx)) else { throw unsupported_reason(span, CheckReason.UnsupportedCallBacking) }
             backing = common
             continue
         }
@@ -967,19 +989,19 @@ pub parent fn resolve_target_default<region r>(read context: Context<region r>, 
             var operand = ungroup(parsed, argument)
             let outer = node(parsed, operand)
             if outer.kind.is(NodeKind.Unary) { operand = ungroup(parsed, child(parsed, outer, 0u32)) }
-            let present(place) = try checked_place(context, mut body, operand) else { throw unsupported(span) }
-            if place.borrowed_field { throw unsupported(span) }
+            let present(place) = try checked_place(context, mut body, operand) else { throw unsupported_reason(span, CheckReason.UnsupportedCallBacking) }
+            if place.borrowed_field { throw unsupported_reason(span, CheckReason.UnsupportedCallBacking) }
             let origin = if place.path.root.parameter {
                 if body.required_constant || context.owner.index >= context.declarations[context.owner.module_index].functions.len() {
-                    throw unsupported(span)
+                    throw unsupported_reason(span, CheckReason.UnsupportedCallBacking)
                 }
                 let parameter = context.declarations[context.owner.module_index].functions[context.owner.index].parameters[place.path.root.index]
-                let present(_) = context.types.store.mut_product_place(parameter) else { throw unsupported(span) }
+                let present(_) = context.types.store.mut_product_place(parameter) else { throw unsupported_reason(span, CheckReason.UnsupportedCallBacking) }
                 SliceBacking.Parameter(place.path.root.index)
             } else {
                 SliceBacking.Anonymous
             }
-            let present(common) = backing.common(origin) else { throw unsupported(span) }
+            let present(common) = backing.common(origin) else { throw unsupported_reason(span, CheckReason.UnsupportedCallBacking) }
             backing = common
             continue
         }
@@ -1005,7 +1027,7 @@ pub parent fn resolve_target_default<region r>(read context: Context<region r>, 
                     context.types.store.is_receiver_borrow(context.declarations[context.owner.module_index].functions[context.owner.index].parameters[index]) {
                     SliceBacking.Parameter(index)
                 } else { SliceBacking.Anonymous }
-                let present(common) = backing.common(origin) else { throw unsupported(span) }
+                let present(common) = backing.common(origin) else { throw unsupported_reason(span, CheckReason.UnsupportedCallBacking) }
                 backing = common
             }
             continue
@@ -1016,11 +1038,11 @@ pub parent fn resolve_target_default<region r>(read context: Context<region r>, 
                 present(ValueType.RegionProduct(nested, SliceBacking.Anonymous)))
             if let present(value) = actual {
                 if let ValueType.RegionProduct(found, origin) = value, found.is(nested) {
-                    let present(common) = backing.common(origin) else { throw unsupported(span) }
+                    let present(common) = backing.common(origin) else { throw unsupported_reason(span, CheckReason.UnsupportedCallBacking) }
                     backing = common
                 } else if let ValueType.Product(found) = value, found.is(nested) {
                     // An owned regional value (a specialized by-value parameter) carries no named backing.
-                    let present(common) = backing.common(SliceBacking.Anonymous) else { throw unsupported(span) }
+                    let present(common) = backing.common(SliceBacking.Anonymous) else { throw unsupported_reason(span, CheckReason.UnsupportedCallBacking) }
                     backing = common
                 } else { throw CheckError(CheckPhase.Type, span, "regional field requires the declared nominal product") }
             } else { completes = false }
@@ -1049,7 +1071,7 @@ pub parent fn resolve_target_default<region r>(read context: Context<region r>, 
             }
             if state.region_field.is_present(), let present((_, SliceBacking.Parameter(_))) = context.types.store.field_slice_of(field.field_type) {
                 if let present(value) = actual {
-                    let present((element, _)) = expected.slice() else { throw unsupported(span) }
+                    let present((element, _)) = expected.slice() else { throw unsupported_reason(span, CheckReason.UnsupportedCallOperand) }
                     let present((found, origin)) = value.slice() else {
                         throw CheckError(CheckPhase.Type, span, "expected a readonly slice")
                     }

@@ -1,5 +1,5 @@
 import alloc.vec.{ List, from_array }
-import nylon_backend_llvm.{ CallerSite, EmitError, LinkError, OverflowChecks, caller_spans, emit_error_message, emit_error_span, emit_ir, link_executable }
+import nylon_backend_llvm.{ CallerSite, EmitError, LinkError, OverflowChecks, caller_spans, emit_error_location, emit_error_message, emit_error_span, emit_ir, link_executable, target_named, target_triple }
 import nylon_foundation.Span
 import nylon_ir.{ Arithmetic, Block, Comparison, Edge, Enumeration, Function, FunctionId, Instruction, Module, Product,
     Operation, Program, Terminator, verify }
@@ -26,7 +26,8 @@ fn main(): i32 {
                 if let present(code) = status.code() { code }
                 else if let present(signal) = status.signal() { 128 + signal }
                 else { core.panic.panic("missing tool exit status") },
-            failure(LinkError.UnsupportedHost) => 3
+            failure(LinkError.UnsupportedHost) => 3,
+            failure(LinkError.UnsupportedTarget) => 3
         }
     }
     if args.len() != 3 { return 1 }
@@ -49,7 +50,189 @@ fn main(): i32 {
     if case.same(os_str_from_text("product-storage")) { return product_storage(checks) }
     if case.same(os_str_from_text("foreign-callback")) { return foreign_callback(checks) }
     if case.same(os_str_from_text("diagnostics")) { return diagnostics(checks) }
+    if case.same(os_str_from_text("target")) { return target_facts(checks) }
     1
+}
+
+fn target_facts(checks: OverflowChecks): i32 {
+    let target = target_named(target_triple()).or_panic()
+    assert(target.triple.as_bytes() == b"x86_64-unknown-linux-gnu" && target.pointer_bits == 64u32 && target.pointer_alignment == 8u64,
+        "hosted target identity or pointer facts changed")
+    assert(target.host_os.as_bytes() == b"linux" && target.host_arch.as_bytes() == b"x86_64",
+        "hosted target execution host changed")
+    assert(target.personality.as_bytes() == b"__gxx_personality_v0" && target.pointer_size() == 8u64 &&
+        target.fat_pointer_layout() == (16u64, 8u64) && target.witness_layout() == (24u64, 8u64),
+        "hosted runtime or pointer layout changed")
+    let aarch64 = target_named("aarch64-unknown-linux-gnu").or_panic()
+    assert(aarch64.is_aarch64() && aarch64.native() && !aarch64.is_hosted() &&
+        aarch64.pointer_bits == 64u32 && aarch64.pointer_alignment == 8u64 &&
+        aarch64.personality.as_bytes() == b"__gxx_personality_v0" &&
+        aarch64.supports_feature(b"neon") && !aarch64.supports_feature(b"sse2"),
+        "AArch64 target facts or baseline features changed")
+    assert(target_named("").is_none() && target_named("wasm32-unknown-unknown").is_none(),
+        "an unsupported target was accepted")
+    let apple = target_named("arm64-apple-macosx15.0").or_panic()
+    assert(!apple.native() && apple.is_aarch64(), "the Apple target must remain check-only")
+    var aarch64_store = nylon_types.TypeStore.for_target(aarch64)
+    let varargs = aarch64_store.structural(nylon_types.store.records.AggregateKind.VarArgs, List<nylon_types.TypeId>())
+    let layout = nylon_types.store.layout.object_layout(aarch64_store, varargs).or_panic()
+    assert(layout.size == 32u64 && layout.alignment == 8u64, "AArch64 variadic cursor layout changed")
+    var store = nylon_types.TypeStore.new()
+    assert(store.pointer_bits == target.pointer_bits && store.pointer_alignment == target.pointer_alignment,
+        "type store did not inherit target pointer layout")
+    let pointer = store.pointer_type(nylon_types.TypeId.u8(), nylon_types.store.records.ParameterMode.Mut)
+    let word = nylon_types.store.layout.object_layout(store, nylon_types.TypeId.usize()).or_panic()
+    let signed = nylon_types.store.layout.object_layout(store, nylon_types.TypeId.isize()).or_panic()
+    let place = nylon_types.store.layout.object_layout(store, pointer).or_panic()
+    assert(word.size == 8u64 && word.alignment == 8u64 && signed.size == 8u64 && signed.alignment == 8u64 &&
+        place.size == 8u64 && place.alignment == 8u64, "target pointer widths did not reach type layout")
+    let span = Span(1u32, 0u32, 1u32)
+    let entry = straight_line(List<Scalar>(), Scalar.I32, from_array([Instruction(Operation.Call(FunctionId(0usize, 1usize), List<usize>()), span)]), 0usize, span)
+    var boundary = straight_line(List<Scalar>(), Scalar.I32, from_array([Instruction(Operation.Integer(Scalar.I32, 0u128), span)]), 0usize, span)
+    boundary.c_symbol = present(nylon_types.CSymbol(b"target_boundary".to_vec(), false, false))
+    let input = Program(from_array([Module(from_array([take entry, take boundary]), List<Product?>(), List<Enumeration?>())]),
+        present(FunctionId(0usize, 0usize)), List<nylon_types.CallableSignature>(), List<nylon_ir.StaticArray>(),
+        List<nylon_ir.StaticStorage>(), List<nylon_types.ErasedShape>(), nylon_types.TypeStore.new())
+    let verified = (capture verify(take input)).or_panic()
+    let artifact = (capture emit_ir(verified, checks, List<List<u8>>(), List<CallerSite>())).or_panic()
+    assert(artifact.as_text().find("target triple = \"x86_64-unknown-linux-gnu\"").is_present(),
+        "emitted LLVM did not retain its target triple")
+    assert(artifact.as_text().find("personality ptr @__gxx_personality_v0").is_present() &&
+        artifact.as_text().find("declare i32 @__gxx_personality_v0(...)").is_present(),
+        "emitted LLVM did not use the hosted exception personality")
+    aarch64_assembly(checks)
+    aarch64_c_abi(checks)
+    c_homogeneous(checks, target_named("aarch64-unknown-linux-gnu").or_panic(), true, false)
+    c_homogeneous(checks, target_named("x86_64-unknown-linux-gnu").or_panic(), false, false)
+    c_homogeneous(checks, target_named("aarch64-unknown-linux-gnu").or_panic(), true, true)
+    c_homogeneous(checks, target_named("x86_64-unknown-linux-gnu").or_panic(), false, true)
+    fieldless_c_enum(checks)
+    0
+}
+
+fn aarch64_assembly(checks: OverflowChecks): Unit {
+    let span = Span(1u32, 0u32, 1u32)
+    let target = target_named("aarch64-unknown-linux-gnu").or_panic()
+    let general = nylon_types.AssemblyRegister.Aarch64General(255u8)
+    let assembly = nylon_ir.Assembly(from_array([
+        nylon_types.AssemblyPiece.Operand(nylon_types.AssemblyOperand.Output(0usize), b'w')
+    ]), from_array([(0usize, Scalar.I32, general, present(0usize))]),
+        from_array([(Scalar.I32, general)]), nylon_types.AssemblyOptions(true, true, true, true, false, false, false))
+    let function = straight_line(from_array([Scalar.I32]), Scalar.I32, from_array([
+        Instruction(Operation.Parameter(0usize), span),
+        Instruction(Operation.InlineAssembly(take assembly), span),
+        Instruction(Operation.AssemblyOutput(1usize, 0usize), span)
+    ]), 2usize, span)
+    let input = Program(from_array([Module(from_array([take function]), List<Product?>(), List<Enumeration?>())]),
+        none, List<nylon_types.CallableSignature>(), List<nylon_ir.StaticArray>(),
+        List<nylon_ir.StaticStorage>(), List<nylon_types.ErasedShape>(), nylon_types.TypeStore.for_target(target))
+    let verified = (capture verify(take input)).or_panic()
+    let artifact = (capture emit_ir(verified, checks, List<List<u8>>(), List<CallerSite>())).or_panic()
+    assert(artifact.as_text().find("target triple = \"aarch64-unknown-linux-gnu\"").is_present() &&
+        artifact.as_text().find("asm sideeffect").is_none() &&
+        artifact.as_text().find("inteldialect").is_none() && artifact.as_text().find("${0:w}").is_present() &&
+        artifact.as_text().find("~{flags}").is_none(), "AArch64 assembly emitted x86 constraints or dialect")
+}
+
+fn aarch64_c_abi(checks: OverflowChecks): Unit {
+    let span = Span(1u32, 0u32, 1u32)
+    let target = target_named("aarch64-unknown-linux-gnu").or_panic()
+    let id = ProductId(0usize, 0usize)
+    var store = nylon_types.TypeStore.for_target(target)
+    let ty = store.declare_product(b"LargeC".to_vec(), true)
+    var layout = nylon_types.store.records.ProductLayout.new()
+    layout.kind = nylon_types.store.records.LayoutKind.C
+    store.set_product_layout(ty, take layout)
+    let field = nylon_types.store.records.TypeField.named(b"field", nylon_types.TypeId.i64())
+    store.define_product(ty, from_array([field.duplicate(), field.duplicate(), field]))
+    store.register_native_product(id, ty)
+    let aggregate = store.product_data(id)
+    let fields = from_array([DataType.from_scalar(Scalar.I64), DataType.from_scalar(Scalar.I64), DataType.from_scalar(Scalar.I64)])
+    let product = Product(take fields, span, false, none, true, none)
+    let boundary = Function(from_array([DataType.from_scalar(Scalar.I8), aggregate, DataType.from_scalar(Scalar.I128)]),
+        aggregate, List<Block>(), span, InlineHint.Default, false, false,
+        present(nylon_types.CSymbol(b"aarch64_boundary".to_vec(), false, false)), none, none, List<nylon_ir.OwnedRoot>())
+    let input = Program(from_array([Module(from_array([take boundary]), from_array([present(take product)]), List<Enumeration?>())]),
+        none, List<nylon_types.CallableSignature>(), List<nylon_ir.StaticArray>(),
+        List<nylon_ir.StaticStorage>(), List<nylon_types.ErasedShape>(), take store)
+    let verified = (capture verify(take input)).or_panic()
+    let artifact = (capture emit_ir(verified, checks, List<List<u8>>(), List<CallerSite>())).or_panic()
+    assert(artifact.as_text().find("declare void @aarch64_boundary(ptr sret(%nylon.product.0.0) , i8 signext, ptr byval(%nylon.product.0.0), i128)").is_present(),
+        "AArch64 C aggregate or narrow/128-bit integer ABI changed")
+}
+
+fn c_homogeneous(checks: OverflowChecks, target: nylon_types.target.Target, direct: bool, vector: bool): Unit {
+    let span = Span(1u32, 0u32, 1u32)
+    let id = ProductId(0usize, 0usize)
+    var store = nylon_types.TypeStore.for_target(target)
+    let ty = store.declare_product(b"FloatC".to_vec(), true)
+    var layout = nylon_types.store.records.ProductLayout.new()
+    layout.kind = nylon_types.store.records.LayoutKind.C
+    store.set_product_layout(ty, take layout)
+    let member = if vector { store.vector_type(b"Vector".to_vec(), nylon_types.TypeId.f64(), 2u32, 16u32) } else { nylon_types.TypeId.f64() }
+    let field = nylon_types.store.records.TypeField.named(b"field", member)
+    store.define_product(ty, from_array([field.duplicate(), field.duplicate(), field]))
+    store.register_native_product(id, ty)
+    let aggregate = store.product_data(id)
+    let scalar = if vector { DataType.Store(member) } else { DataType.from_scalar(Scalar.F64) }
+    let fields = from_array([scalar, scalar, scalar])
+    let product = Product(take fields, span, false, none, true, none)
+    let boundary = Function(from_array([aggregate]), aggregate, List<Block>(), span, InlineHint.Default, false, false,
+        present(nylon_types.CSymbol(b"float_boundary".to_vec(), false, false)), none, none, List<nylon_ir.OwnedRoot>())
+    let input = Program(from_array([Module(from_array([take boundary]), from_array([present(take product)]), List<Enumeration?>())]),
+        none, List<nylon_types.CallableSignature>(), List<nylon_ir.StaticArray>(),
+        List<nylon_ir.StaticStorage>(), List<nylon_types.ErasedShape>(), take store)
+    let verified = (capture verify(take input)).or_panic()
+    let artifact = (capture emit_ir(verified, checks, List<List<u8>>(), List<CallerSite>())).or_panic()
+    if vector { assert(artifact.as_text().find("<2 x double>").is_present(), "homogeneous vector fields were not emitted as LLVM vectors") }
+    if direct {
+        assert(artifact.as_text().find("declare %nylon.product.0.0 @float_boundary(%nylon.product.0.0)").is_present() &&
+            artifact.as_text().find("sret").is_none() && artifact.as_text().find("byval").is_none(),
+            "AArch64 homogeneous floating-point aggregates must pass directly")
+    } else {
+        assert(artifact.as_text().find("declare void @float_boundary(ptr sret(%nylon.product.0.0) , ptr byval(%nylon.product.0.0))").is_present(),
+            "x86-64 homogeneous floating-point aggregates must remain indirect above 16 bytes")
+    }
+}
+
+fn fieldless_c_enum(checks: OverflowChecks): Unit {
+    let span = Span(1u32, 0u32, 1u32)
+    let id = nylon_types.EnumId(0usize, 0usize)
+    var store = nylon_types.TypeStore.new()
+    let ty = store.declare_product(b"FieldlessC".to_vec(), true, nylon_types.store.records.AggregateKind.Enumeration)
+    var layout = nylon_types.store.records.ProductLayout.new()
+    layout.kind = nylon_types.store.records.LayoutKind.C
+    store.set_product_layout(ty, take layout)
+    store.register_native_enumeration(id, ty)
+    let optional = store.optional_data(nylon_types.CopyPayload.ReadEnumeration(id))
+    let pointer = store.ensure_thin_pointer(nylon_types.ThinPointer(PointerAccess.Read, Pointee.Enumeration(id)))
+    var tags = alloc.hash_map.Set<u128>()
+    let _ = tags.insert(0u128)
+    let _ = tags.insert(1u128)
+    let variants = from_array([nylon_ir.VariantFields(1usize, List<DataType>()), nylon_ir.VariantFields(1usize, List<DataType>())])
+    let enumeration = Enumeration(nylon_types.EnumRepresentation.Native, take tags, take variants, true, span)
+    let entry = Function(List<DataType>(), DataType.from_scalar(Scalar.I32), from_array([
+        Block(List<DataType>(), from_array([
+            Instruction(Operation.ConstructVariant(id, 1usize, List<usize>()), span),
+            Instruction(Operation.EnumTest(id, 1u128, 0usize), span),
+            Instruction(Operation.Integer(Scalar.I32, 0u128), span)
+        ]), Terminator.BranchVariant(id, 1usize, 0usize, Edge(1usize, List<usize>()), Edge(2usize, List<usize>())), span),
+        Block(List<DataType>(), List<Instruction>(), Terminator.Return(2usize), span),
+        Block(List<DataType>(), List<Instruction>(), Terminator.Return(2usize), span)
+    ]), span, InlineHint.Default, false, false, none, none, none, List<nylon_ir.OwnedRoot>())
+    let conversion = Function(from_array([pointer]), optional, from_array([Block(List<DataType>(), from_array([
+        Instruction(Operation.Parameter(0usize), span),
+        Instruction(Operation.Ext(nylon_ir.ExtOp(26u8, 1u8, 0u8, Scalar.Unit, 0usize, 0usize, 0usize, 0usize, 0usize)), span)
+    ]), Terminator.Return(1usize), span)]), span, InlineHint.Default, false, false, none, none, none, List<nylon_ir.OwnedRoot>())
+    let input = Program(from_array([Module(from_array([take entry, take conversion]), List<Product?>(), from_array([present(take enumeration)]))]),
+        present(FunctionId(0usize, 0usize)), List<nylon_types.CallableSignature>(), List<nylon_ir.StaticArray>(),
+        List<nylon_ir.StaticStorage>(), List<nylon_types.ErasedShape>(), take store)
+    let verified = (capture verify(take input)).or_panic()
+    let artifact = (capture emit_ir(verified, checks, List<List<u8>>(), List<CallerSite>())).or_panic()
+    assert(artifact.as_text().find("%nylon.enum.0.0").is_none() &&
+        artifact.as_text().find("add i32 0, 1").is_present() &&
+        artifact.as_text().find("icmp eq i32").is_present() &&
+        artifact.as_text().find("getelementptr { i32, i32 }").is_present(), "fieldless C enum did not emit scalar tag operations or optional storage")
 }
 
 fn diagnostics(checks: OverflowChecks): i32 {
@@ -70,7 +253,56 @@ fn diagnostics(checks: OverflowChecks): i32 {
     assert(found.source == at.source && found.begin == at.begin && found.end == at.end, "emission lost the caller span")
     assert(emit_error_span(error).begin == at.begin && emit_error_message(error) == "cannot resolve caller location in the original source",
         "emission diagnostic lost its location or message")
+    let present(located) = emit_error_location(error) else { core.panic.panic("missing located backend error") }
+    assert(located.source == at.source && located.end == at.end, "located emission must retain the full source span")
+    let absent = EmitError.InvalidIrNoSource
+    assert(emit_error_location(absent).is_none() && !emit_error_span(absent).has_source(),
+        "a backend error without source must not claim source zero")
+    assert(emit_error_message(absent) == "cannot emit invalid verified IR as hosted LLVM IR",
+        "source-less backend failure must retain its diagnostic")
+    let invalid = EmitError.InvalidIr(at)
+    let present(invalid_at) = emit_error_location(invalid) else { core.panic.panic("missing invalid IR location") }
+    assert(invalid_at.source == at.source && invalid_at.begin == at.begin && invalid_at.end == at.end,
+        "invalid IR diagnostics must retain their explicit location")
+    erased_slot_diagnostic(false, checks)
+    erased_slot_diagnostic(true, checks)
     0
+}
+
+fn erased_slot_diagnostic(upcast: bool, checks: OverflowChecks): Unit {
+    let at = Span(7u32, 31u32, 38u32)
+    let elsewhere = Span(4u32, 8u32, 12u32)
+    var store = nylon_types.TypeStore.new()
+    let _ = store.register_native_erased(0usize)
+    let _ = store.register_native_erased(1usize)
+    let erased = store.erased_data(0usize)
+    let _ = store.tracked_slice(nylon_types.SliceElement.Byte, nylon_types.SliceBacking.Static)
+    var methods = List<nylon_types.ErasedMethod>()
+    methods.push(nylon_types.ErasedMethod(b"method".to_vec(), false, List<DataType>(), DataType.from_scalar(Scalar.I32),
+        List<u8>(), none))
+    var parents = List<usize>()
+    parents.push(1usize)
+    let shapes = from_array([
+        nylon_types.ErasedShape(b"Shape".to_vec(), take methods, take parents, List<u8>()),
+        nylon_types.ErasedShape(b"Parent".to_vec(), List<nylon_types.ErasedMethod>(), List<usize>(), List<u8>())
+    ])
+    var instructions = List<Instruction>()
+    instructions.push(Instruction(Operation.StaticView(b"".to_vec(), false), elsewhere))
+    instructions.push(Instruction(Operation.Ext(nylon_ir.ExtOp.make(3u8, erased, 0usize)), elsewhere))
+    if upcast { instructions.push(Instruction(Operation.ErasedUpcast(1usize, 0usize), at)) }
+    else { instructions.push(Instruction(Operation.ErasedCall(1usize, 0usize, List<usize>()), at)) }
+    instructions.push(Instruction(Operation.Integer(Scalar.I32, 0u128), elsewhere))
+    let function = straight_line(List<Scalar>(), Scalar.I32, take instructions, 3usize, elsewhere)
+    let input = Program(from_array([Module(from_array([take function]), List<Product?>(), List<Enumeration?>())]),
+        present(FunctionId(0usize, 0usize)), List<nylon_types.CallableSignature>(), List<nylon_ir.StaticArray>(),
+        List<nylon_ir.StaticStorage>(), take shapes, take store)
+    let verified = (capture verify(take input)).or_panic()
+    let failure(error) = take capture emit_ir(verified, checks, List<List<u8>>(), List<CallerSite>()) else {
+        core.panic.panic("accepted non-erased slot behind an erased alias")
+    }
+    let EmitError.InvalidIr(found) = error else { core.panic.panic("wrong erased slot diagnostic") }
+    assert(found.source == at.source && found.begin == at.begin && found.end == at.end,
+        "erased slot diagnostic must locate the dispatch instruction")
 }
 
 fn cross_module(): i32 { emit_cross_module(2147483647, -40, OverflowChecks.Off) }

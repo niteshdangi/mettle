@@ -3,7 +3,7 @@ import alloc.vec.{ List }
 import nylon_foundation.{ Span }
 import nylon_syntax.{ Kind, NodeId, NodeKind, SyntaxNode }
 import nylon_types.{ DataType, EffectPayload, Pointee, PointerAccess, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement }
-import super.super.super.{ CheckError, CheckPhase, ConstantType, Context, GenericArgument, GenericCapture, GenericMoves, GenericPayload, GenericSignature, GenericType, child, integer, merge_generic_slots, name, node, owned_product_value, ProductDemand, scalar_type, unsupported }
+import super.super.super.{ CheckError, CheckPhase, CheckReason, ConstantType, Context, GenericArgument, GenericCapture, GenericMoves, GenericPayload, GenericSignature, GenericType, child, integer, merge_generic_slots, name, node, owned_product_value, ProductDemand, scalar_type, unsupported_reason }
 import super.super.super.declaration.declaration_syntax.{ const_array_count, enumeration, generic_parameter }
 import super.super.super.resolution.name_lookup.{ constant_target, function_target, inside_module }
 import super.super.super.resolution.intrinsics.{ macro_reference_scope, operator_span }
@@ -18,6 +18,16 @@ import super.generic_patterns.{ check_generic_match, check_generic_present }
 import super.generic_projection.{ generic_place_root }
 import super.generic_statements.{ check_generic_assignment, check_generic_binary, check_generic_binding, check_generic_block, check_generic_condition, check_generic_conditions, check_generic_field, check_generic_for, check_generic_if, check_generic_index, check_generic_while }
 import super.signatures.{ gt_any_product, gt_enum, gt_is_bytes, gt_is_never, gt_is_text, gt_mut_product, gt_mut_scalar, gt_optional, gt_product, gt_read_product, gt_scalar }
+
+fn generic_array_element_taking<region r>(read context: Context<region r>, read signature: GenericSignature, value: GenericType): bool {
+    if let GenericType.Store(tid) = value {
+        if let present(slot) = context.types.store.generic_param_slot(tid) { return !signature.bounds[slot].copyable }
+        if let present(product) = gt_product(context.types.store, value) {
+            return !context.declarations[product.module_index].products[product.index].copyable
+        }
+    }
+    false
+}
 
 internal fn check_generic_value<region r>(read context: Context<region r>, read signature: GenericSignature,
     read parameters: Map<List<u8>, usize>, mut moved: GenericMoves, id: NodeId,
@@ -46,7 +56,7 @@ internal fn check_generic_value<region r>(read context: Context<region r>, read 
         NodeKind.While | NodeKind.Loop => try check_generic_while(context, signature, parameters, mut moved, item),
         NodeKind.For => try check_generic_for(context, signature, parameters, mut moved, item),
         NodeKind.Break | NodeKind.Continue => {
-            if item.children.begin != item.children.end { throw unsupported(item.span) }
+            if item.children.begin != item.children.end { throw unsupported_reason(item.span, CheckReason.UnsupportedGenericControlFlow) }
             try moved.loop_transfer(item.kind.is(NodeKind.Break), item.span)
             GenericType.Store(nylon_types.store.records.TypeId.never())
         },
@@ -66,6 +76,9 @@ internal fn check_generic_value<region r>(read context: Context<region r>, read 
             let first = try check_generic_value(context, signature, parameters, mut moved, first_node,
                 false, false, expected)
             if gt_is_never(first) { return first }
+            if generic_array_element_taking(context, signature, first) && node(parsed, ungroup(parsed, first_node)).kind.is(NodeKind.Name) {
+                let _ = try check_generic_value(context, signature, parameters, mut moved, first_node, false, true, expected)
+            }
             let elem_scalar = gt_scalar(first)
             for position in (item.children.begin + 1u32)..item.children.end {
                 let value = parsed.children[position as usize]
@@ -73,6 +86,9 @@ internal fn check_generic_value<region r>(read context: Context<region r>, read 
                     false, false, elem_scalar)
                 if gt_is_never(resolved) { return resolved }
                 try require_generic_type(context.types.store, resolved, first, node(parsed, value).span)
+                if generic_array_element_taking(context, signature, resolved) && node(parsed, ungroup(parsed, value)).kind.is(NodeKind.Name) {
+                    let _ = try check_generic_value(context, signature, parameters, mut moved, value, false, true, elem_scalar)
+                }
             }
             if let present(sc) = elem_scalar {
                 GenericType.FixedArray(nylon_types.ScalarArray(sc, count))
@@ -82,9 +98,12 @@ internal fn check_generic_value<region r>(read context: Context<region r>, read 
                     GenericType.Store(dt.id())
                 } else {
                     moved.product_demand = present(ProductDemand.StoredArray(element, count, item.span))
-                    throw unsupported(item.span)
+                    throw unsupported_reason(item.span, CheckReason.GenericArrayDemand)
                 }
             } else {
+                if let GenericType.Store(tid) = first, context.types.store.generic_param_slot(tid).is_present() {
+                    throw unsupported_reason(item.span, CheckReason.UnsupportedGenericArray)
+                }
                 first
             }
         },
@@ -94,16 +113,27 @@ internal fn check_generic_value<region r>(read context: Context<region r>, read 
             if gt_is_never(value) { return value }
             if let GenericType.Store(vtid) = value, let present(slot) = context.types.store.generic_param_slot(vtid) {
                 if !signature.bounds[slot].copyable {
-                    throw CheckError(CheckPhase.Ownership, item.span, "array repetition requires Copy element type")
+                    throw CheckError(CheckPhase.Ownership, item.span, "array repetition requires Copy elements")
                 }
-                throw unsupported(item.span)
+                throw unsupported_reason(item.span, CheckReason.UnsupportedGenericArray)
             }
             if let present(p) = gt_product(context.types.store, value),
                 !context.declarations[p.module_index].products[p.index].copyable {
-                throw CheckError(CheckPhase.Ownership, item.span, "array repetition requires Copy element type")
+                throw CheckError(CheckPhase.Ownership, item.span, "array repetition requires Copy elements")
             }
-            let present(scalar) = gt_scalar(value) else { throw unsupported(item.span) }
             let extent = node(parsed, child(parsed, item, 1u32))
+            let present(scalar) = gt_scalar(value) else {
+                if let present(p) = gt_product(context.types.store, value) {
+                    let count = try const_array_count(context, context.owner.module_index, extent)
+                    let element = context.types.store.product_data(p).id()
+                    if let present(dt) = context.types.store.find_array_type(element, count as u64) {
+                        return GenericType.Store(dt.id())
+                    }
+                    moved.product_demand = present(ProductDemand.StoredArray(element, count, item.span))
+                    throw unsupported_reason(item.span, CheckReason.GenericArrayDemand)
+                }
+                throw unsupported_reason(item.span, CheckReason.UnsupportedGenericArray)
+            }
             if let present(slot) = try generic_parameter(bytes, parsed, extent, signature.names),
                 signature.const_parameters.contains_key(slot) {
                 return GenericType.ConstArray(scalar, slot, 0u8)
@@ -125,7 +155,7 @@ internal fn check_generic_value<region r>(read context: Context<region r>, read 
                 gt_optional(context.types.store, signature.result).is_present() {
                 return signature.result
             }
-            throw unsupported(item.span)
+            throw unsupported_reason(item.span, CheckReason.UnsupportedGenericOptional)
         },
         NodeKind.Present => {
             try check_generic_present(context, signature, parameters, mut moved, item, tail)
@@ -151,8 +181,8 @@ internal fn check_generic_value<region r>(read context: Context<region r>, read 
             let target = try scalar_type(bytes, annotation)
             let value = try check_generic_value(context, signature, parameters, mut moved, operand, false, false)
             if gt_is_never(value) { return value }
-            let present(actual) = gt_scalar(value) else { throw unsupported(item.span) }
-            if target.integer_width() == 0u32 || actual.integer_width() == 0u32 { throw unsupported(item.span) }
+            let present(actual) = gt_scalar(value) else { throw unsupported_reason(item.span, CheckReason.UnsupportedGenericCast) }
+            if target.integer_width() == 0u32 || actual.integer_width() == 0u32 { throw unsupported_reason(item.span, CheckReason.UnsupportedGenericCast) }
             GenericType.Store(scalar_to_store(target))
         },
         NodeKind.Name => try check_generic_name(context, signature, parameters, mut moved, item, tail, taking),
@@ -164,7 +194,7 @@ internal fn check_generic_value<region r>(read context: Context<region r>, read 
                 try require_generic_type(context.types.store, GenericType.Store(nylon_types.store.records.TypeId.unit()), signature.result, item.span)
                 return GenericType.Store(nylon_types.store.records.TypeId.never())
             }
-            if count != 1u32 { throw unsupported(item.span) }
+            if count != 1u32 { throw unsupported_reason(item.span, CheckReason.UnsupportedGenericControlFlow) }
             let actual = try check_generic_value(context, signature, parameters, mut moved,
                 child(parsed, item, 0u32), true, false, expected)
             try require_generic_type(context.types.store, actual, signature.result, item.span)
@@ -191,7 +221,7 @@ internal fn check_generic_value<region r>(read context: Context<region r>, read 
         NodeKind.Match => try check_generic_match(context, signature, parameters, mut moved, item, tail, expected),
         NodeKind.Tuple => try check_generic_tuple(context, signature, parameters, mut moved, item, tail),
         NodeKind.Call => try check_generic_call(context, signature, parameters, mut moved, item, projecting, capturing),
-        _ => { throw unsupported(item.span) }
+        _ => { throw unsupported_reason(item.span, CheckReason.UnsupportedGenericValue) }
     }
 }
 
@@ -205,7 +235,7 @@ fn check_generic_effect_expression<region r>(read context: Context<region r>, re
     if item.kind.is(NodeKind.Capture) && call.kind.is(NodeKind.Block) && !signature.constant {
         return try check_generic_capture(context, signature, parameters, mut moved, call)
     }
-    if signature.constant || !call.kind.is(NodeKind.Call) { throw unsupported(item.span) }
+    if signature.constant || !call.kind.is(NodeKind.Call) { throw unsupported_reason(item.span, CheckReason.UnsupportedGenericCapture) }
     let callee = node(parsed, child(parsed, call, 0u32))
     if callee.kind.is(NodeKind.GenericApply) || callee.kind.is(NodeKind.Field) || callee.kind.is(NodeKind.Projection) {
         let outcome = try check_generic_value(context, signature, parameters, mut moved, operand, false, false,
@@ -213,11 +243,11 @@ fn check_generic_effect_expression<region r>(read context: Context<region r>, re
         return try finish_generic_effect(context.types.store, signature, mut moved, item, outcome)
     }
     if !callee.kind.is(NodeKind.Name) {
-        throw unsupported(callee.span)
+        throw unsupported_reason(callee.span, CheckReason.UnsupportedGenericCapture)
     }
     let spelling = try name(bytes, parsed, callee)
     if moved.find_local(spelling.as_slice()).is_present() || parameters.contains_key(spelling) {
-        throw unsupported(callee.span)
+        throw unsupported_reason(callee.span, CheckReason.UnsupportedGenericCallable)
     }
     let caller_module = context.owner.module_index
     let scope = macro_reference_scope(source, callee.span.begin).or(caller_module)
@@ -256,7 +286,7 @@ fn check_generic_name<region r>(read context: Context<region r>, read signature:
             return match context.constants[index].ty {
                 ConstantType.Scalar(scalar) => GenericType.Store(scalar_to_store(scalar)),
                 ConstantType.StaticText(_) => GenericType.Store(context.types.store.find_text_data(SliceBacking.Static).or_panic().id()),
-                _ => { throw unsupported(item.span) }
+                _ => { throw unsupported_reason(item.span, CheckReason.UnsupportedGenericConstant) }
             }
         }
         throw CheckError(CheckPhase.Name, item.span, "unresolved value in generic function")
@@ -272,7 +302,7 @@ fn check_generic_name<region r>(read context: Context<region r>, read signature:
     }
     if (if let GenericType.ReadInterface(_) = value_type { true } else if let GenericType.Store(vtid) = value_type { context.types.store.mut_generic_param_slot(vtid).is_present() } else { false }) ||
         gt_mut_product(context.types.store, value_type).is_present() {
-        throw unsupported(item.span)
+        throw unsupported_reason(item.span, CheckReason.UnsupportedGenericView)
     }
     if tail && !taking, let GenericType.Store(tid) = value_type,
         let present(parameter) = context.types.store.read_generic_param_slot(tid),
@@ -329,7 +359,7 @@ fn check_generic_unary<region r>(read context: Context<region r>, read signature
             let origin = moved.borrow_origin(root)
             return GenericType.BorrowedProduct(product, origin)
         }
-        throw unsupported(item.span)
+        throw unsupported_reason(item.span, CheckReason.UnsupportedGenericView)
     }
     if read bytes[op.begin as usize..op.end as usize] == b"mut" {
         let operand = ungroup(parsed, child(parsed, item, 0u32))
@@ -370,10 +400,10 @@ fn check_generic_unary<region r>(read context: Context<region r>, read signature
                 throw CheckError(CheckPhase.Ownership, item.span, "mut view requires a mutable place")
             }
         }
-        throw unsupported(item.span)
+        throw unsupported_reason(item.span, CheckReason.UnsupportedGenericView)
     }
     if read bytes[op.begin as usize..op.end as usize] != b"take" {
-        throw unsupported(item.span)
+        throw unsupported_reason(item.span, CheckReason.UnsupportedGenericUnary)
     }
     try check_generic_value(context, signature, parameters, mut moved, child(parsed, item, 0u32), false, true)
 }
@@ -382,7 +412,7 @@ fn check_generic_tuple<region r>(read context: Context<region r>, read signature
     read parameters: Map<List<u8>, usize>, mut moved: GenericMoves, item: SyntaxNode, tail: bool): GenericType throws CheckError {
     let parsed = read context.source.syntax
     if let GenericType.TupleResult(result) = signature.result {
-        if !tail || signature.constant { throw unsupported(item.span) }
+        if !tail || signature.constant { throw unsupported_reason(item.span, CheckReason.UnsupportedGenericTuple) }
         let tuple = node(parsed, result)
         let count = tuple.children.end - tuple.children.begin
         if item.children.end - item.children.begin != count {
@@ -396,17 +426,17 @@ fn check_generic_tuple<region r>(read context: Context<region r>, read signature
             let actual = try check_generic_value(context, signature, parameters, mut moved, operand, false,
                 false, scalar)
             if gt_is_never(actual) {
-                if index + 1u32 != count { throw unsupported(node(parsed, operand).span) }
+                if index + 1u32 != count { throw unsupported_reason(node(parsed, operand).span, CheckReason.UnsupportedGenericControlFlow) }
                 return actual
             }
             try require_generic_type(context.types.store, actual, required, node(parsed, operand).span)
         }
         return signature.result
     }
-    let present(product) = gt_product(context.types.store, signature.result) else { throw unsupported(item.span) }
+    let present(product) = gt_product(context.types.store, signature.result) else { throw unsupported_reason(item.span, CheckReason.UnsupportedGenericTuple) }
     let members = context.declarations[product.module_index].products[product.index].members.kind
     if !tail || signature.constant || (!members.is(NodeKind.TypeTuple) && !members.is(NodeKind.Tuple)) {
-        throw unsupported(item.span)
+        throw unsupported_reason(item.span, CheckReason.UnsupportedGenericTuple)
     }
     try check_generic_copy_fields(context, signature, parameters, mut moved, product, item, item.span)
     GenericType.Store(context.types.store.product_data(product).id())
@@ -424,7 +454,7 @@ pub parent fn concrete_dependent_product<region r>(read context: Context<region 
     template: ProductId, argument: GenericArgument, span: Span): GenericType throws CheckError {
     let present(product) = dependent_product_instance(context.declarations, template, argument) else {
         moved.product_demand = present(ProductDemand.UnaryDefault(template, argument, span))
-        throw unsupported(span)
+        throw unsupported_reason(span, CheckReason.GenericProductDemand)
     }
     GenericType.Store(context.types.store.product_data(product).id())
 }
@@ -437,7 +467,7 @@ pub parent fn remap_generic_type<region r>(read context: Context<region r>, mut 
             return try concrete_dependent_product(context, mut moved, template, argument, span)
         }
         if unchanged { return value }
-        throw unsupported(span)
+        throw unsupported_reason(span, CheckReason.UnsupportedGenericRemap)
     }
     match value {
         GenericType.Store(vtid) => {
@@ -458,20 +488,20 @@ pub parent fn remap_generic_type<region r>(read context: Context<region r>, mut 
                             GenericType.Store(context.types.store.find_backing_view(SliceBacking.Anonymous, SliceElement.Product(p)).or_panic().id())
                         } else if let present(e) = store_enum_id(context, tid) {
                             GenericType.Store(context.types.store.find_backing_view(SliceBacking.Anonymous, SliceElement.Enumeration(e)).or_panic().id())
-                        } else { throw unsupported(span) }
+                        } else { throw unsupported_reason(span, CheckReason.UnsupportedGenericRemap) }
                     },
-                    _ => { throw unsupported(span) }
+                    _ => { throw unsupported_reason(span, CheckReason.UnsupportedGenericRemap) }
                 }
             } else if context.types.store.is_symbolic_generic_type(vtid) {
-                if !unchanged { throw unsupported(span) }
+                if !unchanged { throw unsupported_reason(span, CheckReason.UnsupportedGenericRemap) }
                 value
             } else {
                 value
             }
         },
-        GenericType.TupleResult(_) => { throw unsupported(span) },
+        GenericType.TupleResult(_) => { throw unsupported_reason(span, CheckReason.UnsupportedGenericRemap) },
         _ => {
-            if !unchanged { throw unsupported(span) }
+            if !unchanged { throw unsupported_reason(span, CheckReason.UnsupportedGenericRemap) }
             value
         }
     }
@@ -483,13 +513,13 @@ pub parent fn generic_capture_payload<region r>(read context: Context<region r>,
     }
     if let present(product) = gt_product(context.types.store, value) {
         if !context.declarations[product.module_index].products[product.index].copyable ||
-            !context.layouts[product.module_index][product.index].value_eligible { throw unsupported(span) }
+            !context.layouts[product.module_index][product.index].value_eligible { throw unsupported_reason(span, CheckReason.UnsupportedGenericEffectPayload) }
     } else if let present(id) = gt_enum(context.types.store, value) {
         let enumeration = read context.declarations[id.module_index].enumerations[id.index]
-        if !enumeration.copyable || !enumeration.value_eligible { throw unsupported(span) }
+        if !enumeration.copyable || !enumeration.value_eligible { throw unsupported_reason(span, CheckReason.UnsupportedGenericEffectPayload) }
     }
-    let present(ty) = concrete_generic_type(context.types.store, value) else { throw unsupported(span) }
-    let present(payload) = context.types.store.effect_payload(ty) else { throw unsupported(span) }
+    let present(ty) = concrete_generic_type(context.types.store, value) else { throw unsupported_reason(span, CheckReason.UnsupportedGenericEffectPayload) }
+    let present(payload) = context.types.store.effect_payload(ty) else { throw unsupported_reason(span, CheckReason.UnsupportedGenericEffectPayload) }
     GenericPayload.Concrete(payload)
 }
 
@@ -499,7 +529,7 @@ pub parent fn check_generic_copy_fields<region r>(read context: Context<region r
     let parsed = read context.source.syntax
     let state = read context.layouts[product.module_index][product.index]
     if !state.value_eligible && !owned_product_value(context.types.store, context.declarations, context.layouts, product) {
-        throw unsupported(span)
+        throw unsupported_reason(span, CheckReason.UnsupportedGenericProduct)
     }
     if (arguments.children.end - arguments.children.begin) as usize != state.fields.len() {
         let message = if arguments.kind.is(NodeKind.Tuple) { "tuple element count does not match its type" }
@@ -521,7 +551,7 @@ pub parent fn check_generic_copy_fields<region r>(read context: Context<region r
             context.types.store.is_pointer(ftid) || context.types.store.is_thin_pointer(DataType.Store(ftid)) ||
             context.types.store.byte_slice_pointer_of(DataType.Store(ftid)).is_present() {
             (GenericType.Store(ftid), none)
-        } else { throw unsupported(span) }
+        } else { throw unsupported_reason(span, CheckReason.UnsupportedGenericProduct) }
         let actual = try check_generic_value(context, signature, parameters, mut moved, operand, false, false, scalar)
         try require_generic_type(context.types.store, actual, expected, span)
     }
@@ -529,7 +559,7 @@ pub parent fn check_generic_copy_fields<region r>(read context: Context<region r
 
 fn use_generic_binding(read store: nylon_types.TypeStore, mut slots: List<bool>, slot: usize, value: GenericType, owned: bool,
     taking: bool, copyable: bool, span: Span): GenericType throws CheckError {
-    if let GenericType.DirectCallback(_, _) = value { throw unsupported(span) }
+    if let GenericType.DirectCallback(_, _) = value { throw unsupported_reason(span, CheckReason.UnsupportedGenericCallable) }
     if slots[slot] { throw CheckError(CheckPhase.Ownership, span, "generic binding has already been moved") }
     if taking {
         if let GenericType.BorrowedProduct(_, _) | GenericType.BorrowedText(_) | GenericType.BorrowedBytes(_) | GenericType.ReadRefCell(_, _) | GenericType.RefCellParameter(_, _) = value {
@@ -574,11 +604,11 @@ internal fn generic_payload(read store: nylon_types.TypeStore, payload: EffectPa
             nylon_types.CopyPayload.Product(id) => GenericType.Store(store.product_data(id).id()),
             nylon_types.CopyPayload.Enumeration(id) => GenericType.Store(store.enumeration_data(id).id()),
             nylon_types.CopyPayload.Store(id) => GenericType.Store(id),
-            _ => { throw unsupported(span) }
+            _ => { throw unsupported_reason(span, CheckReason.UnsupportedGenericEffectPayload) }
         },
         EffectPayload.BorrowedBytes => GenericType.Store(store.find_tracked_slice(SliceElement.Byte, SliceBacking.Anonymous).or_panic().id()),
         EffectPayload.Optional(payload) => GenericType.Store(store.find_optional_data(payload).or_panic().id()),
-        _ => { throw unsupported(span) }
+        _ => { throw unsupported_reason(span, CheckReason.UnsupportedGenericEffectPayload) }
     }
 }
 
@@ -599,8 +629,8 @@ fn generic_block_payload(read store: nylon_types.TypeStore, value: GenericType, 
     if let GenericType.Store(vtid) = value, let present(slot) = store.generic_param_slot(vtid) {
         return GenericPayload.Parameter(slot)
     }
-    let present(ty) = concrete_generic_type(store, value) else { throw unsupported(span) }
-    let present(payload) = store.effect_payload(ty) else { throw unsupported(span) }
+    let present(ty) = concrete_generic_type(store, value) else { throw unsupported_reason(span, CheckReason.UnsupportedGenericEffectPayload) }
+    let present(payload) = store.effect_payload(ty) else { throw unsupported_reason(span, CheckReason.UnsupportedGenericEffectPayload) }
     GenericPayload.Concrete(payload)
 }
 

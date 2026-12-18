@@ -4,7 +4,8 @@ import alloc.vec.List
 import nylon_foundation.Span
 import nylon_ir.{ Function, FunctionId, Program, enumeration, product }
 import nylon_types.{ DataType, EnumId, Pointee, PointerAccess, ProductId, Scalar }
-import super.{ EmitError, append_data_type, append_definition, append_variant_type, append_format, append_function_result_type, append_native_parameters, append_product_type, append_store_type, foreign_boundary, is_never_type, is_unit_type, lookup_function }
+import nylon_types.target.hosted_target
+import super.{ EmitError, append_data_type, append_definition, append_variant_type, append_format, append_function_result_type, append_native_parameters, append_product_type, append_store_type, enum_scalar_storage, enum_tag, foreign_boundary, invalid_ir, is_never_type, is_unit_type, llvm_type, lookup_function }
 import super.calls.c_indirect_aggregate
 
 fn append_frame_type(mut out: String, id: FunctionId): Unit {
@@ -88,14 +89,14 @@ pub parent fn append_outcome_drop_helper(mut out: String, read program: Program,
     out.push_str("done:\n  ret void\n}\n\n")
 }
 
-fn append_tagged_root_drop(mut out: String, read program: Program, id: FunctionId, root: usize, ty: DataType): Unit {
+fn append_tagged_root_drop(mut out: String, read program: Program, id: FunctionId, root: usize, ty: DataType, span: Span): Unit throws EmitError {
     out.push_str("define internal void ")
     append_tagged_drop_address(mut out, id, root)
     out.push_str("(ptr %object, ptr %live, i32 %unwinding) uwtable {\nentry:\n")
     out.push_str("  %active = load i1, ptr %live\n  br i1 %active, label %dispatch, label %done\ndispatch:\n  store i1 false, ptr %live\n")
     if let present(payload) = program.types.optional_payload_of(ty) { append_optional_drop(mut out, program, payload, 0usize) }
     else if let present(outcome) = program.types.outcome_of(ty) { append_outcome_drop(mut out, program, outcome) }
-    else { core.panic.panic("missing verified tagged owner") }
+    else { throw invalid_ir(span) }
     out.push_str("done:\n  ret void\n}\n\n")
 }
 
@@ -163,14 +164,14 @@ pub parent fn variadic_cursor_root(read function: Function): usize? {
     none
 }
 
-pub parent fn append_owned_wrapper(mut out: String, read program: Program, id: FunctionId, read function: Function): Unit {
+pub parent fn append_owned_wrapper(mut out: String, read program: Program, id: FunctionId, read function: Function): Unit throws EmitError {
     let owner = id.module_index
     let index = id.index
     for root in 0usize..function.owned.len() {
         let ty = function.owned[root].value_type
         if nylon_ir.is_owned(program, ty),
             program.types.outcome_of(ty).is_present() || program.types.optional_payload_of(ty).is_present() {
-            append_tagged_root_drop(mut out, program, id, root, ty)
+            try append_tagged_root_drop(mut out, program, id, root, ty, function.span)
         }
     }
     append_frame_type(mut out, id)
@@ -185,12 +186,13 @@ pub parent fn append_owned_wrapper(mut out: String, read program: Program, id: F
     append_definition(mut out, program, id, function, false)
     out.push_str(") uwtable")
     if foreign_boundary(function) { out.push_str(" nounwind") }
-    out.push_str(" personality ptr @__gxx_personality_v0 {\nentry:\n  %frame = alloca ")
+    let personality = hosted_target().personality
+    append_format(mut out, f" personality ptr @{personality} {{\nentry:\n  %frame = alloca ")
     append_frame_type(mut out, id)
     out.push_str("\n")
     for parameter in 0usize..function.parameters.len() {
         let ty = function.parameters[parameter]
-        if c_indirect_aggregate(program, ty).is_none() { continue }
+        if function.c_symbol.is_none() || c_indirect_aggregate(program, ty).is_none() { continue }
         append_format(mut out, f"  %p{parameter} = load ")
         append_data_type(mut out, program, ty)
         append_format(mut out, f", ptr %p{parameter}.val\n")
@@ -316,7 +318,8 @@ pub parent fn append_enum_drop(mut out: String, read program: Program, id: EnumI
     let owner = id.module_index
     let index = id.index
     let ty = program.types.enumeration_data(id)
-    let present(item) = enumeration(program, id) else { throw EmitError.InvalidIr(span) }
+    let present(item) = enumeration(program, id) else { throw invalid_ir(span) }
+    let tag = llvm_type(enum_tag(program, id))
     for ordinal in 0usize..item.variants.len() {
         let variant = read item.variants[ordinal]
         for offset in 0usize..variant.types.len() {
@@ -338,7 +341,7 @@ pub parent fn append_enum_drop(mut out: String, read program: Program, id: EnumI
     out.push_str("define internal void ")
     append_drop_address(mut out, program, ty, false)
     out.push_str("(ptr %object, i32 %unwinding) uwtable {\nentry:\n")
-    if item.variants.is_empty() {
+    if item.variants.is_empty() || enum_scalar_storage(program, id) {
         out.push_str("  ret void\n}\n\n")
         return
     }
@@ -348,14 +351,15 @@ pub parent fn append_enum_drop(mut out: String, read program: Program, id: EnumI
     out.push_str("  ret void\n}\n\n")
     append_format(mut out, f"define internal void @nylon.drop.enum.steps.{owner}.{index}(ptr %context, i32 %unwinding) uwtable ")
     out.push_str("{\nentry:\n  %object = load ptr, ptr %context\n  %state = getelementptr { ptr, i32 }, ptr %context, i32 0, i32 1\n")
-    out.push_str("  %next = load i32, ptr %state\n  %tag = load i32, ptr %object\n  switch i32 %tag, label %done [\n")
+    append_format(mut out, f"  %next = load i32, ptr %state\n  %tag = load {tag}, ptr %object\n  switch {tag} %tag, label %done [\n")
     var active = List<usize>()
     for ordinal in 0usize..item.variants.len() {
         for ty in item.variants[ordinal].types.as_slice() {
             if nylon_ir.is_owned(program, ty) {
                 let variant = ordinal
                 active.push(variant)
-                append_format(mut out, f"    i32 {ordinal}, label %variant{ordinal}\n")
+                let bits = program.types.enum_discriminant(id, ordinal)
+                append_format(mut out, f"    {tag} {bits}, label %variant{ordinal}\n")
                 break
             }
         }
@@ -529,14 +533,14 @@ pub parent fn append_store_drop(mut out: String, read program: Program, id: nylo
         _ => {}
     }
     let present(stored) = nylon_types.store.layout.object_layout(program.types, id) else {
-        throw EmitError.InvalidIr(span)
+        throw invalid_ir(span)
     }
     if let nylon_types.store.records.AggregateKind.Array = record.kind {
         if !record.components.is_empty(), let present(count) = program.types.array_length(id), count > 0u64,
             nylon_ir.is_owned(program, DataType.Store(record.components[0usize])) {
             let elem = record.components[0usize]
             let present(el) = nylon_types.store.layout.object_layout(program.types, elem) else {
-                throw EmitError.InvalidIr(span)
+                throw invalid_ir(span)
             }
             let align = if el.alignment == 0u64 { 1u64 } else { el.alignment }
             let stride = ((el.size + align - 1u64) / align) * align

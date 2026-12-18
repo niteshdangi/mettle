@@ -6,7 +6,8 @@ import nylon_types.{ DataType, Pointee, Scalar }
 import super.super.super.checking.patterns.store_patterns.{ collect_tuple_pattern }
 import super.super.super.interface_solving.interfaces
 import super.super.super.interface_solving.interface_conformance.registration.{ require_interface_proof, require_text_interface_proof }
-import super.super.super.{ CheckError, CheckPhase, Context, FunctionDeclaration, GenericMoves, GenericPayload, GenericSignature, GenericType, ValueType, child, name, node, source_file, unsupported }
+import super.super.super.{ CheckError, CheckPhase, CheckReason, Context, FunctionDeclaration, GenericMoves, GenericPayload, GenericSignature, GenericType, ValueType, child, name, node, source_file }
+import super.super.super.syntax_access.unsupported_reason
 import super.super.super.resolution.intrinsics.{ operator_span }
 import super.super.specialization.substitution.{ concrete_generic_type }
 import super.super.super.checking.places.{ ungroup }
@@ -20,8 +21,8 @@ pub parent fn check_bare_call<region r>(read context: Context<region r>, read si
     read parameters: Map<List<u8>, usize>, mut moved: GenericMoves, target: FunctionDeclaration,
     arguments: SyntaxNode, span: Span, effect: bool, receiver_root: usize? = none): GenericType throws CheckError {
     let declaration = read context.declarations[target.module_index].function_headers[target.index]
-    let present(callee) = declaration.generics.as_view() else { throw unsupported(span) }
-    if !callee.implicit_read { throw unsupported(span) }
+    let present(callee) = declaration.generics.as_view() else { throw unsupported_reason(span, CheckReason.UnsupportedGenericCall) }
+    if !callee.implicit_read { throw unsupported_reason(span, CheckReason.UnsupportedGenericCall) }
     try require_call_safety(declaration.unsafe_call, moved.unsafe_context, span)
     let source = source_file(context.sources, target.module_index)
     let parsed = read context.source.syntax
@@ -46,11 +47,11 @@ pub parent fn check_bare_call<region r>(read context: Context<region r>, read si
         let at = node(parsed, argument).span
         let required = callee.parameters[position]
         if let GenericType.ReadInterface(bound) = required {
-            let present(operation) = formal.operation else { throw unsupported(at) }
+            let present(operation) = formal.operation else { throw unsupported_reason(at, CheckReason.UnsupportedGenericInterfaceArgument) }
             let mode = source.syntax.tokens[operation as usize].span
             let spelling = read source.bytes.as_slice()[mode.begin as usize..mode.end as usize]
             let exclusive = spelling == b"mut"
-            if spelling != b"read" && !exclusive { throw unsupported(at) }
+            if spelling != b"read" && !exclusive { throw unsupported_reason(at, CheckReason.UnsupportedGenericInterfaceArgument) }
             var operand = ungroup(parsed, argument)
             let outer = node(parsed, operand)
             if outer.kind.is(NodeKind.Unary) {
@@ -61,7 +62,7 @@ pub parent fn check_bare_call<region r>(read context: Context<region r>, read si
             }
             let actual = node(parsed, operand)
             if !actual.kind.is(NodeKind.Name) {
-                if exclusive { throw unsupported(at) }
+                if exclusive { throw unsupported_reason(at, CheckReason.UnsupportedGenericInterfaceArgument) }
                 let value = try check_generic_value(context, signature, parameters, mut moved, operand, false, false, none, true)
                 if gt_is_never(value) { return value }
                 if gt_is_text(context.types.store, value) || (if let GenericType.BorrowedText(_) = value { true } else { false }) {
@@ -72,7 +73,7 @@ pub parent fn check_bare_call<region r>(read context: Context<region r>, read si
                     }
                     continue
                 }
-                throw unsupported(at)
+                throw unsupported_reason(at, CheckReason.UnsupportedGenericInterfaceArgument)
             }
             let binding = try name(bytes, parsed, actual)
             if let present(index) = moved.find_local(binding.as_slice()) {
@@ -89,7 +90,7 @@ pub parent fn check_bare_call<region r>(read context: Context<region r>, read si
                     }
                     try moved.require_exclusive_view(root, at)
                 }
-                let present(product) = gt_any_product(context.types.store, value) else { throw unsupported(at) }
+                let present(product) = gt_any_product(context.types.store, value) else { throw unsupported_reason(at, CheckReason.UnsupportedGenericInterfaceArgument) }
                 if let GenericType.BorrowedProduct(_, origin) = value {
                     for source in moved.origins[origin].as_slice() {
                         try record_interface_loan(mut loans, source, false, at)
@@ -100,13 +101,13 @@ pub parent fn check_bare_call<region r>(read context: Context<region r>, read si
                 try record_interface_loan(mut loans, root, exclusive, at)
                 continue
             }
-            let present(found) = parameters.get(binding) else { throw unsupported(at) }
+            let present(found) = parameters.get(binding) else { throw unsupported_reason(at, CheckReason.UnsupportedGenericInterfaceArgument) }
             let slot = *found
             if moved.slots[slot] { throw CheckError(CheckPhase.Ownership, at, "generic binding has already been moved") }
             if let GenericType.Store(tid) = signature.parameters[slot] {
                 let dt = DataType.Store(tid)
                 if exclusive {
-                    let present(op) = node(parsed, caller.parameters[slot]).operation else { throw unsupported(at) }
+                    let present(op) = node(parsed, caller.parameters[slot]).operation else { throw unsupported_reason(at, CheckReason.UnsupportedGenericInterfaceArgument) }
                     let mode = parsed.tokens[op as usize].span
                     if read bytes[mode.begin as usize..mode.end as usize] != b"mut" {
                         throw CheckError(CheckPhase.Ownership, at, "mutable interface forwarding requires a mutable parameter")
@@ -123,7 +124,7 @@ pub parent fn check_bare_call<region r>(read context: Context<region r>, read si
                     continue
                 }
                 if context.types.store.is_text_data(dt) {
-                    if exclusive { throw unsupported(at) }
+                    if exclusive { throw unsupported_reason(at, CheckReason.UnsupportedGenericInterfaceArgument) }
                     try require_text_interface_proof(context.sources, context.declarations, context.package_mounts, context.libraries, bound, at)
                     try record_interface_loan(mut loans, slot, exclusive, at)
                     continue
@@ -140,14 +141,14 @@ pub parent fn check_bare_call<region r>(read context: Context<region r>, read si
                     try record_interface_loan(mut loans, slot, exclusive, at)
                     continue
                 }
-                throw unsupported(at)
+                throw unsupported_reason(at, CheckReason.UnsupportedGenericInterfaceArgument)
             }
-            let GenericType.ReadInterface(actual_bound) = signature.parameters[slot] else { throw unsupported(at) }
+            let GenericType.ReadInterface(actual_bound) = signature.parameters[slot] else { throw unsupported_reason(at, CheckReason.UnsupportedGenericInterfaceArgument) }
             if actual_bound.module_index != bound.module_index || actual_bound.index != bound.index {
                 throw CheckError(CheckPhase.Type, at, "interface argument does not satisfy the required bound")
             }
             if exclusive {
-                let present(op) = node(parsed, caller.parameters[slot]).operation else { throw unsupported(at) }
+                let present(op) = node(parsed, caller.parameters[slot]).operation else { throw unsupported_reason(at, CheckReason.UnsupportedGenericInterfaceArgument) }
                 let mode = parsed.tokens[op as usize].span
                 if read bytes[mode.begin as usize..mode.end as usize] != b"mut" {
                     throw CheckError(CheckPhase.Ownership, at, "mutable interface forwarding requires a mutable parameter")
@@ -191,11 +192,11 @@ pub parent fn check_bare_call<region r>(read context: Context<region r>, read si
     let present(error) = callee.error else {
         throw CheckError(CheckPhase.Effects, span, "try/capture requires a typed throwing expression")
     }
-    let present(output) = concrete_generic_type(context.types.store, callee.result) else { throw unsupported(span) }
-    let present(problem) = concrete_generic_type(context.types.store, error) else { throw unsupported(span) }
-    if context.types.store.is_receiver_borrow(output) || context.types.store.is_receiver_borrow(problem) { throw unsupported(span) }
-    let present(ok) = context.types.store.effect_payload(output) else { throw unsupported(span) }
-    let present(err) = context.types.store.effect_payload(problem) else { throw unsupported(span) }
+    let present(output) = concrete_generic_type(context.types.store, callee.result) else { throw unsupported_reason(span, CheckReason.UnsupportedGenericResult) }
+    let present(problem) = concrete_generic_type(context.types.store, error) else { throw unsupported_reason(span, CheckReason.UnsupportedGenericFailure) }
+    if context.types.store.is_receiver_borrow(output) || context.types.store.is_receiver_borrow(problem) { throw unsupported_reason(span, CheckReason.UnsupportedGenericCapture) }
+    let present(ok) = context.types.store.effect_payload(output) else { throw unsupported_reason(span, CheckReason.UnsupportedGenericCapture) }
+    let present(err) = context.types.store.effect_payload(problem) else { throw unsupported_reason(span, CheckReason.UnsupportedGenericFailure) }
     GenericType.CapturedOutcome(GenericPayload.Concrete(ok), GenericPayload.Concrete(err))
 }
 
@@ -214,9 +215,9 @@ pub parent fn bind_generic_pattern<region r>(read context: Context<region r>, mu
         moved.bind(try name(context.source.bytes.as_slice(), parsed, pattern), value)
         return
     }
-    if !pattern.kind.is(NodeKind.PatternTuple) { throw unsupported(pattern.span) }
+    if !pattern.kind.is(NodeKind.PatternTuple) { throw unsupported_reason(pattern.span, CheckReason.UnsupportedGenericPattern) }
     let present(product) = gt_product(context.types.store, value) else {
-        if let GenericType.Store(vtid) = value, context.types.store.generic_param_slot(vtid).is_present() { throw unsupported(pattern.span) }
+        if let GenericType.Store(vtid) = value, context.types.store.generic_param_slot(vtid).is_present() { throw unsupported_reason(pattern.span, CheckReason.UnsupportedGenericPattern) }
         throw CheckError(CheckPhase.Type, pattern.span, "tuple pattern requires a tuple value")
     }
     var entries = List<(NodeId, ValueType)>()
@@ -229,7 +230,7 @@ pub parent fn bind_generic_pattern<region r>(read context: Context<region r>, mu
             ValueType.Concrete(scalar) => GenericType.Store(scalar_to_store(scalar)),
             ValueType.Product(product) => GenericType.Store(context.types.store.product_data(product).id()),
             ValueType.Enumeration(id) => GenericType.Store(context.types.store.enumeration_data(id).id()),
-            _ => { throw unsupported(leaf.span) }
+            _ => { throw unsupported_reason(leaf.span, CheckReason.UnsupportedGenericPattern) }
         }
         moved.bind(try name(context.source.bytes.as_slice(), parsed, leaf), ty)
     }

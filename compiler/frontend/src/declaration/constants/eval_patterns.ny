@@ -8,13 +8,19 @@ import super.eval_values.{ clone_eval }
 import super.super.super.resolution.intrinsics.operator_span
 import super.arithmetic.signed_number
 
-pub parent fn bind_eval_pattern(read source: SourceFile, pat_id: NodeId, read value: EvalValue, mut env: List<(List<u8>, EvalValue)>): Unit throws CheckError {
+pub parent fn bind_eval_pattern(read sources: List<SourceModule>, read source: SourceFile, module_index: usize,
+    pat_id: NodeId, read value: EvalValue, mut env: List<(List<u8>, EvalValue)>): Unit throws CheckError {
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
     let pat = node(parsed, pat_id)
     if pat.kind.is(NodeKind.PatternWildcard) { return }
     if pat.kind.is(NodeKind.Name) {
         env.push((try name(bytes, parsed, pat), clone_eval(value)))
+        return
+    }
+    if pat.kind.is(NodeKind.PatternAt) {
+        try bind_eval_pattern(sources, source, module_index, child(parsed, pat, 1u32), value, mut env)
+        env.push((try name(bytes, parsed, node(parsed, child(parsed, pat, 0u32))), clone_eval(value)))
         return
     }
     if pat.kind.is(NodeKind.PatternTuple) {
@@ -26,7 +32,13 @@ pub parent fn bind_eval_pattern(read source: SourceFile, pat_id: NodeId, read va
         let n = (pat.children.end - pat.children.begin) as usize
         if n != fields.len() { throw CheckError(CheckPhase.Type, pat.span, "tuple pattern arity does not match") }
         for i in 0usize..n {
-            try bind_eval_pattern(source, child(parsed, pat, i as u32), read fields[i], mut env)
+            try bind_eval_pattern(sources, source, module_index, child(parsed, pat, i as u32), read fields[i], mut env)
+        }
+        return
+    }
+    if pat.kind.is(NodeKind.PatternArray) {
+        if !(try match_eval_pattern(sources, source, module_index, pat_id, value, mut env)) {
+            throw CheckError(CheckPhase.Type, pat.span, "array pattern does not match")
         }
         return
     }
@@ -42,6 +54,17 @@ pub parent fn match_eval_pattern(read sources: List<SourceModule>, read source: 
     if pat.kind.is(NodeKind.Name) {
         env.push((try name(bytes, parsed, pat), clone_eval(value)))
         return true
+    }
+    if pat.kind.is(NodeKind.PatternArray) {
+        match value {
+            EvalValue.Array(fields) => { return try match_array_pattern(sources, source, module_index, pat_id, fields.as_slice(), false, mut env) },
+            EvalValue.Bytes(fields) => {
+                var values = List<EvalValue>()
+                for field in fields.as_slice() { values.push(EvalValue.Bits(Scalar.U8, field as u128)) }
+                return try match_array_pattern(sources, source, module_index, pat_id, values.as_slice(), true, mut env)
+            },
+            _ => { return false }
+        }
     }
     if pat.kind.is(NodeKind.PatternAt) {
         let identifier = child(parsed, pat, 0u32)
@@ -212,6 +235,68 @@ pub parent fn match_eval_pattern(read sources: List<SourceModule>, read source: 
         return try match_literal_node(sources, source, inner, value)
     }
     try match_literal_node(sources, source, pat_id, value)
+}
+
+fn match_array_pattern(read sources: List<SourceModule>, read source: SourceFile, module_index: usize, pat_id: NodeId,
+    read fields: [EvalValue], bytes: bool, mut env: List<(List<u8>, EvalValue)>): bool throws CheckError {
+    let parsed = read source.syntax
+    let spelling = source.bytes.as_slice()
+    let pattern = node(parsed, pat_id)
+    let count = (pattern.children.end - pattern.children.begin) as usize
+    var rest: usize? = none
+    for index in 0usize..count {
+        let child_node = node(parsed, child(parsed, pattern, index as u32))
+        let is_rest = if child_node.kind.is(NodeKind.PatternAt) && child_node.children.end - child_node.children.begin == 2u32 {
+            node(parsed, child(parsed, child_node, 1u32)).kind.is(NodeKind.PatternRest)
+        } else { child_node.kind.is(NodeKind.PatternRest) }
+        if is_rest {
+            if rest.is_present() { throw CheckError(CheckPhase.Type, child_node.span, "a slice pattern has only one rest") }
+            rest = present(index)
+        }
+    }
+    if let present(position) = rest {
+        if fields.len() < count - 1usize { return false }
+        let end = fields.len() - (count - position - 1usize)
+        let mark = env.len()
+        for index in 0usize..count {
+            let child_id = child(parsed, pattern, index as u32)
+            if index == position {
+                let child_node = node(parsed, child_id)
+                if child_node.kind.is(NodeKind.PatternAt) {
+                    let identifier = try name(spelling, parsed, node(parsed, child(parsed, child_node, 0u32)))
+                    let value = if bytes {
+                        var result = List<u8>()
+                        for field in read fields[position..end] {
+                            let (_, bits) = try super.eval_values.eval_bits(field, child_node.span)
+                            result.push(bits as u8)
+                        }
+                        EvalValue.Bytes(take result)
+                    } else {
+                        var result = List<EvalValue>()
+                        for field in read fields[position..end] { result.push(clone_eval(field)) }
+                        EvalValue.Array(take result)
+                    }
+                    env.push((take identifier, take value))
+                }
+                continue
+            }
+            let field = if index < position { index } else { end + (index - position - 1usize) }
+            if !(try match_eval_pattern(sources, source, module_index, child_id, read fields[field], mut env)) {
+                env.truncate(mark)
+                return false
+            }
+        }
+        return true
+    }
+    if fields.len() != count { return false }
+    let mark = env.len()
+    for index in 0usize..count {
+        if !(try match_eval_pattern(sources, source, module_index, child(parsed, pattern, index as u32), read fields[index], mut env)) {
+            env.truncate(mark)
+            return false
+        }
+    }
+    true
 }
 
 fn match_literal_node(read sources: List<SourceModule>, read source: SourceFile, pat_id: NodeId, read value: EvalValue): bool throws CheckError {

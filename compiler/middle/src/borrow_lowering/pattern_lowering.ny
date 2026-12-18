@@ -9,7 +9,7 @@ import super.super.{ Operator, child, optional_operator }
 import super.{ Context, LoopTargets, Lowering, Unsupported }
 import super.dispatch_lowering.{ expression }
 import super.operator_lowering.{ merge }
-import super.place_lowering.{ binding_of, compare, element_of, fact_type, field_index, literal_value, lower_place, nullable_pointer_variant, pattern_parts, pointer_branch, through_views, variant_branch, variant_index }
+import super.place_lowering.{ binding_of, compare, element_of, fact_type, field_index, literal_value, lower_place, nullable_pointer_variant, pattern_parts, pointer_branch, through_views, variant_branch, variant_field_index, variant_index }
 import super.program.{ note_type }
 import super.signature_building.{ arity, node, text, type_id, view_like }
 import super.view_tracking.{ borrowed_operand }
@@ -49,18 +49,9 @@ fn operand_places(read source: SourceFile, read types: nylon_types.TypeStore, id
             if sub.kind.is(NodeKind.PatternField) && arity(sub) >= 1usize {
                 let name_id = child(source.syntax, sub, 0usize)
                 let fname = text(source, node(source, name_id).span)
-                var matched_field: u32? = none
-                let vfields = read types.product(ty).variants[variant].fields
-                for vi in 0usize..vfields.len() {
-                    let fidx = vfields[vi] as usize
-                    if fidx < types.product(ty).fields.len() && types.product(ty).fields[fidx].name.as_slice() == fname.as_slice() {
-                        matched_field = present(vfields[vi])
-                        break
-                    }
-                }
-                let present(fslot) = matched_field else { throw Unsupported(sub.span, 583u32) }
+                let present(fslot) = variant_field_index(types, ty, variant, fname) else { throw Unsupported(sub.span, 583u32) }
                 var inner = place.duplicate()
-                inner.project(Projection.field(fslot))
+                inner.project(Projection.field(fslot as u32))
                 let target = if arity(sub) > 1usize { child(source.syntax, sub, 1usize) } else { name_id }
                 { let copied0 = target; parts.push(copied0) }
                 paths.push(take inner)
@@ -89,26 +80,20 @@ fn operand_places(read source: SourceFile, read types: nylon_types.TypeStore, id
         return
     }
     if !item.kind.is(NodeKind.PatternProduct) { throw Unsupported(item.span, 613u32) }
-    for index in 0usize..arity(item) {
+    let (variant_name, first) = pattern_parts(source, id)
+    let variant = if types.is_product(ty) { variant_index(types, ty, variant_name) } else { none }
+    for index in first..arity(item) {
         let field_id = child(source.syntax, item, index)
         let field = node(source, field_id)
         if !field.kind.is(NodeKind.PatternField) { continue }
         let name_id = child(source.syntax, field, 0usize)
         let name = text(source, node(source, name_id).span)
         // `Shape.Heap { w, h }` on an enumeration: the fields belong to the named variant.
-        var position_found: usize? = field_index(types, ty, name)
-        if position_found.is_none() && types.is_product(ty) && !types.product(ty).variants.is_empty() {
-            let (variant_name, _) = pattern_parts(source, id)
-            if let present(variant) = variant_index(types, ty, variant_name) {
-                let vfields = read types.product(ty).variants[variant].fields
-                for vi in 0usize..vfields.len() {
-                    let fidx = vfields[vi] as usize
-                    if fidx < types.product(ty).fields.len() && types.product(ty).fields[fidx].name.as_slice() == name.as_slice() {
-                        position_found = present(fidx)
-                        break
-                    }
-                }
-            }
+        var position_found: usize? = none
+        if types.is_product(ty) && !types.product(ty).variants.is_empty() {
+            if let present(variant) = variant { position_found = variant_field_index(types, ty, variant, name) }
+        } else {
+            position_found = field_index(types, ty, name)
         }
         let present(position) = position_found else { throw Unsupported(field.span, 620u32) }
         var inner = place.duplicate()
@@ -166,14 +151,16 @@ pub parent fn pattern_test(mut state: Lowering, read source: SourceFile, mut typ
     var parts = List<NodeId>()
     var paths = List<Place>()
     try operand_places(source, types, id, ty, place, mut parts, mut paths)
-    if item.kind.is(NodeKind.PatternVariant) {
+    if item.kind.is(NodeKind.PatternVariant) || item.kind.is(NodeKind.PatternProduct) {
         let (name, _) = pattern_parts(source, id)
         let payload = if parts.is_empty() { yes } else { state.block() }
         if nullable_pointer_variant(types, ty, name) {
             pointer_branch(mut state, place, ty, payload, no, item.span)
         } else {
-            let present(variant) = variant_index(types, ty, name) else { throw Unsupported(item.span, 674u32) }
-            variant_branch(mut state, place, variant, payload, no, item.span)
+            if let present(variant) = variant_index(types, ty, name) {
+                variant_branch(mut state, place, variant, payload, no, item.span)
+            } else if item.kind.is(NodeKind.PatternVariant) { throw Unsupported(item.span, 674u32) }
+            else { state.jump(payload, item.span) }
         }
         if parts.is_empty() { return }
         state.enter(payload)

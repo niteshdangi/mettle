@@ -1,15 +1,18 @@
 import alloc.hash_map.Map
+import alloc.hash_map.Set
 import alloc.vec.{ List, with_capacity }
 import nylon_foundation.Span
-import nylon_syntax.{ NodeId }
+import nylon_syntax.{ NodeId, NodeKind, Parsed }
 import nylon_types.{ DataType, FieldType, InlineHint, Pointee, PointerAccess, ProductId }
 import nylon_types.TypeIdentity
 import nylon_types.TypeStore
+import nylon_types.store.records.TypeField
 import super.super.super.types.type_resolution.{ store_type_copyable_resolved }
 import super.super.super.types.layouts.{ LayoutWork, finish_product_layouts }
 import super.super.super.{ BinaryProductDemand, CheckError, Declarations, Function, FunctionDeclaration, FunctionId, GenericArgument, ModuleVisibility, ProductApplications, ProductField, ProductHeader, ProductParameter, ProductState, SourceModule, child, name, node, source_file }
 import super.super.super.types.type_registry.{ TypeRegistry, register_tuple_product }
 import super.super.applications.{ binary_product_key, intern_product_application, ref_cell_header }
+import super.super.specialization.consuming_methods.{ consuming_scan_captures }
 import super.application_flush.{ flush_new_applications }
 
 internal fn materialize_binary_product(read sources: List<SourceModule>, mut declarations: List<Declarations>,
@@ -72,16 +75,58 @@ fn append_decimal(mut buf: List<u8>, value: usize) {
     }
 }
 
+// The demand carries capture types only; recover their lexical names for borrow lowering.
+fn closure_field_names(read bytes: [u8], read parsed: Parsed, read declarations: Declarations, literal: NodeId,
+    count: usize): List<List<u8>> {
+    var names = List<List<u8>>()
+    if count == 0usize { return names }
+    let item = node(parsed, literal)
+    if !item.kind.is(NodeKind.Closure) { return names }
+    let arity = item.children.end - item.children.begin
+    if arity < 2u32 { return names }
+    var locals = Set<List<u8>>()
+    for position in 0u32..arity {
+        let part = node(parsed, child(parsed, item, position))
+        if !part.kind.is(NodeKind.Parameters) { continue }
+        for pi in part.children.begin..part.children.end {
+            let parameter = node(parsed, parsed.children[pi as usize])
+            if parameter.children.end == parameter.children.begin { continue }
+            if let success(spelling) = capture name(bytes, parsed, node(parsed, child(parsed, parameter, 0u32))) {
+                let _ = locals.insert(spelling.as_slice().to_vec())
+            }
+        }
+    }
+    let root = child(parsed, item, arity - 1u32)
+    let (scanned, _) = consuming_scan_captures(bytes, parsed, root, take locals)
+    for ci in 0usize..scanned.len() {
+        let spelling = read scanned[ci].0
+        if scanned.len() != count &&
+            (declarations.names.contains_key(spelling) || declarations.constant_names.contains_key(spelling) ||
+                declarations.type_names.contains_key(spelling) || declarations.imports.contains_key(spelling)) {
+            continue
+        }
+        names.push(spelling.as_slice().to_vec())
+    }
+    if names.len() != count { names.clear() }
+    names
+}
+
 internal fn materialize_closure_env(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
     read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry,
     owner: usize, expr_node: NodeId, read capture_types: [DataType], span: Span): (ProductId, bool) throws CheckError {
-    let parsed = read source_file(sources, owner).syntax
+    let source = source_file(sources, owner)
+    let parsed = read source.syntax
+    let names = closure_field_names(source.bytes.as_slice(), parsed, declarations[owner], expr_node, capture_types.len())
     var fields = with_capacity<ProductField>(capture_types.len())
+    var store_fields = with_capacity<TypeField>(capture_types.len())
     var copyable = true
-    for dt in capture_types {
+    for ci in 0usize..capture_types.len() {
+        let dt = capture_types[ci]
         if !data_type_is_copy_env(registry.store, declarations, dt) { copyable = false }
-        fields.push(ProductField(List<u8>(), FieldType.Store(dt.id()), 0u64, false, expr_node))
+        let field_name = if ci < names.len() { names[ci].as_slice().to_vec() } else { List<u8>() }
+        store_fields.push(TypeField(field_name.as_slice().to_vec(), dt.id()))
+        fields.push(ProductField(take field_name, FieldType.Store(dt.id()), 0u64, false, expr_node))
     }
     let id = ProductId(owner, declarations[owner].products.len())
     var env_name = b"__closure_env_".to_vec()
@@ -90,6 +135,7 @@ internal fn materialize_closure_env(read sources: List<SourceModule>, mut declar
     append_decimal(mut env_name, id.index)
     let ty = registry.store.declare_product(env_name.as_slice().to_vec(), copyable)
     registry.store.register_native_product(id, { let copied0 = ty; copied0 }, false)
+    registry.store.define_product(ty, take store_fields)
     let _ = registry.products.insert((id.module_index, id.index), ty)
     let header = ProductHeader(expr_node, take env_name, node(parsed, expr_node),
         Map<List<u8>, usize>(), List<ProductParameter>(), none, none, false, copyable,

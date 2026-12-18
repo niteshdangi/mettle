@@ -3,7 +3,8 @@ import alloc.vec.{ List }
 import nylon_foundation.{ Span }
 import nylon_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode }
 import nylon_types.{ DataType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement }
-import super.super.super.{ CheckError, CheckPhase, Context, FunctionDeclaration, FunctionId, GenericArgument, ConstParameter, GenericMoves, GenericPayload, GenericSignature, GenericType, ValueType, child, name, node, primitive_scalar, source_file, unsupported }
+import super.super.super.{ CheckError, CheckPhase, CheckReason, Context, FunctionDeclaration, FunctionId, GenericArgument, ConstParameter, GenericMoves, GenericPayload, GenericSignature, GenericType, ValueType, child, name, node, primitive_scalar, source_file }
+import super.super.super.syntax_access.unsupported_reason
 import super.super.super.types.nominal_types.{ product_field_type, thin_pointee }
 import super.super.super.declaration.declaration_syntax.{ generic_parameter, thin_pointer_access }
 import super.super.super.resolution.name_lookup.{ declared_module }
@@ -102,7 +103,7 @@ internal fn dependent_constructor_field<region r>(read context: Context<region r
     let template = read context.declarations[origin.module_index].products[origin.index]
     if target.kind.is(NodeKind.TypeName) &&
         read bytes[target.span.begin as usize..target.span.end as usize] == template.parameters[0usize].name.as_slice() {
-        if !pointer { throw unsupported(target.span) }
+        if !pointer { throw unsupported_reason(target.span, CheckReason.UnsupportedGenericConstructorField) }
         let acc = try thin_pointer_access(bytes, definition.syntax, annotation)
         return GenericType.Store(context.types.store.find_pointer_generic_param(acc, slot).or_panic())
     }
@@ -113,18 +114,18 @@ internal fn dependent_constructor_field<region r>(read context: Context<region r
     if let present(scalar) = dt.scalar() {
         GenericType.Store(scalar_to_store(scalar))
     } else if let present(product) = context.types.store.product_of(dt) {
-        if !context.layouts[product.module_index][product.index].value_eligible { throw unsupported(annotation.span) }
+        if !context.layouts[product.module_index][product.index].value_eligible { throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericConstructorField) }
         GenericType.Store(tid)
     } else if let present(ptr) = context.types.store.field_pointer_of(field_ty) {
         match ptr.pointee {
             Pointee.Scalar(_) => GenericType.Store(tid),
             Pointee.Product(_) => {
-                if !thin_pointee(context.types.store, ptr.pointee, context.layouts) { throw unsupported(annotation.span) }
+                if !thin_pointee(context.types.store, ptr.pointee, context.layouts) { throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericConstructorField) }
                 GenericType.Store(tid)
             },
-            _ => { throw unsupported(annotation.span) }
+            _ => { throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericConstructorField) }
         }
-    } else { throw unsupported(annotation.span) }
+    } else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericConstructorField) }
 }
 
 internal fn generic_type_argument(read parsed: Parsed, id: NodeId): SyntaxNode throws CheckError {
@@ -134,7 +135,7 @@ internal fn generic_type_argument(read parsed: Parsed, id: NodeId): SyntaxNode t
     if !argument.kind.is(NodeKind.TypeArgument) && !argument.kind.is(NodeKind.TypeConstArgument) && !argument.kind.is(NodeKind.TypeRegionArgument) && (argument.kind.is(NodeKind.TypeName) ||
         (ordinal >= (NodeKind.TypeGroup as u32) && ordinal <= (NodeKind.TypeEffect as u32))) { return argument }
     if !argument.kind.is(NodeKind.TypeArgument) || argument.operation.is_present() ||
-        argument.children.end - argument.children.begin != 1u32 { throw unsupported(argument.span) }
+        argument.children.end - argument.children.begin != 1u32 { throw unsupported_reason(argument.span, CheckReason.UnsupportedGenericTypeArgument) }
     node(parsed, child(parsed, argument, 0u32))
 }
 
@@ -185,7 +186,7 @@ pub parent fn generic_slice_value(read store: nylon_types.TypeStore, element: Sl
         SliceElement.Product(product) => GenericType.Store(store.place(Pointee.Product(product), PointerAccess.Read).id()),
         SliceElement.Enumeration(id) => GenericType.Store(store.enumeration_data(id).id()),
         SliceElement.Optional(payload) => GenericType.Store(store.find_optional_data(payload).or_panic().id()),
-        SliceElement.Text | SliceElement.Store(_) => { throw unsupported(span) },
+        SliceElement.Text | SliceElement.Store(_) => { throw unsupported_reason(span, CheckReason.UnsupportedGenericSliceElement) },
     }
 }
 
@@ -216,8 +217,8 @@ pub parent fn check_effect_target<region r>(read context: Context<region r>, rea
     let present(error) = function.error else {
         throw CheckError(CheckPhase.Effects, span, "try/capture requires a typed throwing expression")
     }
-    let present(ok) = context.types.store.effect_payload(function.result) else { throw unsupported(arguments.span) }
-    let present(err) = context.types.store.effect_payload(error) else { throw unsupported(arguments.span) }
+    let present(ok) = context.types.store.effect_payload(function.result) else { throw unsupported_reason(arguments.span, CheckReason.UnsupportedGenericCapture) }
+    let present(err) = context.types.store.effect_payload(error) else { throw unsupported_reason(arguments.span, CheckReason.UnsupportedGenericFailure) }
     let args = arguments
     if args.children.end - args.children.begin != function.parameters.len() as u32 {
         throw CheckError(CheckPhase.Type, args.span, "function argument count does not match its parameters")
@@ -227,12 +228,12 @@ pub parent fn check_effect_target<region r>(read context: Context<region r>, rea
         let argument = child(parsed, args, position as u32)
         let span = node(parsed, argument).span
         let param_dt = function.parameters[position]
-        let present(parameter) = concrete_generic_type_data(context.types.store, param_dt) else { throw unsupported(span) }
+        let present(parameter) = concrete_generic_type_data(context.types.store, param_dt) else { throw unsupported_reason(span, CheckReason.UnsupportedGenericArgument) }
         let scalar = if let present(value) = gt_scalar(parameter) { present(value) } else { none }
         let consuming = context.owns_value(present(ValueType.from_data(context.types.store, param_dt)))
         let actual = try check_generic_value(context, signature, parameters, mut moved, argument, false, consuming, scalar)
         if gt_is_never(actual) {
-            if position + 1usize != function.parameters.len() { throw unsupported(span) }
+            if position + 1usize != function.parameters.len() { throw unsupported_reason(span, CheckReason.UnsupportedGenericCall) }
             completes = false
             continue
         }
@@ -262,11 +263,11 @@ pub parent fn check_plain_target<region r>(read context: Context<region r>, read
             var lengths = Map<usize, usize>()
             for position in 0usize..callee.parameters.len() {
                 let operand = child(context.source.syntax, arguments, position as u32)
-                let GenericType.ConstArray(element, constant, mode) = callee.parameters[position] else { throw unsupported(span) }
+                let GenericType.ConstArray(element, constant, mode) = callee.parameters[position] else { throw unsupported_reason(span, CheckReason.UnsupportedGenericConstArray) }
                 let actual = try check_generic_value(context, signature, parameters, mut moved, operand, false,
                     callee.takes[position])
-                let GenericType.ConstArray(actual_element, actual_constant, actual_mode) = actual else { throw unsupported(span) }
-                if mode == 2u8 && actual_mode != 2u8 { throw unsupported(node(context.source.syntax, operand).span) }
+                let GenericType.ConstArray(actual_element, actual_constant, actual_mode) = actual else { throw unsupported_reason(span, CheckReason.UnsupportedGenericConstArray) }
+                if mode == 2u8 && actual_mode != 2u8 { throw unsupported_reason(node(context.source.syntax, operand).span, CheckReason.UnsupportedGenericConstArray) }
                 if !element.is(actual_element) { throw CheckError(CheckPhase.Type, span, "argument does not match the parameter type") }
                 if !callee.const_parameters.get(constant).or_panic().scalar.is(
                     signature.const_parameters.get(actual_constant).or_panic().scalar) {
@@ -280,7 +281,7 @@ pub parent fn check_plain_target<region r>(read context: Context<region r>, read
             for key in 0usize..callee.names.len() {
                 let present(parameter) = callee.const_parameters.get(key) else { continue }
                 if !lengths.contains_key(key) && parameter.default_value.is_none() {
-                    throw CheckError(CheckPhase.Type, span, "cannot infer generic type argument")
+                    throw CheckError(CheckPhase.Type, arguments.span, "cannot infer generic const argument")
                 }
             }
             return present(callee.result)
@@ -309,7 +310,7 @@ pub parent fn check_plain_target<region r>(read context: Context<region r>, read
             let at = node(parsed, operand).span
             let value = try check_generic_value(context, signature, parameters, mut moved, operand, false, true)
             if gt_is_never(value) { return present(value) }
-            let present(inferred) = concrete_product_argument(context.types.store, value) else { throw unsupported(at) }
+            let present(inferred) = concrete_product_argument(context.types.store, value) else { throw unsupported_reason(at, CheckReason.UnsupportedGenericArgument) }
             try require_concrete_bounds(context, callee.bounds[0usize], inferred, at)
             return present(try concrete_dependent_product(context, mut moved, template, inferred, span))
         }
@@ -429,11 +430,11 @@ pub parent fn check_typed_plain_target<region r>(read context: Context<region r>
         let at = node(parsed, argument).span
         let parameter = function.parameters[position]
         if function.format_parameters.contains(position) {
-            let present((message, _)) = context.types.store.region_product_of(parameter) else { throw unsupported(at) }
+            let present((message, _)) = context.types.store.region_product_of(parameter) else { throw unsupported_reason(at, CheckReason.UnsupportedGenericArgument) }
             try check_generic_format_argument(context, signature, parameters, mut moved, argument, message)
             continue
         }
-        let present(required) = concrete_generic_type_data(context.types.store, parameter) else { throw unsupported(at) }
+        let present(required) = concrete_generic_type_data(context.types.store, parameter) else { throw unsupported_reason(at, CheckReason.UnsupportedGenericArgument) }
         let scalar = if let present(value) = gt_scalar(required) { present(value) } else { none }
         let consuming = context.owns_value(present(ValueType.from_data(context.types.store, parameter)))
         let actual = try check_generic_value(context, signature, parameters, mut moved, argument, false, consuming, scalar)
@@ -445,7 +446,7 @@ pub parent fn check_typed_plain_target<region r>(read context: Context<region r>
             } else if let present(root) = try generic_place_root(context, signature, parameters, moved, node(parsed, argument)) {
                 let origin = moved.borrow_origin(root)
                 result = GenericType.BorrowedProduct(product, origin)
-            } else if gt_is_text(context.types.store, actual) {} else { throw unsupported(at) }
+            } else if gt_is_text(context.types.store, actual) {} else { throw unsupported_reason(at, CheckReason.UnsupportedGenericArgument) }
         }
         if let present((SliceElement.Byte, SliceBacking.Anonymous)) = context.types.store.tracked_slice_of(parameter) {
             if let GenericType.BorrowedBytes(_) = actual { continue }

@@ -9,7 +9,8 @@ import super.{ EvalState, EvalValue, Value }
 import super.arithmetic.{ overflow }
 import super.eval_calls.{ eval_call, eval_enum_variant_fact }
 import super.eval_expressions.{ eval_assign, eval_binary, eval_block, eval_cast, eval_constant, eval_field, eval_for, eval_if, eval_index, eval_loop, eval_match, eval_unary, eval_while }
-import super.eval_patterns.{ bind_eval_pattern }
+import super.eval_patterns.{ bind_eval_pattern, match_eval_pattern }
+import super.eval_places.{ product_field }
 import super.eval_values.{ clone_eval, eval_bits }
 import super.lookup.{ find_const_in_scope, resolve_env }
 import super.super.super.error_reporting.{ same_error, unsupported_constant_expression }
@@ -212,13 +213,72 @@ fn eval_binding_node(read sources: List<SourceModule>, read declarations: List<C
     let count = item.children.end - item.children.begin
     if count >= 2u32 {
         let last_id = child(parsed, item, count - 1u32)
-        if !node(parsed, last_id).kind.is(NodeKind.LetElse) {
+        let last = node(parsed, last_id)
+        if last.kind.is(NodeKind.LetElse) {
+            if count < 3u32 { throw CheckError(CheckPhase.Constant, item.span, "let-else block did not diverge") }
             let init_val = try eval_node(sources, declarations, bodies, mut state,
-                const_index, module_index, last_id, mut env, mut returning, depth)
-            try bind_eval_pattern(source, child(parsed, item, 0u32), read init_val, mut env)
+                const_index, module_index, child(parsed, item, count - 2u32), mut env, mut returning, depth)
+            if !returning.is_empty() { return EvalValue.Unit }
+            if try match_eval_pattern(sources, source, module_index, child(parsed, item, 0u32), read init_val, mut env) {
+                return EvalValue.Unit
+            }
+            let _ = try eval_node(sources, declarations, bodies, mut state,
+                const_index, module_index, child(parsed, last, 0u32), mut env, mut returning, depth)
+            if returning.is_empty() { throw CheckError(CheckPhase.Constant, item.span, "let-else block did not diverge") }
+            return EvalValue.Unit
+        }
+        let init_val = try eval_node(sources, declarations, bodies, mut state,
+            const_index, module_index, last_id, mut env, mut returning, depth)
+        if returning.is_empty() {
+            try bind_eval_pattern(sources, source, module_index, child(parsed, item, 0u32), read init_val, mut env)
         }
     }
     EvalValue.Unit
+}
+
+fn eval_optional_field(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
+    mut state: EvalState, const_index: usize?, module_index: usize, item: SyntaxNode,
+    mut env: List<(List<u8>, EvalValue)>, mut returning: List<EvalValue>, depth: usize): EvalValue throws CheckError {
+    let source = source_file(sources, module_index)
+    let parsed = read source.syntax
+    let base = try eval_node(sources, declarations, bodies, mut state, const_index, module_index,
+        child(parsed, item, 0u32), mut env, mut returning, depth)
+    if !returning.is_empty() { return EvalValue.Unit }
+    let member = node(parsed, child(parsed, item, 1u32))
+    let spelling = try name(source.bytes.as_slice(), parsed, member)
+    var value = take base
+    loop {
+        match take value {
+            EvalValue.Optional(present_flag, payload) => {
+                if !present_flag || payload.is_empty() { return EvalValue.Optional(false, List<EvalValue>()) }
+                value = clone_eval(read payload[0usize])
+            },
+            other => {
+                let field = try product_field(read other, spelling.as_slice(), member.span)
+                return EvalValue.Optional(true, alloc.vec.from_array([take field]))
+            }
+        }
+    }
+}
+
+fn eval_coalesce(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
+    mut state: EvalState, const_index: usize?, module_index: usize, item: SyntaxNode,
+    mut env: List<(List<u8>, EvalValue)>, mut returning: List<EvalValue>, depth: usize): EvalValue throws CheckError {
+    let parsed = read source_file(sources, module_index).syntax
+    let left = try eval_node(sources, declarations, bodies, mut state, const_index, module_index,
+        child(parsed, item, 0u32), mut env, mut returning, depth)
+    if !returning.is_empty() { return EvalValue.Unit }
+    match take left {
+        EvalValue.Optional(present_flag, payload) => {
+            if present_flag {
+                if payload.is_empty() { return EvalValue.Unit }
+                return clone_eval(read payload[0usize])
+            }
+            try eval_node(sources, declarations, bodies, mut state, const_index, module_index,
+                child(parsed, item, 1u32), mut env, mut returning, depth)
+        },
+        _ => throw CheckError(CheckPhase.Type, item.span, "optional fallback requires an optional value")
+    }
 }
 
 fn eval_other_node(read sources: List<SourceModule>, read declarations: List<Constant>, read bodies: List<BodyFacts>,
@@ -236,6 +296,8 @@ fn eval_other_node(read sources: List<SourceModule>, read declarations: List<Con
                 const_index, module_index, item, mut env, mut returning, depth),
         NodeKind.Field => try eval_field(sources, declarations, bodies, mut state, const_index, module_index, id, mut env, mut returning, depth),
         NodeKind.Index => try eval_index(sources, declarations, bodies, mut state, const_index, module_index, id, mut env, mut returning, depth),
+        NodeKind.Coalesce => try eval_coalesce(sources, declarations, bodies, mut state, const_index, module_index, item, mut env, mut returning, depth),
+        NodeKind.OptionalField => try eval_optional_field(sources, declarations, bodies, mut state, const_index, module_index, item, mut env, mut returning, depth),
         NodeKind.Unary => try eval_unary(sources, declarations, bodies, mut state, const_index, module_index, id, mut env, mut returning, depth),
         NodeKind.Cast => try eval_cast(sources, declarations, bodies, mut state, const_index, module_index, id, mut env, mut returning, depth),
         NodeKind.Assign => try eval_assign(sources, declarations, bodies, mut state, const_index, module_index, id, mut env, mut returning, depth),
@@ -319,7 +381,7 @@ pub fn evaluate(read sources: List<SourceModule>, read declarations: List<Consta
         if let ConstantType.StaticAtomic(_, _) | ConstantType.StaticOptionalCell(_, _) = declaration.ty { continue }
         let span = node(source_file(sources, declaration.module_index).syntax, declaration.initializer).span
         if !recover {
-            if let ConstantType.StaticProduct(_, _) = declaration.ty {
+            if let ConstantType.StaticProduct(_, _, _) = declaration.ty {
                 if let failure(err) = capture eval_constant(sources, declarations, bodies, mut state, index, span, 0usize) {
                     for vi in 0usize..state.visiting.len() { state.visiting[vi] = false }
                     if let CheckPhase.Constant | CheckPhase.Limit = err.phase { throw err }
@@ -329,7 +391,7 @@ pub fn evaluate(read sources: List<SourceModule>, read declarations: List<Consta
             let _ = try eval_constant(sources, declarations, bodies, mut state, index, span, 0usize)
             continue
         }
-        let static_product = if let ConstantType.StaticProduct(_, _) = declaration.ty { true } else { false }
+        let static_product = if let ConstantType.StaticProduct(_, _, _) = declaration.ty { true } else { false }
         if let failure(err) = capture eval_constant(sources, declarations, bodies, mut state, index, span, 0usize) {
             // Leave no state of the failed evaluation behind for the next constant.
             for vi in 0usize..state.visiting.len() { state.visiting[vi] = false }
@@ -401,7 +463,7 @@ internal fn scalar_expression<region r>(read context: super.super.super.Context<
             let expected = match declaration.ty {
                 ConstantType.Scalar(value) | ConstantType.StaticScalar(value, _) => ValueType.Concrete(value),
                 ConstantType.StaticText(_) => ValueType.Text(nylon_types.SliceBacking.Static),
-                ConstantType.Deferred(annotation) | ConstantType.StaticProduct(annotation, _) => {
+                ConstantType.Deferred(annotation) | ConstantType.StaticProduct(annotation, _, _) => {
                     let ann = node(definition.source.syntax, annotation)
                     let dt = try super.super.super.types.nominal_types.signature_type(context.types.store, context.sources,
                         context.declarations, context.layouts, read context.package_mounts[context.sources[owner].package_index],
@@ -432,7 +494,7 @@ internal fn scalar_expression<region r>(read context: super.super.super.Context<
                 if error.reason.is(super.super.super.CheckReason.RequiredConstantOverflow) {
                     throw CheckError(CheckPhase.Type, error.span, "required integer constant overflows", error.reason)
                 }
-                throw CheckError(CheckPhase.Type, error.span, error.message, error.reason)
+                throw CheckError(CheckPhase.Type, error.span, error.message(), error.reason)
             }
             throw error
         }

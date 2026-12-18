@@ -1,10 +1,11 @@
 import alloc.string.{ String, from_text }
 import alloc.vec.List
 import core.text.Text
+import nylon_backend_llvm.target_triple
 import nylon_packages.ResolvedPackage
 import nylon_syntax.Kind
 import std.path.path_from_text
-import super.{ HostDependency, HostTool, MacroToken, encode_macro_request, host_dependency, host_tool_for, macro_kind, parse_macro_response, parse_script }
+import super.{ HostDependency, HostTool, MacroToken, encode_macro_request, generated_file, has_name, host_dependency, host_tool_for, macro_kind, parse_macro_response, parse_script }
 
 fn failure_text(read text: Text): String {
     match take parse_script(text) {
@@ -91,6 +92,7 @@ fn script_host_tool(read tool: HostTool): Unit {
     assert(tool.source.ends_with(path_from_text("build-script/app/build.ny")), "script source changed")
     assert(tool.binary.ends_with(path_from_text("build-script/app/build/nylon/build-script")), "script binary location changed")
     assert(tool.out.ends_with(path_from_text("build-script/app/build/nylon/out")), "script output location changed")
+    assert(tool.target.as_text() == target_triple(), "default script target changed")
     assert(tool.dependencies.len() == 1 && tool.dependencies[0].name.as_text() == "helper",
         "build script host dependency was lost")
     assert(tool.features.len() == 2 && tool.features[0].as_text() == "fast" &&
@@ -129,11 +131,50 @@ fn planned_tools(): Unit {
     let host = host_tool_for(host_package, 2usize, from_text("build-script"), source.to_path_buf(), false, List<HostDependency>())
     assert(host.package == 2usize && host.name.as_text() == "build-script" && host.dependencies.is_empty() && host.host,
         "host package owner or program name changed")
+    assert(host.target.as_text() == target_triple(), "host package target changed")
+    assert(host.binary.ends_with(path_from_text("proc-macro/genfn/build/nylon/host/build-script")) &&
+        host.out.ends_with(path_from_text("proc-macro/genfn/build/nylon/host/out")),
+        "host script paths overlap the target script")
     assert(host_dependency("helper", false, host_package).is_none(), "target dependency leaked into host tools")
     assert(host_dependency("helper", true, package).is_none(), "nonlibrary dependency leaked into host tools")
+    assert(host_dependency("helper", true, script_package_target()).is_none(), "target package leaked through a host edge")
     let present(dependency) = host_dependency("host-helper", true, host_package) else { panic("host library dependency was lost") }
     assert(dependency.name.as_text() == "host_helper" && dependency.module_name.as_text() == host_package.module_root().as_text(),
         "host dependency alias or stable module identity changed")
+    let cross = "aarch64-unknown-linux-gnu"
+    let target = host_tool_for(package, 1usize, from_text("build-script"), source.to_path_buf(), false, List<HostDependency>(), cross)
+    let host_cross = host_tool_for(host_package, 2usize, from_text("build-script"), source.to_path_buf(), false, List<HostDependency>(), cross)
+    let macro_cross = host_tool_for(package, 1usize, from_text("make_fn"), source.to_path_buf(), true, List<HostDependency>(), cross)
+    assert(target.target.as_text() == cross && target.binary.ends_with(path_from_text("proc-macro/genfn/build/nylon/targets/aarch64-unknown-linux-gnu/build-script")) &&
+        target.out.ends_with(path_from_text("proc-macro/genfn/build/nylon/targets/aarch64-unknown-linux-gnu/out")),
+        "target script did not use its selected configuration")
+    assert(host_cross.target.as_text() == target_triple() && host_cross.out == host.out,
+        "cross compilation changed the host script configuration or output")
+    assert(macro_cross.target.as_text() == target_triple() && macro_cross.binary == tool.binary,
+        "cross compilation changed the macro host configuration or binary")
+}
+
+fn script_package_target(): ResolvedPackage {
+    let directory = path_from_text("tests/packages/build-script/app").to_path_buf()
+    ResolvedPackage(from_text("target"), from_text("1.0.0"), from_text("target@1.0.0"),
+        from_text("root"), directory, none, true, false, List<nylon_packages.DependencyEdge>(),
+        List<String>(), List<String>())
+}
+
+fn generated_module_boundaries(): Unit {
+    let directory = path_from_text("tests/packages/build-script/app").to_path_buf()
+    let package = ResolvedPackage(from_text("script"), from_text("1.0.0"), from_text("script@1.0.0"),
+        from_text("root"), directory.to_path_buf(), none, true, false, List<nylon_packages.DependencyEdge>(),
+        List<String>(), List<String>())
+    var tool = host_tool_for(package, 0usize, from_text("build-script"), directory.join("build.ny"), false,
+        List<HostDependency>())
+    tool.out = directory.to_path_buf()
+    let present(file) = generated_file(tool, "gen", "spec.txt") else { panic("valid generated module was rejected") }
+    assert(file.ends_with(path_from_text("build-script/app/spec.txt")), "valid generated module path changed")
+    assert(generated_file(tool, "gen", "../missing.ny").is_none(), "missing generated module was accepted")
+    assert(generated_file(tool, "gen", "../proc-macro/genfn/spec.txt").is_none(), "escaping generated module was accepted")
+    let names = [from_text("fast"), from_text("slow")].to_vec()
+    assert(has_name(names, "slow") && !has_name(names, "other"), "script feature membership changed")
 }
 
 @test
@@ -141,4 +182,5 @@ fn host_tools_contract(): Unit {
     script_protocol()
     macro_protocol()
     planned_tools()
+    generated_module_boundaries()
 }

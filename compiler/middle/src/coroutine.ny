@@ -390,7 +390,7 @@ pub parent fn plan_coroutine_product(read parsed: Parsed, read expressions: Body
 pub parent fn lower_async_constructor(read plan: CoroutinePlan, coro_id: ProductId, read signature: frontend.Function,
     read checked: List<CheckedModule>, mut store: nylon_types.TypeStore, span: Span): Function throws LoweringError {
     var builder = Builder(List<PendingBlock>(), 0usize, List<Value>(), List<LocalValue>(), List<usize?>(),
-        List<Work>(), List<LoopFrame>(), none, List<OwnedRoot>(), Set<usize>(), Map<usize, (usize, usize, usize)>(),
+        List<Work>(), List<LoopFrame>(), none, List<OwnedRoot>(), List<List<(usize, usize)>>(), Map<usize, (usize, usize?)>(), Set<usize>(), Map<usize, (usize, usize, usize)>(),
         Map<usize, (usize, usize)>(), Set<usize>(), 0x4000_0000usize, false,
         List<usize>(), Set<(usize, usize)>(), none, none, DataType.from_scalar(Scalar.Unit), mut store)
     let _ = builder.add_block(List<DataType>(), span)
@@ -464,7 +464,7 @@ fn save_owned_to_coro<region r>(mut builder: Builder<region r>, coro_id: Product
 }
 
 fn restore_owned_from_coro<region r>(mut builder: Builder<region r>, coro_id: ProductId, field: usize, field_ty: DataType,
-    root: usize, val_ty: DataType, carry_ty: DataType?, carry_slot: usize, at: Span): usize throws LoweringError {
+    root: usize, val_ty: DataType, carry_ty: DataType?, carry_slot: usize, maybe: bool, at: Span): usize throws LoweringError {
     builder.emit_value(Operation.Parameter(0usize), builder.types.place(Pointee.Product(coro_id), PointerAccess.Mut), at)
     let self_v = try builder.pop_value(at)
     if field_ty.is(val_ty) {
@@ -482,7 +482,7 @@ fn restore_owned_from_coro<region r>(mut builder: Builder<region r>, coro_id: Pr
         return carry_slot
     }
     if let present(cp) = builder.types.optional_payload_of(field_ty) {
-        if let CopyPayload.Product(p) = cp {
+        if let CopyPayload.Product(p) = cp, !maybe {
             builder.emit_value(Operation.BorrowOptionalField(coro_id, field, self_v.slot), builder.types.place(Pointee.Product(p), PointerAccess.Mut), at)
             let place = try builder.pop_value(at)
             builder.emit_value(Operation.Ext(ExtOp.make(5u8, builder.types.product_data(p), place.slot)), builder.types.product_data(p), at)
@@ -492,7 +492,7 @@ fn restore_owned_from_coro<region r>(mut builder: Builder<region r>, coro_id: Pr
                 Operation.StoreOptionalField(coro_id, field, self_v.slot, none), at))
             return carry_slot
         }
-        if let CopyPayload.Enumeration(e) = cp {
+        if let CopyPayload.Product(_) | CopyPayload.Enumeration(_) | CopyPayload.Store(_) = cp {
             builder.emit_value(Operation.LoadField(coro_id, field, self_v.slot), field_ty, at)
             let opt_val = try builder.pop_value(at)
             let tmp_opt = builder.new_root(field_ty)
@@ -503,33 +503,17 @@ fn restore_owned_from_coro<region r>(mut builder: Builder<region r>, coro_id: Pr
             let ok_params = if let present(ct) = carry_ty { alloc.vec.from_array([ct]) } else { List<DataType>() }
             let ok_args = if carry_ty.is_present() { alloc.vec.from_array([carry_slot]) } else { List<usize>() }
             let ok_blk = builder.add_block(take ok_params, at)
-            let bad_blk = builder.add_block(List<DataType>(), at)
-            builder.close(Terminator.SwitchOwnedOptional(CopyPayload.Enumeration(e), tmp_root, root,
-                Edge(ok_blk, take ok_args), Edge(bad_blk, List<usize>())))
+            let bad_params = if maybe, let present(ct) = carry_ty { alloc.vec.from_array([ct]) } else { List<DataType>() }
+            let bad_blk = builder.add_block(take bad_params, at)
+            let bad_args = if maybe && carry_ty.is_present() { alloc.vec.from_array([carry_slot]) } else { List<usize>() }
+            builder.close(Terminator.SwitchOwnedOptional(cp, tmp_root, root,
+                Edge(ok_blk, take ok_args), Edge(bad_blk, take bad_args)))
             builder.current = bad_blk
             builder.values.clear()
-            builder.close(Terminator.Abort)
-            builder.current = ok_blk
-            builder.values.clear()
-            return if carry_ty.is_present() { 0usize } else { carry_slot }
-        }
-        if let CopyPayload.Store(id) = cp {
-            builder.emit_value(Operation.LoadField(coro_id, field, self_v.slot), field_ty, at)
-            let opt_val = try builder.pop_value(at)
-            let tmp_opt = builder.new_root(field_ty)
-            let present(tmp_root) = tmp_opt.root else { throw LoweringError.Inconsistent(at) }
-            builder.blocks[builder.current].instructions.push(Instruction(Operation.InitOwned(tmp_root, opt_val.slot), at))
-            builder.blocks[builder.current].instructions.push(Instruction(
-                Operation.StoreOptionalField(coro_id, field, self_v.slot, none), at))
-            let ok_params = if let present(ct) = carry_ty { alloc.vec.from_array([ct]) } else { List<DataType>() }
-            let ok_args = if carry_ty.is_present() { alloc.vec.from_array([carry_slot]) } else { List<usize>() }
-            let ok_blk = builder.add_block(take ok_params, at)
-            let bad_blk = builder.add_block(List<DataType>(), at)
-            builder.close(Terminator.SwitchOwnedOptional(CopyPayload.Store(id), tmp_root, root,
-                Edge(ok_blk, take ok_args), Edge(bad_blk, List<usize>())))
-            builder.current = bad_blk
-            builder.values.clear()
-            builder.close(Terminator.Abort)
+            if maybe {
+                let join_args = if carry_ty.is_present() { alloc.vec.from_array([0usize]) } else { List<usize>() }
+                builder.close(Terminator.Jump(Edge(ok_blk, take join_args)))
+            } else { builder.close(Terminator.Abort) }
             builder.current = ok_blk
             builder.values.clear()
             return if carry_ty.is_present() { 0usize } else { carry_slot }
@@ -550,12 +534,12 @@ fn build_cfg_predecessors<region r>(read builder: Builder<region r>): List<List<
     preds
 }
 
-fn is_local_live<region r>(read builder: Builder<region r>, read expressions: BodyFacts,
-    read preds: List<List<usize>>, local_id: usize): bool {
-    if !expressions.local_is_taken(local_id) { return true }
+fn is_local_live<region r>(read builder: Builder<region r>, read preds: List<List<usize>>,
+    local_id: usize): (bool, bool) {
     var visited = Set<usize>()
     var stack = alloc.vec.from_array([builder.current])
     var saw_init = false
+    var saw_moved = false
     while let present(bi) = stack.pop() {
         let bi_vis = bi
         if !visited.insert(bi_vis) { continue }
@@ -571,13 +555,12 @@ fn is_local_live<region r>(read builder: Builder<region r>, read expressions: Bo
             }
         }
         if let present(live) = found {
-            if !live { return false }
-            saw_init = true
+            if live { saw_init = true } else { saw_moved = true }
             continue
         }
         for p in preds[bi].as_slice() { stack.push(p) }
     }
-    saw_init
+    (saw_init, saw_moved)
 }
 
 pub parent fn init_async_entry<region r>(mut builder: Builder<region r>, read expressions: BodyFacts, read signature: frontend.Function,
@@ -627,7 +610,7 @@ pub parent fn init_async_entry<region r>(mut builder: Builder<region r>, read ex
         if plan.owned_params[p] {
             let root_val = builder.new_root(ty)
             let present(r) = root_val.root else { throw LoweringError.Inconsistent(span) }
-            let _ = try restore_owned_from_coro(mut builder, coro_id, fidx, fty, r, ty, none, 0usize, span)
+            let _ = try restore_owned_from_coro(mut builder, coro_id, fidx, fty, r, ty, none, 0usize, false, span)
             try builder.bind(expressions, signature.local_count + p, root_val, span, false)
         } else {
             builder.emit_value(Operation.Parameter(0usize), builder.types.place(Pointee.Product(coro_id), PointerAccess.Mut), span)
@@ -728,7 +711,7 @@ pub parent fn lower_await<region r>(mut builder: Builder<region r>, read parsed:
     let self_param = try builder.pop_value(at)
     builder.blocks[builder.current].instructions.push(Instruction(
         Operation.StoreOptionalField(coro_id, await_field, self_param.slot, present(inner_raw.slot)), at))
-    var saved_owned_locals = List<(usize, usize, DataType)>()
+    var saved_owned_locals = List<(usize, usize, DataType, bool)>()
     var cached_preds: List<List<usize>>? = none
     for pos in 0usize..builder.locals.len() {
         let local_id = builder.locals[pos].id
@@ -741,12 +724,24 @@ pub parent fn lower_await<region r>(mut builder: Builder<region r>, read parsed:
             (fi, plan_fields[fi])
         } else { continue }
         if let present(lroot) = local_val.root {
-            if expressions.local_is_taken(local_id) {
-                if cached_preds.is_none() { cached_preds = present(build_cfg_predecessors(builder)) }
-                if let present(preds) = cached_preds.as_view(), !is_local_live(builder, expressions, preds, local_id) { continue }
+            // Explicit `take` and parameter moves can be absent from the frontend's
+            // taken-place set. The emitted local events also distinguish a move from
+            // a borrow and preserve the state for paths that did not move the root.
+            if cached_preds.is_none() { cached_preds = present(build_cfg_predecessors(builder)) }
+            let (live, moved) = if let present(preds) = cached_preds.as_view() {
+                is_local_live(builder, preds, local_id)
+            } else { (true, false) }
+            if !live { continue }
+            let maybe = moved
+            if maybe {
+                // The field must stay empty on paths that already moved the root.
+                builder.emit(Operation.Ext(ExtOp(56u8, 0u8, 1u8, Scalar.Unit,
+                    coro_id.module_index, coro_id.index, self_param.slot, lroot, field)), Scalar.Unit, at)
+                let _ = try builder.pop_value(at)
+            } else {
+                try save_owned_to_coro(mut builder, coro_id, field, field_ty, self_param.slot, lroot, local_val.value_type, at)
             }
-            try save_owned_to_coro(mut builder, coro_id, field, field_ty, self_param.slot, lroot, local_val.value_type, at)
-            saved_owned_locals.push((lroot, field, local_val.value_type))
+            saved_owned_locals.push((lroot, field, local_val.value_type, maybe))
             continue
         }
         let stored_val = if field_ty.is(local_val.value_type) { local_val }
@@ -812,12 +807,12 @@ pub parent fn lower_await<region r>(mut builder: Builder<region r>, read parsed:
     let drop_self = try builder.pop_value(at)
     builder.blocks[builder.current].instructions.push(Instruction(
         Operation.DropOptionalField(coro_id, await_field, drop_self.slot), at))
-    for (lroot, field, lty) in saved_owned_locals.as_slice() {
-        ready_slot = try restore_owned_from_coro(mut builder, coro_id, field, plan_fields[field], lroot, lty, carry_ty, ready_slot, at)
+    for (lroot, field, lty, maybe) in saved_owned_locals.as_slice() {
+        ready_slot = try restore_owned_from_coro(mut builder, coro_id, field, plan_fields[field], lroot, lty, carry_ty, ready_slot, maybe, at)
     }
     for (sfield, sty, sroot_opt, _) in saved_stack.as_slice() {
         if let present(sroot) = sroot_opt {
-            ready_slot = try restore_owned_from_coro(mut builder, coro_id, sfield, plan_fields[sfield], sroot, sty, carry_ty, ready_slot, at)
+            ready_slot = try restore_owned_from_coro(mut builder, coro_id, sfield, plan_fields[sfield], sroot, sty, carry_ty, ready_slot, false, at)
         }
     }
     builder.emit_value(Operation.Parameter(0usize), builder.types.place(Pointee.Product(coro_id), PointerAccess.Mut), at)

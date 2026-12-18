@@ -52,7 +52,7 @@ internal fn lower_function(read sources: List<SourceModule>, owner: usize, read 
     let split_targets = super.places.split_bindings(source, parsed, expressions, signature.local_count)
     let cell_products = super.places.collect_cell_products(sources, checked)
     var builder = Builder(List<PendingBlock>(), 0usize, List<Value>(), List<LocalValue>(), take local_indices,
-        List<Work>(), List<LoopFrame>(), none, List<OwnedRoot>(), take split_targets, Map<usize, (usize, usize, usize)>(),
+        List<Work>(), List<LoopFrame>(), none, List<OwnedRoot>(), List<List<(usize, usize)>>(), Map<usize, (usize, usize?)>(), take split_targets, Map<usize, (usize, usize, usize)>(),
         Map<usize, (usize, usize)>(), Set<usize>(), 0x4000_0000usize, false,
         List<usize>(), take cell_products, none, none, DataType.from_scalar(Scalar.Unit), mut store)
     let _ = builder.add_block(List<DataType>(), span)
@@ -544,7 +544,7 @@ internal fn lower_function(read sources: List<SourceModule>, owner: usize, read 
                 }
             },
             Work.IfGuard(id, cond_id, position, end, alternative, joined, mark) => { try lower_if_guard(mut builder, source, parsed, expressions, checked, id, cond_id, position, end, alternative, joined, mark) },
-            Work.GuardBranch(branch, missed, joined, mark, at, pop_count, guard_drop, consume_enum) => { try work_guard_branch(mut builder, owner, expressions, checked, parsed, branch, missed, joined, mark, at, pop_count, guard_drop, consume_enum) },
+            Work.GuardBranch(branch, missed, joined, mark, at, pop_count, guard_drop, consume_enum, guard_bind) => { try work_guard_branch(mut builder, owner, source, expressions, checked, parsed, branch, missed, joined, mark, at, pop_count, guard_drop, consume_enum, guard_bind) },
             Work.SelectMatch(id) =>
                 try lower_match(mut builder, source, parsed, expressions, signature, id, checked),
             Work.EnterReadArm(block, prefix) => { builder.enter(block, prefix) },

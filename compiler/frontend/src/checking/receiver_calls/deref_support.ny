@@ -2,7 +2,8 @@ import alloc.vec.List
 import nylon_foundation.Span
 import nylon_syntax.{ NodeId, NodeKind, SyntaxNode }
 import nylon_types.{ DataType, EnumId, ProductId }
-import super.super.super.{ Binding, CheckError, CheckPhase, CheckedPlace, Context, Body, Fact, FunctionId, InherentOwner, MutArgument, ProductDemand, ValueType, checked_fact, checked_place, child, declared_module, enum_witness_method, expression, has_generic_extension_member, inherent_instance_target, inherent_method_declaration, loan_place, name, node, record_read_wrappers, source_file, take_owned_place, ungroup, unsupported }
+import nylon_types.store.records.ParameterMode
+import super.super.super.{ Binding, CheckError, CheckPhase, CheckReason, CheckedPlace, Context, Body, Fact, FunctionId, InherentOwner, MutArgument, ProductDemand, ValueType, checked_fact, checked_place, child, declared_module, enum_witness_method, expression, has_generic_extension_member, inherent_instance_target, inherent_method_declaration, loan_place, name, node, record_read_wrappers, source_file, take_owned_place, ungroup, unsupported_reason }
 import super.super.loans.LoanMode
 import super.super.places.{ indexed_loan_base }
 import super.super.store_support.{ is_mutable_slice_value, store_unwrap_view, value_is_owned }
@@ -35,7 +36,7 @@ pub parent fn deref_projector<region r>(read context: Context<region r>, mut bod
     if has_generic_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
         context.libraries, product, method.as_slice().to_vec(), false) {
         body.product_demand = present(ProductDemand.GenericMethod(product, method.as_slice().to_vec(), span))
-        throw unsupported(span)
+        throw unsupported_reason(span, CheckReason.GenericMethodDemand)
     }
     none
 }
@@ -97,7 +98,7 @@ pub parent fn list_iter_as_slice<region r>(read context: Context<region r>, mut 
         return present(FunctionId(d.module_index, fi))
     }
     body.product_demand = present(ProductDemand.GenericMethod(product, b"as_slice".to_vec(), span))
-    throw unsupported(span)
+    throw unsupported_reason(span, CheckReason.GenericMethodDemand)
 }
 
 // A method that only the `Deref` target of the receiver's product declares: the receiver is
@@ -122,7 +123,7 @@ pub parent fn deref_receiver_target<region r>(read context: Context<region r>, m
         let present(method) = try inherent_method_declaration(context, InherentOwner.Slice(element), member, true) else {
             if has_generic_slice_extension_member(context.types.store, context.sources, context.declarations, element, member_name) {
                 body.product_demand = present(ProductDemand.GenericSliceMethod(element, member_name, callee.span))
-                throw unsupported(callee.span)
+                throw unsupported_reason(callee.span, CheckReason.GenericMethodDemand)
             }
             return none
         }
@@ -231,8 +232,20 @@ pub parent fn bind_method_receiver<region r>(read context: Context<region r>, mu
     input: ValueType?, sized: bool, explicit: LoanMode?, reachable: bool, input_type: DataType): bool throws CheckError {
     let parsed = read context.source.syntax
     var value_receiver = false
+    if let present(_) = raw_receiver_mode(context, input) {
+        if context.types.store.product_of(input_type).is_present() {
+            throw CheckError(CheckPhase.Ownership, receiver_node.span, "consuming method requires an owned receiver")
+        }
+        if let present((_, access)) = context.types.store.product_place(input_type) {
+            if let nylon_types.PointerAccess.Mut = access, let present(LoanMode.Shared) = explicit {
+                throw CheckError(CheckPhase.Ownership, receiver_node.span, "mutable place required for mutable borrow or receiver")
+            }
+            let _ = body.mutable_arguments.insert(base.index, MutArgument.Temporary(receiver_id))
+            return false
+        }
+    }
     if let present(prod) = context.types.store.product_of(input_type) {
-        if explicit.is_present() { throw unsupported(receiver_node.span) }
+        if explicit.is_present() { throw unsupported_reason(receiver_node.span, CheckReason.UnsupportedReceiverAccess) }
         let is_read_view = match input {
             present(ValueType.ReadProduct(_)) => true,
             present(ValueType.Store(tid)) => {
@@ -247,7 +260,7 @@ pub parent fn bind_method_receiver<region r>(read context: Context<region r>, mu
         if value_is_owned(context, input) {
             if placed.is_present() {
                 let moved = try take_owned_place(context, mut body, base, base, reachable, true)
-                if moved.is_none() { throw unsupported(receiver_node.span) }
+                if moved.is_none() { throw unsupported_reason(receiver_node.span, CheckReason.UnsupportedReceiverMove) }
             } else {
                 value_receiver = true
             }
@@ -293,6 +306,14 @@ pub parent fn bind_method_receiver<region r>(read context: Context<region r>, mu
         }
     }
     value_receiver
+}
+
+pub parent fn raw_receiver_mode<region r>(read context: Context<region r>, input: ValueType?): ParameterMode? {
+    if let present(ValueType.Store(tid)) = input {
+        let (inner, _, _) = store_unwrap_view(context, tid)
+        if context.types.store.is_pointer(inner) { return present(context.types.store.pointer(inner).mode) }
+    }
+    none
 }
 
 // Whether a block opens right after the expression ending at `span`.

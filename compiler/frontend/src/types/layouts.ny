@@ -4,7 +4,8 @@ import nylon_foundation.Span
 import nylon_syntax.{ NodeKind, Parsed, SyntaxNode }
 import nylon_types.{ DataType, EffectPayload, EnumId, FieldType, ObjectLayout, Pointee, PointerAccess, ProductId, ProductLayout, Scalar, SliceBacking, SliceElement }
 import nylon_types.TypeStore
-import super.super.{ CheckError, CheckPhase, Declarations, Enumeration, NominalType, ProductApplication, ProductField, ProductHeader, ProductState, SourceModule, annotation_nominal, child, check_template_field, field_layout, has_byte_tail, name, node, nominal_bound, product_field_type, product_member, product_pointee, source_file, sourced_borrow, thin_pointee, unsupported }
+import super.super.{ CheckError, CheckPhase, CheckReason, Declarations, Enumeration, NominalType, ProductApplication, ProductField, ProductHeader, ProductState, SourceModule, annotation_nominal, child, check_template_field, field_layout, has_byte_tail, name, node, nominal_bound, product_field_type, product_member, product_pointee, source_file, sourced_borrow, thin_pointee }
+import super.super.syntax_access.unsupported_reason
 import super.nominal_types.{ ensure_field_type, sole_view_region }
 import super.super.interface_solving.interfaces
 import super.type_resolution.{ effect_payload_read_eligible, effect_payload_value_eligible, store_type_copyable_resolved }
@@ -22,6 +23,8 @@ fn unsized_union_field(read bytes: [u8], read parsed: Parsed, read header: Produ
         if annotation.children.end - annotation.children.begin == 1u32 {
             return try unsized_union_field(bytes, parsed, header, node(parsed, child(parsed, annotation, 0u32)))
         }
+    } else if annotation.kind.is(NodeKind.TypeArray) && annotation.children.end - annotation.children.begin == 2u32 {
+        return try unsized_union_field(bytes, parsed, header, node(parsed, child(parsed, annotation, 0u32)))
     } else if annotation.kind.is(NodeKind.TypeTuple) || annotation.kind.is(NodeKind.TypeOutcome) ||
         annotation.kind.is(NodeKind.TypeArguments) {
         let arguments = if annotation.kind.is(NodeKind.TypeOutcome) && annotation.children.end - annotation.children.begin == 2u32 {
@@ -52,7 +55,7 @@ fn product_fields(mut store: TypeStore, read sources: List<SourceModule>, read d
         let id = parsed.children[index as usize]
         let field = node(parsed, id)
         if field.kind.is(NodeKind.Constructor) {
-            if template { throw unsupported(field.span) }
+            if template { throw unsupported_reason(field.span, CheckReason.UnsupportedGenericConstructor) }
             continue
         }
         if field.kind.is(NodeKind.Destructor) || field.kind.is(NodeKind.Function) {
@@ -85,12 +88,12 @@ fn product_fields(mut store: TypeStore, read sources: List<SourceModule>, read d
         let ft_tid = field_type.id()
         if store.optional_payload_of(DataType.Store(ft_tid)).is_present() || store.callable_of(DataType.Store(ft_tid)).is_present() {
             let header = read declarations[owner.module_index].products[owner.index]
-            if header.c_layout { throw unsupported(annotation.span) }
+            if header.c_layout { throw unsupported_reason(annotation.span, CheckReason.UnsupportedFieldLayout) }
         }
         if store.is_byte_tail_field(field_type) {
             let header = read declarations[owner.module_index].products[owner.index]
             if header.copyable || header.c_layout || members.children.end - members.children.begin != 1u32 {
-                throw unsupported(annotation.span)
+                throw unsupported_reason(annotation.span, CheckReason.UnsupportedFieldLayout)
             }
         }
         fields.push(ProductField(take spelling, field_type, 0u64, exported, id))
@@ -133,16 +136,16 @@ fn check_enum_template(read sources: List<SourceModule>, read declarations: List
     var unsized = false
     for position in parameter.children.begin + 1u32..parameter.children.end {
         let bounds = node(parsed, parsed.children[position as usize])
-        if !bounds.kind.is(NodeKind.Bounds) { throw unsupported(bounds.span) }
+        if !bounds.kind.is(NodeKind.Bounds) { throw unsupported_reason(bounds.span, CheckReason.UnsupportedGenericBounds) }
         for at in bounds.children.begin..bounds.children.end {
             let bound = node(parsed, parsed.children[at as usize])
             if read bytes[bound.span.begin as usize..bound.span.end as usize] == b"unsized" {
                 unsized = true
             } else {
-                if interface_id.is_present() { throw unsupported(bound.span) }
+                if interface_id.is_present() { throw unsupported_reason(bound.span, CheckReason.UnsupportedGenericBounds) }
                 let contract = try nominal_bound(sources, declarations, mounts, libraries, owner, bound)
                 if !declarations[contract.module_index].interfaces.parent_annotations(contract.index).is_empty() {
-                    throw unsupported(bound.span)
+                    throw unsupported_reason(bound.span, CheckReason.UnsupportedGenericBounds)
                 }
                 interface_id = present(contract)
             }
@@ -153,23 +156,23 @@ fn check_enum_template(read sources: List<SourceModule>, read declarations: List
             let annotation = node(parsed, parsed.children[field as usize])
             if let present(target) = try enum_borrow_payload(bytes, parsed, item, annotation) {
                 if !target.kind.is(NodeKind.TypeName) || target.children.end - target.children.begin != 1u32 {
-                    throw unsupported(target.span)
+                    throw unsupported_reason(target.span, CheckReason.UnsupportedEnumPayload)
                 }
                 let identifier = node(parsed, child(parsed, target, 0u32))
                 if (try name(bytes, parsed, identifier)).as_slice() != parameter_name.as_slice() {
-                    throw unsupported(target.span)
+                    throw unsupported_reason(target.span, CheckReason.UnsupportedEnumPayload)
                 }
                 continue
             }
-            if !annotation.kind.is(NodeKind.TypeName) { throw unsupported(annotation.span) }
+            if !annotation.kind.is(NodeKind.TypeName) { throw unsupported_reason(annotation.span, CheckReason.UnsupportedEnumPayload) }
             let head = node(parsed, child(parsed, annotation, 0u32))
-            if (try name(bytes, parsed, head)).as_slice() != parameter_name.as_slice() { throw unsupported(head.span) }
+            if (try name(bytes, parsed, head)).as_slice() != parameter_name.as_slice() { throw unsupported_reason(head.span, CheckReason.UnsupportedEnumPayload) }
             let count = annotation.children.end - annotation.children.begin
             if count != 2u32 {
                 if count == 1u32 && unsized {
                     throw CheckError(CheckPhase.Type, annotation.span, "by-value enum payload requires a sized type")
                 }
-                throw unsupported(annotation.span)
+                throw unsupported_reason(annotation.span, CheckReason.UnsupportedEnumPayload)
             }
             let member = node(parsed, child(parsed, annotation, 1u32))
             let present(contract) = interface_id else {
@@ -203,25 +206,25 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                         throw CheckError(CheckPhase.Type, span, "Copy enum payload is not Copy")
                     }
                     if item.copyable && !layouts[target.module_index][target.index].value_eligible {
-                        throw unsupported(span)
+                        throw unsupported_reason(span, CheckReason.UnsupportedEnumPayload)
                     }
                 } else if let present(target) = store.enumeration_of(field) {
                     let payload = read declarations[target.module_index].enumerations[target.index]
                     if item.copyable && !payload.copyable {
                         throw CheckError(CheckPhase.Type, span, "Copy enum payload is not Copy")
                     }
-                    if payload.variants.is_empty() { throw unsupported(span) }
+                    if payload.variants.is_empty() { throw unsupported_reason(span, CheckReason.UnsupportedEnumPayload) }
                 } else if store.erased_of(field).is_present() || store.read_byte_product_of(field).is_present() ||
                     store.optional_cell_of(field).is_present() || store.is_raw_byte_pointer(field) {
-                    throw unsupported(span)
+                    throw unsupported_reason(span, CheckReason.UnsupportedEnumPayload)
                 } else if store.text_backing_of(field).is_present() {
                     if let present(SliceBacking.Static) = store.text_backing_of(field) {}
-                    else { throw unsupported(span) }
+                    else { throw unsupported_reason(span, CheckReason.UnsupportedEnumPayload) }
                 } else if store.tracked_slice_of(field).is_present() {
-                    if !store.is_static_bytes_data(field) { throw unsupported(span) }
+                    if !store.is_static_bytes_data(field) { throw unsupported_reason(span, CheckReason.UnsupportedEnumPayload) }
                 } else if store.mutable_bytes_of(field).is_present() || store.region_product_of(field).is_present() ||
                     store.exclusive_byte_descriptor_of(field).is_present() {
-                    throw unsupported(span)
+                    throw unsupported_reason(span, CheckReason.UnsupportedEnumPayload)
                 } else if field.scalar().is_none() && store.byte_slice_pointer_of(field).is_none() &&
                     store.callable_of(field).is_none() && store.optional_payload_of(field).is_none() &&
                     store.array_of(field).is_none() && store.outcome_of(field).is_none() {
@@ -280,7 +283,7 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                     types.push(store.ensure_place(Pointee.Scalar(scalar), PointerAccess.Read))
                     continue
                 }
-                let Pointee.Product(product) = target else { throw unsupported(pointee.span) }
+                let Pointee.Product(product) = target else { throw unsupported_reason(pointee.span, CheckReason.UnsupportedEnumPayload) }
                 let fat = has_byte_tail(store, layouts[product.module_index][product.index])
                 let present(_) = layout.append(ObjectLayout(if fat { 16u64 } else { 8u64 }, 8u64)) else {
                     throw CheckError(CheckPhase.Type, annotation.span, "enum size exceeds target address space")
@@ -292,12 +295,12 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                 // A mutably viewed scalar or product payload is a thin mut pointer.
                 let target = try product_pointee(sources, declarations, package_mounts, libraries, id.module_index, none, pointee)
                 let exclusive = if let Pointee.Scalar(scalar) = target {
-                    if !scalar.has_scalar_storage() { throw unsupported(pointee.span) }
+                    if !scalar.has_scalar_storage() { throw unsupported_reason(pointee.span, CheckReason.UnsupportedEnumPayload) }
                     store.ensure_place(Pointee.Scalar(scalar), PointerAccess.Mut)
                 } else if let Pointee.Product(product) = target {
-                    if has_byte_tail(store, layouts[product.module_index][product.index]) { throw unsupported(pointee.span) }
+                    if has_byte_tail(store, layouts[product.module_index][product.index]) { throw unsupported_reason(pointee.span, CheckReason.UnsupportedEnumPayload) }
                     store.ensure_place(Pointee.Product(product), PointerAccess.Mut)
-                } else { throw unsupported(pointee.span) }
+                } else { throw unsupported_reason(pointee.span, CheckReason.UnsupportedEnumPayload) }
                 let present(_) = layout.append(ObjectLayout(8u64, 8u64)) else {
                     throw CheckError(CheckPhase.Type, annotation.span, "enum size exceeds target address space")
                 }
@@ -309,26 +312,26 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
             let tid = ty.id()
             let dt = DataType.Store(tid)
             let field_type = if let present(scalar) = dt.scalar() {
-                if scalar.is(Scalar.Never) { throw unsupported(annotation.span) }
+                if scalar.is(Scalar.Never) { throw unsupported_reason(annotation.span, CheckReason.UnsupportedEnumPayload) }
                 dt
             } else if let present(target) = store.enumeration_of(dt) {
                 let payload = read declarations[target.module_index].enumerations[target.index]
                 if item.copyable && !payload.copyable {
                     throw CheckError(CheckPhase.Type, annotation.span, "Copy enum payload is not Copy")
                 }
-                if payload.variants.is_empty() { throw unsupported(annotation.span) }
+                if payload.variants.is_empty() { throw unsupported_reason(annotation.span, CheckReason.UnsupportedEnumPayload) }
                 dt
             } else if let present(target) = store.product_of(dt) {
                 if item.copyable && !declarations[target.module_index].products[target.index].copyable {
                     throw CheckError(CheckPhase.Type, annotation.span, "Copy enum payload is not Copy")
                 }
                 if item.copyable && !layouts[target.module_index][target.index].value_eligible {
-                    throw unsupported(annotation.span)
+                    throw unsupported_reason(annotation.span, CheckReason.UnsupportedEnumPayload)
                 }
                 dt
             } else if let present(payload) = store.optional_payload_of(dt) {
                 if let nylon_types.CopyPayload.Product(target) = payload,
-                    item.copyable && !layouts[target.module_index][target.index].value_eligible { throw unsupported(annotation.span) }
+                    item.copyable && !layouts[target.module_index][target.index].value_eligible { throw unsupported_reason(annotation.span, CheckReason.UnsupportedEnumPayload) }
                 dt
             } else if let present((_, shape)) = store.field_erased_pointer_of(ty) {
                 store.erased_data(shape)
@@ -342,7 +345,7 @@ fn payload_enum_layout(read sources: List<SourceModule>, read declarations: List
                 if store.is_byte_tail_field(ty) || store.is_mutable_region_bytes_field(ty) ||
                     store.field_region_product_of(ty).is_present() || store.field_erased_mut_write_of(ty).is_present() ||
                     store.tracked_slice_of(dt).is_present() {
-                    throw unsupported(annotation.span)
+                    throw unsupported_reason(annotation.span, CheckReason.UnsupportedEnumPayload)
                 }
                 if item.copyable && !store.is_copy(tid) {
                     throw CheckError(CheckPhase.Type, annotation.span, "Copy enum payload is not Copy")
@@ -922,6 +925,7 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                 let declaration = states[id.module_index][id.index].fields[next].declaration
                 let parsed = read source_file(sources, id.module_index).syntax
                 let span = node(parsed, declaration).span
+                let union_node = node(parsed, declarations[id.module_index].products[id.index].declaration)
                 let dependency: ProductId? = if let present(target) = store.product_of(ft_dt) {
                     present(target)
                 } else if let present((target, _)) = store.region_product_of(ft_dt) {
@@ -934,10 +938,8 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                 if let present(target) = dependency {
                     let target_state = read states[target.module_index][target.index]
                     if has_byte_tail(store, target_state) {
-                        let union_type = node(source_file(sources, id.module_index).syntax,
-                            declarations[id.module_index].products[id.index].declaration).kind.is(NodeKind.Union)
-                        if union_type { throw CheckError(CheckPhase.Type, span, "union field must have a sized type") }
-                        throw unsupported(span)
+                        if union_node.kind.is(NodeKind.Union) { throw CheckError(CheckPhase.Type, span, "union field must have a sized type") }
+                        throw unsupported_reason(span, CheckReason.UnsupportedProductLayout)
                     }
                     if target_state.layout.is_none() {
                         work.push(LayoutWork.Product(frame))
@@ -952,7 +954,7 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                     }
                     if store.optional_payload_of(ft_dt).is_present(),
                         declarations[id.module_index].products[id.index].copyable && !target_state.value_eligible {
-                        throw unsupported(span)
+                        throw unsupported_reason(span, CheckReason.UnsupportedProductLayout)
                     }
                     // An application of a region-free template (`Holder<Src<region r>>`) that stores a region
                     // product by value carries that product's region, like a declared one-region holder.
@@ -977,7 +979,10 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                         match arm {
                             EffectPayload.Value(nylon_types.CopyPayload.Product(target)) | EffectPayload.Optional(nylon_types.CopyPayload.Product(target)) => {
                                 let target_state = read states[target.module_index][target.index]
-                                if has_byte_tail(store, target_state) { throw unsupported(span) }
+                                if has_byte_tail(store, target_state) {
+                                    if union_node.kind.is(NodeKind.Union) { throw CheckError(CheckPhase.Type, span, "union field must have a sized type") }
+                                    throw unsupported_reason(span, CheckReason.UnsupportedProductLayout)
+                                }
                                 if target_state.layout.is_none() {
                                     if !waiting { work.push(LayoutWork.Product(frame)) }
                                     work.push(LayoutWork.StartProduct(target, span))
@@ -990,7 +995,7 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                                         throw CheckError(CheckPhase.Type, decl_span, "Copy product field is not Copy")
                                     }
                                     if let EffectPayload.Optional(_) = arm, !target_state.value_eligible {
-                                        throw unsupported(span)
+                                        throw unsupported_reason(span, CheckReason.UnsupportedProductLayout)
                                     }
                                 }
                             },
@@ -1067,8 +1072,6 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                 } else {
                     true
                 }
-                let union_node = node(source_file(sources, id.module_index).syntax,
-                    declarations[id.module_index].products[id.index].declaration)
                 if union_node.kind.is(NodeKind.Union) && !declarations[id.module_index].products[id.index].copyable &&
                     !store_type_copyable_resolved(declarations, store, ft_tid) {
                     let manual = if let present(target) = store.product_of(ft_dt),

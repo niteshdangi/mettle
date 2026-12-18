@@ -286,6 +286,17 @@ pub parent fn verify_ext_op(read program: Program, read block: Block, read value
         }
         return DataType.from_scalar(Scalar.Unit)
     }
+    if k == 56u8 {
+        if ext.flags != 0u8 { throw InvalidIr(Violation.Operand, span) }
+        let prod_id = ProductId(ext.mod_idx, ext.type_idx)
+        let present(item) = nominal_product(program, prod_id) else { throw InvalidIr(Violation.Product, span) }
+        if ext.a >= values.len() || ext.c >= item.fields.len() ||
+            !values[ext.a].is(program.types.place(Pointee.Product(prod_id), PointerAccess.Mut)) ||
+            program.types.optional_payload_of(item.fields[ext.c]).is_none() {
+            throw InvalidIr(Violation.Operand, span)
+        }
+        return DataType.from_scalar(Scalar.Unit)
+    }
     if k == 19u8 {
         if ext.a >= values.len() || !is_pointer_like(program, values[ext.a]) { throw InvalidIr(Violation.Operand, span) }
         try verify_ext_decoded_type(program, ext.decode_type(), span)
@@ -380,6 +391,18 @@ pub parent fn verify_ext_op(read program: Program, read block: Block, read value
             throw InvalidIr(Violation.Operand, span)
         }
         return DataType.from_scalar(if ext.flags == 1u8 { Scalar.Unit } else { sc })
+    }
+    if k == 91u8 {
+        if ext.flags < 1u8 || ext.flags > 5u8 || ext.a >= values.len() || ext.b >= values.len() || ext.c >= values.len() {
+            throw InvalidIr(Violation.Operand, span)
+        }
+        let present(sc) = program.types.read_atomic_of(values[ext.a]) else { throw InvalidIr(Violation.Operand, span) }
+        if !program.types.is_ordering(values[ext.c]) { throw InvalidIr(Violation.Operand, span) }
+        let pointer = program.types.thin_pointer(nylon_types.ThinPointer(nylon_types.PointerAccess.Mut, Pointee.Scalar(sc)))
+        if ext.flags <= 2u8 && !values[ext.b].is(pointer) { throw InvalidIr(Violation.Operand, span) }
+        if ext.flags > 2u8 && !values[ext.b].is_scalar(Scalar.Usize) { throw InvalidIr(Violation.Operand, span) }
+        if ext.flags == 1u8 { return DataType.from_scalar(Scalar.Unit) }
+        return pointer
     }
     if k == 26u8 {
         if ext.flags > 1u8 || ext.a >= values.len() { throw InvalidIr(Violation.Operand, span) }

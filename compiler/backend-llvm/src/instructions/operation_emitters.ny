@@ -1,7 +1,7 @@
 import alloc.string.{ String, new }
 import nylon_ir.{ Block, Comparison, Function, FunctionId, Operation, Program, enumeration, product }
 import nylon_types.{ CopyPayload, DataType, EnumId, OutcomeType, PointerAccess, ProductId, Scalar, ScalarArray, SliceElement }
-import super.super.{ CallerArguments, EmitError, Value, append_array_copy, append_assembly_type, append_compare, append_data_type, append_enum_type, append_format, append_guard, append_variant_type, append_operands, append_product_to_fat_ptr, append_product_type, append_result_type, append_value, array_byte_size, atomic_scalar_bits, check_product_to_fat_ptr, is_llvm_fat_ptr_slot, is_llvm_ptr_slot, is_unit_type, llvm_float_name, llvm_type, needs_place_deref, needs_place_spill, require_product_field_type, returns_construction, slot_data_type, store_array_count, underlying_place_value, value_at }
+import super.super.{ CallerArguments, EmitError, Value, append_array_copy, append_assembly_type, append_compare, append_data_type, append_enum_type, append_format, append_guard, append_variant_type, append_operands, append_product_to_fat_ptr, append_product_type, append_result_type, append_value, array_byte_size, atomic_scalar_bits, check_product_to_fat_ptr, enum_scalar_storage, enum_tag, is_llvm_fat_ptr_slot, is_llvm_ptr_slot, is_unit_type, llvm_float_name, llvm_type, needs_place_deref, needs_place_spill, require_optional, require_product_field_type, returns_construction, slot_data_type, store_array_count, underlying_place_value, value_at }
 
 internal fn emit_atomic_compare_exchange<region r>(mut out: String, read program: Program, read signature: Function, read block: Block, block_id: usize, base: usize, offset: usize, address: usize, expected: usize, desired: usize, success_order: usize, failure_order: usize): Unit throws EmitError {
     let index = base + offset
@@ -60,7 +60,7 @@ internal fn emit_slice_index<region r>(mut out: String, mut allocas: String, rea
     let by_address = writable || program.types.is_read_place(element) ||
         (if let present((_, PointerAccess.Mut)) = program.types.optional_cell_of(element) { true } else { false })
     let stored = if let present((product, PointerAccess.Mut)) = program.types.optional_cell_of(element) {
-        program.types.find_optional_data(nylon_types.CopyPayload.Product(product)).or_panic()
+        try require_optional(program, nylon_types.CopyPayload.Product(product), block.instructions[offset].span)
     } else { program.types.stored_type(element).or(element) }
     let raw_bytes = value_at(program, block, block_id, base, operand)
     let op_ty = slot_data_type(program, signature, block, operand)
@@ -226,9 +226,11 @@ internal fn emit_cast<region r>(mut out: String, read program: Program, read sig
     var cast_value = value_at(program, block, block_id, base, operand)
     let op_ty = slot_data_type(program, signature, block, operand)
     let enum_id: EnumId? = if let present((eid, place_access)) = program.types.enumeration_place(op_ty), let PointerAccess.Read = place_access { present(eid) } else { program.types.enumeration_of(op_ty) }
-    if let present(eid) = enum_id, let present(item) = enumeration(program, eid), !item.variants.is_empty() {
+    if let present(eid) = enum_id, let present(item) = enumeration(program, eid), !item.variants.is_empty() && !enum_scalar_storage(program, eid) {
+        let tag = enum_tag(program, eid)
+        let tag_ty = llvm_type(tag)
         if is_llvm_ptr_slot(program, signature, block, operand) {
-            append_format(mut out, f"  %coerce.{index}.0 = load i32, ptr ")
+            append_format(mut out, f"  %coerce.{index}.0 = load {tag_ty}, ptr ")
             append_value(mut out, cast_value)
             out.push('\n')
         } else {
@@ -238,7 +240,7 @@ internal fn emit_cast<region r>(mut out: String, read program: Program, read sig
             append_value(mut out, cast_value)
             out.push_str(", 0\n")
         }
-        effective_source = Scalar.I32
+        effective_source = tag
         cast_value = Value.Coerced(index, 0u8)
     } else if is_llvm_ptr_slot(program, signature, block, operand) {
         let from_ty = llvm_type(source)
@@ -277,15 +279,19 @@ internal fn emit_construct_variant<region r>(mut out: String, mut allocas: Strin
     let present(item) = enumeration(program, id) else { throw EmitError.InvalidIr(instruction.span) }
     if ordinal >= item.variants.len() { throw EmitError.InvalidIr(instruction.span) }
     let variant = read item.variants[ordinal]
+    let tag = llvm_type(enum_tag(program, id))
+    let bits = program.types.enum_discriminant(id, ordinal)
     let limit = if arguments.len() < variant.types.len() { arguments.len() } else { variant.types.len() }
-    if limit == 0usize {
+    if enum_scalar_storage(program, id) {
+        append_format(mut out, f"  %v{index} = add {tag} 0, {bits}\n")
+    } else if limit == 0usize {
         append_format(mut out, f"  %v{index} = insertvalue ")
         append_enum_type(mut out, id)
-        append_format(mut out, f" zeroinitializer, i32 {ordinal}, 0\n")
+        append_format(mut out, f" zeroinitializer, {tag} {bits}, 0\n")
     } else {
     append_format(mut out, f"  %variant.init.{index}.0 = insertvalue ")
     append_variant_type(mut out, id, ordinal)
-    append_format(mut out, f" zeroinitializer, i32 {ordinal}, 0\n")
+    append_format(mut out, f" zeroinitializer, {tag} {bits}, 0\n")
     for member in 0usize..limit {
         let ty = variant.types[member]
         let arg_slot = arguments[member]
@@ -407,7 +413,7 @@ internal fn emit_construct_optional<region r>(mut out: String, mut allocas: Stri
     let index = base + offset
     let instruction = read block.instructions[offset]
     if let present(slot) = value {
-        let optional = program.types.find_optional_data(payload).or_panic()
+        let optional = try require_optional(program, payload, block.instructions[offset].span)
         let data = program.types.copy_value_type(payload)
         let deref = needs_place_deref(program, signature, block, data, slot)
         let spill = !deref && needs_place_spill(program, signature, block, data, slot)

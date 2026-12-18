@@ -46,7 +46,7 @@ fn import_group_name(read source: SourceFile, span: Span): String? {
 // Work in the checked token stream. Offsets in an expanded source do not
 // necessarily point into the file that will be displayed to the user.
 pub parent fn describe_name(read source: SourceFile, error: CheckError, mut out: String): Unit {
-    let message = error.message
+    let message = error.message()
     let importing = message == "unresolved or inaccessible import"
     let function = message == "unresolved function" || message == "function is private"
     let value = message == "unresolved value" || message == "constant is private"
@@ -174,7 +174,7 @@ fn parent_of(read source: SourceFile, target: usize): usize? {
 // An unresolved type is reported at the declaration, binding or expression that
 // spells it; the name itself still comes from the original position.
 pub parent fn owner_position(read source: SourceFile, error: CheckError): Span {
-    if error.message != "unresolved or inaccessible type" { return error.span }
+    if error.message() != "unresolved or inaccessible type" { return error.span }
     let parsed = read source.syntax
     var smallest: usize? = none
     for index in 0usize..parsed.nodes.len() {

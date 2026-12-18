@@ -1,8 +1,8 @@
 import alloc.vec.{ with_capacity }
 import nylon_syntax.{ NodeId, NodeKind, SyntaxNode }
 import nylon_types.{ DataType, Pointee, PointerAccess, Scalar, SliceBacking, SliceElement }
-import super.super.super.{ Binding, Body, CheckError, CheckPhase, Context, Fact, FunctionDeclaration, FunctionId, GenericArgument, GenericType, InherentOwner, ProductDemand, ValueType }
-import super.super.super.{ checked_place, child, constructor_target, declared_module, dependent_product_instance, expression, finish_expression, function_target, generic_type_argument, has_generic_extension_member, inherent_method_declaration, module_target, name, node, operator_span, require_call_safety, static_method_path, ungroup, unsupported }
+import super.super.super.{ Binding, Body, CheckError, CheckPhase, CheckReason, Context, Fact, FunctionDeclaration, FunctionId, GenericArgument, GenericType, InherentOwner, ProductDemand, ValueType }
+import super.super.super.{ checked_place, child, constructor_target, declared_module, dependent_product_instance, expression, finish_expression, function_target, generic_type_argument, has_generic_extension_member, inherent_method_declaration, module_target, name, node, operator_span, require_call_safety, static_method_path, ungroup, unsupported_reason }
 import super.super.super.declaration.declaration_syntax.{ const_array_count }
 import super.super.places.{ field_value_base }
 import super.super.store_support.{ slice_element_to_pointee, store_product_id, store_scalar, store_unwrap_view }
@@ -39,18 +39,18 @@ internal fn owner_expression<region r>(read context: Context<region r>, mut body
             throw CheckError(CheckPhase.Type, keywords.span, "weak requires a shared owner")
         }
         let origin = read context.declarations[app.origin.module_index].products[app.origin.index]
-        let present(root) = context.libraries.get(b"alloc".to_vec()) else { throw unsupported(keywords.span) }
+        let present(root) = context.libraries.get(b"alloc".to_vec()) else { throw unsupported_reason(keywords.span, CheckReason.MissingOwnerLibrary) }
         let is_local = origin.name.as_slice() == b"LocalShared"
         let module_name = if is_local { b"rc".to_vec() } else { b"arc".to_vec() }
-        let present(owner) = declared_module(context.sources, *root, take module_name) else { throw unsupported(keywords.span) }
+        let present(owner) = declared_module(context.sources, *root, take module_name) else { throw unsupported_reason(keywords.span, CheckReason.MissingOwnerModule) }
         if owner.index != app.origin.module_index || (!is_local && origin.name.as_slice() != b"Shared") {
             throw CheckError(CheckPhase.Type, keywords.span, "weak requires a shared owner")
         }
         let present(decl) = context.declarations[product.module_index].inherent_methods.get((0u8, product.index, b"downgrade".to_vec())) else {
             body.product_demand = present(ProductDemand.GenericMethod(product, b"downgrade".to_vec(), keywords.span))
-            throw unsupported(keywords.span)
+            throw unsupported_reason(keywords.span, CheckReason.GenericMethodDemand)
         }
-        let present(index) = context.declarations[decl.module_index].definition_ids[decl.index] else { throw unsupported(keywords.span) }
+        let present(index) = context.declarations[decl.module_index].definition_ids[decl.index] else { throw unsupported_reason(keywords.span, CheckReason.MissingOwnerMethod) }
         let target = FunctionId(decl.module_index, index)
         if !is_place {
             let signature = read context.declarations[target.module_index].functions[target.index]
@@ -72,7 +72,7 @@ internal fn owner_expression<region r>(read context: Context<region r>, mut body
     }
     let declaration = try function_target(context, found_module.index, function_name, keywords.span)
     let header = read context.declarations[declaration.module_index].function_headers[declaration.index]
-    let present(signature) = header.generics.as_view() else { throw unsupported(item.span) }
+    let present(signature) = header.generics.as_view() else { throw unsupported_reason(item.span, CheckReason.MissingOwnerSignature) }
     let value = try infer_generic_call(context, mut body, id, declaration, signature, arguments, reachable,
         false, false, expected_value)
     body.record(id, Fact(value, none, none))
@@ -225,7 +225,7 @@ fn infer_generic_static_method<region r>(read context: Context<region r>, mut bo
     }
     let present(actual) = dependent_product_instance(context.declarations, origin, identity) else {
         body.product_demand = present(ProductDemand.UnaryDefault(origin, identity, callee.span))
-        throw unsupported(callee.span)
+        throw unsupported_reason(callee.span, CheckReason.GenericProductDemand)
     }
     if let present(found) = try inherent_method_declaration(context, InherentOwner.Product(actual), member, false) {
         return present(found)
@@ -233,7 +233,7 @@ fn infer_generic_static_method<region r>(read context: Context<region r>, mut bo
     if has_generic_extension_member(context.types.store, context.sources, context.declarations,
         context.package_mounts, context.libraries, actual, member_sp.as_slice().to_vec(), false) {
         body.product_demand = present(ProductDemand.GenericMethod(actual, take member_sp, callee.span))
-        throw unsupported(callee.span)
+        throw unsupported_reason(callee.span, CheckReason.GenericMethodDemand)
     }
     none
 }
@@ -278,7 +278,7 @@ fn peek_static_arg_value<region r>(read context: Context<region r>, mut body: Bo
                                     return present(ValueType.Product(prod))
                                 }
                                 body.product_demand = present(ProductDemand.UnaryDefault(origin, identity, item.span))
-                                throw unsupported(item.span)
+                                throw unsupported_reason(item.span, CheckReason.GenericProductDemand)
                             }
                         }
                     }
@@ -292,7 +292,7 @@ fn peek_static_arg_value<region r>(read context: Context<region r>, mut body: Bo
                             return present(ValueType.Product(prod))
                         }
                         body.product_demand = present(ProductDemand.UnaryDefault(origin, identity, item.span))
-                        throw unsupported(item.span)
+                        throw unsupported_reason(item.span, CheckReason.GenericProductDemand)
                     }
                 }
             }
@@ -324,7 +324,7 @@ fn peek_static_arg_value<region r>(read context: Context<region r>, mut body: Bo
                 let present(idx) = context.declarations[decl.module_index].definition_ids[decl.index] {
                 return present(ValueType.from_result(context.types.store, context.declarations[decl.module_index].functions[idx].result))
             }
-            if body.product_demand.is_present() { throw unsupported(item.span) }
+            if body.product_demand.is_present() { throw unsupported_reason(item.span, CheckReason.GenericMethodDemand) }
         }
         let (mod_i, id_node) = if sub_callee.kind.is(NodeKind.Field),
             let success(mi) = capture module_target(context, body, node(parsed, child(parsed, sub_callee, 0u32)), sub_callee.span) {

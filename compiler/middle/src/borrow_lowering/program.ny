@@ -17,7 +17,8 @@ import super.pattern_lowering.{ leave }
 import super.signature_building.{ arity, async_poll_signature, canonical, compute_within_flows, declared_signature, empty_function, fat_pair, native_view, node, reference, remap_cell_type, result_sources, text, type_id }
 
 fn lower_body(read source: SourceFile, read facts: BodyFacts, read context: Context, read signature: frontend.Function,
-    index: usize, mut types: nylon_types.TypeStore, mut extra: List<BorrowFunction>): BorrowFunction throws Unsupported {
+    index: usize, read checked: CheckedModule, environment: ProductId?, mut types: nylon_types.TypeStore,
+    mut extra: List<BorrowFunction>): BorrowFunction throws Unsupported {
     let span = node(source, signature.body).span
     let declaration = node(source, signature.declaration)
     var function = empty_function(context.signatures[index], signature, span)
@@ -41,6 +42,21 @@ fn lower_body(read source: SourceFile, read facts: BodyFacts, read context: Cont
     var names = List<Named>()
     for p in 0usize..function.parameters {
         names.push(Named(function.locals[p].name.as_slice().to_vec(), p + 0usize, List<Projection>()))
+    }
+    // A materialized closure's synthetic environment is parameter zero; its fields are capture locals.
+    if let present(env) = environment, env.index < checked.products.len() {
+        let fields = read checked.products[env.index].fields
+        for fi in 0usize..fields.len() {
+            if fields[fi].name.is_empty() { continue }
+            var projections = List<Projection>()
+            projections.push(Projection.field(fi as u32))
+            let field_ty = type_id(DataType.Store(fields[fi].field_type.id()))
+            if types.is_view(field_ty) { projections.push(Projection.dereference()) }
+            names.push(Named(fields[fi].name.as_slice().to_vec(), 0usize, take projections))
+        }
+        if types.is_view(function.result) || types.contains_views(function.result, true) {
+            if function.result_sources.is_empty() { function.result_sources.push(0usize) }
+        }
     }
     var state = Lowering(take function, 0usize, true, take scopes, take names, List<LoopTargets>(),
         context.signatures[index].parameters.len() as u32, 0usize, false, context.signatures[index].error,
@@ -301,7 +317,8 @@ pub fn lower_borrow_program_with_reused(read sources: List<SourceModule>, read c
                 FunctionBodyState.Checked => {
                     if function < facts.bodies.len() && facts.bodies[function].expression_count() != 0usize &&
                         !signature.is_c_import() {
-                        match take capture lower_body(source, facts.bodies[function], context, signature, index, mut types, mut closures) {
+                        let environment = if let present(env) = facts.closure_envs.get(function) { present(*env) } else { none }
+                        match take capture lower_body(source, facts.bodies[function], context, signature, index, facts, environment, mut types, mut closures) {
                             success(body) => { lowered = present(take body) },
                             failure(gap) => {
                                 let recorded = BorrowGap(gap.span, BorrowGapKind.Unsupported(gap.code), module_index, function)
@@ -345,19 +362,20 @@ pub fn lower_borrow_program_with_reused(read sources: List<SourceModule>, read c
             let (sty, smut) = match static_init {
                 nylon_types.StaticInitializer.Scalar(sc, _) => (type_id(DataType.from_scalar(sc)), false),
                 nylon_types.StaticInitializer.MutableScalar(sc, _) => (type_id(DataType.from_scalar(sc)), true),
-                nylon_types.StaticInitializer.AtomicNull(sc) | nylon_types.StaticInitializer.AtomicAddress(sc, _) => (type_id(DataType.from_scalar(sc)), false),
-                nylon_types.StaticInitializer.EmptyOptionalCell(pid) => (type_id(types.product_data(pid)), false)
+                nylon_types.StaticInitializer.AtomicNull(sc) | nylon_types.StaticInitializer.AtomicAddress(sc, _) | nylon_types.StaticInitializer.AtomicRelocation(sc, _) => (type_id(DataType.from_scalar(sc)), false),
+                nylon_types.StaticInitializer.EmptyOptionalCell(pid) => (type_id(types.product_data(pid)), false),
+                nylon_types.StaticInitializer.Aggregate(ty) => (type_id(ty), true)
             }
             borrow_statics.push(BorrowStatic(List<u8>(), sty, smut, static_span, none))
         }
     }
     // Byte text literals: immutable static storage with no views of its own.
     borrow_statics.push(BorrowStatic(b"<literal>".to_vec(), type_id(DataType.from_scalar(nylon_types.Scalar.U8)), false,
-        Span(0u32, 0u32, 0u32), none))
+        Span.no_source(), none))
     // Memory behind raw pointers: a static root of its own, so a callee's loan of pointee memory
     // is never taken for a loan of a byte literal the caller spells.
     borrow_statics.push(BorrowStatic(b"<pointee>".to_vec(), type_id(DataType.from_scalar(nylon_types.Scalar.U8)), true,
-        Span(0u32, 0u32, 0u32), none))
+        Span.no_source(), none))
     out_offsets = take context.offsets
     BorrowProgram(take functions, take borrow_statics, take destructors, none)
 }

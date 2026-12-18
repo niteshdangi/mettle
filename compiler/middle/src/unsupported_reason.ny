@@ -55,7 +55,7 @@ extend UnsupportedReason {
             UnsupportedReason.TextIteratorReceiver => "native lowering does not support this text iterator receiver",
             UnsupportedReason.OwnedPlaceBorrow => "native lowering cannot borrow an owned place of this type",
             UnsupportedReason.NestedOptionalPattern => "native lowering only supports a name or wildcard inside an optional pattern",
-            UnsupportedReason.OperatorSpelling => "native lowering does not support this binary operator on this type",
+            UnsupportedReason.OperatorSpelling => "native lowering does not support this operator spelling",
             UnsupportedReason.StoragePlaceSteps => "native lowering found no projection step for this storage place",
             UnsupportedReason.OwnedFieldOfDestructor => "native lowering cannot project an owned field out of a product with a destructor",
             UnsupportedReason.UnsizeOwnedField => "native lowering cannot unsize a product whose non-first field owns a value",

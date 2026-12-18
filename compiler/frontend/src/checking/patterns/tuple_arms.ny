@@ -2,7 +2,7 @@ import alloc.hash_map.{ Set }
 import alloc.vec.List
 import nylon_syntax.{ Kind, NodeId, NodeKind, SyntaxNode }
 import nylon_types.{ EnumId, Scalar }
-import super.super.super.{ Binding, Body, CheckError, CheckPhase, Context, Fact, Local, ValueType, checked_fact, child, expression, integer, name, node, unsupported }
+import super.super.super.{ Binding, Body, CheckError, CheckPhase, CheckReason, Context, Fact, Local, ValueType, checked_fact, child, expression, integer, name, node, unsupported_reason }
 import super.super.store_support.{ require_value_type, store_enum_id, store_scalar, value_is_non_scalar, value_scalar }
 import super.branch_joining.{ join_branch_values, rewrite_branch_result }
 import super.exhaustiveness.{ check_scalar_pattern, check_subpattern, is_store_array_or_slice }
@@ -29,7 +29,13 @@ fn collect_tuple_arm_bindings<region r>(read context: Context<region r>, id: Nod
         }
         return
     }
-    if pattern.kind.is(NodeKind.PatternVariant) {
+    if pattern.kind.is(NodeKind.PatternField) {
+        if pattern.children.end > pattern.children.begin {
+            try collect_tuple_arm_bindings(context, parsed.children[(pattern.children.end - 1u32) as usize], mut bound)
+        }
+        return
+    }
+    if pattern.kind.is(NodeKind.PatternVariant) || pattern.kind.is(NodeKind.PatternProduct) {
         var delimiter = pattern.tokens.end
         for ti in pattern.tokens.begin..pattern.tokens.end {
             let token = parsed.tokens[ti as usize]
@@ -75,7 +81,7 @@ pub parent fn check_tuple_arms<region r>(read context: Context<region r>, mut bo
             let alt_count = if pat.kind.is(NodeKind.PatternOr) { pat.children.end - pat.children.begin } else { 1u32 }
             for ai in 0u32..alt_count {
                 let sub = if pat.kind.is(NodeKind.PatternOr) { node(parsed, child(parsed, pat, ai)) } else { pat }
-                if !sub.kind.is(NodeKind.PatternTuple) && !sub.kind.is(NodeKind.PatternWildcard) { throw unsupported(sub.span) }
+                if !sub.kind.is(NodeKind.PatternTuple) && !sub.kind.is(NodeKind.PatternWildcard) { throw unsupported_reason(sub.span, CheckReason.UnsupportedPatternShape) }
             }
         }
     }
@@ -83,7 +89,7 @@ pub parent fn check_tuple_arms<region r>(read context: Context<region r>, mut bo
     for position in (item.children.begin + 1u32)..item.children.end {
         let arm = node(parsed, parsed.children[position as usize])
         let arm_count = arm.children.end - arm.children.begin
-        if arm_count != 2u32 && arm_count != 3u32 { throw unsupported(arm.span) }
+        if arm_count != 2u32 && arm_count != 3u32 { throw unsupported_reason(arm.span, CheckReason.UnsupportedPatternShape) }
         let pat_id = child(parsed, arm, 0u32)
         let pat = node(parsed, pat_id)
         let scope = body.shadows.len()
@@ -142,7 +148,7 @@ pub parent fn check_tuple_arms<region r>(read context: Context<region r>, mut bo
                         }
                     } else if cnode.kind.is(NodeKind.PatternAt) || cnode.kind.is(NodeKind.PatternArray) {
                         let _ = try check_subpattern(context, mut body, cid, ety, false, bind)
-                    } else if cnode.kind.is(NodeKind.PatternVariant) {
+                    } else if cnode.kind.is(NodeKind.PatternVariant) || cnode.kind.is(NodeKind.PatternProduct) {
                         if let ValueType.Enumeration(owner) = ety {
                             let _ = try pattern_variant(context, mut body, cid, owner, true, false, bind)
                         } else if let ValueType.Optional(payload) = ety {
@@ -154,6 +160,8 @@ pub parent fn check_tuple_arms<region r>(read context: Context<region r>, mut bo
                                     let _ = try bind_variant_payload(context, mut body, cnode, context.types.store.copy_value_type(payload), true)
                                 }
                             }
+                        } else if let ValueType.Outcome(_) = ety {
+                            let _ = try check_subpattern(context, mut body, cid, ety, false, bind)
                         } else if let ValueType.Store(_) = ety {
                             let _ = try check_subpattern(context, mut body, cid, ety, false, bind)
                         }

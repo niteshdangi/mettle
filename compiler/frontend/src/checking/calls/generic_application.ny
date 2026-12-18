@@ -2,8 +2,8 @@ import alloc.vec.{ List }
 import nylon_foundation.Span
 import nylon_syntax.{ NodeId, NodeKind, SyntaxNode }
 import nylon_types.{ DataType, Pointee, ProductId, Scalar, SliceBacking, SliceElement, TypeIdentity }
-import super.super.super.{ Binding, Body, CheckError, CheckPhase, Context, Fact, FunctionId, GenericArgument, NominalType, ProductDemand, ValueType }
-import super.super.super.{ call_argument, caller_location, checked_type_identity, child, declared_module, expression, function_target, has_generic_extension_member, intrinsic_path, macro_reference_scope, module_target, name, named_type_identity, node, object_layout, product_pointee, source_file, specialize_call, specialize_typed_call, static_method_path, type_query, type_query_annotation, unshadowed_core, unsupported, value_field_type, visible_nominal }
+import super.super.super.{ Binding, Body, CheckError, CheckPhase, CheckReason, Context, Fact, FunctionId, GenericArgument, NominalType, ProductDemand, ValueType }
+import super.super.super.{ call_argument, caller_location, checked_type_identity, child, declared_module, expression, function_target, has_generic_extension_member, intrinsic_path, macro_reference_scope, module_target, name, named_type_identity, node, object_layout, product_pointee, source_file, specialize_call, specialize_typed_call, static_method_path, type_query, type_query_annotation, unshadowed_core, unsupported_reason, value_field_type, visible_nominal }
 import super.super.super.types.nominal_types.{ byte_slice_annotation, product_field_type }
 import super.super.super.declaration.declaration_syntax.{ generic_parameter }
 import super.super.patterns.branch_joining.{ coerce_placeholder_value }
@@ -131,7 +131,7 @@ fn resolve_scope_module<region r>(read context: Context<region r>, read body: Bo
         components.push(node(parsed, child(parsed, head, 1u32)))
         head = node(parsed, child(parsed, head, 0u32))
     }
-    if !head.kind.is(NodeKind.Name) { throw unsupported(span) }
+    if !head.kind.is(NodeKind.Name) { throw unsupported_reason(span, CheckReason.UnsupportedCallShape) }
     components.push(head)
     components.reverse()
     var scope = start_scope
@@ -261,16 +261,16 @@ pub parent fn generic_application_call<region r>(read context: Context<region r>
         let (value, binding) = if identity {
             (ValueType.Concrete(Scalar.U64), Binding.TypeIdentity(try checked_type_identity(context, ty)))
         } else {
-            if body.required_constant { throw unsupported(callee.span) }
+            if body.required_constant { throw unsupported_reason(callee.span, CheckReason.UnsupportedRequiredConstant) }
             let target = try named_type_identity(context, ty)
             if let present(product) = context.types.store.product_of(DataType.Store(target.id())) {
                 let header = read context.declarations[product.module_index].products[product.index]
                 if header.application.is_present() || (header.members.kind.is(NodeKind.TypeTuple) &&
-                    !context.layouts[product.module_index][product.index].value_eligible) { throw unsupported(ty.span) }
+                    !context.layouts[product.module_index][product.index].value_eligible) { throw unsupported_reason(ty.span, CheckReason.UnsupportedCallTypeName) }
             } else if let present(Pointee.Product(product)) = context.types.store.identity_slice_element(target) {
                 let header = read context.declarations[product.module_index].products[product.index]
                 if header.application.is_present() || (header.members.kind.is(NodeKind.TypeTuple) &&
-                    !context.layouts[product.module_index][product.index].value_eligible) { throw unsupported(ty.span) }
+                    !context.layouts[product.module_index][product.index].value_eligible) { throw unsupported_reason(ty.span, CheckReason.UnsupportedCallTypeName) }
             }
             (ValueType.Text(SliceBacking.Static), Binding.TypeName(target))
         }
@@ -354,7 +354,7 @@ pub parent fn generic_application_call<region r>(read context: Context<region r>
         // tracks the backing of its regional fields exactly as the unapplied `P(..)` does.
         let checked = match try resolve_direct_target(context, mut body, item, id, path, arguments,
             reachable, expected_value, capturing, projecting) {
-            DirectCallTarget.Resolved(_) => { throw unsupported(callee.span) },
+            DirectCallTarget.Resolved(_) => { throw unsupported_reason(callee.span, CheckReason.UnsupportedCallTarget) },
             DirectCallTarget.Checked(result) => result
         }
         return checked
@@ -374,13 +374,13 @@ pub parent fn generic_application_call<region r>(read context: Context<region r>
         } else if let present(ep) = expected_matching { ep } else {
             let present(product_ref) = context.declarations[context.owner.module_index].product_applications.get(callee.span.begin) else {
                 body.product_demand = present(ProductDemand.GenericApplyProduct(scope, child(parsed, item, 0u32), callee.span))
-                throw unsupported(callee.span)
+                throw unsupported_reason(callee.span, CheckReason.UnsupportedCallMaterialization)
             }
             *product_ref
         }
         if let present(ctor_decl) = context.declarations[product.module_index].constructors.get(product.index) {
             let present(fn_idx) = context.declarations[ctor_decl.module_index].definition_ids[ctor_decl.index] else {
-                throw unsupported(callee.span)
+                throw unsupported_reason(callee.span, CheckReason.UnsupportedCallTarget)
             }
             let target = FunctionId(ctor_decl.module_index, fn_idx)
             let signature = read context.declarations[target.module_index].functions[target.index]
@@ -404,7 +404,7 @@ pub parent fn generic_application_call<region r>(read context: Context<region r>
         if has_generic_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
             context.libraries, product, b"".to_vec(), true) {
             body.product_demand = present(ProductDemand.GenericConstructor(product, callee.span))
-            throw unsupported(callee.span)
+            throw unsupported_reason(callee.span, CheckReason.UnsupportedCallMaterialization)
         }
         let state = read context.layouts[product.module_index][product.index]
         let supplied = (arguments.children.end - arguments.children.begin) as usize
@@ -450,7 +450,7 @@ pub parent fn generic_application_call<region r>(read context: Context<region r>
             if path.kind.is(NodeKind.Field) {
                 module_index = try resolve_scope_module(context, body, node(parsed, child(parsed, path, 0u32)), path.span, ref_scope)
                 identifier = node(parsed, child(parsed, path, 1u32))
-            } else if !path.kind.is(NodeKind.Name) { throw unsupported(path.span) }
+            } else if !path.kind.is(NodeKind.Name) { throw unsupported_reason(path.span, CheckReason.UnsupportedCallShape) }
             let spelling = try name(bytes, parsed, identifier)
             if path.kind.is(NodeKind.Name) && context.resolve(body, spelling).is_present() {
                 throw CheckError(CheckPhase.Type, path.span, "expression is not callable")
@@ -464,7 +464,7 @@ pub parent fn generic_application_call<region r>(read context: Context<region r>
         let present(generic) = header.generics.as_view() else {
             throw CheckError(CheckPhase.Type, path.span, "function does not take type arguments")
         }
-        if generic.implicit_read { throw unsupported(types.span) }
+        if generic.implicit_read { throw unsupported_reason(types.span, CheckReason.UnsupportedCallTarget) }
         let value = try specialize_typed_call(context, mut body, NodeId(id.index), declaration, generic, present(types),
             arguments, reachable, capturing, projecting, expected_value)
         body.record(id, Fact(value, none, none))

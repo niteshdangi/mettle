@@ -204,7 +204,7 @@ pub type Module {
     pub enumerations: List<Enumeration?>
 }
 pub type StaticArray { pub element: Scalar; pub values: List<u128>; pub span: Span; pub static_storage: bool }
-pub copy type StaticStorage { pub initializer: nylon_types.StaticInitializer; pub span: Span }
+pub type StaticStorage { pub initializer: nylon_types.StaticInitializer; pub span: Span; pub values: List<(Scalar, u128)> }
 pub type Program {
     pub modules: List<Module>
     pub entry: FunctionId?

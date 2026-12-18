@@ -29,9 +29,10 @@ fn returns_borrowed_view(read types: nylon_types.TypeStore, read checked: List<C
 }
 
 fn default_call<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, helper: FunctionId,
-    take arguments: List<usize>, capture_outcome: OutcomeType?, mut capture_join: usize?,
-    first_default: usize, span: nylon_foundation.Span): Value throws LoweringError {
+    take arguments: List<usize>, capture_outcome: OutcomeType?, capture_join: usize?,
+    first_default: usize, span: nylon_foundation.Span): (Value, usize?) throws LoweringError {
     let function = read checked[helper.module_index].functions[helper.index]
+    var join = capture_join
     if let present(error) = function.error {
         let result = function.result
         let result_owned = owns_value(checked, builder.types, result)
@@ -44,9 +45,8 @@ fn default_call<region r>(mut builder: Builder<region r>, read checked: List<Che
             let outcome_type = builder.types.outcome_data(outcome)
             let outer_type = builder.types.outcome_data(outer)
             let outer_owned = owns_value(checked, builder.types, outer_type)
-            if capture_join.is_none() { capture_join = present(builder.continuation(present(outer_type), span, outer_owned)) }
-            let join_option = capture_join
-            let join = join_option.or_panic()
+            if join.is_none() { join = present(builder.continuation(present(outer_type), span, outer_owned)) }
+            let join_index = join.or_panic()
             builder.emit_value(Operation.CaptureCall(helper, take arguments), outcome_type, span)
             let outcome_value = try builder.pop_value(span)
             let owned = owns_value(checked, builder.types, outcome_type)
@@ -68,25 +68,26 @@ fn default_call<region r>(mut builder: Builder<region r>, read checked: List<Che
             let raw_failure = try builder.take_value(failed_value, span)
             builder.emit_value(Operation.ConstructOutcome(outer, true, raw_failure.slot), outer_type, span)
             let raw_outcome = try builder.pop_value(span)
-            let join_root = if let present(value) = builder.blocks[join].result_root { value.root } else { none }
+            let join_root = if let present(value) = builder.blocks[join_index].result_root { value.root } else { none }
             builder.drop_roots(first_default, span, join_root)
             if outer_owned {
-                let present(join_root) = builder.blocks[join].result_root else { throw LoweringError.Inconsistent(span) }
+                let present(join_root) = builder.blocks[join_index].result_root else { throw LoweringError.Inconsistent(span) }
                 let present(root) = join_root.root else { throw LoweringError.Inconsistent(span) }
                 builder.blocks[builder.current].instructions.push(Instruction(Operation.InitOwned(root, raw_outcome.slot), span))
             } else { builder.values.push(raw_outcome) }
-            builder.close(Terminator.Jump(builder.edge(join)))
+            builder.close(Terminator.Jump(builder.edge(join_index)))
             builder.enter(ok)
-            if let present(root) = ok_root { Value(0usize, result, present(root)) }
-            else { try builder.pop_value(span) }
+            let value = if let present(root) = ok_root { Value(0usize, result, present(root)) }
+                else { try builder.pop_value(span) }
+            return (value, present(join_index))
         } else {
             try builder.invoke(nylon_ir.InvokeTarget.Direct(helper), take arguments, present(result), error, span,
                 none, result_owned, error_owned)
-            try builder.pop_value(span)
+            return (try builder.pop_value(span), join)
         }
     } else {
         builder.emit_value(Operation.Call(helper, take arguments), function.result, span)
-        try builder.pop_value(span)
+        return (try builder.pop_value(span), join)
     }
 }
 
@@ -377,8 +378,9 @@ internal fn lower_call<region r>(mut builder: Builder<region r>, read sources: L
                             }
                         }
                         let result = checked[helper.module_index].functions[helper.index].result
-                        let default_value = try default_call(mut builder, checked, helper, take helper_args,
-                            capture_outcome, mut capture_join, first_default, item.span)
+                        let (default_value, joined) = try default_call(mut builder, checked, helper, take helper_args,
+                            capture_outcome, capture_join, first_default, item.span)
+                        capture_join = joined
                         if let present(pid) = builder.types.read_product_place(callee.parameters[position]) {
                             var value = default_value
                             if !result.is(builder.types.product_data(pid)) { throw LoweringError.Inconsistent(item.span) }
@@ -443,8 +445,9 @@ internal fn lower_call<region r>(mut builder: Builder<region r>, read sources: L
                         }
                     }
                     let result = checked[helper.module_index].functions[helper.index].result
-                    let default_value = try default_call(mut builder, checked, helper, take helper_args,
-                        capture_outcome, mut capture_join, first_default, item.span)
+                    let (default_value, joined) = try default_call(mut builder, checked, helper, take helper_args,
+                        capture_outcome, capture_join, first_default, item.span)
+                    capture_join = joined
                     if let present(id) = builder.types.read_product_place(callee.parameters[position]) {
                         var value = default_value
                         if !result.is(builder.types.product_data(id)) { throw LoweringError.Inconsistent(item.span) }

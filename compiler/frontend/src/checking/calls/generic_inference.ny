@@ -1,8 +1,8 @@
 import alloc.vec.{ List, with_capacity }
 import nylon_syntax.{ NodeId, NodeKind, SyntaxNode }
 import nylon_types.{ DataType, EffectPayload, OutcomeType, Pointee, PointerAccess, Scalar, SliceBacking, SliceElement, TypeIdentity }
-import super.super.super.{ Binding, Body, CheckError, CheckPhase, Context, FunctionDeclaration, GenericArgument, GenericSignature, GenericType, NominalType, ProductDemand, Specialization, SpecializationArguments, SpecializedEffect, ValueType }
-import super.super.super.{ call_argument, checked_fact, child, dependent_product_instance, expression, generic_type_argument, node, require_call_safety, require_type, source_file, specialize_typed_call, substitute, unsupported, value_field_type }
+import super.super.super.{ Binding, Body, CheckError, CheckPhase, CheckReason, Context, FunctionDeclaration, GenericArgument, GenericSignature, GenericType, NominalType, ProductDemand, Specialization, SpecializationArguments, SpecializedEffect, ValueType }
+import super.super.super.{ call_argument, checked_fact, child, dependent_product_instance, expression, generic_type_argument, node, require_call_safety, require_type, source_file, specialize_typed_call, substitute, unsupported_reason, value_field_type }
 import super.super.super.types.nominal_types.{ annotation_nominal }
 import super.super.super.declaration.declaration_syntax.{ generic_parameter, required_parameter_count }
 import super.super.super.generics.obligations.{ dependent_copy_product, dependent_enum_instance, require_concrete_bounds }
@@ -311,11 +311,11 @@ pub parent fn infer_generic_call<region r>(read context: Context<region r>, mut 
                     if let present(value) = actual {
                         if let ValueType.Array(array) = value, context.types.store.find_array_data(array).is_none() {
                             body.product_demand = present(ProductDemand.ArrayType(array, span))
-                            throw unsupported(span)
+                            throw unsupported_reason(span, CheckReason.GenericArrayDemand)
                         }
                         if let ValueType.Outcome(outcome) = value, context.types.store.find_outcome_data(outcome).is_none() {
                             body.product_demand = present(ProductDemand.OutcomeType(outcome, span))
-                            throw unsupported(span)
+                            throw unsupported_reason(span, CheckReason.GenericOutcomeDemand)
                         }
                         if let ValueType.Closure(closure) = value, signature.bounds[slot].static_bound.is_present(),
                             let present(info) = checked_fact(body, closure), let present(Binding.Closure(_, true, _)) = info.binding {
@@ -351,11 +351,11 @@ pub parent fn infer_generic_call<region r>(read context: Context<region r>, mut 
                     if let present(value) = actual {
                         if let ValueType.Array(array) = value, context.types.store.find_array_data(array).is_none() {
                             body.product_demand = present(ProductDemand.ArrayType(array, span))
-                            throw unsupported(span)
+                            throw unsupported_reason(span, CheckReason.GenericArrayDemand)
                         }
                         if let ValueType.Outcome(outcome) = value, context.types.store.find_outcome_data(outcome).is_none() {
                             body.product_demand = present(ProductDemand.OutcomeType(outcome, span))
-                            throw unsupported(span)
+                            throw unsupported_reason(span, CheckReason.GenericOutcomeDemand)
                         }
                         if let ValueType.Closure(closure) = value, signature.bounds[slot].static_bound.is_present(),
                             let present(info) = checked_fact(body, closure), let present(Binding.Closure(_, true, _)) = info.binding {
@@ -376,7 +376,7 @@ pub parent fn infer_generic_call<region r>(read context: Context<region r>, mut 
                                 try require_concrete_bounds(context, signature.bounds[slot], identity, node(parsed, id).span)
                                 inferred[slot] = present(identity)
                             }
-                        } else { throw unsupported(span) }
+                        } else { throw unsupported_reason(span, CheckReason.UnsupportedGenericArgument) }
                     }
                     completes = completes && actual.is_present()
                 } else if let present(slot) = context.types.store.mut_generic_param_slot(param_tid) {
@@ -388,7 +388,7 @@ pub parent fn infer_generic_call<region r>(read context: Context<region r>, mut 
                             ValueType.Store(tid) => GenericArgument.Store(store_unwrap_view(context, tid).0),
                             // `mut value: T` over a scalar, text or enumeration place infers `T` from its value.
                             _ => if let present(identity) = generic_arg_from_value(context, mut body, value) { identity }
-                                else { throw unsupported(span) }
+                                else { throw unsupported_reason(span, CheckReason.UnsupportedGenericArgument) }
                         }
                         if let present(previous) = inferred[slot] {
                             if previous.key() != identity.key() {
@@ -432,7 +432,7 @@ pub parent fn infer_generic_call<region r>(read context: Context<region r>, mut 
                             } else if let present(pt) = slice_element_to_pointee(se),
                                 let present(id) = context.types.store.find_identity_named(pt) {
                                 present(GenericArgument.Store(id.id()))
-                            } else { throw unsupported(span) }
+                            } else { throw unsupported_reason(span, CheckReason.UnsupportedGenericSliceArgument) }
                         } else if let ValueType.Store(tid) = value,
                             let present((elem_tid, _, _)) = store_index_info(context, tid) {
                             present(GenericArgument.Store(elem_tid))
@@ -510,7 +510,7 @@ pub parent fn infer_generic_call<region r>(read context: Context<region r>, mut 
                     } else {
                         let present(p) = dependent_product_instance(context.declarations, origin, actual_arg) else {
                             body.product_demand = present(ProductDemand.UnaryDefault(origin, actual_arg, span))
-                            throw unsupported(span)
+                            throw unsupported_reason(span, CheckReason.GenericProductDemand)
                         }
                         p
                     }
@@ -536,7 +536,7 @@ pub parent fn infer_generic_call<region r>(read context: Context<region r>, mut 
                 if let present(actual_arg) = inferred[slot] {
                     let present(enumeration) = dependent_enum_instance(context.declarations, origin, actual_arg) else {
                         body.product_demand = present(ProductDemand.UnaryEnumDefault(origin, actual_arg, span))
-                        throw unsupported(span)
+                        throw unsupported_reason(span, CheckReason.GenericEnumerationDemand)
                     }
                     completes = (try call_argument(context, mut body, argument, reachable && completes,
                         context.types.store.enumeration_data(enumeration))) && completes
@@ -663,7 +663,7 @@ pub parent fn infer_generic_call<region r>(read context: Context<region r>, mut 
     let (result_data, computed_value): (DataType?, ValueType) = if let GenericType.DependentProduct(origin, slot) = signature.result {
         let present(product) = dependent_product_instance(context.declarations, origin, actual_types[slot]) else {
             body.product_demand = present(ProductDemand.UnaryDefault(origin, actual_types[slot], arguments.span))
-            throw unsupported(arguments.span)
+            throw unsupported_reason(arguments.span, CheckReason.GenericProductDemand)
         }
         let dt = context.types.store.product_data(product)
         (present(dt), ValueType.from_result(context.types.store, dt))
@@ -673,7 +673,7 @@ pub parent fn infer_generic_call<region r>(read context: Context<region r>, mut 
     } else if let GenericType.DependentEnumeration(origin, slot) = signature.result {
         let present(enumeration) = dependent_enum_instance(context.declarations, origin, actual_types[slot]) else {
             body.product_demand = present(ProductDemand.UnaryEnumDefault(origin, actual_types[slot], arguments.span))
-            throw unsupported(arguments.span)
+            throw unsupported_reason(arguments.span, CheckReason.GenericEnumerationDemand)
         }
         let dt = context.types.store.enumeration_data(enumeration)
         (present(dt), ValueType.from_result(context.types.store, dt))
@@ -728,7 +728,7 @@ pub parent fn infer_generic_call<region r>(read context: Context<region r>, mut 
         let resolved = if let GenericType.DependentProduct(origin, slot) = abstract {
             let present(product) = dependent_product_instance(context.declarations, origin, actual_types[slot]) else {
                 body.product_demand = present(ProductDemand.UnaryDefault(origin, actual_types[slot], span))
-                throw unsupported(span)
+                throw unsupported_reason(span, CheckReason.GenericProductDemand)
             }
             context.types.store.product_data(product)
         } else if let GenericType.CopyProductParameter(origin, slot) = abstract {
@@ -738,12 +738,12 @@ pub parent fn infer_generic_call<region r>(read context: Context<region r>, mut 
             // A nested generic throws type (`E<P<T>>`) was deferred as Unit; resolve it per call.
             let (err_data, _) = try resolve_generic_unit_result(context, mut body, declaration, signature,
                 actual_types.as_slice(), none, span, present(err_node))
-            let present(err_resolved) = err_data else { throw unsupported(span) }
+            let present(err_resolved) = err_data else { throw unsupported_reason(span, CheckReason.UnsupportedGenericFailure) }
             err_resolved
         } else if let present(sub) = substitute(context.types.store, abstract, actual_types.as_slice(), context.layouts) {
             sub
         } else {
-            throw unsupported(span)
+            throw unsupported_reason(span, CheckReason.UnsupportedGenericFailure)
         }
         if capturing {
             let ok = if let present(dt) = result_data, let present(p) = context.types.store.effect_payload(dt) { p }
@@ -752,13 +752,13 @@ pub parent fn infer_generic_call<region r>(read context: Context<region r>, mut 
                 }
                 else if let ValueType.Optional(cp) = result_value { EffectPayload.Optional(cp) }
                 else if result_never { EffectPayload.Value(nylon_types.CopyPayload.Scalar(Scalar.Never)) }
-                else { throw unsupported(span) }
+                else { throw unsupported_reason(span, CheckReason.UnsupportedGenericCapture) }
             let err = if let present(p) = context.types.store.effect_payload(resolved) { p }
                 else if resolved.is_scalar(Scalar.Never) { EffectPayload.Value(nylon_types.CopyPayload.Scalar(Scalar.Unit)) }
                 else if let present((ep, _)) = context.types.store.region_product_of(resolved) {
                     EffectPayload.Value(nylon_types.CopyPayload.Product(ep))
                 }
-                else { throw unsupported(span) }
+                else { throw unsupported_reason(span, CheckReason.UnsupportedGenericCapture) }
             let outcome = OutcomeType(ok, err)
             (present(resolved), SpecializedEffect.Capture(outcome), ValueType.Outcome(outcome))
         } else {

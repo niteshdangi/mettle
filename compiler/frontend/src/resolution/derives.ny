@@ -166,8 +166,84 @@ type Generator<region r> {
     source: read SourceFile from r
     product: Span
     enumeration: bool
+    generics: SyntaxNode?
+    constraints: SyntaxNode?
     bytes: List<u8>
     mapped: List<GeneratedText>
+}
+
+fn marker_bound(read source: SourceFile, span: Span): bool {
+    let spelling = token_text(source, span)
+    spelling == b"Sized" || spelling == b"unsized" || spelling == b"Static" || spelling == b"Copy" ||
+        spelling == b"Transferable" || spelling == b"Shareable" || spelling == b"Thin" ||
+        spelling == b"Unpin" || spelling == b"Freeze" || spelling == b"core.marker.Sized" ||
+        spelling == b"core.marker.Copy" || spelling == b"core.marker.Transferable" ||
+        spelling == b"core.marker.Shareable" || spelling == b"core.marker.Unpin" ||
+        spelling == b"core.marker.Freeze"
+}
+
+fn field_contract_annotation(read parsed: Parsed, annotation: SyntaxNode): bool {
+    if annotation.kind.is(NodeKind.TypeName) { return true }
+    if !annotation.kind.is(NodeKind.TypeApply) || annotation.children.end - annotation.children.begin != 2u32 { return false }
+    let head = node(parsed, child(parsed, annotation, 0u32))
+    head.kind.is(NodeKind.TypeName)
+}
+
+fn field_constraint_contract(read source: SourceFile, constraints: SyntaxNode?, read base: [u8], read member: [u8]): Span? {
+    let present(clauses) = constraints else { return none }
+    let parsed = read source.syntax
+    var found: Span? = none
+    for position in clauses.children.begin..clauses.children.end {
+        let clause = node(parsed, parsed.children[position as usize])
+        if !clause.kind.is(NodeKind.Constraint) || clause.children.end - clause.children.begin < 2u32 { continue }
+        let subject = node(parsed, child(parsed, clause, 0u32))
+        if !subject.kind.is(NodeKind.TypeProjection) || subject.children.end - subject.children.begin != 3u32 { continue }
+        let subject_base = node(parsed, child(parsed, subject, 0u32))
+        if !subject_base.kind.is(NodeKind.TypeName) || subject_base.children.end - subject_base.children.begin != 1u32 { continue }
+        let subject_id = node(parsed, child(parsed, subject_base, 0u32))
+        let present(subject_name) = parsed.tokens[subject_id.tokens.begin as usize].identifier(source.bytes.as_slice()) else { continue }
+        if subject_name.as_slice() != base { continue }
+        let subject_member = node(parsed, child(parsed, subject, 2u32))
+        let present(subject_spelling) = parsed.tokens[subject_member.tokens.begin as usize].identifier(source.bytes.as_slice()) else { continue }
+        if subject_spelling.as_slice() != member { continue }
+        let contract = node(parsed, child(parsed, subject, 1u32))
+        if !field_contract_annotation(parsed, contract) { continue }
+        if let present(previous) = found, token_text(source, previous) != token_text(source, contract.span) { return none }
+        found = present(contract.span)
+    }
+    found
+}
+
+fn field_projection_contract(read source: SourceFile, generics: SyntaxNode?, constraints: SyntaxNode?, annotation: SyntaxNode): Span? {
+    if !annotation.kind.is(NodeKind.TypeName) || annotation.children.end - annotation.children.begin != 2u32 { return none }
+    let parsed = read source.syntax
+    let base = node(parsed, child(parsed, annotation, 0u32))
+    let member = node(parsed, child(parsed, annotation, 1u32))
+    let present(spelling) = parsed.tokens[base.tokens.begin as usize].identifier(source.bytes.as_slice()) else { return none }
+    let present(member_name) = parsed.tokens[member.tokens.begin as usize].identifier(source.bytes.as_slice()) else { return none }
+    if let present(contract) = field_constraint_contract(source, constraints, spelling.as_slice(), member_name.as_slice()) {
+        return present(contract)
+    }
+    let present(parameters) = generics else { return none }
+    for position in parameters.children.begin..parameters.children.end {
+        let parameter = node(parsed, parsed.children[position as usize])
+        if parameter.operation.is_present() || parameter.children.end - parameter.children.begin < 2u32 { continue }
+        let id = node(parsed, child(parsed, parameter, 0u32))
+        let present(name) = parsed.tokens[id.tokens.begin as usize].identifier(source.bytes.as_slice()) else { continue }
+        if spelling != name { continue }
+        let bounds = node(parsed, child(parsed, parameter, 1u32))
+        if !bounds.kind.is(NodeKind.Bounds) { return none }
+        var found: Span? = none
+        for index in bounds.children.begin..bounds.children.end {
+            let bound = node(parsed, parsed.children[index as usize])
+            if bound.kind.is(NodeKind.TypeName) && marker_bound(source, bound.span) { continue }
+            if !field_contract_annotation(parsed, bound) { return none }
+            if found.is_present() { return none }
+            found = present(bound.span)
+        }
+        return found
+    }
+    none
 }
 
 extend<region r> Generator<region r> {
@@ -210,20 +286,49 @@ extend<region r> Generator<region r> {
         if shape.positional { self.put(b")") } else { self.put(b" }") }
     }
 
+    mut fn field_type(annotation: SyntaxNode): Unit {
+        let parsed = read self.source.syntax
+        if let present(bound) = field_projection_contract(self.source, self.generics, self.constraints, annotation) {
+            let base = node(parsed, child(parsed, annotation, 0u32))
+            let member = node(parsed, child(parsed, annotation, 1u32))
+            self.source_text(base.span)
+            self.put(b".(")
+            self.source_text(bound)
+            self.put(b").")
+            self.source_text(member.span)
+            return
+        }
+        var position = annotation.span.begin
+        // Preserve wrappers and their syntax while qualifying projections in nested field types.
+        for index in annotation.children.begin..annotation.children.end {
+            if annotation.kind.is(NodeKind.TypeName) { break }
+            // The qualifier in an explicit projection is an interface, not a field type.
+            if annotation.kind.is(NodeKind.TypeProjection) && index == annotation.children.begin + 1u32 { continue }
+            let part = node(parsed, parsed.children[index as usize])
+            if part.span.begin < position || part.span.end > annotation.span.end { continue }
+            self.source_text(Span(annotation.span.source, position, part.span.begin))
+            self.field_type(part)
+            position = part.span.end
+        }
+        self.source_text(Span(annotation.span.source, position, annotation.span.end))
+    }
+
     mut fn call(read shape: Shape, i: usize, trait_kind: Derive): Unit {
         let field = shape.fields[i]
         let begin = self.bytes.len()
-        let group = !field.annotation.kind.is(NodeKind.TypeName) &&
+        // An unqualified field projection needs a type-position qualifier in the generated call.
+        let group = field_projection_contract(self.source, self.generics, self.constraints, field.annotation).is_present() ||
+            (!field.annotation.kind.is(NodeKind.TypeName) &&
             !field.annotation.kind.is(NodeKind.TypeApply) && !field.annotation.kind.is(NodeKind.TypeArray) &&
             !field.annotation.kind.is(NodeKind.TypeSlice) && !field.annotation.kind.is(NodeKind.TypeTuple) &&
-            !field.annotation.kind.is(NodeKind.TypeGroup)
+            !field.annotation.kind.is(NodeKind.TypeGroup))
         if group { self.put(b"(") }
-        self.source_text(field.annotation.span)
+        self.field_type(field.annotation)
         if group { self.put(b")") }
         self.put(b".(")
         self.put(trait_kind.path().as_bytes())
         if trait_kind as u32 == Derive.PartialEq as u32 || trait_kind as u32 == Derive.PartialOrd as u32 {
-            self.put(b"<"); self.source_text(field.annotation.span); self.put(b">")
+            self.put(b"<"); self.field_type(field.annotation); self.put(b">")
         }
         match trait_kind {
             Derive.Clone => self.put(b").clone("), Derive.Default => self.put(b").default("), Derive.Debug => self.put(b").fmt("),
@@ -340,7 +445,7 @@ fn mentions_type(read source: SourceFile, item: SyntaxNode, read parameter: [u8]
         if item.children.end - item.children.begin != 1u32 { return false }
         let id = node(parsed, child(parsed, item, 0u32))
         if !id.kind.is(NodeKind.Name) { return false }
-        let present(spelling) = parsed.tokens[id.tokens.begin as usize].identifier(source.bytes) else { return false }
+        let present(spelling) = parsed.tokens[id.tokens.begin as usize].identifier(source.bytes.as_slice()) else { return false }
         return spelling.as_slice() == parameter
     }
     // The subject and interface of a projection are not the field type.
@@ -357,7 +462,7 @@ fn mentions_type(read source: SourceFile, item: SyntaxNode, read parameter: [u8]
 }
 
 fn mentions(read source: SourceFile, read shape_list: List<Shape>, id: SyntaxNode): bool {
-    let present(parameter) = source.syntax.tokens[id.tokens.begin as usize].identifier(source.bytes) else { return false }
+    let present(parameter) = source.syntax.tokens[id.tokens.begin as usize].identifier(source.bytes.as_slice()) else { return false }
     for shape in shape_list.as_slice() {
         for field in shape.fields.as_slice() {
             if mentions_type(source, field.annotation, parameter.as_slice()) { return true }
@@ -617,7 +722,7 @@ internal fn append_derives(read source: SourceFile, read items: List<ActiveItem>
             detail.push_str(reason)
             throw CheckError(CheckPhase.Feature, request.span, "")
         }
-        var generator = Generator(read source, spelling, enumeration, take bytes, take mappings)
+        var generator = Generator(read source, spelling, enumeration, generics, clause, take bytes, take mappings)
         let begin = generator.bytes.len()
         let first_mapping = generator.mapped.len()
         generator.header(generics, clause, shape_list, trait_kind)
@@ -656,7 +761,7 @@ internal fn append_member_extension(read source: SourceFile, item: SyntaxNode, m
         if member.kind.is(NodeKind.Function) { methods.push(member) }
     }
     if methods.is_empty() { return }
-    var generator = Generator(read source, spelling, false, List<u8>(), List<GeneratedText>())
+    var generator = Generator(read source, spelling, false, none, none, List<u8>(), List<GeneratedText>())
     generator.put(b"\nextend")
     if let present(parameters) = generics {
         generator.put(b"<")

@@ -36,7 +36,7 @@ A failed guard leaves the value available to subsequent arms. A guard cannot con
 
 In a struct variant pattern such as `Message.Data { bytes: bound }`, `bytes` is the field label and `bound` is the binding. A non-copyable `bound` can be read by `match value`; moving it requires `match take value`.
 
-Struct variant fields can bind under their own names or with `field: name`. With `match mut`, those bindings are writable; an ordinary `match` does not make them writable.
+Struct variant fields can bind under their own names or with `field: name`; their order in the pattern need not match their declaration order. With `match mut`, those bindings are writable; an ordinary `match` does not make them writable.
 
 ## Destructuring
 

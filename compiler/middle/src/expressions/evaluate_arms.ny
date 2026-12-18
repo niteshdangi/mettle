@@ -421,7 +421,7 @@ pub parent fn evaluate_call<region r>(mut builder: Builder<region r>, read sourc
         builder.work.push(Work.Evaluate(child(parsed, callee, 0usize)))
         return
     }
-    if let present(Binding.AtomicLoad(address) | Binding.AtomicCompareExchange(address)) = fact.binding {
+    if let present(Binding.AtomicLoad(address) | Binding.AtomicCompareExchange(address) | Binding.AtomicPointerOp(_, address)) = fact.binding {
         let arguments = parsed.nodes[child(parsed, item, 1usize).index as usize]
         builder.work.push(Work.PointerMethod(id))
         var position = arguments.children.end

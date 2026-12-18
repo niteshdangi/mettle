@@ -2,7 +2,8 @@ import alloc.vec.List
 import nylon_foundation.{ Diagnostics, Span }
 import nylon_syntax.{ Kind, NodeId, NodeKind, character_value }
 import nylon_types.{ Scalar, ScalarArray, SliceBacking, SliceElement }
-import super.super.super.{ Binding, Body, CheckError, CheckPhase, Context, Fact, Local, ValueType, checked_fact, child, integer, name, node, operator_span, unsupported }
+import super.super.super.{ Binding, Body, CheckError, CheckPhase, CheckReason, Context, Fact, Local, ValueType, checked_fact, child, integer, name, node, operator_span }
+import super.super.super.syntax_access.unsupported_reason
 import super.super.store_support.{ require_value_type, store_enum_id, store_index_info, store_product_id, store_scalar, store_to_data_type, store_tuple_components, store_value_type, value_is_non_scalar, value_is_owned, value_scalar }
 import super.{ ScalarInterval }
 import super.store_patterns.{ bind_copy_tuple_pattern, bind_store_tuple_pattern, check_store_sum_pattern, pattern_variant }
@@ -15,8 +16,8 @@ pub parent fn domain_max(scalar: Scalar): u128 {
 }
 
 fn ordered_bits(read body: Body, id: NodeId, scalar: Scalar, span: Span): u128 throws CheckError {
-    let present(fact) = checked_fact(body, id) else { throw unsupported(span) }
-    let present(bits) = fact.integer else { throw unsupported(span) }
+    let present(fact) = checked_fact(body, id) else { throw unsupported_reason(span, CheckReason.InvalidPatternLiteral) }
+    let present(bits) = fact.integer else { throw unsupported_reason(span, CheckReason.InvalidPatternLiteral) }
     if scalar.is_signed() { bits ^ (1u128 << (scalar.integer_width() - 1u32)) } else { bits }
 }
 
@@ -131,16 +132,16 @@ internal fn check_scalar_pattern<region r>(read context: Context<region r>, mut 
             throw CheckError(CheckPhase.Type, pattern.span, "range pattern requires integer or char bounds")
         }
         let child_count = pattern.children.end - pattern.children.begin
-        if child_count != 2u32 { throw unsupported(pattern.span) }
+        if child_count != 2u32 { throw unsupported_reason(pattern.span, CheckReason.InvalidPatternRange) }
         let lo_id = child(parsed, pattern, 0u32)
         let hi_id = child(parsed, pattern, 1u32)
         try check_scalar_pattern(context, mut body, lo_id, scalar, false)
         try check_scalar_pattern(context, mut body, hi_id, scalar, false)
-        let present(lo_fact) = checked_fact(body, lo_id) else { throw unsupported(pattern.span) }
-        let present(hi_fact) = checked_fact(body, hi_id) else { throw unsupported(pattern.span) }
-        let present(lo_bits) = lo_fact.integer else { throw unsupported(pattern.span) }
-        let present(hi_bits) = hi_fact.integer else { throw unsupported(pattern.span) }
-        let present(op_idx) = pattern.operation else { throw unsupported(pattern.span) }
+        let present(lo_fact) = checked_fact(body, lo_id) else { throw unsupported_reason(pattern.span, CheckReason.InvalidPatternRange) }
+        let present(hi_fact) = checked_fact(body, hi_id) else { throw unsupported_reason(pattern.span, CheckReason.InvalidPatternRange) }
+        let present(lo_bits) = lo_fact.integer else { throw unsupported_reason(pattern.span, CheckReason.InvalidPatternRange) }
+        let present(hi_bits) = hi_fact.integer else { throw unsupported_reason(pattern.span, CheckReason.InvalidPatternRange) }
+        let present(op_idx) = pattern.operation else { throw unsupported_reason(pattern.span, CheckReason.InvalidPatternRange) }
         let op_sp = parsed.tokens[op_idx as usize].span
         let inclusive = read bytes[op_sp.begin as usize..op_sp.end as usize] == b"..="
         let greater = if scalar.is_signed() {
@@ -171,7 +172,7 @@ internal fn check_scalar_pattern<region r>(read context: Context<region r>, mut 
             throw CheckError(CheckPhase.Type, pattern.span, "literal pattern type does not match the scrutinee")
         }
         var diagnostics = Diagnostics()
-        let present(value) = character_value(spelling, byte, token.span, mut diagnostics) else { throw unsupported(pattern.span) }
+        let present(value) = character_value(spelling, byte, token.span, mut diagnostics) else { throw unsupported_reason(pattern.span, CheckReason.InvalidPatternLiteral) }
         value as u128
     } else if token.kind.is(Kind.Integer) && scalar.integer_width() != 0u32 {
         let (suffix, magnitude) = try integer(spelling, token.span)
@@ -200,7 +201,7 @@ internal fn check_scalar_pattern<region r>(read context: Context<region r>, mut 
         if negative { 0u128.wrapping_sub(magnitude) & mask } else { magnitude }
     } else if scalar.is(Scalar.Bool) && (spelling == b"true" || spelling == b"false") {
         (spelling == b"true") as u128
-    } else { throw unsupported(pattern.span) }
+    } else { throw unsupported_reason(pattern.span, CheckReason.InvalidPatternLiteral) }
     body.record(id, Fact(present(ValueType.Concrete(scalar)), none, present(bits)))
 }
 
@@ -226,7 +227,7 @@ internal fn check_array_pattern<region r>(read context: Context<region r>, mut b
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
     let pattern = node(parsed, id)
-    if !pattern.kind.is(NodeKind.PatternArray) { throw unsupported(pattern.span) }
+    if !pattern.kind.is(NodeKind.PatternArray) { throw unsupported_reason(pattern.span, CheckReason.InvalidPatternShape) }
     let (elem_ty, slice_rest_ty, static_len) = match scrutinee {
         ValueType.Array(arr) => (ValueType.Concrete(arr.element), scrutinee, present(arr.count)),
         ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | ValueType.MutableBytes(_) => (ValueType.Concrete(Scalar.U8), ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous), none),
@@ -408,9 +409,10 @@ internal fn check_subpattern<region r>(read context: Context<region r>, mut body
         try check_scalar_pattern(context, mut body, id, scalar, register_bindings)
         return false
     }
-    if pattern.kind.is(NodeKind.PatternVariant) || pattern.kind.is(NodeKind.None) {
+    if pattern.kind.is(NodeKind.PatternVariant) || pattern.kind.is(NodeKind.PatternProduct) || pattern.kind.is(NodeKind.None) {
+        let read_payload = !taking && value_is_owned(context, present(ty))
         if let ValueType.Enumeration(owner) = ty {
-            let _ = try pattern_variant(context, mut body, id, owner, true, false, register_bindings)
+            let _ = try pattern_variant(context, mut body, id, owner, true, read_payload, register_bindings, writable)
             return false
         }
         if let ValueType.Optional(payload) = ty {
@@ -419,13 +421,23 @@ internal fn check_subpattern<region r>(read context: Context<region r>, mut body
             let tag = node(parsed, child(parsed, pattern, 0u32)).span
             let alt = try optional_pattern(read bytes[tag.begin as usize..tag.end as usize], arity, pattern.span)
             if !alt {
-                let _ = try bind_variant_payload(context, mut body, pattern, context.types.store.copy_value_type(payload), true, false, register_bindings)
+                let _ = try bind_variant_payload(context, mut body, pattern, context.types.store.copy_value_type(payload), true, writable, register_bindings, read_payload)
             }
+            return false
+        }
+        if let ValueType.Outcome(outcome) = ty {
+            let arity = pattern.children.end - pattern.children.begin
+            if arity != 2u32 { throw unsupported_reason(pattern.span, CheckReason.InvalidOutcomePattern) }
+            let tag = node(parsed, child(parsed, pattern, 0u32)).span
+            let spelling = read bytes[tag.begin as usize..tag.end as usize]
+            if spelling != b"success" && spelling != b"failure" { throw unsupported_reason(pattern.span, CheckReason.InvalidOutcomePattern) }
+            let payload = if spelling == b"failure" { outcome.err } else { outcome.ok }
+            let _ = try bind_variant_payload(context, mut body, pattern, context.types.store.effect_value_type(payload), true, writable, register_bindings, read_payload)
             return false
         }
         if let ValueType.Store(tid) = ty {
             if let present(owner) = store_enum_id(context, tid) {
-                let _ = try pattern_variant(context, mut body, id, owner, true, false, register_bindings)
+                let _ = try pattern_variant(context, mut body, id, owner, true, read_payload, register_bindings, writable)
                 return false
             }
             if let present(payload_tid) = context.types.store.optional_payload(tid) {
@@ -434,25 +446,25 @@ internal fn check_subpattern<region r>(read context: Context<region r>, mut body
                 let tag = node(parsed, child(parsed, pattern, 0u32)).span
                 let alt = try optional_pattern(read bytes[tag.begin as usize..tag.end as usize], arity, pattern.span)
                 if !alt {
-                    let _ = try bind_variant_payload(context, mut body, pattern, store_to_data_type(context, payload_tid), true, false, register_bindings)
+                    let _ = try bind_variant_payload(context, mut body, pattern, store_to_data_type(context, payload_tid), true, writable, register_bindings, read_payload)
                 }
                 return false
             }
             if let present((ok_tid, err_tid)) = context.types.store.outcome_parts(tid) {
                 let arity = pattern.children.end - pattern.children.begin
-                if arity != 2u32 { throw unsupported(pattern.span) }
+                if arity != 2u32 { throw unsupported_reason(pattern.span, CheckReason.InvalidOutcomePattern) }
                 let tag = node(parsed, child(parsed, pattern, 0u32)).span
                 let sp = read bytes[tag.begin as usize..tag.end as usize]
-                if sp != b"success" && sp != b"failure" { throw unsupported(pattern.span) }
+                if sp != b"success" && sp != b"failure" { throw unsupported_reason(pattern.span, CheckReason.InvalidOutcomePattern) }
                 let pay_tid = if sp == b"failure" { err_tid } else { ok_tid }
-                let _ = try bind_variant_payload(context, mut body, pattern, store_to_data_type(context, pay_tid), true, false, register_bindings)
+                let _ = try bind_variant_payload(context, mut body, pattern, store_to_data_type(context, pay_tid), true, writable, register_bindings, read_payload)
                 return false
             }
             if context.types.store.is_sum(tid) {
-                let _ = try check_store_sum_pattern(context, mut body, id, tid, true, false, register_bindings)
+                let _ = try check_store_sum_pattern(context, mut body, id, tid, true, read_payload, register_bindings, writable)
                 return false
             }
         }
     }
-    throw unsupported(pattern.span)
+    throw unsupported_reason(pattern.span, CheckReason.UnsupportedPattern)
 }

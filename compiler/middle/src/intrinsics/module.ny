@@ -36,6 +36,14 @@ pub parent fn lower_pointer_method<region r>(mut builder: Builder<region r>, rea
             builder.emit_value(Operation.AtomicCompareExchange(address.slot, expected.slot, desired.slot, success_order.slot, failure_order.slot),
                 out_ty, span)
         },
+        present(Binding.AtomicPointerOp(flag, _)) => {
+            let order = try builder.pop_value(span)
+            let value = try builder.pop_value(span)
+            let address = try builder.pop_value(span)
+            let ty = if flag == 1u8 { nylon_types.DataType.from_scalar(Scalar.Unit) }
+                else { let present(pointer) = fact.pointer else { throw LoweringError.Inconsistent(span) }; builder.types.thin_pointer(pointer) }
+            builder.emit_value(Operation.Ext(ExtOp.make(91u8, ty, address.slot, value.slot, order.slot, flag)), ty, span)
+        },
         present(Binding.PointerAdd) => {
             let offset = try builder.pop_value(span)
             let base = try builder.pop_value(span)

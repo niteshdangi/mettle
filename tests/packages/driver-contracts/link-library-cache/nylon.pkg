@@ -1,0 +1,3 @@
+name: "link-library-cache"
+version: "0.1.0"
+build { script: "build.ny" }

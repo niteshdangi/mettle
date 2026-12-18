@@ -1,7 +1,7 @@
 import nylon_foundation.Span
 import nylon_syntax.{ NodeId, NodeKind, SyntaxNode }
 import nylon_types.{ Scalar }
-import super.super.super.{ Binding, CheckError, CheckPhase, ConstantType, Context, Body, Fact, NominalType, ProductDemand, ValueType, child, constant_target, declared_module, expression, name, node, operator_span, require_call_safety, tuple_key_from_values, ungroup, unsupported }
+import super.super.super.{ Binding, CheckError, CheckPhase, CheckReason, ConstantType, Context, Body, Fact, NominalType, ProductDemand, ValueType, child, constant_target, declared_module, expression, name, node, operator_span, require_call_safety, tuple_key_from_values, ungroup, unsupported_reason }
 import super.super.store_support.{ require_value_type }
 import super.{ ReceiverCall }
 
@@ -322,7 +322,7 @@ pub parent fn check_float_receiver<region r>(read context: Context<region r>, mu
         } else {
             body.product_demand = present(ProductDemand.TupleExpr(context.owner.module_index, id,
                 alloc.vec.from_array([c0, c1]), member))
-            throw unsupported(member)
+            throw unsupported_reason(member, CheckReason.TupleDemand)
         }
         let res = present(ValueType.Product(tuple_id))
         body.record(id, Fact(res, present(Binding.Ext(44u8, 55u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
@@ -437,7 +437,7 @@ pub parent fn check_scalar_receiver<region r>(read context: Context<region r>, m
         } else {
             body.product_demand = present(ProductDemand.TupleExpr(context.owner.module_index, id,
                 alloc.vec.from_array([digit, digit]), member))
-            throw unsupported(member)
+            throw unsupported_reason(member, CheckReason.TupleDemand)
         }
         let res = if completes { present(ValueType.Product(tuple_id)) } else { none }
         body.record(id, Fact(res, present(Binding.ScalarMulAdd(receiver_id, child(parsed, arguments, 0u32),
@@ -482,7 +482,7 @@ pub parent fn check_scalar_receiver<region r>(read context: Context<region r>, m
         } else {
             body.product_demand = present(ProductDemand.TupleExpr(context.owner.module_index, id,
                 alloc.vec.from_array([c0, c1]), member))
-            throw unsupported(member)
+            throw unsupported_reason(member, CheckReason.TupleDemand)
         }
         let res = if completes { present(ValueType.Product(tuple_id)) } else { none }
         let arg0 = if expected_argc >= 1u32 { child(parsed, arguments, 0u32) } else { NodeId(0u32) }
@@ -504,7 +504,7 @@ pub parent fn check_scalar_receiver<region r>(read context: Context<region r>, m
         } else {
             body.product_demand = present(ProductDemand.TupleExpr(context.owner.module_index, id,
                 alloc.vec.from_array([c0, c1]), member))
-            throw unsupported(member)
+            throw unsupported_reason(member, CheckReason.TupleDemand)
         }
         let res = if av.is_present() { present(ValueType.Product(tuple_id)) } else { none }
         let kind: u8 = if spelling == b"overflowing_add" { 9u8 } else if spelling == b"overflowing_sub" { 10u8 } else { 11u8 }

@@ -3,7 +3,7 @@ import nylon_syntax.{ NodeId, NodeKind }
 import nylon_types.{ DataType, EffectPayload, OutcomeType, Pointee, PointerAccess, ProductId, Scalar }
 import nylon_types.TypeIdentity
 import super.super.super.types.type_resolution.tuple_key_from_values
-import super.super.super.{ BinaryProductDemand, Body, CheckError, Context, GenericArgument, GenericSignature, GenericType, NominalType, ProductDemand, ValueType, child, node, owned_product_value, primitive_scalar, source_file, unsupported }
+import super.super.super.{ BinaryProductDemand, Body, CheckError, CheckReason, Context, GenericArgument, GenericSignature, GenericType, NominalType, ProductDemand, ValueType, child, node, owned_product_value, primitive_scalar, source_file, unsupported_reason }
 import super.super.super.types.nominal_types.{ annotation_nominal, signature_type }
 import super.super.super.declaration.declaration_syntax.{ contains_generic_parameter, enumeration, generic_parameter, thin_pointer_access }
 import super.super.generic_bodies.body_helpers.{ generic_type_argument }
@@ -31,7 +31,7 @@ pub parent fn specialize_tuple_result<region r>(read context: Context<region r>,
                 present(ValueType.from_data(context.types.store, dt))
             } else if component.children.end - component.children.begin == 2u32 {
                 let out_args = node(parsed, child(parsed, component, 1u32))
-                if out_args.children.end - out_args.children.begin != 2u32 { throw unsupported(component.span) }
+                if out_args.children.end - out_args.children.begin != 2u32 { throw unsupported_reason(component.span, CheckReason.UnsupportedGenericTupleComponent) }
                 let ok_n = try generic_type_argument(parsed, child(parsed, out_args, 0u32))
                 let err_n = try generic_type_argument(parsed, child(parsed, out_args, 1u32))
                 var ok_cp: nylon_types.CopyPayload? = none
@@ -96,18 +96,18 @@ pub parent fn specialize_tuple_result<region r>(read context: Context<region r>,
                         }
                         if trailing_defaults, let present(demand_arg) = identity_to_generic_arg(context, miss_want[0usize]) {
                             body.product_demand = present(ProductDemand.UnaryDefault(origin, demand_arg, miss_span))
-                            throw unsupported(miss_span)
+                            throw unsupported_reason(miss_span, CheckReason.UnsupportedGenericProductDemand)
                         }
                     } else if miss_want.len() >= 2usize && miss_want.len() <= origin_params.len() {
                         body.product_demand = present(ProductDemand.MultiGeneric(context.owner.module_index, origin, take miss_want, miss_span))
-                        throw unsupported(miss_span)
+                        throw unsupported_reason(miss_span, CheckReason.UnsupportedGenericProductDemand)
                     }
-                    throw unsupported(miss_span)
+                    throw unsupported_reason(miss_span, CheckReason.UnsupportedGenericProduct)
                 } else {
-                    throw unsupported(component.span)
+                    throw unsupported_reason(component.span, CheckReason.UnsupportedGenericOutcome)
                 }
             } else {
-                throw unsupported(component.span)
+                throw unsupported_reason(component.span, CheckReason.UnsupportedGenericTupleComponent)
             }
         } else if (component.kind.is(NodeKind.TypePointer) || component.kind.is(NodeKind.TypeApply)) &&
             (try contains_generic_parameter(decl_bytes, parsed, component, generic.names)) {
@@ -133,13 +133,13 @@ pub parent fn specialize_tuple_result<region r>(read context: Context<region r>,
                         }
                         if trailing_defaults, let present(demand_arg) = identity_to_generic_arg(context, m_want[0usize]) {
                             body.product_demand = present(ProductDemand.UnaryDefault(origin, demand_arg, component.span))
-                            throw unsupported(component.span)
+                            throw unsupported_reason(component.span, CheckReason.UnsupportedGenericProductDemand)
                         }
                     } else if m_want.len() == 2usize && origin_params.len() == 2usize,
                         let present(p1) = context.types.store.product_of(DataType.Store(m_want[0usize].id())),
                         let present(p2) = context.types.store.product_of(DataType.Store(m_want[1usize].id())) {
                         body.product_demand = present(ProductDemand.Binary(BinaryProductDemand(origin, p1, p2, component.span)))
-                        throw unsupported(component.span)
+                        throw unsupported_reason(component.span, CheckReason.UnsupportedGenericProductDemand)
                     } else if m_want.len() >= 2usize && m_want.len() <= origin_params.len() && {
                         var defaults = true
                         for pi in m_want.len()..origin_params.len() {
@@ -148,11 +148,11 @@ pub parent fn specialize_tuple_result<region r>(read context: Context<region r>,
                         defaults
                     } {
                         body.product_demand = present(ProductDemand.MultiGeneric(context.owner.module_index, origin, take m_want, component.span))
-                        throw unsupported(component.span)
+                        throw unsupported_reason(component.span, CheckReason.UnsupportedGenericProductDemand)
                     }
-                    throw unsupported(component.span)
+                    throw unsupported_reason(component.span, CheckReason.UnsupportedGenericProduct)
                 } else {
-                    throw unsupported(component.span)
+                    throw unsupported_reason(component.span, CheckReason.UnsupportedGenericTupleComponent)
                 }
             } else if let present(acc) = c_ptr,
                 let present(slot) = try generic_parameter(decl_bytes, parsed, c_target, generic.names),
@@ -160,14 +160,14 @@ pub parent fn specialize_tuple_result<region r>(read context: Context<region r>,
                 let present(pt) = generic_arg_pointee(context.types.store, arguments[slot]) {
                 present(ValueType.Store(context.types.store.thin_pointer(nylon_types.ThinPointer(acc, pt)).id()))
             } else {
-                throw unsupported(component.span)
+                throw unsupported_reason(component.span, CheckReason.UnsupportedGenericPointer)
             }
         } else {
             let required = try generic_tuple_component(context, owner, generic, component)
             if let GenericType.DependentProduct(origin, slot) = required {
                 let present(prod) = dependent_product_instance(context.declarations, origin, arguments[slot]) else {
                     body.product_demand = present(ProductDemand.UnaryDefault(origin, arguments[slot], component.span))
-                    throw unsupported(component.span)
+                    throw unsupported_reason(component.span, CheckReason.UnsupportedGenericProductDemand)
                 }
                 present(ValueType.Product(prod))
             } else {
@@ -179,13 +179,13 @@ pub parent fn specialize_tuple_result<region r>(read context: Context<region r>,
             present(ValueType.Product(product)) => {
                 if !context.layouts[product.module_index][product.index].value_eligible &&
                     !owned_product_value(context.types.store, context.declarations, context.layouts, product) {
-                    throw unsupported(component.span)
+                    throw unsupported_reason(component.span, CheckReason.UnsupportedGenericProduct)
                 }
                 ValueType.Product(product)
             },
             present(ValueType.Enumeration(id)) => {
                 let enumeration = read context.declarations[id.module_index].enumerations[id.index]
-                if !enumeration.copyable || !enumeration.value_eligible { throw unsupported(component.span) }
+                if !enumeration.copyable || !enumeration.value_eligible { throw unsupported_reason(component.span, CheckReason.UnsupportedGenericEnumeration) }
                 ValueType.Enumeration(id)
             },
             present(ValueType.Outcome(outcome)) => ValueType.Outcome(outcome),
@@ -193,11 +193,11 @@ pub parent fn specialize_tuple_result<region r>(read context: Context<region r>,
             present(ValueType.Store(id)) => {
                 let dt = DataType.Store(id)
                 if context.types.store.is_ordering(dt) || context.types.store.read_atomic_of(dt).is_present() || context.types.store.byte_slice_pointer_of(dt).is_present() {
-                    throw unsupported(component.span)
+                    throw unsupported_reason(component.span, CheckReason.UnsupportedGenericTupleComponent)
                 }
                 ValueType.Store(id)
             },
-            _ => { throw unsupported(component.span) }
+            _ => { throw unsupported_reason(component.span, CheckReason.UnsupportedGenericTupleComponent) }
         }
         components.push(ty)
     }
@@ -206,5 +206,5 @@ pub parent fn specialize_tuple_result<region r>(read context: Context<region r>,
         return context.types.store.product_data(*product)
     }
     body.product_demand = present(ProductDemand.Tuple(owner, id, take components))
-    throw unsupported(tuple.span)
+    throw unsupported_reason(tuple.span, CheckReason.UnsupportedGenericProductDemand)
 }

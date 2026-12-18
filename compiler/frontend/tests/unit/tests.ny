@@ -8,12 +8,13 @@ import nylon_types.{ DataType, EnumRepresentation, FieldType, Pointee, PointerAc
 import super.{ ActiveItem, Binding, BodyFacts, CheckError, CheckPhase, CheckReason, CheckedModule, ModuleLink, ModuleVisibility, MutArgument, SourceFile, SourceModule, active_items, check_modules, child, expand_modules, name, node, prepare_test_functions, unsupported }
 import super.error_reporting.{ record_error, same_error }
 
-fn check_test_source(read source: [u8]): (Parsed, CheckedModule) throws CheckError {
-    let parsed = nylon_syntax.parse(source, 0u32)
+fn check_test_source(read source: [u8], read assemblies: [u32] = []): (Parsed, CheckedModule) throws CheckError {
+    let parsed = if assemblies.is_empty() { nylon_syntax.parse(source, 0u32) }
+        else { nylon_syntax.parse_expanded(source, 0u32, assemblies) }
     let items = try active_items(source, parsed, List<String>())
     var sources = List<SourceModule>()
     sources.push(SourceModule(present(SourceFile(source.to_vec(), take parsed, List<(u32, usize)>())),
-        0usize, Map<List<u8>, ModuleLink>(), 0usize, none, take items))
+        0usize, Map<List<u8>, ModuleLink>(), 0usize, none, take items, 0u8))
     var mounts = List<Map<List<u8>, usize>>()
     mounts.push(Map<List<u8>, usize>())
     var checked = try check_modules(sources, mounts, false)
@@ -33,7 +34,7 @@ fn check_import_source(read source: [u8], mode: u8): Unit throws CheckError {
     if mode == 2u8 { let _ = package_mounts.insert(b"std".to_vec(), 1usize) }
     if mode == 3u8 { let _ = root_modules.insert(b"std".to_vec(), ModuleLink(1usize, ModuleVisibility.Private)) }
     sources.push(SourceModule(present(SourceFile(source.to_vec(), take parsed, List<(u32, usize)>())),
-        0usize, take root_modules, 0usize, none, take items))
+        0usize, take root_modules, 0usize, none, take items, 0u8))
     mounts.push(take package_mounts)
     if mode != 0u8 {
         if mode == 1u8 { let _ = libraries.insert(b"std".to_vec(), 1usize) }
@@ -46,9 +47,9 @@ fn check_import_source(read source: [u8], mode: u8): Unit throws CheckError {
         var modules = Map<List<u8>, ModuleLink>()
         let _ = modules.insert(b"fs".to_vec(), ModuleLink(2usize, ModuleVisibility.Public))
         sources.push(SourceModule(present(SourceFile(root.to_vec(), take root_parsed, List<(u32, usize)>())),
-            1usize, take modules, 1usize, none, take root_items))
+            1usize, take modules, 1usize, none, take root_items, 0u8))
         sources.push(SourceModule(present(SourceFile(file.to_vec(), take file_parsed, List<(u32, usize)>())),
-            2usize, Map<List<u8>, ModuleLink>(), 1usize, present(1usize), take file_items))
+            2usize, Map<List<u8>, ModuleLink>(), 1usize, present(1usize), take file_items, 0u8))
         mounts.push(Map<List<u8>, usize>())
     }
     let _ = try check_modules(sources, mounts, false, libraries)
@@ -69,7 +70,7 @@ fn unmounted_standard_imports_report_the_unavailable_symbol(): Unit {
             panic("accepted an unmounted standard library import")
         }
         let CheckPhase.Name = error.phase else { panic("unmounted import was a feature error") }
-        assert(error.message == "unresolved or inaccessible import" && error.span.begin == begin, "wrong unmounted import diagnostic")
+        assert(error.message() == "unresolved or inaccessible import" && error.span.begin == begin, "wrong unmounted import diagnostic")
         let bytes = source.as_bytes()
         assert(read bytes[begin as usize..begin as usize + lexeme.as_bytes().len()] == lexeme.as_bytes(),
             "wrong unmounted import symbol")
@@ -81,7 +82,7 @@ fn unmounted_standard_imports_report_the_unavailable_symbol(): Unit {
             panic("accepted a missing symbol from a mounted standard library")
         }
         let CheckPhase.Name = error.phase else { panic("missing mounted import was not a name error") }
-        assert(error.span.begin == 16u32 && error.message == "unresolved or inaccessible import",
+        assert(error.span.begin == 16u32 && error.message() == "unresolved or inaccessible import",
             "wrong mounted import selector")
     }
     let _ = (capture check_import_source(b"module std;\nimport std.fs.answer;\nfn main(): i32 { answer() }", 3u8)).or_panic()
@@ -109,8 +110,138 @@ fn diagnostic_reasons_separate_recovery_from_unsupported(): Unit {
     assert(legacy.at(moved).reason.is(CheckReason.AmbiguousImport) && legacy.at(moved).span.begin == moved.begin, "relocating lost the reason")
     let distinct = CheckError(CheckPhase.Feature, span, "several errors were reported", CheckReason.Unsupported)
     assert(!super.is_several_errors(distinct), "diagnostic decisions still depend on message wording")
-    let same_message = CheckError(CheckPhase.Feature, span, unsupported.message, CheckReason.SeveralErrors)
+    let same_message = CheckError(CheckPhase.Feature, span, unsupported.message(), CheckReason.SeveralErrors)
     assert(!super.error_reporting.same_error(unsupported, same_message), "distinct reasons with the same message were collapsed")
+    let required = super.syntax_access.unsupported_reason(span, CheckReason.UnsupportedRequiredConstant)
+    let pointer = super.syntax_access.unsupported_reason(span, CheckReason.UnsupportedPointerCast)
+    let foreign = super.syntax_access.unsupported_reason(span, CheckReason.UnsupportedForeignCall)
+    let callable = super.syntax_access.unsupported_reason(span, CheckReason.UnsupportedCallableValue)
+    assert(required.reason.is(CheckReason.UnsupportedRequiredConstant) && pointer.reason.is(CheckReason.UnsupportedPointerCast) &&
+        foreign.reason.is(CheckReason.UnsupportedForeignCall) && callable.reason.is(CheckReason.UnsupportedCallableValue),
+        "unsupported value sites lost their specific reasons")
+    assert(required.message() == unsupported.message() && !super.error_reporting.same_error(required, pointer),
+        "specific unsupported reasons must remain distinct without changing the displayed text")
+}
+
+@test
+fn statement_unsupported_reasons_preserve_the_generic_diagnostic(): Unit {
+    let required = b"const VALUE: i32 = { return 1 }"
+    let failure(error) = take capture check_test_source(required) else { panic("accepted a return in a required constant") }
+    assert(error.reason.is(CheckReason.UnsupportedRequiredConstant) && error.phase as u32 == CheckPhase.Feature as u32 &&
+        error.message() == unsupported(error.span).message() && read required[error.span.begin as usize..error.span.end as usize] == b"return 1",
+        "required-constant return lost its reason, message, or span")
+    let assembly = b"fn main(): i32 { var n = 1; let alias = mut n; unsafe { asm!(\"nop\", out = out(reg) alias) }; 0 }"
+    var opening = 0u32
+    for index in 0usize..assembly.len() - 5usize {
+        if read assembly[index..index + 5usize] == b"asm!(" { opening = (index + 4usize) as u32; break }
+    }
+    assert(opening != 0u32, "missing assembly opening in statement diagnostic test")
+    let failure(output) = take capture check_test_source(assembly, [opening]) else { panic("accepted an unsupported assembly output binding") }
+    assert(output.reason.is(CheckReason.Assembly) && output.phase as u32 == CheckPhase.Feature as u32 &&
+        output.message() == unsupported(output.span).message() && read assembly[output.span.begin as usize..output.span.end as usize] == b"alias",
+        "unsupported assembly output lost its reason, message, or span")
+}
+
+@test
+fn syntax_and_generic_demand_reasons_preserve_diagnostic_identity(): Unit {
+    let span = Span(4u32, 7u32, 14u32)
+    let moved = Span(4u32, 9u32, 16u32)
+    let failure(scalar) = capture super.syntax_access.scalar_spelling(b"invalid", span) else {
+        panic("accepted an unknown scalar spelling")
+    }
+    assert(scalar.reason.is(CheckReason.ScalarSpelling) && scalar.phase as u32 == CheckPhase.Feature as u32 &&
+        scalar.span.begin == span.begin && scalar.span.end == span.end && scalar.message() == unsupported(span).message(),
+        "unknown scalar spelling lost its reason, phase, span, or message")
+    let array = super.syntax_access.unsupported_reason(span, CheckReason.GenericArrayDemand)
+    let outcome = super.syntax_access.unsupported_reason(span, CheckReason.GenericOutcomeDemand)
+    let product = super.syntax_access.unsupported_reason(span, CheckReason.GenericProductDemand)
+    assert(array.reason.is(CheckReason.GenericArrayDemand) && outcome.reason.is(CheckReason.GenericOutcomeDemand) &&
+        product.reason.is(CheckReason.GenericProductDemand) && product.at(moved).reason.is(CheckReason.GenericProductDemand),
+        "generic demands lost their distinct or relocated reasons")
+    assert(array.message() == outcome.message() && array.message() == product.message() &&
+        !same_error(array, outcome) && !same_error(outcome, product), "generic demands lost diagnostic identity")
+}
+
+@test
+fn missing_syntax_root_keeps_available_source_or_explicit_no_source(): Unit {
+    let parsed = nylon_syntax.parse_assembly_arguments(b"", Span(7u32, 1u32, 2u32), false)
+    let failure(error) = capture super.syntax_access.root_node(parsed) else { panic("accepted a missing syntax root") }
+    assert(error.reason.is(CheckReason.SyntaxRoot) && error.span.has_source() && error.span.source == 7u32 &&
+        error.span.begin == 1u32 && error.span.end == 2u32, "missing syntax root lost the parser's source location")
+    var token_only = nylon_syntax.parse(b"fn f() {}", 7u32)
+    token_only.root = none
+    let failure(token) = capture super.syntax_access.root_node(token_only) else { panic("accepted a missing token-backed root") }
+    assert(token.span.has_source() && token.span.source == 7u32 && token.span.begin == 0u32 && token.span.end == 2u32,
+        "missing syntax root lost the first token's source location")
+    let empty = Parsed(List<nylon_syntax.Token>(), List<nylon_syntax.SyntaxNode>(), List<NodeId>(), none, nylon_foundation.Diagnostics())
+    let failure(absent) = capture super.syntax_access.root_node(empty) else { panic("accepted an empty syntax root") }
+    assert(absent.reason.is(CheckReason.SyntaxRoot) && !absent.span.has_source(),
+        "a missing syntax root without source must not point at source zero")
+}
+
+@test
+fn unsupported_binding_and_borrow_reasons_keep_their_recovery_roles(): Unit {
+    let array = b"fn f(): i32 { let [first] = [1]; first }"
+    let failure(pattern) = take capture check_test_source(array) else { panic("accepted an unsupported array binding pattern") }
+    assert(pattern.reason.is(CheckReason.UnsupportedPatternShape) && pattern.phase as u32 == CheckPhase.Feature as u32 &&
+        pattern.message() == unsupported(pattern.span).message() && read array[pattern.span.begin as usize..pattern.span.end as usize] == b"[first]",
+        "unsupported array binding lost its reason, message, or span")
+    let tuple = b"fn f(): i32 { var (left, right) = (1, 2); left }"
+    let failure(binding) = take capture check_test_source(tuple) else { panic("accepted a writable tuple binding") }
+    assert(binding.reason.is(CheckReason.UnsupportedPatternBinding) && binding.phase as u32 == CheckPhase.Feature as u32 &&
+        binding.message() == unsupported(binding.span).message() && read tuple[binding.span.begin as usize..binding.span.end as usize] == b"(left, right)",
+        "unsupported tuple binding lost its reason, message, or span")
+    let span = Span(3u32, 7u32, 12u32)
+    let failure(borrow) = capture super.require_borrow_field(super.ValueType.Concrete(Scalar.Unit), span) else {
+        panic("accepted a non-storable borrowed field")
+    }
+    assert(borrow.reason.is(CheckReason.GenericPrecheck) && borrow.phase as u32 == CheckPhase.Feature as u32 &&
+        borrow.message() == unsupported(span).message() && borrow.span.begin == span.begin && borrow.span.end == span.end &&
+        !super.error_reporting.is_constant_fallback(borrow),
+        "borrowed field must retain the generic precheck fallback without changing its diagnostic")
+}
+
+@test
+fn diagnostic_phase_fallbacks_and_relocation_keep_typed_reasons(): Unit {
+    let span = Span(3u32, 10u32, 15u32)
+    let moved = Span(3u32, 20u32, 25u32)
+    let ordinary = CheckError(CheckPhase.Type, span, "an ordinary type diagnostic")
+    assert(ordinary.text == "an ordinary type diagnostic" && ordinary.message() == ordinary.text &&
+        ordinary.at(moved).message() == ordinary.text, "diagnostic text accessor or relocation lost its message")
+    assert(ordinary.reason.is(CheckReason.TypeChecking) && ordinary.at(moved).reason.is(CheckReason.TypeChecking),
+        "ordinary type errors lost their phase reason during relocation")
+    let explicit = CheckError(CheckPhase.Type, span, "an ordinary type diagnostic", CheckReason.ScalarMismatch)
+    assert(explicit.at(moved).reason.is(CheckReason.ScalarMismatch) && !same_error(ordinary, explicit),
+        "explicit reasons must override phase fallback and remain distinct")
+    let feature = CheckError(CheckPhase.Feature, span, "another unsupported feature")
+    assert(feature.reason.is(CheckReason.UnsupportedFeature) && !super.error_reporting.is_constant_fallback(feature) &&
+        !super.is_several_errors(feature), "ordinary feature diagnostics must not become recovery")
+    for (phase, reason) in [(CheckPhase.CapturedFormat, CheckReason.CapturedFormat), (CheckPhase.Lex, CheckReason.Lexical),
+        (CheckPhase.Name, CheckReason.NameResolution), (CheckPhase.Signature, CheckReason.Signature),
+        (CheckPhase.Attribute, CheckReason.Attribute), (CheckPhase.Macro, CheckReason.Macro), (CheckPhase.Parse, CheckReason.Parse),
+        (CheckPhase.Limit, CheckReason.LimitExceeded), (CheckPhase.Unsafe, CheckReason.UnsafeOperation),
+        (CheckPhase.Ownership, CheckReason.Ownership), (CheckPhase.Effects, CheckReason.Effects), (CheckPhase.Region, CheckReason.Region),
+        (CheckPhase.Assembly, CheckReason.Assembly), (CheckPhase.Alignment, CheckReason.Alignment)] {
+        let diagnostic = CheckError(phase, span, "ordinary phase diagnostic")
+        assert(diagnostic.reason.is(reason), "missing phase fallback reason")
+    }
+    let non_const = ["non-const function cannot be called in a constant expression",
+        "only const functions can be called in a constant expression", "call to non-const function in a constant expression",
+        "call to non-const function 'deref' in a constant expression", "call to non-const function 'deref_mut' in a constant expression"]
+    for message in read non_const {
+        let diagnostic = CheckError(CheckPhase.Constant, span, message)
+        assert(diagnostic.reason.is(CheckReason.NonConstCall) && super.error_reporting.is_constant_fallback(diagnostic),
+            "non-const call spelling lost its recovery reason")
+    }
+    let mismatches = ["expected i32, found bool", "expected i32, found Unit", "expected bool, found i32",
+        "expected bool, found Unit", "expected Unit, found i32", "expected Unit, found bool",
+        "scalar type does not match the expected type"]
+    for message in read mismatches {
+        assert(CheckError(CheckPhase.Type, span, message).reason.is(CheckReason.ScalarMismatch),
+            "scalar mismatch spelling lost its reason")
+    }
+    assert(CheckError(CheckPhase.Constant, span, "division by zero in constant expression").reason.is(CheckReason.ConstantEvaluation),
+        "an ordinary constant failure must not become a recovery sentinel")
 }
 
 @test
@@ -121,7 +252,7 @@ fn constant_recovery_keeps_its_diagnostic_reason(): Unit {
         panic("accepted a non-const call in a constant initializer")
     }
     assert(invalid.reason.is(CheckReason.InvalidConstantInitializer), "invalid initializer lost its public reason")
-    assert(invalid.message.ends_with("requires a validated constant expression"), "invalid initializer diagnostic changed")
+    assert(invalid.message().ends_with("requires a validated constant expression"), "invalid initializer diagnostic changed")
 }
 
 @test
@@ -196,7 +327,7 @@ fn repeat_length_reports_excessive_evaluation_depth(): Unit {
         panic("repeat length exceeded the evaluation depth without a diagnostic")
     }
     let CheckPhase.Limit = error.phase else { panic("expected an array length limit error") }
-    assert(error.message == "array length evaluation depth limit exceeded", "wrong repeat length diagnostic")
+    assert(error.message() == "array length evaluation depth limit exceeded", "wrong repeat length diagnostic")
 }
 
 @test
@@ -229,9 +360,9 @@ fn sourced_optional_cell_parameter(): Unit {
         let items = (capture active_items(bytes.as_slice(), parsed, List<String>())).or_panic()
         var sources = List<SourceModule>()
         sources.push(SourceModule(present(SourceFile(take bytes, take parsed, List<(u32, usize)>())),
-            0usize, Map<List<u8>, ModuleLink>(), 0usize, none, take items))
+            0usize, Map<List<u8>, ModuleLink>(), 0usize, none, take items, 0u8))
         sources.push(SourceModule(present(SourceFile(List<u8>(), nylon_syntax.parse(b"", 1u32), List<(u32, usize)>())),
-            1usize, Map<List<u8>, ModuleLink>(), 1usize, none, List<ActiveItem>()))
+            1usize, Map<List<u8>, ModuleLink>(), 1usize, none, List<ActiveItem>(), 0u8))
         var mounts = List<Map<List<u8>, usize>>()
         mounts.push(Map<List<u8>, usize>())
         mounts.push(Map<List<u8>, usize>())
@@ -242,8 +373,8 @@ fn sourced_optional_cell_parameter(): Unit {
             let _ = (take result).or_panic()
         } else {
             let failure(error) = take result else { panic("accepted a payload from the wrong cell") }
-            let CheckPhase.Region = error.phase else { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
-            assert(error.message == "returned cell payload must come from the declared input source", "wrong cell provenance diagnostic")
+            let CheckPhase.Region = error.phase else { core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}") }
+            assert(error.message() == "returned cell payload must come from the declared input source", "wrong cell provenance diagnostic")
         }
     }
 }
@@ -267,11 +398,11 @@ fn harness_collects_active_package_entries(): Unit {
     let _ = nested_links.insert(b"deep".to_vec(), ModuleLink(2usize, ModuleVisibility.Private))
     var sources = List<SourceModule>()
     sources.push(SourceModule(present(SourceFile(take entry, take parsed, List<(u32, usize)>())),
-        0usize, take links, 0usize, none, take items))
+        0usize, take links, 0usize, none, take items, 0u8))
     sources.push(SourceModule(present(SourceFile(nested.to_vec(), take nested_parsed, List<(u32, usize)>())),
-        1usize, take nested_links, 0usize, present(0usize), take nested_items))
+        1usize, take nested_links, 0usize, present(0usize), take nested_items, 0u8))
     sources.push(SourceModule(present(SourceFile(deep.to_vec(), take deep_parsed, List<(u32, usize)>())),
-        2usize, Map<List<u8>, ModuleLink>(), 0usize, present(1usize), take deep_items))
+        2usize, Map<List<u8>, ModuleLink>(), 0usize, present(1usize), take deep_items, 0u8))
     let tests = (capture prepare_test_functions(mut sources, 0usize, present(cutoff))).or_panic()
     assert(tests.len() == 2usize, "inactive test was collected")
     let test = read tests[0usize]
@@ -291,7 +422,7 @@ fn black_box_preserves_type_and_consumes_places(): Unit {
     )
     let (_, checked) = match take result {
         success(value) => take value,
-        failure(error) => core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}")
+        failure(error) => core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}")
     }
     let scalar_body = read checked.bodies[0usize]
     let owner_body = read checked.bodies[1usize]
@@ -316,7 +447,7 @@ fn black_box_preserves_type_and_consumes_places(): Unit {
     let failure(error) = take capture check_test_source(
         b"type Owner { value: i32 }\nfn borrowed(read owner: Owner): Unit { let _ = core.hint.black_box(take owner) }"
     ) else { panic("black_box consumed borrowed storage") }
-    let CheckPhase.Ownership = error.phase else { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
+    let CheckPhase.Ownership = error.phase else { core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}") }
 }
 
 @test
@@ -325,8 +456,8 @@ fn generic_consuming_direct_callback(): Unit {
     let _ = (capture check_test_source(accepted)).or_panic()
     let rejected = b"fn twice<F: take fn(): i32>(take operation: F): i32 { operation() + operation() }\nfn answer(): i32 { 42 }\nfn run(): i32 { twice(answer) }"
     let failure(error) = take capture check_test_source(rejected) else { panic("accepted repeated invocation of a consuming callable") }
-    let CheckPhase.Ownership = error.phase else { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
-    assert(error.message == "consuming callable may have been moved", "wrong consumed callable diagnostic")
+    let CheckPhase.Ownership = error.phase else { core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}") }
+    assert(error.message() == "consuming callable may have been moved", "wrong consumed callable diagnostic")
 }
 
 @test
@@ -353,10 +484,10 @@ fn generic_scoped_capture(): Unit {
         source.extend_from_slice(suffix.as_bytes())
         let result = take capture check_test_source(source.as_slice())
         if message.is_empty() {
-            if let failure(error) = take result { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
+            if let failure(error) = take result { core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}") }
         } else {
             let failure(error) = take result else { panic("accepted an invalid generic block") }
-            assert(error.message == message, "unexpected scoped capture diagnostic")
+            assert(error.message() == message, "unexpected scoped capture diagnostic")
         }
     }
 }
@@ -389,10 +520,10 @@ fn generic_direct_application_capture(): Unit {
         source.extend_from_slice(suffix.as_bytes())
         let result = take capture check_test_source(source.as_slice())
         if message.is_empty() {
-            if let failure(error) = take result { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
+            if let failure(error) = take result { core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}") }
         } else {
             let failure(error) = take result else { panic("accepted an invalid generic application") }
-            assert(error.message == message, "unexpected generic application diagnostic")
+            assert(error.message() == message, "unexpected generic application diagnostic")
         }
     }
 }
@@ -411,7 +542,7 @@ fn check_unwind_marker_test(read source: [u8]): Unit throws CheckError {
         }
         sources.push(SourceModule(present(SourceFile(bytes.to_vec(), take parsed, List<(u32, usize)>())),
             index, take modules, if index == 0usize { 0usize } else { 1usize },
-            if index == 2usize { present(1usize) } else { none }, take items))
+            if index == 2usize { present(1usize) } else { none }, take items, 0u8))
     }
     let mounts = alloc.vec.from_array([Map<List<u8>, usize>(), Map<List<u8>, usize>()])
     var libraries = Map<List<u8>, usize>()
@@ -431,7 +562,7 @@ fn structural_unwind_marker_denials(): Unit {
     var positive = prefix.as_bytes().to_vec()
     positive.extend_from_slice(calls.as_bytes())
     let accepted = take capture check_unwind_marker_test(positive.as_slice())
-    if let failure(error) = take accepted { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
+    if let failure(error) = take accepted { core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}") }
 
     for (declaration, message) in [
         ("\nextend Leaf not core.marker.UnwindSafe;\n", "unsatisfied interface bound 'core.marker.UnwindSafe'"),
@@ -483,7 +614,7 @@ fn unsafe_generic_call_policy(): Unit {
         if accepted {
             let (_, checked) = match take result {
                 success(value) => take value,
-                failure(error) => { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
+                failure(error) => { core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}") }
             }
             var unsafe_count = 0usize
             for function in checked.functions.as_slice() {
@@ -492,7 +623,7 @@ fn unsafe_generic_call_policy(): Unit {
             assert(unsafe_count == 2usize, "unsafe specializations must preserve their contracts")
         } else {
             let failure(error) = take result else { panic("accepted an unguarded unsafe generic call") }
-            let CheckPhase.Unsafe = error.phase else { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
+            let CheckPhase.Unsafe = error.phase else { core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}") }
         }
     }
 }
@@ -516,10 +647,10 @@ fn dependent_pointer_specialization(): Unit {
         source.extend_from_slice(suffix.as_bytes())
         let result = take capture check_test_source(source.as_slice())
         if accepted {
-            if let failure(error) = take result { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
+            if let failure(error) = take result { core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}") }
         } else {
             let failure(error) = take result else { panic("accepted a pointer with the wrong pointee or access") }
-            assert(error.message == "argument does not match the parameter type", "unexpected pointer mismatch diagnostic")
+            assert(error.message() == "argument does not match the parameter type", "unexpected pointer mismatch diagnostic")
         }
     }
 }
@@ -528,7 +659,7 @@ fn dependent_pointer_specialization(): Unit {
 fn generic_call_failure_keeps_the_call_location(): Unit {
     let source = b"unsafe fn forward<T>(value: T): T { value }\nfn run(): i32 { forward<i32>(42) }"
     let failure(error) = take capture check_test_source(source) else { panic("accepted an unsafe generic call") }
-    let CheckPhase.Unsafe = error.phase else { core.panic.panic(error.message) }
+    let CheckPhase.Unsafe = error.phase else { core.panic.panic(error.message()) }
     let at = b"unsafe fn forward<T>(value: T): T { value }\nfn run(): i32 { ".len() as u32
     assert(error.span.source == 0u32 && error.span.begin == at && error.span.end > at,
         "unsafe specialization must report its call, not the declaration or a spanless fallback")
@@ -538,24 +669,24 @@ fn generic_call_failure_keeps_the_call_location(): Unit {
 fn dependent_copy_pointer_product_identity(): Unit {
     let source = b"copy type Handle<T: unsized> { pointer: ptr<mut T> }\ncopy type Other<T: unsized> { pointer: ptr<mut T> }\nfn forward<T: unsized>(p: Handle<T>): Handle<T> { p }\nfn reject(p: Other<[u8]>): Handle<[u8]> { forward<[u8]>(p) }"
     let failure(error) = take capture check_test_source(source) else { panic("accepted a different nominal pointer wrapper") }
-    assert(error.message == "argument does not match the parameter type", "wrong nominal wrapper diagnostic")
+    assert(error.message() == "argument does not match the parameter type", "wrong nominal wrapper diagnostic")
 }
 
 @test
 fn dependent_byte_slice_pointer_access(): Unit {
     let mismatch = b"fn forward<T: unsized>(p: ptr<mut T>): ptr<mut T> { p }\nfn run(p: ptr<read [u8]>): ptr<mut [u8]> { forward<[u8]>(p) }"
     let failure(error) = take capture check_test_source(mismatch) else { panic("accepted a read pointer as mutable") }
-    let CheckPhase.Type = error.phase else { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
+    let CheckPhase.Type = error.phase else { core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}") }
     let safe_read = b"fn run(p: ptr<mut [u8]>): usize { (read *p).len() }"
     let failure(error) = take capture check_test_source(safe_read) else { panic("allowed safe raw-pointer dereference") }
-    let CheckPhase.Unsafe = error.phase else { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
+    let CheckPhase.Unsafe = error.phase else { core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}") }
 }
 
 @test
 fn raw_mutable_byte_slice_preserves_write_access(): Unit {
     let source = b"fn fill(mut bytes: [u8]): Unit { () }\nfn run(p: ptr<mut u8>): Unit { let bytes = unsafe { core.slice.from_raw_parts_mut(p, 1usize) }; fill(mut bytes) }"
     if let failure(error) = capture check_test_source(source) {
-        core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}")
+        core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}")
     }
 }
 
@@ -568,9 +699,9 @@ fn check_alias_test_modules(read entry: [u8], read origin: [u8]): List<CheckedMo
     let _ = modules.insert(b"origin".to_vec(), ModuleLink(1usize, ModuleVisibility.Private))
     var sources = List<SourceModule>()
     sources.push(SourceModule(present(SourceFile(entry.to_vec(), take entry_syntax, List<(u32, usize)>())),
-        0usize, take modules, 0usize, none, take entry_items))
+        0usize, take modules, 0usize, none, take entry_items, 0u8))
     sources.push(SourceModule(present(SourceFile(origin.to_vec(), take origin_syntax, List<(u32, usize)>())),
-        1usize, Map<List<u8>, ModuleLink>(), 0usize, present(0usize), take origin_items))
+        1usize, Map<List<u8>, ModuleLink>(), 0usize, present(0usize), take origin_items, 0u8))
     var mounts = List<Map<List<u8>, usize>>()
     mounts.push(Map<List<u8>, usize>())
     try check_modules(sources, mounts, false)
@@ -632,8 +763,8 @@ fn scoped_byte_slice_access_and_overlap(): Unit {
         var source = prefix.to_vec()
         source.extend_from_slice(suffix.as_bytes())
         let failure(error) = take capture check_test_source(source.as_slice()) else { panic("accepted an invalid byte-slice access") }
-        let CheckPhase.Ownership = error.phase else { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
-        assert(error.message == message, "wrong byte-slice ownership diagnostic")
+        let CheckPhase.Ownership = error.phase else { core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}") }
+        assert(error.message() == message, "wrong byte-slice ownership diagnostic")
     }
 }
 
@@ -642,7 +773,7 @@ fn safe_interface_typed_witness_and_default(): Unit {
     let source = b"copy enum Position { Start(u64), Current(i64) }\ncopy type Fault { code: i32 }\ninterface Seek {\nmut fn seek(pos: Position): u64 throws Fault;\nmut fn position(): u64 throws Fault { try self.seek(Position.Current(0i64)) }\nmut fn rewind(): Unit throws Fault { let _ = try self.seek(Position.Start(0u64)) }\nmut fn relative(offset: i64): Unit throws Fault { let _ = try self.seek(Position.Current(offset)) }\n}\ncopy type File { offset: u64 }\nextend File { mut fn seek(pos: Position): u64 { 0u64 } }\nextend File implements Seek { mut fn seek(pos: Position): u64 throws Fault { self.offset }; mut fn rewind(): Unit throws Fault {} }\nfn run(): i32 { var file = File(42u64); match capture File.(Seek).position(mut file) { success(value) => value as i32, failure(_) => 1 } }"
     let (parsed, checked) = match take capture check_test_source(source) {
         success(value) => take value,
-        failure(error) => { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
+        failure(error) => { core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}") }
     }
     var forwarding = 0usize
     for facts in checked.bodies.as_slice() {
@@ -672,7 +803,7 @@ fn safe_interface_rejects_bad_contracts_and_unused_defaults(): Unit {
     ]
     for (source, message) in cases {
         let failure(error) = take capture check_test_source(source.as_bytes()) else { panic("accepted an invalid safe interface") }
-        assert(error.message == message, "wrong safe interface diagnostic")
+        assert(error.message() == message, "wrong safe interface diagnostic")
     }
 }
 
@@ -680,8 +811,8 @@ fn safe_interface_rejects_bad_contracts_and_unused_defaults(): Unit {
 fn tuple_alias_does_not_create_a_distinct_implementation_target(): Unit {
     let source = b"alias Key = (i32, bool)\ninterface Marker {}\nextend Key implements Marker {}\nextend (i32, bool) implements Marker {}"
     let failure(error) = take capture check_test_source(source) else { panic("accepted overlapping tuple implementations") }
-    let CheckPhase.Type = error.phase else { core.panic.panic(error.message) }
-    assert(error.message == "overlapping interface implementation", "wrong tuple overlap diagnostic")
+    let CheckPhase.Type = error.phase else { core.panic.panic(error.message()) }
+    assert(error.message() == "overlapping interface implementation", "wrong tuple overlap diagnostic")
 }
 
 @test
@@ -788,7 +919,7 @@ fn mutable_product_loan_conflicts(): Unit {
         var source = b"copy type Pair { left: i32; right: i32 }\ncopy type Outer { pair: Pair }\nfn mix(mut a: i32, mut b: i32): Unit { () }\nfn read_pair(mut a: i32, b: Pair): Unit { () }\nfn overwrite(mut a: Pair, n: i32): Unit { () }\nfn read_outer(mut a: i32, b: Outer): Unit { () }\n".to_vec()
         for byte in body.as_bytes() { source.push(byte) }
         let failure(error) = capture check_test_source(source.as_slice()) else { panic("invalid product access was accepted") }
-        assert((error.phase as u32) == (phase as u32) && error.message == message, "wrong product access diagnostic")
+        assert((error.phase as u32) == (phase as u32) && error.message() == message, "wrong product access diagnostic")
     }
 }
 
@@ -819,7 +950,7 @@ fn inherent_static_diagnostics(): Unit {
     ]
     for (source, phase, message) in read cases {
         let failure(error) = capture check_test_source(source.as_bytes()) else { panic("invalid inherent method accepted") }
-        assert((error.phase as u32) == (phase as u32) && error.message == message, "wrong inherent method diagnostic")
+        assert((error.phase as u32) == (phase as u32) && error.message() == message, "wrong inherent method diagnostic")
     }
     let _ = (capture check_test_source(b"copy type X { n: i32 }\nextend X { take fn get(): i32 { self.n } }\nfn run(): i32 { X(1).get() }")).or_panic()
 }
@@ -841,9 +972,9 @@ fn inherent_static_visibility(): Unit {
         let _ = modules.insert(b"items".to_vec(), ModuleLink(1usize, ModuleVisibility.Private))
         var sources = List<SourceModule>()
         sources.push(SourceModule(present(SourceFile(entry_bytes.to_vec(), take entry_syntax, List<(u32, usize)>())),
-            0usize, take modules, 0usize, none, take entry_items))
+            0usize, take modules, 0usize, none, take entry_items, 0u8))
         sources.push(SourceModule(present(SourceFile(child_source.to_vec(), take child_syntax, List<(u32, usize)>())),
-            1usize, Map<List<u8>, ModuleLink>(), 0usize, present(0usize), take child_items))
+            1usize, Map<List<u8>, ModuleLink>(), 0usize, present(0usize), take child_items, 0u8))
         var mounts = List<Map<List<u8>, usize>>()
         mounts.push(Map<List<u8>, usize>())
         let result = take capture check_modules(sources, mounts, false)
@@ -852,7 +983,7 @@ fn inherent_static_visibility(): Unit {
         } else {
             let failure(error) = take result else { panic("private inherent method passed checking") }
             let CheckPhase.Name = error.phase else { panic("wrong phase for private inherent method") }
-            assert(error.message == "inherent static method is private", "wrong private inherent method diagnostic")
+            assert(error.message() == "inherent static method is private", "wrong private inherent method diagnostic")
         }
     }
 }
@@ -888,11 +1019,11 @@ fn generic_nominal_obligations(): Unit {
         source.extend_from_slice(suffix.as_bytes())
         let result = take capture check_test_source(source.as_slice())
         if message.is_empty() {
-            if let failure(error) = take result { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
+            if let failure(error) = take result { core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}") }
         } else {
             let failure(error) = take result else { panic("generic obligation was ignored") }
             let CheckPhase.Type = error.phase else { panic("expected a type diagnostic for generic obligation") }
-            assert(error.message == message, "unexpected nominal generic obligation diagnostic")
+            assert(error.message() == message, "unexpected nominal generic obligation diagnostic")
         }
     }
 }
@@ -926,11 +1057,11 @@ fn nominal_superinterfaces(): Unit {
         source.extend_from_slice(suffix.as_bytes())
         let result = take capture check_test_source(source.as_slice())
         if message.is_empty() {
-            if let failure(error) = take result { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
+            if let failure(error) = take result { core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}") }
         } else {
             let failure(error) = take result else { panic("accepted an invalid superinterface hierarchy") }
             let CheckPhase.Type = error.phase else { panic("expected a superinterface type diagnostic") }
-            assert(error.message == message, "unexpected superinterface diagnostic")
+            assert(error.message() == message, "unexpected superinterface diagnostic")
         }
     }
 }
@@ -960,11 +1091,11 @@ fn generic_associated_type_obligations(): Unit {
         source.extend_from_slice(suffix.as_bytes())
         let result = take capture check_test_source(source.as_slice())
         if message.is_empty() {
-            if let failure(error) = take result { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
+            if let failure(error) = take result { core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}") }
         } else {
             let failure(error) = take result else { panic("associated type equality was ignored") }
             let CheckPhase.Type = error.phase else { panic("expected a type diagnostic for associated type equality") }
-            assert(error.message == message, "unexpected associated type equality diagnostic")
+            assert(error.message() == message, "unexpected associated type equality diagnostic")
         }
     }
 }
@@ -993,19 +1124,42 @@ fn generic_implementation_associated_bounds(): Unit {
         source.extend_from_slice(tail.as_bytes())
         let result = take capture check_test_source(source.as_slice())
         if valid {
-            if let failure(error) = take result { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
+            if let failure(error) = take result { core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}") }
         } else {
             let failure(error) = take result else { panic("accepted an implementation with an unsatisfied associated bound") }
             let CheckPhase.Type = error.phase else { panic("expected a type diagnostic for an implementation bound") }
-            assert(error.message.contains("no implementation of") ||
-                error.message == "unsatisfied interface obligation: type does not implement this interface" ||
-                error.message == "type does not implement this interface", "wrong implementation bound diagnostic")
+            assert(error.message().contains("no implementation of") ||
+                error.message() == "unsatisfied interface obligation: type does not implement this interface" ||
+                error.message() == "type does not implement this interface", "wrong implementation bound diagnostic")
         }
     }
     let direct = b"interface Source { type Item; }\ninterface Mark { fn accepts(): bool; }\ncopy type Wrong {}\ntype Box<T> { value: T }\nextend Wrong implements Source { type Item = bool }\nextend<T: Source<Item = i32>> Box<T> implements Mark { fn accepts(): bool { true } }\nfn run(): bool { Box(Wrong()).accepts() }"
     let failure(error) = take capture check_test_source(direct) else { panic("accepted a method on an unsatisfied implementation") }
     let CheckPhase.Name = error.phase else { panic("expected a name diagnostic for an unavailable method") }
-    assert(error.message == "unresolved or inaccessible function", "wrong unavailable method diagnostic")
+    assert(error.message() == "unresolved or inaccessible function", "wrong unavailable method diagnostic")
+    let linked = """
+        interface Source { type Item; }
+        interface Mark { fn accepts(): bool; }
+        copy type Good {}
+        type Linked<T, U> { value: T; item: U }
+        extend Good implements Source { type Item = i32 }
+        extend<T: Source<Item = U>, U> Linked<T, U> implements Mark { fn accepts(): bool { true } }
+        """
+    for (tail, valid) in [
+        ("\nfn run(): bool { Linked(Good(), 42).accepts() }", true),
+        ("\nfn run(): bool { Linked(Good(), true).accepts() }", false)
+    ] {
+        var source = linked.as_bytes().to_vec()
+        source.extend_from_slice(tail.as_bytes())
+        let result = take capture check_test_source(source.as_slice())
+        if valid {
+            if let failure(error) = take result { core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}") }
+        } else {
+            let failure(error) = take result else { panic("accepted a method on an unsatisfied generic associated bound") }
+            let CheckPhase.Name = error.phase else { panic("expected a name diagnostic for an unavailable generic method") }
+            assert(error.message() == "unresolved or inaccessible function", "wrong unavailable generic method diagnostic")
+        }
+    }
 }
 
 @test
@@ -1030,11 +1184,11 @@ fn bounded_associated_type_witnesses(): Unit {
         source.extend_from_slice(suffix.as_bytes())
         let result = take capture check_test_source(source.as_slice())
         if message.is_empty() {
-            if let failure(error) = take result { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
+            if let failure(error) = take result { core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}") }
         } else {
             let failure(error) = take result else { panic("associated type bound was ignored") }
             let CheckPhase.Type = error.phase else { panic("expected a type diagnostic for an associated type bound") }
-            assert(error.message == message, "unexpected associated type bound diagnostic")
+            assert(error.message() == message, "unexpected associated type bound diagnostic")
         }
     }
 }
@@ -1063,11 +1217,11 @@ fn taking_associated_product_result(): Unit {
         source.extend_from_slice(suffix.as_bytes())
         let result = take capture check_test_source(source.as_slice())
         if message.is_empty() {
-            if let failure(error) = take result { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
+            if let failure(error) = take result { core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}") }
         } else {
             let failure(error) = take result else { panic("accepted a different nominal result") }
             let CheckPhase.Type = error.phase else { panic("expected a type diagnostic for a witness result") }
-            assert(error.message == message, "unexpected taking witness diagnostic")
+            assert(error.message() == message, "unexpected taking witness diagnostic")
         }
     }
 }
@@ -1090,10 +1244,10 @@ fn generic_region_associated_type_obligations(): Unit {
         source.extend_from_slice(suffix.as_bytes())
         let result = take capture check_test_source(source.as_slice())
         if message.is_empty() {
-            if let failure(error) = take result { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
+            if let failure(error) = take result { core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}") }
         } else {
             let failure(error) = take result else { panic("accepted an invalid region equality") }
-            assert(error.message == message, "unexpected region equality diagnostic")
+            assert(error.message() == message, "unexpected region equality diagnostic")
         }
     }
 }
@@ -1113,10 +1267,10 @@ fn mixed_product_region_storage_declarations(): Unit {
         source.extend_from_slice(declaration.as_bytes())
         let result = take capture check_test_source(source.as_slice())
         if message.is_empty() {
-            if let failure(error) = take result { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
+            if let failure(error) = take result { core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}") }
         } else {
             let failure(error) = take result else { panic("accepted an invalid region-bearing product") }
-            assert(error.message == message, "unexpected region-bearing product diagnostic")
+            assert(error.message() == message, "unexpected region-bearing product diagnostic")
         }
     }
 }
@@ -1152,11 +1306,11 @@ fn generic_region_text_identity(): Unit {
         source.extend_from_slice(suffix.as_bytes())
         let result = take capture check_text_bound_modules(source.as_slice())
         if accepted {
-            if let failure(error) = take result { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
+            if let failure(error) = take result { core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}") }
         } else {
             let failure(error) = take result else { panic("accepted a different associated Text identity") }
-            let CheckPhase.Type = error.phase else { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
-            assert(error.message == "generic type argument does not satisfy the required associated type equality",
+            let CheckPhase.Type = error.phase else { core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}") }
+            assert(error.message() == "generic type argument does not satisfy the required associated type equality",
                 "unexpected associated Text identity diagnostic")
         }
     }
@@ -1186,7 +1340,7 @@ fn check_text_modules(read entry: [u8], read text_source: [u8]): Unit throws Che
             let _ = modules.insert(b"iter".to_vec(), ModuleLink(3usize, ModuleVisibility.Public))
         }
         sources.push(SourceModule(present(SourceFile(bytes.to_vec(), take parsed, List<(u32, usize)>())),
-            index, take modules, 0usize, parent, take items))
+            index, take modules, 0usize, parent, take items, 0u8))
     }
     let _ = try check_modules(sources, mounts, false, libraries)
 }
@@ -1196,7 +1350,7 @@ fn native_text_patterns_accept_borrowed_text_and_char(): Unit {
     let text = b"pub type Text { bytes: [u8] }\npub interface Pattern {}\ninterface DoubleEndedPattern: Pattern {}\nextend Text { pub fn starts_with<P: Pattern>(take pattern: P): bool { true } pub fn strip_prefix<P: Pattern>(take pattern: P): (read Text from self)? { none } pub fn find<P: Pattern>(take pattern: P): usize? { none } pub fn trim_matches<P: DoubleEndedPattern>(take pattern: P): read Text from self { self } }"
     let source = b"import core.text.Text\nfn patterns(read text: Text, read prefix: Text): bool { let found = text.strip_prefix(read prefix); let bare = text.strip_prefix(prefix); let at = text.find(\"x\"); let trimmed = text.trim_matches(' '); text.starts_with(\"dep:\") && found.is_present() && bare.is_present() && at.is_present() && trimmed.is_empty() }"
     if let failure(error) = take capture check_text_modules(source, text) {
-        core.panic.panic_fmt(f"{error.message} at source {error.span.source}, byte {error.span.begin}")
+        core.panic.panic_fmt(f"{error.message()} at source {error.span.source}, byte {error.span.begin}")
     }
 }
 
@@ -1221,7 +1375,7 @@ fn generic_static_unsized_exact_specialization(): Unit {
         b"copy type First {}\ncopy type Second {}\ncopy type Result { tag: bool }\nconst fn token<T: Static + unsized>(): Result { Result(true) }\nconst fn relay<T: Static + unsized>(): Result { token<T>() }\nfn run(): bool { token<First>().tag && token<Second>().tag && relay<[u8]>().tag && token<First>().tag }"
     ) {
         success(result) => take result,
-        failure(error) => { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
+        failure(error) => { core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}") }
     }
     assert(checked.functions.len() == 5usize, "distinct nominal and slice arguments must not share an instance")
     let present(result) = checked.types.product_of(checked.functions[1usize].result) else { panic("expected a nominal generic result") }
@@ -1237,7 +1391,7 @@ fn generic_static_unsized_obligations(): Unit {
     ]
     for (source, message) in cases {
         let failure(error) = take capture check_test_source(source.as_bytes()) else { panic("invalid generic bound accepted") }
-        if error.message != message { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}; expected {message}") }
+        if error.message() != message { core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}; expected {message}") }
     }
     let _ = (capture check_test_source(b"interface Static {}\nfn native<T: Static + unsized>(): bool { true }")).or_panic()
 }
@@ -1267,7 +1421,7 @@ fn check_generic_mutable_array_split(): Unit {
     let good = b"interface Reader { mut fn fill(mut bytes: [u8]): usize throws i32 }\nfn load(mut input: Reader, limit: usize): usize throws i32 { var buffer = [0u8; 8]; try input.fill(buffer.split_at_mut(limit).0) }"
     match take capture check_test_source(good) {
         success(_) => {},
-        failure(error) => core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}")
+        failure(error) => core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}")
     }
     let bad = b"interface Reader { mut fn fill(mut bytes: [u8]): usize throws i32 }\nfn load(mut input: Reader, limit: usize): usize throws i32 { let buffer = [0u8; 8]; try input.fill(buffer.split_at_mut(limit).0) }"
     let failure(error) = take capture check_test_source(bad) else { panic("accepted a mutable slice of an immutable array") }
@@ -1279,18 +1433,18 @@ fn check_generic_read_outcome_keeps_its_owner(): Unit {
     let good = b"interface Probe { fn sample(): usize }\ncopy type Entry { value: usize }\ncopy type Container { item: Entry }\nextend Container { fn view(): read Entry from self { read self.item } }\nfn create(): Container throws i32 { Container(Entry(7usize)) }\nfn scan(read probe: Probe): usize { let stored = capture create(); let selected = match read stored { success(value) => value.view(), failure(_) => { return 0usize } }; selected.value }"
     match take capture check_test_source(good) {
         success(_) => {},
-        failure(error) => core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}")
+        failure(error) => core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}")
     }
     let bad = b"interface Probe { fn sample(): usize }\ncopy type Entry { value: usize }\nfn create(): Entry throws i32 { Entry(7usize) }\nfn scan(read probe: Probe): usize { let stored = capture create(); let selected = match read stored { success(value) => value, failure(_) => { return 0usize } }; let moved = take stored; selected.value }"
     let failure(error) = take capture check_test_source(bad) else { panic("accepted a view of a moved outcome") }
-    if let CheckPhase.Region = error.phase {} else { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
+    if let CheckPhase.Region = error.phase {} else { core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}") }
 }
 
 @test
 fn generic_text_view_keeps_its_receiver(): Unit {
     let source = b"import core.text.Text\ninterface Probe { fn sample(): usize }\ncopy type Label { text: read Text from static }\nextend Label { fn view(): read Text from self { self.text } }\nfn scan(read probe: Probe, read owner: Label): usize { owner.view().as_bytes().len() }"
     if let failure(error) = take capture check_text_bound_modules(source) {
-        core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}")
+        core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}")
     }
 }
 
@@ -1298,7 +1452,7 @@ fn generic_text_view_keeps_its_receiver(): Unit {
 fn generic_scalar_match_infers_optional_payload(): Unit {
     let source = b"interface Probe { fn sample(): usize }\nfn scan(read probe: Probe, byte: u8): u8 { let selected = match byte { b'a' => present(b'b'), _ => none }; if let present(value) = selected { return value }; 0u8 }"
     if let failure(error) = take capture check_test_source(source) {
-        core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}")
+        core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}")
     }
 }
 
@@ -1306,7 +1460,7 @@ fn generic_scalar_match_infers_optional_payload(): Unit {
 fn generic_capture_block_infers_its_error(): Unit {
     let source = b"interface Probe { fn sample(): usize }\nfn step(): usize throws u8 { 3usize }\nfn scan(read probe: Probe): usize { let result = capture { let value = try step(); value + 1usize }; match take result { success(value) => value, failure(code) => code as usize } }"
     if let failure(error) = take capture check_test_source(source) {
-        core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}")
+        core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}")
     }
 }
 
@@ -1365,7 +1519,7 @@ fn typed_unsafe_interface_contract(): Unit {
         source.extend_from_slice(b"\n}")
         let failure(error) = take capture check_test_source(source.as_slice()) else { panic("invalid unsafe witness was accepted") }
         let CheckPhase.Type = error.phase else { panic("expected a type diagnostic for an invalid witness") }
-        assert(error.message == "method signature does not match the interface", "wrong witness diagnostic")
+        assert(error.message() == "method signature does not match the interface", "wrong witness diagnostic")
     }
 }
 
@@ -1384,7 +1538,7 @@ fn unsafe_interface_implementation_contract(): Unit {
         let failure(error) = take capture check_test_source(source.as_bytes()) else {
             panic("incorrectly marked interface implementation was accepted")
         }
-        assert((error.phase as u32) == (phase as u32) && error.message == message,
+        assert((error.phase as u32) == (phase as u32) && error.message() == message,
             "wrong unsafe implementation diagnostic")
     }
 }
@@ -1399,7 +1553,7 @@ fn scalar_associated_type_diagnostics(): Unit {
     ]
     for (source, phase, message) in read cases {
         let failure(error) = capture check_test_source(source.as_bytes()) else { panic("invalid associated type accepted") }
-        assert((error.phase as u32) == (phase as u32) && error.message == message, "wrong associated type diagnostic")
+        assert((error.phase as u32) == (phase as u32) && error.message() == message, "wrong associated type diagnostic")
     }
     let _ = (capture check_test_source(b"interface A { type Output = i32 }")).or_panic()
 }
@@ -1432,7 +1586,7 @@ fn required_scalar_constant_diagnostics(): Unit {
         let failure(error) = take capture check_test_source(bytes) else { panic("accepted an invalid required constant") }
         assert((error.phase as u32) == (phase as u32), "unexpected constant diagnostic phase")
         assert(read bytes[error.span.begin as usize..error.span.end as usize] == spelling.as_bytes(), "unexpected constant diagnostic location")
-        assert(error.message.starts_with(reason), "unexpected constant diagnostic")
+        assert(error.message().starts_with(reason), "unexpected constant diagnostic")
     }
     let _ = (capture check_test_source(b"const EMPTY: Unit = ()")).or_panic()
 }
@@ -1493,7 +1647,7 @@ fn union_field_layouts_overlap_in_concrete_and_generic_queries(): Unit {
     let source = b"union Direct { byte: u8; wide: u64; small: u16 }\nunion Generic<T> { byte: u8; value: T }\nunion Zero { value: Unit }\nfn direct(value: Generic<u64>): Unit {}\nfn size(): usize { core.mem.size_of<Generic<u64>>() }\nfn small(): usize { core.mem.size_of<Generic<u32>>() }\nfn alignment(): usize { core.mem.align_of<Generic<u32>>() }"
     let (_, checked) = match take capture check_test_source(source) {
         success(result) => take result,
-        failure(error) => panic(error.message)
+        failure(error) => panic(error.message())
     }
     let direct = read checked.products[0usize]
     let present(layout) = direct.layout else { panic("missing union layout") }
@@ -1539,18 +1693,21 @@ fn union_fields_reject_empty_and_unsized_storage(): Unit {
         ("union Raw { bytes: ([u8]) }", "[u8]", "union field must have a sized type"),
         ("union Generic<T: unsized> { value: T }", "T", "union field must have a sized type"),
         ("union Generic<T: unsized> { value: T? }", "T", "union field must have a sized type"),
+        ("union Generic<T: unsized> { value: [T; 1] }", "T", "union field must have a sized type"),
         ("union Generic<T: unsized> { value: Outcome<T, u8> }", "T", "union field must have a sized type"),
-        ("type Tail { data: [u8] }\nunion Raw { value: Tail }", "value: Tail", "union field must have a sized type")
+        ("type Tail { data: [u8] }\nunion Raw { value: Tail }", "value: Tail", "union field must have a sized type"),
+        ("type Tail { data: [u8] }\nunion Raw { value: Outcome<Tail, u8> }", "value: Outcome<Tail, u8>", "union field must have a sized type"),
+        ("type Tail { data: [u8] }\nunion Raw { value: Outcome<u8, Tail?> }", "value: Outcome<u8, Tail?>", "union field must have a sized type")
     ]
     for (source, spelling, reason) in cases {
         let bytes = source.as_bytes()
         let failure(error) = take capture check_test_source(bytes) else { panic("accepted an empty or unsized union field") }
-        let CheckPhase.Type = error.phase else { panic(error.message) }
-        assert(error.message == reason, "wrong union layout diagnostic")
+        let CheckPhase.Type = error.phase else { panic(error.message()) }
+        assert(error.message() == reason, "wrong union layout diagnostic")
         assert(read bytes[error.span.begin as usize..error.span.end as usize] == spelling.as_bytes(),
             "union layout diagnostic must identify its declaration or field")
     }
-    let _ = (capture check_test_source(b"union Sized<T> { value: T }\nunion Pointers<T: unsized> { value: ptr<read T>; flags: u64 }")).or_panic()
+    let _ = (capture check_test_source(b"union Sized<T> { value: T }\nunion Pointers<T: unsized> { value: ptr<read T>; flags: u64 }\nunion Array { value: [u8; 1] }\nunion OutcomeField { value: Outcome<u8, u16> }")).or_panic()
 }
 
 @test
@@ -1558,7 +1715,7 @@ fn applied_product_annotation_identity(): Unit {
     let source = b"copy type Pair<T, U = u64> { left: T; right: U }\ncopy type Wrapper<T> { pair: Pair<T> }\ncopy type Use { first: Pair<u8>; same: Pair<u8, u64>; other: Pair<u16>; wrapped: Wrapper<u8> }\nfn inspect(read pair: Pair<u8, u64>): Unit {}"
     let (_, checked) = match take capture check_test_source(source) {
         success(result) => take result,
-        failure(error) => panic(error.message)
+        failure(error) => panic(error.message())
     }
     let fields = read checked.products[2usize].fields
     let ft0 = fields[0usize].field_type.id()
@@ -1602,7 +1759,7 @@ fn recursive_generic_product_layout(): Unit {
         b"type Cycle<T> { next: Cycle<T> }\nfn run(): usize { core.mem.size_of<Cycle<u8>>() }"
     ) else { panic("recursive generic product has a finite layout") }
     let CheckPhase.Type = error.phase else { panic("expected a type diagnostic for a recursive product") }
-    assert(error.message == "recursive by-value product has no finite layout",
+    assert(error.message() == "recursive by-value product has no finite layout",
         "generic layout did not identify its active concrete instance")
 }
 
@@ -1646,17 +1803,17 @@ fn interface_self_default_arguments(): Unit {
     var distinct = head.to_vec()
     distinct.extend_from_slice(b"fn required<T: PartialEq<T>, U>(): bool { true }\nfn actual<T: PartialEq<U>, U>(): bool { required<T, U>() }")
     let failure(error) = take capture check_test_source(distinct.as_slice()) else { panic("accepted an unrelated interface argument") }
-    assert(error.message == "generic type argument does not satisfy the required interface", "wrong interface argument diagnostic")
+    assert(error.message() == "generic type argument does not satisfy the required interface", "wrong interface argument diagnostic")
 
     let failure(error) = take capture check_test_source(
         b"interface Contrasting<Rhs: unsized = Self> {\n    fn eq(read other: Rhs): bool;\n    fn ne(read other: Self): bool { !self.eq(other) }\n}"
     ) else { panic("treated a default as an equality in a method body") }
-    assert(error.message == "argument does not match the interface parameter type", "wrong default method diagnostic")
+    assert(error.message() == "argument does not match the interface parameter type", "wrong default method diagnostic")
 
     let failure(error) = take capture check_test_source(
         b"interface SizedArgument<Rhs> {}\nfn invalid<L: SizedArgument<R>, R: unsized>(): bool { true }"
     ) else { panic("accepted a potentially unsized argument for a sized interface parameter") }
-    assert(error.message == "interface type argument must be sized", "wrong unsized argument diagnostic")
+    assert(error.message() == "interface type argument must be sized", "wrong unsized argument diagnostic")
 }
 
 @test
@@ -1669,7 +1826,7 @@ fn applied_superinterface_arguments(): Unit {
     var distinct = head.to_vec()
     distinct.extend_from_slice(b"fn wrong<T: Reverse<V, U>, U, V>(): bool { requires<T, U, V>() }")
     let failure(error) = take capture check_test_source(distinct.as_slice()) else { panic("accepted an unrelated inherited argument") }
-    assert(error.message == "generic type argument does not satisfy the required interface", "wrong inherited argument diagnostic")
+    assert(error.message() == "generic type argument does not satisfy the required interface", "wrong inherited argument diagnostic")
 }
 
 @test
@@ -1698,10 +1855,10 @@ fn abstract_optional_enum_default(): Unit {
         source.extend_from_slice(b"\n}\n}\n}")
         let result = take capture check_test_source(source.as_slice())
         if message.is_empty() {
-            if let failure(error) = take result { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
+            if let failure(error) = take result { core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}") }
         } else {
             let failure(error) = take result else { panic("accepted an invalid abstract comparison default") }
-            assert(error.message == message, "unexpected abstract comparison diagnostic")
+            assert(error.message() == message, "unexpected abstract comparison diagnostic")
         }
     }
 }
@@ -1742,10 +1899,10 @@ fn applied_scalar_read_witness(): Unit {
         source.extend_from_slice(tail.as_bytes())
         let result = take capture check_test_source(source.as_slice())
         if message.is_empty() {
-            if let failure(error) = take result { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
+            if let failure(error) = take result { core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}") }
         } else {
             let failure(error) = take result else { panic("accepted an invalid applied witness") }
-            assert(error.message == message, "unexpected applied witness diagnostic")
+            assert(error.message() == message, "unexpected applied witness diagnostic")
         }
     }
 }
@@ -1772,7 +1929,7 @@ fn mixed_generic_slice_signatures(): Unit {
         var source = head.to_vec()
         source.extend_from_slice(tail.as_bytes())
         let failure(error) = take capture check_test_source(source.as_slice()) else { panic("accepted an invalid dependent slice signature") }
-        assert(error.message == message, "wrong dependent slice signature diagnostic")
+        assert(error.message() == message, "wrong dependent slice signature diagnostic")
     }
 }
 
@@ -1793,7 +1950,7 @@ fn regional_enum_template_payloads(): Unit {
             "by-value enum payload requires a sized type")
     ] {
         let failure(error) = take capture check_test_source(source.as_slice()) else { panic("accepted an invalid enum template") }
-        assert(error.message == message, "wrong enum template diagnostic")
+        assert(error.message() == message, "wrong enum template diagnostic")
     }
 }
 
@@ -1816,7 +1973,7 @@ fn enum_payload_layout_rejects_recursive_fields(): Unit {
         b"enum First { Link(Second) }\nenum Second { Link(First) }"
     ) else { panic("recursive enum payload has a finite layout") }
     let CheckPhase.Type = error.phase else { panic("expected a type diagnostic for a recursive enum") }
-    assert(error.message == "recursive by-value enum has no finite layout", "missed enum backedge in layout dependencies")
+    assert(error.message() == "recursive by-value enum has no finite layout", "missed enum backedge in layout dependencies")
 }
 
 @test
@@ -1825,7 +1982,7 @@ fn reject_mixed_by_value_layout_cycle(): Unit {
         b"copy type Wrapper { kind: Kind }\ncopy enum Kind { Unit; Recursive(Wrapper) }"
     ) else { panic("mixed product and enum cycle has a finite layout") }
     let CheckPhase.Type = error.phase else { panic("expected a type diagnostic for a recursive product") }
-    assert(error.message == "recursive by-value product has no finite layout",
+    assert(error.message() == "recursive by-value product has no finite layout",
         "mixed layout cycle did not identify its active product")
 }
 
@@ -1923,7 +2080,7 @@ fn fieldless_enum_diagnostics(): Unit {
         let failure(error) = capture check_test_source(source.as_bytes()) else { panic("invalid or unimplemented enum accepted") }
         let span = error.span
         let bytes = source.as_bytes()
-        assert((error.phase as u32) == (phase as u32) && error.message == message &&
+        assert((error.phase as u32) == (phase as u32) && error.message() == message &&
             read bytes[span.begin as usize..span.end as usize] == lexeme.as_bytes(), "wrong enum diagnostic")
     }
 }
@@ -1943,7 +2100,7 @@ fn assembly_expansion_diagnostics(): Unit {
         let items = (take capture active_items(bytes, parsed, features)).or_panic()
         var sources = List<SourceModule>()
         sources.push(SourceModule(present(SourceFile(bytes.to_vec(), take parsed, List<(u32, usize)>())),
-            0usize, Map<List<u8>, ModuleLink>(), 0usize, none, take items))
+            0usize, Map<List<u8>, ModuleLink>(), 0usize, none, take items, 0u8))
         var mounts = List<Map<List<u8>, usize>>()
         mounts.push(Map<List<u8>, usize>())
         let libraries = Map<List<u8>, usize>()
@@ -2031,7 +2188,7 @@ fn scalar_local_diagnostics(): Unit {
         let failure(error) = capture check_test_source(source.as_bytes()) else { panic("invalid scalar local accepted") }
         let span = error.span
         let bytes = source.as_bytes()
-        assert((error.phase as u32) == (phase as u32) && error.message == message &&
+        assert((error.phase as u32) == (phase as u32) && error.message() == message &&
             read bytes[span.begin as usize..span.end as usize] == lexeme.as_bytes(), "wrong local diagnostic")
     }
     let _ = (capture check_test_source(b"fn f(): Unit { var n: i32; () }")).or_panic()
@@ -2051,7 +2208,7 @@ fn macro_caller_location_provenance(): Unit {
         let items = (take capture active_items(bytes, parsed, features)).or_panic()
         var sources = List<SourceModule>()
         sources.push(SourceModule(present(SourceFile(bytes.to_vec(), take parsed, List<(u32, usize)>())),
-            0usize, Map<List<u8>, ModuleLink>(), 0usize, none, take items))
+            0usize, Map<List<u8>, ModuleLink>(), 0usize, none, take items, 0u8))
         var mounts = List<Map<List<u8>, usize>>()
         mounts.push(Map<List<u8>, usize>())
         let libraries = Map<List<u8>, usize>()

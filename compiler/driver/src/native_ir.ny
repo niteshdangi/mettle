@@ -888,6 +888,14 @@ pub parent fn format_native_ir(read verified: VerifiedProgram): String {
                 let s = sc.spelling()
                 append_format(mut out, f"atomic {s} = {bits}")
             },
+            StaticInitializer.AtomicRelocation(sc, slot) => {
+                let s = sc.spelling()
+                append_format(mut out, f"atomic {s} = @static{slot}")
+            },
+            StaticInitializer.Aggregate(ty) => {
+                out.push_str("aggregate ")
+                append_data_type(mut out, types, ty)
+            },
             StaticInitializer.EmptyOptionalCell(id) => {
                 out.push_str("cell ")
                 append_product_id(mut out, id)

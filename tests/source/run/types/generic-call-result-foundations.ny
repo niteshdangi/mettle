@@ -9,6 +9,7 @@ fn optional<T: Copy>(value: T): T? { present(value) }
 fn array_count<const N: usize>(read values: [i32; N]): usize { N }
 fn byte_count<const N: usize>(read values: [u8; N]): usize { N }
 fn default_count<const N: usize = 3>(): usize { N }
+fn caller_default<T>(): usize { default_count() }
 fn dependent_default<const N: usize, const M: usize = N + 1usize>(): usize { M }
 fn chained_default<const N: usize, const M: usize = N + 1usize, const K: usize = M + 1usize>(): usize { K }
 fn array_default<const N: usize, const M: usize = N>(read values: [i32; N]): usize { M }
@@ -26,7 +27,7 @@ fn main(): i32 {
     let absent: i32? = empty()
     let value: i32? = optional(42)
     if p.0 != 3usize || p.1 != 42 || array_count(array) != 3usize ||
-       byte_count(bytes) != 2usize || default_count() != 3usize ||
+       byte_count(bytes) != 2usize || default_count() != 3usize || caller_default<i32>() != 3usize ||
        dependent_default<2usize>() != 3usize || dependent_default<2usize, 7usize>() != 7usize ||
        chained_default<2usize>() != 4usize || array_default(array) != 3usize { 1 } else {
         match (absent, value) {

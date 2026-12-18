@@ -1,6 +1,6 @@
 import alloc.vec.List
 import nylon_frontend.{ Binding, BodyFacts, SourceFile }
-import nylon_ir.borrow_ir.{ BorrowOp, BorrowValue, Projection, ValueAccess }
+import nylon_ir.borrow_ir.{ BorrowOp, BorrowValue, Place, Projection, ValueAccess }
 import nylon_ir.borrow_views.{ static_view }
 import nylon_syntax.{ NodeId, NodeKind }
 import nylon_types.{ DataType }
@@ -146,10 +146,27 @@ pub parent fn argument(mut state: Lowering, read source: SourceFile, read facts:
                 return state.emit(BorrowOp.Load, current, ValueAccess.Owned, List<BorrowValue>(), present(take place), span)
             }
         }
+        // An implicit product method borrows the pointee, not the binding holding a raw pointer.
+        if let present(current) = present_type, types.is_pointer(current) {
+            let pointee = if types.is_view(expected) { types.view(expected).payload } else { expected }
+            if types.pointer(current).payload.same(pointee), types.product_of(DataType.Store(pointee)).is_present() {
+                let _ = state.emit(BorrowOp.Load, current, ValueAccess.Owned, List<BorrowValue>(), present(take place), span)
+                let slot = state.declare(b"<raw>".to_vec(), current, false, span)
+                place = Place.of_local(slot)
+                place.project(Projection.dereference())
+                present_type = present(pointee)
+            }
+        }
         // Passing a reference through reborrows what it refers to.
         if let present(current) = present_type, current.index != expected.index, types.is_view(current) {
             place.project(Projection.dereference())
             present_type = present(types.view(current).payload)
+        } else if let present(current) = present_type, current.index == expected.index, types.is_view(current) {
+            if let ParameterMode.Read = mode {
+                return state.emit(BorrowOp.Load, current, ValueAccess.Owned, List<BorrowValue>(), present(take place), span)
+            }
+            place.project(Projection.dereference())
+            return state.emit(BorrowOp.ViewMut, current, ValueAccess.Owned, List<BorrowValue>(), present(take place), span)
         }
         let op = if let ParameterMode.Read = mode { BorrowOp.BorrowRead } else if reserved { BorrowOp.ReserveMut } else { BorrowOp.BorrowMut }
         let access = if let ParameterMode.Read = mode { ValueAccess.Read } else { ValueAccess.Mut }

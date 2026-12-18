@@ -1,6 +1,7 @@
 import alloc.vec.List
 pub module store;
 pub module native;
+pub module target;
 pub import store.records.TypeId
 pub import store.store.TypeStore
 
@@ -29,13 +30,16 @@ pub fn id_scalar(ty: TypeId): Scalar? {
 
 pub copy enum AssemblyOperand { Input(usize), Output(usize) }
 pub copy enum AssemblyPiece { Byte(u8), Operand(AssemblyOperand, u8) }
-pub copy enum AssemblyRegister { General, Vector }
+pub copy enum AssemblyRegister { General, Vector, Aarch64General(u8), Aarch64Vector(u8) }
 extend AssemblyRegister {
     pub fn accepts(scalar: Scalar): bool {
         let width = scalar.integer_width()
         if scalar.is(Scalar.Bool) || scalar.is(Scalar.Char) { return true }
         if scalar.is_float() { return scalar.is(Scalar.F32) || scalar.is(Scalar.F64) }
-        if self.is_vector() { return width == 32u32 || width == 64u32 || width == 128u32 }
+        if self.is_vector() {
+            if let AssemblyRegister.Aarch64Vector(_) = self { return width == 8u32 || width == 16u32 || width == 32u32 || width == 64u32 || width == 128u32 }
+            return width == 32u32 || width == 64u32 || width == 128u32
+        }
         width == 8u32 || width == 16u32 || width == 32u32 || width == 64u32
     }
 
@@ -43,12 +47,15 @@ extend AssemblyRegister {
         modifier == 0u8 || match self {
             AssemblyRegister.General => modifier == b'b' || modifier == b'c' || modifier == b'e' || modifier == b'h' ||
                 modifier == b'k' || modifier == b'l' || modifier == b'q' || modifier == b'r' || modifier == b'w' || modifier == b'x',
-            AssemblyRegister.Vector => modifier == b'x'
+            AssemblyRegister.Aarch64General(_) => modifier == b'w' || modifier == b'x',
+            AssemblyRegister.Vector => modifier == b'x',
+            AssemblyRegister.Aarch64Vector(_) => modifier == b'b' || modifier == b'h' || modifier == b's' ||
+                modifier == b'd' || modifier == b'q' || modifier == b'v'
         }
     }
 
     pub fn is_vector(): bool {
-        match self { AssemblyRegister.Vector => true, AssemblyRegister.General => false }
+        match self { AssemblyRegister.Vector | AssemblyRegister.Aarch64Vector(_) => true, _ => false }
     }
 }
 pub copy type AssemblyOptions {
@@ -96,7 +103,8 @@ extend Scalar {
             Scalar.I32 | Scalar.U32 => 32u32,
             Scalar.I8 | Scalar.U8 => 8u32,
             Scalar.I16 | Scalar.U16 => 16u32,
-            Scalar.I64 | Scalar.Isize | Scalar.U64 | Scalar.Usize => 64u32,
+            Scalar.I64 | Scalar.U64 => 64u32,
+            Scalar.Isize | Scalar.Usize => target.hosted_target().pointer_bits,
             Scalar.I128 | Scalar.U128 => 128u32,
             Scalar.Unit | Scalar.Bool | Scalar.Never | Scalar.Char | Scalar.F32 | Scalar.F64 => 0u32
         }
@@ -180,7 +188,7 @@ extend Scalar {
 pub copy enum PointerAccess { Read, Mut }
 
 pub copy enum AtomicOrdering { Relaxed, Release, Acquire, AcqRel, SeqCst }
-pub copy enum StaticInitializer { Scalar(Scalar, u128), MutableScalar(Scalar, u128), AtomicNull(Scalar), AtomicAddress(Scalar, u128), EmptyOptionalCell(ProductId) }
+pub copy enum StaticInitializer { Scalar(Scalar, u128), MutableScalar(Scalar, u128), AtomicNull(Scalar), AtomicAddress(Scalar, u128), AtomicRelocation(Scalar, usize), EmptyOptionalCell(ProductId), Aggregate(DataType) }
 
 pub copy type ProductId { pub module_index: usize; pub index: usize }
 
@@ -599,7 +607,10 @@ extend Scalar {
             Scalar.Bool => 1u64,
             _ => (self.numeric_storage_width() / 8u32) as u64
         }
-        ObjectLayout(size, if size == 0u64 { 1u64 } else { size })
+        let alignment = if size == 0u64 { 1u64 } else if self.is(Scalar.Isize) || self.is(Scalar.Usize) {
+            target.hosted_target().pointer_alignment
+        } else { size }
+        ObjectLayout(size, alignment)
     }
 }
 

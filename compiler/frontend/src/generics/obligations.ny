@@ -8,9 +8,10 @@ import nylon_types.TypeIdentity;
 import super.super.interface_solving.interface_conformance.registration.{ require_interface_proof, require_text_interface_proof }
 import super.super.interface_solving.interface_signatures.typed_interface_signature;
 import super.super.interface_solving.interfaces;
-import super.super.{ ActiveItem, AliasId, Body, CheckError, CheckPhase, Context, Declarations, FunctionDeclaration, GenericArgument, GenericBounds, GenericMoves, GenericObligations,
+import super.super.{ ActiveItem, AliasId, Body, CheckError, CheckPhase, CheckReason, Context, Declarations, FunctionDeclaration, GenericArgument, GenericBounds, GenericMoves, GenericObligations,
     GenericPayload, GenericSignature, GenericType, InterfaceRequirement, LayoutValue, NominalType, ProductDemand, ProductState, RegionalEquality, SourceModule, primitive_scalar,
-    child, has_byte_tail, merge_generic_slots, name, node, scalar_type, source_file, unsupported };
+    child, has_byte_tail, merge_generic_slots, name, node, scalar_type, source_file };
+import super.super.syntax_access.unsupported_reason;
 import super.super.resolution.name_lookup.same_type_identity;
 import super.super.types.nominal_types.{ annotation_nominal, generic_alias_parameters, product_pointee, signature_type, sourced_borrow };
 import super.super.declaration.declaration_syntax.{ generic_parameter, parameter_annotation };
@@ -81,7 +82,7 @@ internal fn require_nominal_argument_bounds(read store: nylon_types.TypeStore, r
             Pointee.Product(product) => interfaces.Target.Product(product),
             Pointee.Scalar(scalar) => interfaces.Target.Scalar(scalar),
             Pointee.Enumeration(id) => interfaces.Target.Enumeration(id),
-            _ => { throw unsupported(span) }
+            _ => { throw unsupported_reason(span, CheckReason.UnsupportedGenericTypeIdentity) }
         }
         let contract = try nominal_bound(sources, declarations, module_mounts, libraries, scope, bound)
         try declarations[contract.module_index].interfaces.require_instance(contract.index, target, Map<usize, Pointee>(), span)
@@ -91,7 +92,7 @@ internal fn require_nominal_argument_bounds(read store: nylon_types.TypeStore, r
 internal fn nominal_bound(read sources: List<SourceModule>, read declarations: List<Declarations>,
     read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>, scope: usize,
     bound: SyntaxNode): interfaces.InterfaceId throws CheckError {
-    if !bound.kind.is(NodeKind.TypeName) { throw unsupported(bound.span) }
+    if !bound.kind.is(NodeKind.TypeName) { throw unsupported_reason(bound.span, CheckReason.UnsupportedGenericBounds) }
     let present(NominalType.Interface(contract)) = try annotation_nominal(sources, declarations,
         mounts, libraries, scope, bound) else { throw CheckError(CheckPhase.Name, bound.span, "unresolved interface") }
     try declarations[contract.module_index].interfaces.require_bare(contract.index, bound.span)
@@ -123,7 +124,7 @@ internal fn resolve_generic_obligations(mut store: nylon_types.TypeStore, read s
         let head = if applied { node(parsed, child(parsed, bound, 0u32)) } else { bound }
         if applied && head.kind.is(NodeKind.TypeName) && head.children.end - head.children.begin == 1u32 &&
             read bytes[head.span.begin as usize..head.span.end as usize] == b"Within" { continue }
-        if !head.kind.is(NodeKind.TypeName) { throw unsupported(head.span) }
+        if !head.kind.is(NodeKind.TypeName) { throw unsupported_reason(head.span, CheckReason.UnsupportedGenericBounds) }
         let present(NominalType.Interface(contract)) = try annotation_nominal(sources, declarations,
             mounts, libraries, scope, head) else {
             // Reported at the generic declaration that states the bound.
@@ -199,8 +200,19 @@ internal fn resolve_generic_obligations(mut store: nylon_types.TypeStore, read s
                 }
             }
         }
+        let supplied = positional.len()
         let subj_complete = subject
         try table.complete_bound_arguments(contract.index, subj_complete, mut positional, bound.span)
+        for position in supplied..positional.len() {
+            if let present(pointee) = table.default_pointee(contract.index, position) {
+                has_concrete_positional = true
+                let _ = concrete_positional.insert(position, pointee)
+            } else if let present(slot) = table.default_parameter(contract.index, position),
+                let present(pointee) = concrete_positional.get(slot) {
+                has_concrete_positional = true
+                let _ = concrete_positional.insert(position, *pointee)
+            }
+        }
         for position in 0usize..positional.len() {
             if !concrete_positional.contains_key(position) && bounds[positional[position]].unsized &&
                 !table.accepts_unsized_argument(contract.index, position) {
@@ -218,20 +230,31 @@ internal fn resolve_generic_obligations(mut store: nylon_types.TypeStore, read s
         for parent in table.parents(current.index) {
             let contract = parent.contract
             var arguments = with_capacity<usize>(parent.arguments.len())
+            var concrete = Map<usize, Pointee>()
             var valid = true
-            for slot in parent.arguments.as_slice() {
+            for position in 0usize..parent.arguments.len() {
+                let slot = parent.arguments[position]
+                if let present(pointee) = parent.concrete.get(position) {
+                    let _ = concrete.insert(position, *pointee)
+                    let arg = subject
+                    arguments.push(arg)
+                    continue
+                }
                 if slot == table.self_slot(current.index) {
                     let arg = subject
                     arguments.push(arg)
                 } else if slot < result[pending].positional.len() {
                     let arg = result[pending].positional[slot]
                     arguments.push(arg)
+                    if let present(pointee) = result[pending].concrete_positional.get(slot) {
+                        let _ = concrete.insert(position, *pointee)
+                    }
                 } else { valid = false; break }
             }
             if !valid { continue }
             if !stated.insert((contract.module_index, contract.index, arguments.as_slice().to_vec())) { continue }
             let subj_parent = subject
-            result.push(InterfaceRequirement(subj_parent, contract, take arguments, Map<usize, Pointee>(), Map<usize, Pointee>(), Map<usize, RegionalEquality>(), Map<usize, usize>()))
+            result.push(InterfaceRequirement(subj_parent, contract, take arguments, take concrete, Map<usize, Pointee>(), Map<usize, RegionalEquality>(), Map<usize, usize>()))
         }
         pending += 1usize
     }
@@ -253,32 +276,32 @@ internal fn dependent_product_type(read sources: List<SourceModule>, read declar
         }
     }
     let argc = type_args.len()
-    if argc != 1usize && argc != 2usize { throw unsupported(annotation.span) }
+    if argc != 1usize && argc != 2usize { throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericTypeArgument) }
     var param_index = 0usize
     var first_scalar: Scalar? = none
     var argument = try generic_type_argument(parsed, type_args[0usize])
     let slot = if let present(found) = try generic_parameter(source.bytes.as_slice(), parsed, argument, generic.names) {
-        if argc != 1usize { throw unsupported(annotation.span) }
+        if argc != 1usize { throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericTypeArgument) }
         found
     } else if argc == 2usize {
         first_scalar = primitive_scalar(read source.bytes.as_slice()[argument.span.begin as usize..argument.span.end as usize])
         param_index = 1usize
         argument = try generic_type_argument(parsed, type_args[1usize])
         let present(found) = try generic_parameter(source.bytes.as_slice(), parsed, argument, generic.names) else {
-            throw unsupported(argument.span)
+            throw unsupported_reason(argument.span, CheckReason.UnsupportedGenericTypeArgument)
         }
         found
     } else {
-        throw unsupported(argument.span)
+        throw unsupported_reason(argument.span, CheckReason.UnsupportedGenericTypeArgument)
     }
     let present(NominalType.Product(origin)) = try annotation_nominal(sources, declarations,
-        mounts[sources[owner].package_index], libraries, owner, base) else { throw unsupported(base.span) }
+        mounts[sources[owner].package_index], libraries, owner, base) else { throw unsupported_reason(base.span, CheckReason.UnsupportedGenericProduct) }
     if result {
         for bound in generic.bounds.as_slice() {
             if !has_resolved_obligations(bound) { continue }
             for ob in generic_obligations(bound) {
                 for entry in ob.param_equalities {
-                    if entry.value == slot { throw unsupported(annotation.span) }
+                    if entry.value == slot { throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericBounds) }
                 }
             }
         }
@@ -288,7 +311,7 @@ internal fn dependent_product_type(read sources: List<SourceModule>, read declar
     for pi in (param_index + 1usize)..template.parameters.len() {
         if template.parameters[pi].default_type.is_none() { trailing_defaults = false; break }
     }
-    if !trailing_defaults || template.c_layout { throw unsupported(annotation.span) }
+    if !trailing_defaults || template.c_layout { throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericProduct) }
     if generic.bounds[slot].unsized && !template.parameters[param_index].unsized {
         let message = if template.copyable { "generic type argument must be sized" }
             else if result { "dependent owned result requires a sized type argument" }
@@ -309,7 +332,7 @@ internal fn dependent_product_type(read sources: List<SourceModule>, read declar
         }
     }
     if param_index == 1usize {
-        let present(sc) = first_scalar else { throw unsupported(annotation.span) }
+        let present(sc) = first_scalar else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericTypeArgument) }
         GenericType.DependentProduct2(origin, sc, slot)
     } else if template.copyable { GenericType.CopyProductParameter(origin, slot) }
     else { GenericType.DependentProduct(origin, slot) }
@@ -322,15 +345,15 @@ internal fn dependent_enum_type(read sources: List<SourceModule>, read declarati
     let parsed = read source.syntax
     let base = node(parsed, child(parsed, annotation, 0u32))
     let arguments = node(parsed, child(parsed, annotation, 1u32))
-    if arguments.children.end - arguments.children.begin != 1u32 { throw unsupported(annotation.span) }
+    if arguments.children.end - arguments.children.begin != 1u32 { throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericTypeArgument) }
     let argument = try generic_type_argument(parsed, child(parsed, arguments, 0u32))
     let present(slot) = try generic_parameter(source.bytes.as_slice(), parsed, argument, generic.names) else {
-        throw unsupported(argument.span)
+        throw unsupported_reason(argument.span, CheckReason.UnsupportedGenericTypeArgument)
     }
     let present(NominalType.Enumeration(origin)) = try annotation_nominal(sources, declarations,
-        mounts[sources[owner].package_index], libraries, owner, base) else { throw unsupported(base.span) }
+        mounts[sources[owner].package_index], libraries, owner, base) else { throw unsupported_reason(base.span, CheckReason.UnsupportedGenericProduct) }
     let template = read declarations[origin.module_index].enumerations[origin.index]
-    if template.parameters.len() != 1usize || !template.regions.is_empty() { throw unsupported(annotation.span) }
+    if template.parameters.len() != 1usize || !template.regions.is_empty() { throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericProduct) }
     if generic.bounds[slot].unsized && !template.parameters[0usize].unsized {
         throw CheckError(CheckPhase.Type, argument.span, "generic type argument must be sized")
     }
@@ -389,9 +412,9 @@ internal fn dependent_copy_product<region r>(read context: Context<region r>, mu
     argument: GenericArgument, span: Span): ProductId throws CheckError {
     let present(product) = dependent_product_instance(context.declarations, origin, argument) else {
         body.product_demand = present(ProductDemand.UnaryDefault(origin, argument, span))
-        throw unsupported(span)
+        throw unsupported_reason(span, CheckReason.GenericProductDemand)
     }
-    if !context.layouts[product.module_index][product.index].value_eligible { throw unsupported(span) }
+    if !context.layouts[product.module_index][product.index].value_eligible { throw unsupported_reason(span, CheckReason.UnsupportedGenericProduct) }
     product
 }
 
@@ -617,7 +640,7 @@ internal fn check_generic_mut_method<region r>(read context: Context<region r>, 
         interfaces.Receiver.Mut | interfaces.Receiver.Take => {
             if !allow_mut { throw CheckError(CheckPhase.Type, method.span, "mutating method requires a mutable receiver") }
         },
-        _ => { throw unsupported(method.span) }
+        _ => { throw unsupported_reason(method.span, CheckReason.UnsupportedGenericMethod) }
     }
     try require_call_safety(shape.unsafe_call, moved.unsafe_context, method.span)
     let decl_node = node(source.syntax, declaration)
@@ -760,7 +783,7 @@ internal fn check_generic_mut_method<region r>(read context: Context<region r>, 
             }
             return GenericType.DeferredResult(shape.result)
         }
-        throw unsupported(method.span)
+        throw unsupported_reason(method.span, CheckReason.UnsupportedGenericMethod)
     }
     if arguments.children.end - arguments.children.begin != inputs.len() as u32 {
         throw CheckError(CheckPhase.Type, arguments.span, "function argument count does not match its parameters")
@@ -800,9 +823,9 @@ internal fn check_generic_mut_method<region r>(read context: Context<region r>, 
                         else if let present(id) = context.types.store.product_of(dt) { interfaces.Target.Product(id) }
                         else if let present(scalar) = store_scalar(tid) { interfaces.Target.Scalar(scalar) }
                         else if let present(id) = context.types.store.enumeration_of(dt) { interfaces.Target.Enumeration(id) }
-                        else { throw unsupported(span) }
+                        else { throw unsupported_reason(span, CheckReason.UnsupportedGenericInterfaceArgument) }
                     },
-                    _ => { throw unsupported(span) }
+                    _ => { throw unsupported_reason(span, CheckReason.UnsupportedGenericInterfaceArgument) }
                 }
                 try require_interface_proof(context.types.store, context.sources, context.declarations, context.layouts, context.libraries, bound,
                     actual, Map<usize, Pointee>(), span)
@@ -826,7 +849,7 @@ internal fn check_generic_mut_method<region r>(read context: Context<region r>, 
                  (if let present(arr) = context.types.store.array_of(DataType.Store(atid)) { arr.element.is(Scalar.U8) } else { false })) {
                 continue
             }
-            throw unsupported(span)
+            throw unsupported_reason(span, CheckReason.UnsupportedGenericSliceArgument)
         }
         let (required, scalar) = if let present((_, _)) = context.types.store.product_place(inputs[position]) { (GenericType.Store(inputs[position].id()), none) }
             else if let present(scalar) = inputs[position].scalar() { (GenericType.Store(inputs[position].id()), present(scalar)) }
@@ -835,7 +858,7 @@ internal fn check_generic_mut_method<region r>(read context: Context<region r>, 
             else if let present((SliceElement.Byte, SliceBacking.Anonymous)) = context.types.store.tracked_slice_of(inputs[position]) { (GenericType.Store(inputs[position].id()), none) }
             else if let present(SliceBacking.Anonymous) = context.types.store.text_backing_of(inputs[position]) {
                 (GenericType.Store(context.types.store.find_text_data(SliceBacking.Static).or_panic().id()), none)
-            } else { throw unsupported(span) }
+            } else { throw unsupported_reason(span, CheckReason.UnsupportedGenericArgument) }
         let actual = try check_generic_value(context, signature, parameters, mut moved, argument, false, false, scalar)
         let borrowed = match (required, actual) {
             (GenericType.Store(rtid), GenericType.BorrowedBytes(origin)) =>
@@ -852,7 +875,7 @@ internal fn check_generic_mut_method<region r>(read context: Context<region r>, 
         }
         try require_generic_type(context.types.store, actual, required, span)
         if let GenericType.Store(tid) = actual, tid.same(nylon_types.store.records.TypeId.never()) {
-            if position + 1usize != inputs.len() { throw unsupported(span) }
+            if position + 1usize != inputs.len() { throw unsupported_reason(span, CheckReason.UnsupportedGenericControlFlow) }
             completes = false
         }
     }
@@ -860,8 +883,8 @@ internal fn check_generic_mut_method<region r>(read context: Context<region r>, 
         let present(problem) = error else {
             throw CheckError(CheckPhase.Effects, span, "try/capture requires a typed throwing expression")
         }
-        let present(ok) = context.types.store.effect_payload(output) else { throw unsupported(method.span) }
-        let present(err) = context.types.store.effect_payload(problem) else { throw unsupported(method.span) }
+        let present(ok) = context.types.store.effect_payload(output) else { throw unsupported_reason(method.span, CheckReason.UnsupportedGenericCapture) }
+        let present(err) = context.types.store.effect_payload(problem) else { throw unsupported_reason(method.span, CheckReason.UnsupportedGenericCapture) }
         if completes { return GenericType.CapturedOutcome(GenericPayload.Concrete(ok), GenericPayload.Concrete(err)) }
     } else {
         if error.is_present() { throw CheckError(CheckPhase.Effects, method.span, "throwing call requires try or capture") }
@@ -874,7 +897,7 @@ internal fn check_generic_mut_method<region r>(read context: Context<region r>, 
                 context.types.store.optional_payload_of(output).is_present() {
                 return GenericType.Store(output.id())
             }
-            throw unsupported(method.span)
+            throw unsupported_reason(method.span, CheckReason.UnsupportedGenericResult)
         }
     }
     GenericType.Store(nylon_types.store.records.TypeId.never())
@@ -1021,7 +1044,7 @@ internal fn require_concrete_bounds<region r>(read context: Context<region r>, r
     if let present(shape) = generic_arg_erased(store, actual) {
         for obligation in obligations {
             if !obligation.read_equalities.is_empty() || !obligation.positional.is_empty() || !obligation.equalities.is_empty() {
-                throw unsupported(span)
+                throw unsupported_reason(span, CheckReason.UnsupportedGenericObligation)
             }
             if !erased_shape_implements(context, shape, obligation.contract) {
                 throw CheckError(CheckPhase.Type, span, "type does not implement the required interface")
@@ -1033,7 +1056,7 @@ internal fn require_concrete_bounds<region r>(read context: Context<region r>, r
     if generic_arg_is_text(store, actual) {
         for obligation in obligations {
             if !obligation.read_equalities.is_empty() || !obligation.equalities.is_empty() {
-                throw unsupported(span)
+                throw unsupported_reason(span, CheckReason.UnsupportedGenericObligation)
             }
             try require_text_interface_proof(context.sources, context.declarations, context.package_mounts, context.libraries,
                 obligation.contract, span)
@@ -1111,15 +1134,15 @@ internal fn require_concrete_bounds<region r>(read context: Context<region r>, r
     }
     let target = if let present(Pointee.Scalar(Scalar.U8)) = generic_arg_slice_element(store, actual) {
         if bounds.unsized { return }
-        throw unsupported(span)
+        throw unsupported_reason(span, CheckReason.UnsupportedGenericBounds)
     } else if let GenericArgument.Store(id) = actual {
         if let present(product) = store_product_id(context, id) { interfaces.Target.Product(product) }
         else if let present(en) = store_enum_id(context, id) { interfaces.Target.Enumeration(en) }
         else if let present(sc) = store_scalar(id) { interfaces.Target.Scalar(sc) }
-        else { throw unsupported(span) }
-    } else { throw unsupported(span) }
+        else { throw unsupported_reason(span, CheckReason.UnsupportedGenericTypeIdentity) }
+    } else { throw unsupported_reason(span, CheckReason.UnsupportedGenericTypeIdentity) }
     for obligation in obligations {
-        if !obligation.read_equalities.is_empty() { throw unsupported(span) }
+        if !obligation.read_equalities.is_empty() { throw unsupported_reason(span, CheckReason.UnsupportedGenericObligation) }
         let contract = obligation.contract
         var combined_equalities = Map<usize, Pointee>()
         for entry in obligation.equalities {
@@ -1828,11 +1851,11 @@ internal fn check_composite_where_obligations<region r>(read context: Context<re
             if prod_opt.is_none() && enum_opt.is_none() {
                 if let present(orig) = prod_origin {
                     body.product_demand = present(ProductDemand.MultiGeneric(decl_owner, orig, take wanted, subject.span))
-                    throw unsupported(span)
+                    throw unsupported_reason(span, CheckReason.GenericProductDemand)
                 }
                 if let present(orig) = enum_origin {
                     body.product_demand = present(ProductDemand.MultiGenericEnum(decl_owner, orig, take wanted, subject.span))
-                    throw unsupported(span)
+                    throw unsupported_reason(span, CheckReason.GenericEnumerationDemand)
                 }
                 continue
             }

@@ -31,7 +31,7 @@ pub parent fn lower_place(mut state: Lowering, read source: SourceFile, read fac
         if let present(found) = state.lookup(name) { return found.duplicate() }
         if let present(binding) = binding_of(facts, id) {
             match binding {
-                Binding.StaticScalar(sid) | Binding.StaticAtomic(sid) => {
+                Binding.StaticScalar(sid) | Binding.StaticAtomic(sid) | Binding.StaticAggregate(sid) => {
                     if let present(ty) = fact_type(mut types, facts, id) {
                         let loc = state.static_local(sid, ty, state.exclusive, item.span)
                         return Place.of_local(loc)
@@ -184,6 +184,22 @@ pub parent fn field_index(read types: nylon_types.TypeStore, ty: TypeId, read na
     if !types.is_product(ty) { return none }
     for index in 0usize..types.product(ty).fields.len() {
         if types.product(ty).fields[index].name.as_slice() == name.as_slice() { return present(index + 0usize) }
+    }
+    none
+}
+
+pub parent fn variant_field_index(read types: nylon_types.TypeStore, ty: TypeId, variant: usize, read name: List<u8>): usize? {
+    if !types.is_product(ty) || variant >= types.product(ty).variants.len() { return none }
+    let record = read types.product(ty)
+    var qualified = record.variants[variant].name.as_slice().to_vec()
+    qualified.push(b'.')
+    for byte in name.as_slice() { qualified.push(byte) }
+    for field in record.variants[variant].fields.as_slice() {
+        let index = field as usize
+        if index < record.fields.len() &&
+            (record.fields[index].name.as_slice() == name.as_slice() || record.fields[index].name.as_slice() == qualified.as_slice()) {
+            return present(index)
+        }
     }
     none
 }

@@ -11,10 +11,10 @@ import super.source_items.module_declaration;
 import super.constants;
 import super.super.resolution.imports;
 import super.super.interface_solving.interfaces;
-import super.super.{ ActiveItem, AliasId, AliasState, AsyncKind, CheckError, CheckPhase, Constant, ConstantArrayElements, ConstantType,
+import super.super.{ ActiveItem, AliasId, AliasState, AsyncKind, CheckError, CheckPhase, CheckReason, Constant, ConstantArrayElements, ConstantType,
     Declarations, DefaultArguments, Enumeration, Function, FunctionDeclaration, FunctionHeader, FunctionId, ImportItem, Imported,
     MacroId, ModuleVisibility, NominalType, ProductField, ProductHeader, ProductParameter, SourceModule, TypeAlias, child, integer,
-    name, node, primitive_scalar, root_node, scalar_type, source_file, unsupported };
+    name, node, primitive_scalar, root_node, scalar_type, source_file, unsupported_reason };
 import super.super.types.nominal_types.{ atomic_annotation, atomic_name, nominal_header, optional_cell_annotation, product_header, require_alias_parameters,
     static_read_pointee };
 import super.declaration_syntax.{ enumeration, foreign_functions, item_visibility, parameter_annotation, signature_header };
@@ -187,7 +187,7 @@ internal fn collect(mut store: nylon_types.TypeStore, read sources: List<SourceM
                     // 'pub parent' opens the macro to the parent module only.
                     let first = parsed.tokens[visibility.tokens.begin as usize].span
                     if read bytes[first.begin as usize..first.end as usize] != b"pub" || !has_parent {
-                        throw unsupported(visibility.span)
+                        throw unsupported_reason(visibility.span, CheckReason.UnsupportedDeclarationVisibility)
                     }
                     exported = false
                     parent_visible = true
@@ -202,24 +202,24 @@ internal fn collect(mut store: nylon_types.TypeStore, read sources: List<SourceM
         }
         if item.kind.is(NodeKind.ModuleDeclaration) {
             let nested = try module_declaration(source, item, declaration.offset)
-            if !scope.modules.contains_key(nested.name) { throw unsupported(item.span) }
+            if !scope.modules.contains_key(nested.name) { throw unsupported_reason(item.span, CheckReason.UnsupportedDeclarationShape) }
             continue
         }
         if item.kind.is(NodeKind.Import) {
             let first = node(parsed, child(parsed, item, declaration.offset))
             let exported = first.kind.is(NodeKind.Visibility)
             if exported && read bytes[first.span.begin as usize..first.span.end as usize] != b"pub" {
-                throw unsupported(item.span)
+                throw unsupported_reason(item.span, CheckReason.UnsupportedDeclarationVisibility)
             }
             let offset = declaration.offset + if exported { 1u32 } else { 0u32 }
             let path = node(parsed, child(parsed, item, offset))
-            if !path.kind.is(NodeKind.ImportPath) { throw unsupported(item.span) }
+            if !path.kind.is(NodeKind.ImportPath) { throw unsupported_reason(item.span, CheckReason.UnsupportedDeclarationShape) }
             if item.children.end - item.children.begin > offset + 1u32 {
                 let selection = node(parsed, child(parsed, item, offset + 1u32))
                 if !selection.kind.is(NodeKind.ImportAlias) &&
                     !selection.kind.is(NodeKind.ImportGlob) &&
                     (!selection.kind.is(NodeKind.ImportGroup) || selection.children.begin == selection.children.end) {
-                    throw unsupported(item.span)
+                    throw unsupported_reason(item.span, CheckReason.UnsupportedDeclarationShape)
                 }
             }
             imports.push(ImportItem(declaration.id, offset, exported))
@@ -232,7 +232,7 @@ internal fn collect(mut store: nylon_types.TypeStore, read sources: List<SourceM
             // `alias Name<region r, T: Bound> = Target`: type arguments are substituted where it is applied.
             let generic_alias = alias_children == offset + 3u32 &&
                 node(parsed, child(parsed, item, offset + 1u32)).kind.is(NodeKind.GenericParameters)
-            if alias_children != offset + 2u32 && !generic_alias { throw unsupported(item.span) }
+            if alias_children != offset + 2u32 && !generic_alias { throw unsupported_reason(item.span, CheckReason.UnsupportedDeclarationShape) }
             if generic_alias {
                 try require_alias_parameters(bytes, parsed, node(parsed, child(parsed, item, offset + 1u32)), item.span)
             }
@@ -409,14 +409,14 @@ internal fn collect(mut store: nylon_types.TypeStore, read sources: List<SourceM
             var mutable_static = false
             if static_storage && binding.kind.is(NodeKind.Modifier) {
                 if read bytes[binding.span.begin as usize..binding.span.end as usize] != b"mut" {
-                    throw unsupported(item.span)
+                    throw unsupported_reason(item.span, CheckReason.UnsupportedStaticStorage)
                 }
                 mutable_static = true
                 offset += 1u32
                 binding = node(parsed, child(parsed, item, offset))
             }
             if static_storage && item.children.end - item.children.begin != offset + 3u32 {
-                throw unsupported(item.span)
+                throw unsupported_reason(item.span, CheckReason.UnsupportedStaticStorage)
             }
             let identifier = try name(bytes, parsed, binding)
             if names.contains_key(identifier) || constant_names.insert(take identifier, constants.len()).is_present() {
@@ -442,7 +442,7 @@ internal fn collect(mut store: nylon_types.TypeStore, read sources: List<SourceM
                 }
                 if let present(scalar) = primitive_scalar(read bytes[annotation.span.begin as usize..annotation.span.end as usize]),
                     annotation.kind.is(NodeKind.TypeName) {
-                    if !scalar.has_scalar_storage() { throw unsupported(annotation.span) }
+                    if !scalar.has_scalar_storage() { throw unsupported_reason(annotation.span, CheckReason.UnsupportedStaticStorage) }
                     constants.push(Constant(index, initializer, ConstantType.StaticScalar(scalar, static_count), visibility, none, true, mutable_static))
                     static_count += 1usize
                     continue
@@ -457,7 +457,9 @@ internal fn collect(mut store: nylon_types.TypeStore, read sources: List<SourceM
                     continue
                 }
                 if annotation.kind.is(NodeKind.TypeName) || annotation.kind.is(NodeKind.TypeApply) {
-                    constants.push(Constant(index, initializer, ConstantType.StaticProduct(child(parsed, item, offset + 1u32), item.span), visibility, none, true, mutable_static))
+                    let slot = if mutable_static { present(static_count) } else { none }
+                    if mutable_static { static_count += 1usize }
+                    constants.push(Constant(index, initializer, ConstantType.StaticProduct(child(parsed, item, offset + 1u32), item.span, slot), visibility, none, true, mutable_static))
                     continue
                 }
                 if annotation.kind.is(NodeKind.TypeTuple) || annotation.kind.is(NodeKind.TypeOptional) ||
@@ -466,7 +468,7 @@ internal fn collect(mut store: nylon_types.TypeStore, read sources: List<SourceM
                     constants.push(Constant(index, initializer, ConstantType.Deferred(child(parsed, item, offset + 1u32)), visibility, none, true, mutable_static))
                     continue
                 }
-                throw unsupported(annotation.span)
+                throw unsupported_reason(annotation.span, CheckReason.UnsupportedStaticStorage)
             }
             if annotation.kind.is(NodeKind.TypeArray) {
                 let element = node(parsed, child(parsed, annotation, 0u32))
@@ -548,7 +550,7 @@ internal fn collect(mut store: nylon_types.TypeStore, read sources: List<SourceM
                 }
                 throw CheckError(phase, issue.span, issue.message)
             }
-            let _ = try super.super.assembly.describe(source, item, true)
+            let _ = try super.super.assembly.describe(source, item, true, scope.target_facts())
             continue
         }
         let (identifier, header, scope) = try signature_header(mut store, bytes, parsed, declaration, has_parent)
@@ -579,6 +581,24 @@ internal fn collect(mut store: nylon_types.TypeStore, read sources: List<SourceM
         Map<(usize, u32), (ProductId, FunctionId)>(), Map<usize, FunctionId>(), Map<usize, (ProductId, List<super.super.ClosureCaptureSpec>)>(), Map<usize, ProductId>(),
         Map<(usize, List<(usize, usize, usize)>), (NodeId, ProductId, FunctionId)>(),
         Map<usize, Map<List<u8>, TypeIdentity>>())
+}
+
+internal fn default_helper_parameter(mut store: nylon_types.TypeStore, read declarations: List<Declarations>,
+    read layouts: List<List<super.super.ProductState>>, data_type: DataType): DataType {
+    if let present(id) = store.product_of(data_type) {
+        if declarations[id.module_index].products[id.index].copyable { data_type }
+        else if layouts[id.module_index][id.index].layout.is_none() { store.read_byte_product(id) }
+        else { store.place(Pointee.Product(id), PointerAccess.Read) }
+    } else if let present(id) = store.enumeration_of(data_type) {
+        if declarations[id.module_index].enumerations[id.index].copyable { data_type }
+        else { store.place(Pointee.Enumeration(id), PointerAccess.Read) }
+    } else if let present(nylon_types.CopyPayload.Product(id)) = store.optional_payload_of(data_type) {
+        if declarations[id.module_index].products[id.index].copyable { data_type }
+        else { store.optional_data(nylon_types.CopyPayload.ReadProduct(id)) }
+    } else if let present(nylon_types.CopyPayload.Enumeration(id)) = store.optional_payload_of(data_type) {
+        if declarations[id.module_index].enumerations[id.index].copyable { data_type }
+        else { store.optional_data(nylon_types.CopyPayload.ReadEnumeration(id)) }
+    } else { data_type }
 }
 
 internal fn resolve_defaults(mut store: nylon_types.TypeStore, read sources: List<SourceModule>, mut declarations: List<Declarations>,
@@ -624,7 +644,7 @@ internal fn resolve_defaults(mut store: nylon_types.TypeStore, read sources: Lis
                                 "default of a borrowed unsized parameter must be a literal or a view of static storage; an array literal is not static")
                         }
                     }
-                    if !supported { throw unsupported(parameter.span) }
+                    if !supported { throw unsupported_reason(parameter.span, CheckReason.UnsupportedDefaultValue) }
                 }
                 var first = true
                 for position in 0usize..header.parameters.len() {
@@ -637,22 +657,7 @@ internal fn resolve_defaults(mut store: nylon_types.TypeStore, read sources: Lis
                     let default_node = child(parsed, parameter, parameter_annotation(parsed, parameter) + 1u32)
                     var earlier = with_capacity<DataType>(position + recv_offset)
                     for p in 0usize..(position + recv_offset) {
-                        let data_type = function.parameters[p]
-                        let helper_param = if let present(id) = store.product_of(data_type) {
-                            if declarations[id.module_index].products[id.index].copyable { data_type }
-                            else if layouts[id.module_index][id.index].layout.is_none() { store.read_byte_product(id) }
-                            else { store.place(Pointee.Product(id), PointerAccess.Read) }
-                        } else if let present(id) = store.enumeration_of(data_type) {
-                            if declarations[id.module_index].enumerations[id.index].copyable { data_type }
-                            else { store.place(Pointee.Enumeration(id), PointerAccess.Read) }
-                        } else if let present(nylon_types.CopyPayload.Product(id)) = store.optional_payload_of(data_type) {
-                            if declarations[id.module_index].products[id.index].copyable { data_type }
-                            else { store.optional_data(nylon_types.CopyPayload.ReadProduct(id)) }
-                        } else if let present(nylon_types.CopyPayload.Enumeration(id)) = store.optional_payload_of(data_type) {
-                            if declarations[id.module_index].enumerations[id.index].copyable { data_type }
-                            else { store.optional_data(nylon_types.CopyPayload.ReadEnumeration(id)) }
-                        } else { data_type }
-                        earlier.push(take helper_param)
+                        earlier.push(default_helper_parameter(mut store, declarations, layouts, function.parameters[p]))
                     }
                     let data_type = function.parameters[position + recv_offset]
                     let result = if let present((id, place_access)) = store.product_place(data_type), let PointerAccess.Read = place_access { store.product_data(id) }

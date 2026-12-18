@@ -84,7 +84,7 @@ pub import error_reporting.{ is_several_errors, several_errors }
 import error_reporting.{ is_slice_pointee, move_reported, record_error, record_type_mismatch, same_error, specialization_limit_detail }
 import type_formatting.{ demand_materialized, format_copy_payload, format_effect_payload, format_enum_name, format_pointee, format_product_name, format_type_identity, format_type_mismatch, format_value_type }
 import generic_slots.{ generic_borrow_source, merge_generic_slots }
-import syntax_access.{ child, floating_literal, name, node, primitive_scalar, root_node, scalar_spelling, scalar_type, unsupported }
+import syntax_access.{ child, floating_literal, name, node, primitive_scalar, root_node, scalar_spelling, scalar_type, unsupported, unsupported_reason }
 import integers.{ integer, integer_magnitude, integer_type }
 import requirements.{ require_type, value_field_type }
 import product_queries.{ byte_input_source, has_byte_tail, owned_effect_payload, owned_product_value, ref_cell_instance, ref_cell_payload }
@@ -114,7 +114,123 @@ pub copy enum CheckPhase { CapturedFormat, Feature, Lex, Name, Type, Signature, 
 pub copy enum CheckReason {
     Legacy, Unsupported, UnsupportedFeature, SeveralErrors, UnsupportedConstantExpression, NonConstCall,
     AmbiguousImport, UnsatisfiedInterface, ArraySize, UnsizedValue, ScalarMismatch,
-    ConstantOverflow, RequiredConstantOverflow, GenericPrecheck, InvalidConstantInitializer
+    ConstantOverflow, RequiredConstantOverflow, GenericPrecheck, InvalidConstantInitializer,
+    CapturedFormat, Lexical, NameResolution, TypeChecking, Signature, Attribute, Macro, ConstantEvaluation,
+    Parse, LimitExceeded, UnsafeOperation, Ownership, Effects, Region, Assembly, Alignment,
+    UnsupportedRequiredConstant, UnsupportedPointerCast, UnsupportedForeignCall, UnsupportedCallableValue,
+    SyntaxIdentifier, SyntaxRoot, SyntaxErrors, ScalarAnnotation, ScalarSpelling, NominalPointee,
+    GenericArrayDemand, GenericOutcomeDemand, GenericProductDemand, GenericEnumerationDemand,
+    GenericMethodDemand, UnsupportedGenericArgument, UnsupportedGenericSliceArgument,
+    UnsupportedGenericResult, UnsupportedGenericFailure, UnsupportedGenericCapture,
+    MissingOwnerLibrary, MissingOwnerModule, MissingOwnerMethod, MissingOwnerSignature,
+    AtomicTypeArgument, GenericApplicationDemand,
+    InvalidCallableAnnotation, InvalidErasedInterface, InvalidGenericAliasApplication, InvalidGenericAliasParameters,
+    InvalidLayoutRepresentation, InvalidNominalDeclaration, InvalidNominalParameters, InvalidOptionalPattern,
+    InvalidOutcomeArguments, InvalidOutcomePattern, InvalidPatternLiteral, InvalidPatternRange, InvalidPatternShape,
+    InvalidProductField, MissingGenericDefaultArgument, MissingGenericNominalArguments, MissingNominalTypeIdentity,
+    NonCopyGenericField, OptionalCellTypeArgument, TupleDemand,
+    UnsupportedAbstractDefaultMatch, UnsupportedAbstractDefaultResult, UnsupportedAbstractDefaultUnary,
+    UnsupportedAbstractEnumDefault, UnsupportedAbstractEnumMethod, UnsupportedAbstractOptionalPattern,
+    UnsupportedArrayArgument, UnsupportedArrayBranchResult, UnsupportedArrayElement, UnsupportedArrayExtent,
+    UnsupportedArrayField, UnsupportedArrayLayout, UnsupportedArrayLengthExpression, UnsupportedArrayValue,
+    UnsupportedAssociatedBound, UnsupportedAssociatedBoundTarget, UnsupportedAssociatedFamilyEnumeration,
+    UnsupportedAssociatedFamilyProduct, UnsupportedAssociatedRequirementTarget, UnsupportedAsyncOutcome,
+    UnsupportedBareInterfaceFunction, UnsupportedBareInterfaceParameter, UnsupportedBinaryDefaultExpression,
+    UnsupportedBinaryDefaultField, UnsupportedBinaryDefaultLiteral, UnsupportedBinaryDefaultProduct,
+    UnsupportedBinaryDefaultResult, UnsupportedBinaryOperation, UnsupportedBindingValue, UnsupportedBoolBitwise,
+    UnsupportedBorrowPointee, UnsupportedBorrowedAlias, UnsupportedByteDescriptor, UnsupportedCLayoutOptionalPayload,
+    UnsupportedCallBacking, UnsupportedCallCapture, UnsupportedCallConstructorType, UnsupportedCallInterfaceTarget,
+    UnsupportedCallLayout, UnsupportedCallMaterialization, UnsupportedCallOperand, UnsupportedCallPointerType,
+    UnsupportedCallShape, UnsupportedCallTarget, UnsupportedCallTypeName, UnsupportedCallableType,
+    UnsupportedClosure, UnsupportedClosureParameter, UnsupportedClosureShape, UnsupportedConditionPattern,
+    UnsupportedConstantType, UnsupportedConstructor, UnsupportedConstructorSignature, UnsupportedConstructorTarget,
+    UnsupportedConsumingArgument, UnsupportedConsumingBound, UnsupportedConsumingClosure,
+    UnsupportedConsumingDefaultArgument, UnsupportedConsumingDefaultBody, UnsupportedConsumingDefaultCall,
+    UnsupportedConsumingDefaultConstructor, UnsupportedConsumingDefaultWrapper, UnsupportedConsumingFunctionReference,
+    UnsupportedConsumingGenericBinder, UnsupportedConsumingGenericBody, UnsupportedConsumingGenericBound,
+    UnsupportedConsumingGenericParameter, UnsupportedConsumingGenericResult, UnsupportedConsumingMethodShape,
+    UnsupportedConsumingProductDemand, UnsupportedConsumingReceiver, UnsupportedConsumingResult,
+    UnsupportedConsumingResultProduct, UnsupportedControlExpression, UnsupportedCopyPayload,
+    UnsupportedDefaultScalarLiteral, UnsupportedDefaultSelfArgument, UnsupportedDependentProductAccess,
+    UnsupportedEffectPayload, UnsupportedEnumCast, UnsupportedEnumDeclaration, UnsupportedEnumDiscriminantExpression,
+    UnsupportedEnumGenericParameters, UnsupportedEnumPayload, UnsupportedEnumPayloadDiscriminant,
+    UnsupportedEnumRepresentation, UnsupportedEnumValue, UnsupportedEnumVariant, UnsupportedEnumerationLayout,
+    UnsupportedEnumerationSignature, UnsupportedErasedLayout, UnsupportedExplicitReceiverAccess,
+    UnsupportedExtensionConstructor, UnsupportedExtensionOwner, UnsupportedExtensionPackage, UnsupportedFailureType,
+    UnsupportedFamilyDefaultBody, UnsupportedFieldLayout, UnsupportedFieldType, UnsupportedFieldValue,
+    UnsupportedForPattern, UnsupportedForRange, UnsupportedForeignAbi, UnsupportedForeignAttribute,
+    UnsupportedForeignDeclaration, UnsupportedForeignFunctionSignature, UnsupportedForeignMember,
+    UnsupportedForeignParameter, UnsupportedForeignRegionParameter, UnsupportedForeignStatic, UnsupportedForeignSymbol,
+    UnsupportedFormatChoice, UnsupportedFormatMessage, UnsupportedFormatParameter, UnsupportedFormatProtocol,
+    UnsupportedFormatValue, UnsupportedForwardDefaultArgument, UnsupportedForwardDefaultBody,
+    UnsupportedForwardDefaultCall, UnsupportedForwardDefaultDiscard, UnsupportedForwardDefaultEnumConstructor,
+    UnsupportedForwardDefaultEnumPayload, UnsupportedForwardDefaultEnumTarget, UnsupportedForwardDefaultReceiver,
+    UnsupportedForwardDefaultResult, UnsupportedForwardDefaultTarget, UnsupportedFunctionParameter,
+    UnsupportedFunctionRegionParameter, UnsupportedFunctionSignature, UnsupportedFunctionValue,
+    UnsupportedGenericAnnotation, UnsupportedGenericApplication, UnsupportedGenericApplicationTarget,
+    UnsupportedGenericAssignment, UnsupportedGenericBinary, UnsupportedGenericBinding, UnsupportedGenericBody,
+    UnsupportedGenericBounds, UnsupportedGenericCall, UnsupportedGenericCallTarget, UnsupportedGenericCallbackTarget,
+    UnsupportedGenericClosureCapture, UnsupportedGenericClosureDemand, UnsupportedGenericClosureEnvironment,
+    UnsupportedGenericClosureMode, UnsupportedGenericClosureShape, UnsupportedGenericConstructor,
+    UnsupportedGenericDefault, UnsupportedGenericEnumVariant, UnsupportedGenericEnumeration,
+    UnsupportedGenericEnumerationDemand, UnsupportedGenericField, UnsupportedGenericFieldType, UnsupportedGenericFor,
+    UnsupportedGenericIdentity, UnsupportedGenericImplicitReadCall, UnsupportedGenericIndex,
+    UnsupportedGenericInterfaceArgument, UnsupportedGenericLayout, UnsupportedGenericLetElse, UnsupportedGenericLoop,
+    UnsupportedGenericOptionalField, UnsupportedGenericOptionalPayload, UnsupportedGenericOutcome,
+    UnsupportedGenericPattern, UnsupportedGenericPointer, UnsupportedGenericPointerArgument,
+    UnsupportedGenericPointerLayout, UnsupportedGenericProduct, UnsupportedGenericProductDemand,
+    UnsupportedGenericProjection, UnsupportedGenericReceiver, UnsupportedGenericRegionResult,
+    UnsupportedGenericScalarMember, UnsupportedGenericSliceElement, UnsupportedGenericSpecializationParameter,
+    UnsupportedGenericSpecializationSignature, UnsupportedGenericSpecializationSubstitution, UnsupportedGenericTuple,
+    UnsupportedGenericTupleComponent, UnsupportedGenericTypeArgument, UnsupportedGenericTypeIdentity,
+    UnsupportedGenericVariantType, UnsupportedIndex, UnsupportedInlineModule, UnsupportedInterfaceApplicationHead,
+    UnsupportedInterfaceAssociatedType, UnsupportedInterfaceBound, UnsupportedInterfaceImplementation,
+    UnsupportedInterfaceMethodAttribute, UnsupportedInterfaceMethodBody, UnsupportedInterfaceMethodConstraint,
+    UnsupportedInterfaceMethodModifier, UnsupportedInterfaceMethodParameter, UnsupportedInterfaceMethodReceiver,
+    UnsupportedInterfaceMethodResult, UnsupportedInterfaceMethodShape, UnsupportedInterfaceParameter,
+    UnsupportedInterfaceReceiver, UnsupportedInterfaceType, UnsupportedInterfaceWitness, UnsupportedItemAttribute,
+    UnsupportedIterable, UnsupportedIteratorShape, UnsupportedLayoutArgument, UnsupportedLoopControl,
+    UnsupportedMacroOrigin, UnsupportedMacroTarget, UnsupportedMethodReceiver, UnsupportedModuleDeclaration,
+    UnsupportedModuleTarget, UnsupportedMutableResult, UnsupportedNakedAssembly, UnsupportedNegativeExtensionMarker,
+    UnsupportedNegativeExtensionShape, UnsupportedNestedOutcome, UnsupportedNestedScalarArray,
+    UnsupportedNeverPayload, UnsupportedNominalApplication, UnsupportedNominalArray, UnsupportedNominalExtensionShape,
+    UnsupportedNominalExtensionTarget, UnsupportedNominalLayout, UnsupportedOperator, UnsupportedOptionalArgument,
+    UnsupportedOptionalCell, UnsupportedOptionalField, UnsupportedOptionalOperation, UnsupportedOptionalPattern,
+    UnsupportedOptionalPayload, UnsupportedOptionalResult, UnsupportedOptionalType, UnsupportedOutcomePayload,
+    UnsupportedOutcomeType, UnsupportedOwnedProduct, UnsupportedParameterAccess, UnsupportedParameterBinding,
+    UnsupportedParameterDefault, UnsupportedPartitionPredicate, UnsupportedPattern, UnsupportedPatternBinding,
+    UnsupportedPatternType, UnsupportedPlaceArgument, UnsupportedPointerField, UnsupportedPointerPointee,
+    UnsupportedProductLayout, UnsupportedProductSignature, UnsupportedProductValue, UnsupportedRange,
+    UnsupportedReadProduct, UnsupportedReceiverAccess, UnsupportedReceiverEnumeration, UnsupportedReceiverMethod,
+    UnsupportedReceiverModifier, UnsupportedReceiverMove, UnsupportedReceiverProduct, UnsupportedReceiverShape,
+    UnsupportedRegionBacking, UnsupportedRegionField, UnsupportedRegionLayout, UnsupportedRegionParameter,
+    UnsupportedRegionSliceElement, UnsupportedRegionSource, UnsupportedRegionalIterator,
+    UnsupportedRegionalWitnessMethods, UnsupportedScopedByteArgument, UnsupportedSliceBacking,
+    UnsupportedSliceElement, UnsupportedSortKey, UnsupportedSourcedDefaultBody, UnsupportedTaggedExpression,
+    UnsupportedTextBacking, UnsupportedTupleComponent, UnsupportedTupleMaterialization, UnsupportedTypeAnnotation,
+    UnsupportedTypeApplication, UnsupportedTypeBinding, UnsupportedTypeComponent, UnsupportedTypeNode,
+    UnsupportedTypePointer, UnsupportedUnwindEqualities, UnsupportedUnwindField, UnsupportedUnwindImplementation,
+    UnsupportedUnwindProduct, UnsupportedUnwindTarget, UnsupportedValueExpression,
+    UnsupportedWitnessAssociatedReceiver, UnsupportedWitnessAssociatedResult, UnsupportedWitnessCall,
+    UnsupportedWitnessMethodBody, UnsupportedWitnessProductStorage, UnsupportedWitnessReceiverStorage,
+    UnsupportedWitnessScalarStorage, GenericWitnessDemand, UnsupportedAssignmentOperator,
+    UnsupportedAssignmentTarget, UnsupportedAwaitTarget, UnsupportedBindingShape, UnsupportedCallMethod,
+    UnsupportedCaptureCall, UnsupportedCellPayload, UnsupportedCompoundAssignment, UnsupportedConstantValue,
+    UnsupportedDeclarationShape, UnsupportedDeclarationVisibility, UnsupportedDefaultValue,
+    UnsupportedFieldProjection, UnsupportedGenericArray, UnsupportedGenericArrayDemand, UnsupportedGenericCallable,
+    UnsupportedGenericCallbackResult, UnsupportedGenericCast, UnsupportedGenericConstArray, UnsupportedGenericConstant,
+    UnsupportedGenericConstructorField, UnsupportedGenericControlFlow, UnsupportedGenericEffect,
+    UnsupportedGenericEffectPayload, UnsupportedGenericError, UnsupportedGenericFormat, UnsupportedGenericMethod,
+    UnsupportedGenericMutableArgument, UnsupportedGenericOptional, UnsupportedGenericParameter,
+    UnsupportedGenericPatternPayload, UnsupportedGenericReadonlyArgument, UnsupportedGenericRefCell,
+    UnsupportedGenericRemap, UnsupportedGenericSlice, UnsupportedGenericUnary, UnsupportedGenericValue,
+    UnsupportedGenericView, UnsupportedIndexedAssignment, UnsupportedIntegerLiteral, UnsupportedIntrinsic,
+    UnsupportedIntrinsicOperand, UnsupportedIntrinsicTarget, UnsupportedLoanBinding, UnsupportedMatchAccess,
+    UnsupportedModuleInput, UnsupportedPatternPayload, UnsupportedPatternScope, UnsupportedPatternShape,
+    UnsupportedPlaceBinding, UnsupportedPointerCastTarget, UnsupportedPointerCreation, UnsupportedPointerMethod,
+    UnsupportedRegionOrigin, UnsupportedStatement, UnsupportedStatementOwner, UnsupportedStaticStorage,
+    UnsupportedTransmuteLayout, UnsupportedTransmuteOperand, UnsupportedTransmuteTarget,
+    UnsupportedGenericObligation, UnsupportedGenericSignature
 }
 
 extend CheckReason {
@@ -124,22 +240,26 @@ extend CheckReason {
 pub copy type CheckError {
     pub phase: CheckPhase
     pub span: Span
-    pub message: read Text from static
+    pub text: read Text from static
     pub reason: CheckReason
 }
 
 extend CheckError {
-    // The default keeps all existing three-argument sites working while they migrate to explicit
-    // reasons. Known message-based decisions are centralized until their producers are converted.
-    pub init(phase: CheckPhase, span: Span, read message: Text from static, reason: CheckReason = CheckReason.Legacy) {
+    // The default keeps three-argument sites working; their phase supplies a typed fallback.
+    // Known message-based decisions are centralized until their producers are converted.
+    pub init(phase: CheckPhase, span: Span, read text: Text from static, reason: CheckReason = CheckReason.Legacy) {
         self.phase = phase
         self.span = span
-        self.reason = if reason.is(CheckReason.Legacy) { error_reporting.legacy_reason(phase, message) } else { reason }
-        self.message = unsafe { read *core.ptr.from_ref(message) }
+        self.reason = if reason.is(CheckReason.Legacy) { error_reporting.legacy_reason(phase, text) } else { reason }
+        self.text = unsafe { read *core.ptr.from_ref(text) }
+    }
+
+    pub fn message(): read Text from static {
+        unsafe { read *core.ptr.from_ref(self.text) }
     }
 
     pub fn at(span: Span): CheckError {
-        CheckError(self.phase, span, unsafe { read *core.ptr.from_ref(self.message) }, self.reason)
+        CheckError(self.phase, span, self.message(), self.reason)
     }
 }
 
@@ -463,8 +583,8 @@ pub copy enum Binding {
     Function(FunctionId), ValueReceiverCall(FunctionId), ThrowingCall(FunctionId, DataType, bool),
     EnumComparison(FunctionId),
     Parameter(usize), Local(usize), Loop(NodeId), Abort, BlackBox(NodeId), NumericCast(NodeId), Constant(usize), DiscardPlace,
-    ConstantText(usize, Span), StaticScalar(usize), StaticAtomic(usize), AtomicOrder(nylon_types.AtomicOrdering),
-    AtomicLoad(NodeId), AtomicCompareExchange(NodeId),
+    ConstantText(usize, Span), StaticScalar(usize), StaticAtomic(usize), StaticAggregate(usize), AtomicOrder(nylon_types.AtomicOrdering),
+    AtomicLoad(NodeId), AtomicCompareExchange(NodeId), AtomicPointerOp(u8, NodeId),
     ReadOptionalCell(CellSource, ProductId), OptionalCellArgument(CellSource, ProductId), OptionalCellParameter(usize, ProductId),
     ReplaceOptionalCell(CellSource, ProductId),
     ConstantArrayIndex(usize), StaticArrayView(usize), ArrayIndex(bool), MutableSliceIndex,
@@ -484,7 +604,7 @@ pub copy enum Binding {
     NullPointer, PointerAdd, PointerCast, PointerReadUnaligned, ByteFromRef(NodeId), ByteTransmute(NodeId, ProductId),
     ByteSliceToRaw(NodeId, PointerAccess), RawToByteSlice(NodeId),
     ByteReborrow(NodeId, ProductId, usize?), IntegerMethod(IntegerMethod), IntegerBigEndianBytes, EnumVariant(u128), PatternVariant(u128),
-    ConstructVariant(usize), PayloadPattern(usize, u32), ReadMatchPlace(NodeId), ArrayArgument(NodeId), ScopedArray(NodeId),
+    ConstructVariant(usize), PayloadPattern(usize, u32), PatternField(usize), ReadMatchPlace(NodeId), ArrayArgument(NodeId), ScopedArray(NodeId),
     ByteArrayArgument(bool, ProductId?), ByteSliceReborrow(usize, bool, ProductId?),
     FunctionAddress(FunctionId), IndirectCall(IndirectEffect), LoadField(ProductId, usize), RawWitnessCall(FunctionId, NodeId, usize),
     DirectCallbackArgument, DirectCallbackParameter(FunctionId),
@@ -673,6 +793,7 @@ pub type EnumVariant {
     pub discriminant_bits: u128
     pub fields: IndexRange
     pub types: List<DataType>
+    pub field_names: List<List<u8>>
 }
 
 type EnumApplication {
@@ -716,6 +837,7 @@ pub copy enum FunctionBodyState {
 pub type CheckedModule {
     pub constant_arrays: List<CheckedConstantArray>
     pub statics: List<(nylon_types.StaticInitializer, Span)>
+    pub static_values: List<List<(Scalar, u128)>>
     pub callables: List<CallableSignature>
     pub functions: List<Function>
     pub products: List<Product>
@@ -743,6 +865,11 @@ pub type SourceModule {
     pub package_index: usize
     pub parent: usize?
     pub items: List<ActiveItem>
+    pub target: u8
+}
+
+extend SourceModule {
+    pub fn target_facts(): nylon_types.target.Target { nylon_types.target.target_from_key(self.target) }
 }
 
 pub fn source_file<region r>(read sources: List<SourceModule> from r, index: usize): read SourceFile from r {
@@ -822,7 +949,7 @@ extend NominalType {
         match self {
             NominalType.Product(id) => Pointee.Product(id),
             NominalType.Enumeration(id) => Pointee.Enumeration(id),
-            NominalType.Interface(_) | NominalType.Alias(_) | NominalType.Text => throw unsupported(span)
+            NominalType.Interface(_) | NominalType.Alias(_) | NominalType.Text => throw unsupported_reason(span, CheckReason.NominalPointee)
         }
     }
 
@@ -863,7 +990,7 @@ copy type ImportItem { id: NodeId; offset: u32; exported: bool }
 
 copy type ConstantArrayElements { start: usize; count: usize; declaration: Span; static_storage: bool; repeat: bool }
 
-copy enum ConstantType { Scalar(Scalar), StaticText(NodeId), StaticScalar(Scalar, usize), StaticAtomic(Scalar, usize), StaticOptionalCell(NodeId, usize), StaticProduct(NodeId, Span), Deferred(NodeId) }
+copy enum ConstantType { Scalar(Scalar), StaticText(NodeId), StaticScalar(Scalar, usize), StaticAtomic(Scalar, usize), StaticOptionalCell(NodeId, usize), StaticProduct(NodeId, Span, usize?), Deferred(NodeId) }
 
 copy type Constant { module_index: usize; initializer: NodeId; ty: ConstantType; visibility: ModuleVisibility; elements: ConstantArrayElements?; is_static: bool; mutable: bool }
 
@@ -873,7 +1000,7 @@ extend ConstantType {
             ConstantType.Scalar(scalar) | ConstantType.StaticScalar(scalar, _) => ValueType.Concrete(scalar),
             ConstantType.StaticText(_) => ValueType.Text(SliceBacking.Static),
             ConstantType.StaticAtomic(scalar, _) => ValueType.AtomicPlace(scalar),
-            ConstantType.StaticOptionalCell(_, _) | ConstantType.StaticProduct(_, _) | ConstantType.Deferred(_) =>
+            ConstantType.StaticOptionalCell(_, _) | ConstantType.StaticProduct(_, _, _) | ConstantType.Deferred(_) =>
                 panic("deferred constant is not a scalar constant value")
         }
     }

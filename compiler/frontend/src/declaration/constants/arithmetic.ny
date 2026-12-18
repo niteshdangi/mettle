@@ -8,7 +8,8 @@ pub fn supports(kind: NodeKind): bool {
     match kind {
         NodeKind.Integer | NodeKind.Floating | NodeKind.Boolean | NodeKind.Character | NodeKind.Byte => true,
         NodeKind.Text | NodeKind.Name | NodeKind.Field | NodeKind.Unit => true,
-        NodeKind.Group | NodeKind.Cast | NodeKind.Unary | NodeKind.Binary | NodeKind.Index | NodeKind.Capture => true,
+        NodeKind.Group | NodeKind.Cast | NodeKind.Unary | NodeKind.Binary | NodeKind.Coalesce | NodeKind.Index | NodeKind.Capture => true,
+        NodeKind.OptionalField => true,
         NodeKind.Call | NodeKind.Tuple | NodeKind.Array | NodeKind.Repeat | NodeKind.If | NodeKind.Match => true,
         NodeKind.Block | NodeKind.Binding | NodeKind.Assign | NodeKind.Return | NodeKind.Present => true,
         NodeKind.Throw | NodeKind.Try | NodeKind.Success | NodeKind.Failure => true,

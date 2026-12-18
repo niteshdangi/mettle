@@ -8,9 +8,9 @@ import nylon_types.{ DataType, EffectPayload, FieldType, OutcomeType, Pointee, P
     SliceElement };
 import super.super.resolution.imports.import_scope;
 import super.super.interface_solving.interfaces;
-import super.super.{ ActiveItem, AliasId, AliasState, CheckError, CheckPhase, Declarations, ModuleVisibility, NominalType, ProductHeader,
+import super.super.{ ActiveItem, AliasId, AliasState, CheckError, CheckPhase, CheckReason, Declarations, ModuleVisibility, NominalType, ProductHeader,
     ProductParameter, ProductState, SourceModule, child, has_byte_tail, name, node, owned_product_value, primitive_scalar, scalar_type,
-    source_file, unsupported };
+    source_file, unsupported_reason };
 import super.super.generics.applications.all_default_parameters;
 import super.super.declaration.declaration_syntax.{ enumeration, item_visibility, scalar_array_annotation, thin_pointer_access };
 import super.super.generics.generic_bodies.body_helpers.{ generic_type_argument }
@@ -32,13 +32,13 @@ internal fn atomic_name(read sources: List<SourceModule>, read mounts: Map<List<
 }
 
 internal fn atomic_scalar(read bytes: [u8], read parsed: Parsed, arguments: SyntaxNode): Scalar throws CheckError {
-    if arguments.children.end - arguments.children.begin != 1u32 { throw unsupported(arguments.span) }
+    if arguments.children.end - arguments.children.begin != 1u32 { throw unsupported_reason(arguments.span, CheckReason.AtomicTypeArgument) }
     let ty = try generic_type_argument(parsed, child(parsed, arguments, 0u32))
-    if !ty.kind.is(NodeKind.TypeName) || ty.children.end - ty.children.begin != 1u32 { throw unsupported(ty.span) }
+    if !ty.kind.is(NodeKind.TypeName) || ty.children.end - ty.children.begin != 1u32 { throw unsupported_reason(ty.span, CheckReason.AtomicTypeArgument) }
     let present(scalar) = primitive_scalar(read bytes[ty.span.begin as usize..ty.span.end as usize]) else {
-        throw unsupported(ty.span)
+        throw unsupported_reason(ty.span, CheckReason.AtomicTypeArgument)
     }
-    if !scalar.has_scalar_storage() { throw unsupported(ty.span) }
+    if !scalar.has_scalar_storage() { throw unsupported_reason(ty.span, CheckReason.AtomicTypeArgument) }
     scalar
 }
 
@@ -66,7 +66,7 @@ internal fn optional_cell_annotation(read sources: List<SourceModule>, read moun
         (try name(bytes, parsed, node(parsed, child(parsed, base, 1u32)))).as_slice() != b"cell" ||
         (try name(bytes, parsed, node(parsed, child(parsed, base, 2u32)))).as_slice() != b"UnsafeCell" { return none }
     let arguments = node(parsed, child(parsed, annotation, 1u32))
-    if arguments.children.end - arguments.children.begin != 1u32 { throw unsupported(arguments.span) }
+    if arguments.children.end - arguments.children.begin != 1u32 { throw unsupported_reason(arguments.span, CheckReason.OptionalCellTypeArgument) }
     let optional = try generic_type_argument(parsed, child(parsed, arguments, 0u32))
     if !optional.kind.is(NodeKind.TypeOptional) { return none }
     present(child(parsed, optional, 0u32))
@@ -131,7 +131,7 @@ internal fn product_pointee(read sources: List<SourceModule>, read declarations:
                 }
             }
         }
-        throw unsupported(annotation.span)
+        throw unsupported_reason(annotation.span, CheckReason.UnsupportedNominalApplication)
     }
     if annotation.kind.is(NodeKind.TypeName) {
         if let present(id) = declarations[from].product_applications.get(annotation.span.begin) {
@@ -163,7 +163,7 @@ internal fn product_pointee(read sources: List<SourceModule>, read declarations:
                 if let present(tid) = declarations[from].typed_annotations.get(annotation.span.begin) {
                     return Pointee.Store(*tid)
                 }
-                throw unsupported(annotation.span)
+                throw unsupported_reason(annotation.span, CheckReason.UnsupportedOptionalPayload)
             }
         }
     }
@@ -180,7 +180,7 @@ internal fn product_pointee(read sources: List<SourceModule>, read declarations:
         if let present(tid) = declarations[from].typed_annotations.get(annotation.span.begin) {
             return Pointee.Store(*tid)
         }
-        throw unsupported(annotation.span)
+        throw unsupported_reason(annotation.span, CheckReason.UnsupportedTypeAnnotation)
     }
     let end = annotation.children.end - 1u32
     if end == annotation.children.begin {
@@ -229,11 +229,11 @@ internal fn product_pointee(read sources: List<SourceModule>, read declarations:
 
 internal fn concrete_nominal(read declarations: List<Declarations>, target: NominalType, span: Span): Pointee throws CheckError {
     if let NominalType.Product(id) = target, !declarations[id.module_index].products[id.index].parameters.is_empty() {
-        throw unsupported(span)
+        throw unsupported_reason(span, CheckReason.MissingGenericNominalArguments)
     }
     if let NominalType.Enumeration(id) = target {
         let item = read declarations[id.module_index].enumerations[id.index]
-        if !item.parameters.is_empty() { throw unsupported(span) }
+        if !item.parameters.is_empty() { throw unsupported_reason(span, CheckReason.MissingGenericNominalArguments) }
     }
     try target.pointee(span)
 }
@@ -340,14 +340,14 @@ internal fn field_effect_payload(read store: nylon_types.TypeStore, read sources
     if annotation.kind.is(NodeKind.TypePointer) {
         let FieldType.Store(tid) =
             try product_field_type(store, sources, declarations, mounts, libraries, from, self_type, annotation) else {
-            throw unsupported(annotation.span)
+            throw unsupported_reason(annotation.span, CheckReason.UnsupportedPointerField)
         }
         return EffectPayload.Value(nylon_types.CopyPayload.Store(tid))
     }
     if annotation.kind.is(NodeKind.TypeOptional) {
         let inner = node(parsed, child(parsed, annotation, 0u32))
         return match try product_pointee(sources, declarations, mounts, libraries, from, self_type, inner) {
-            Pointee.Scalar(Scalar.Never) => { throw unsupported(inner.span) },
+            Pointee.Scalar(Scalar.Never) => { throw unsupported_reason(inner.span, CheckReason.UnsupportedNeverPayload) },
             Pointee.Scalar(scalar) => EffectPayload.Optional(nylon_types.CopyPayload.Scalar(scalar)),
             Pointee.Product(target) => EffectPayload.Optional(nylon_types.CopyPayload.Product(target)),
             Pointee.Enumeration(target) => EffectPayload.Optional(nylon_types.CopyPayload.Enumeration(target)),
@@ -356,12 +356,12 @@ internal fn field_effect_payload(read store: nylon_types.TypeStore, read sources
                 if let present(tid) = declarations[from].typed_annotations.get(inner.span.begin) {
                     return EffectPayload.Optional(nylon_types.CopyPayload.Store(*tid))
                 }
-                throw unsupported(inner.span)
+                throw unsupported_reason(inner.span, CheckReason.UnsupportedEffectPayload)
             }
         }
     }
     match try product_pointee(sources, declarations, mounts, libraries, from, self_type, annotation) {
-        Pointee.Scalar(Scalar.Never) => { throw unsupported(annotation.span) },
+        Pointee.Scalar(Scalar.Never) => { throw unsupported_reason(annotation.span, CheckReason.UnsupportedNeverPayload) },
         Pointee.Scalar(scalar) => EffectPayload.Value(nylon_types.CopyPayload.Scalar(scalar)),
         Pointee.Product(target) => EffectPayload.Value(nylon_types.CopyPayload.Product(target)),
         Pointee.Enumeration(target) => EffectPayload.Value(nylon_types.CopyPayload.Enumeration(target)),
@@ -369,7 +369,7 @@ internal fn field_effect_payload(read store: nylon_types.TypeStore, read sources
         Pointee.Array(array) => {
             if let present(dt) = store.find_array_data(array) {
                 EffectPayload.Value(nylon_types.CopyPayload.Store(dt.id()))
-            } else { throw unsupported(annotation.span) }
+            } else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedArrayField) }
         },
         other => other.optional_payload().or_panic().as_effect(true)
     }
@@ -433,7 +433,7 @@ internal fn product_field_type(read store: nylon_types.TypeStore, read sources: 
             return FieldType.Store(*tid)
         }
         let _ = try scalar_array_annotation(bytes, parsed, annotation)
-        throw unsupported(annotation.span)
+        throw unsupported_reason(annotation.span, CheckReason.UnsupportedArrayField)
     }
     if annotation.kind.is(NodeKind.TypeCallable) {
         if let present(id) = declarations[from].callable_types.get(annotation.span.begin) {
@@ -443,7 +443,7 @@ internal fn product_field_type(read store: nylon_types.TypeStore, read sources: 
     }
     if annotation.kind.is(NodeKind.TypeOutcome) {
         let arguments = node(parsed, child(parsed, annotation, 1u32))
-        if arguments.children.end - arguments.children.begin != 2u32 { throw unsupported(annotation.span) }
+        if arguments.children.end - arguments.children.begin != 2u32 { throw unsupported_reason(annotation.span, CheckReason.InvalidOutcomeArguments) }
         let ok_node = try generic_type_argument(parsed, child(parsed, arguments, 0u32))
         let err_node = try generic_type_argument(parsed, child(parsed, arguments, 1u32))
         let ok = try field_effect_payload(store, sources, declarations, mounts, libraries, from, self_type, ok_node)
@@ -451,7 +451,7 @@ internal fn product_field_type(read store: nylon_types.TypeStore, read sources: 
         if let present(dt) = store.find_outcome_data(OutcomeType(ok, err)) {
             return FieldType.Store(dt.id())
         }
-        throw unsupported(annotation.span)
+        throw unsupported_reason(annotation.span, CheckReason.UnsupportedOutcomeType)
     }
     if annotation.kind.is(NodeKind.TypeOptional) {
         var inner = node(parsed, child(parsed, annotation, 0u32))
@@ -484,12 +484,12 @@ internal fn product_field_type(read store: nylon_types.TypeStore, read sources: 
             else if let present(owner) = self_type { declarations[owner.module_index].products[owner.index].copyable }
             else { true }
         let payload = match try product_pointee(sources, declarations, mounts, libraries, from, self_type, inner) {
-            Pointee.Scalar(Scalar.Never) => { throw unsupported(inner.span) },
+            Pointee.Scalar(Scalar.Never) => { throw unsupported_reason(inner.span, CheckReason.UnsupportedNeverPayload) },
             Pointee.Scalar(scalar) => nylon_types.CopyPayload.Scalar(scalar),
             Pointee.Product(target) => {
                 let header = read declarations[target.module_index].products[target.index]
                 if owner_copy && !header.copyable { throw CheckError(CheckPhase.Type, inner.span, "Optional field payload is not Copy") }
-                if header.c_layout { throw unsupported(inner.span) }
+                if header.c_layout { throw unsupported_reason(inner.span, CheckReason.UnsupportedCLayoutOptionalPayload) }
                 nylon_types.CopyPayload.Product(target)
             },
             Pointee.Enumeration(target) => {
@@ -502,16 +502,16 @@ internal fn product_field_type(read store: nylon_types.TypeStore, read sources: 
                 if let present(tid) = declarations[from].typed_annotations.get(annotation.span.begin) {
                     return FieldType.Store(*tid)
                 }
-                throw unsupported(inner.span)
+                throw unsupported_reason(inner.span, CheckReason.UnsupportedOptionalField)
             }
         }
         if let present(dt) = store.find_optional_data(payload) {
             return FieldType.Store(dt.id())
         }
-        throw unsupported(inner.span)
+        throw unsupported_reason(inner.span, CheckReason.UnsupportedOptionalField)
     }
     if let present((pointee, origin)) = try sourced_borrow(bytes, parsed, annotation, b"mut") {
-        let present(owner) = self_type else { throw unsupported(annotation.span) }
+        let present(owner) = self_type else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedRegionField) }
         let header = read declarations[owner.module_index].products[owner.index]
         let present(binder) = header.regions.get(try name(bytes, parsed, origin)) else {
             throw CheckError(CheckPhase.Region, origin.span, "unknown region or view source")
@@ -528,7 +528,7 @@ internal fn product_field_type(read store: nylon_types.TypeStore, read sources: 
             let present(found_sink) = declarations[from].type_names.get(b"Sink".to_vec()),
             let NominalType.Product(sink_id) = *found_sink {
             if let present(ft) = store.find_field_erased_mut_write(sink_id, *binder) { return ft }
-            throw unsupported(annotation.span)
+            throw unsupported_reason(annotation.span, CheckReason.UnsupportedRegionField)
         }
         if pointee.kind.is(NodeKind.TypeSlice) || pointee.kind.is(NodeKind.TypeErased) {
             return FieldType.Store(store.byte_slice_pointer(PointerAccess.Mut).id())
@@ -557,7 +557,7 @@ internal fn product_field_type(read store: nylon_types.TypeStore, read sources: 
         if let Pointee.Product(product) = target, (header.regions.len() == 1usize || sole_match) && !header.c_layout {
             let slot = if sole_match { 0usize } else { *binder }
             if let present(ft) = store.find_field_region_product(product, slot, PointerAccess.Mut) { return ft }
-            throw unsupported(annotation.span)
+            throw unsupported_reason(annotation.span, CheckReason.UnsupportedRegionField)
         }
         return store.field_thin_pointer(nylon_types.ThinPointer(PointerAccess.Mut, target))
     }
@@ -580,7 +580,7 @@ internal fn product_field_type(read store: nylon_types.TypeStore, read sources: 
                 let element = node(parsed, child(parsed, pointee, 0u32))
                 let elem_pt = try product_pointee(sources, declarations, mounts, libraries, from, self_type, element)
                 if let present(ft) = store.find_field_slice(elem_pt, SliceBacking.Parameter(*binder)) { return ft }
-                throw unsupported(annotation.span)
+                throw unsupported_reason(annotation.span, CheckReason.UnsupportedRegionField)
             }
             if pointee.kind.is(NodeKind.TypeErased) {
                 return FieldType.Store(store.byte_slice_pointer(PointerAccess.Read).id())
@@ -593,14 +593,14 @@ internal fn product_field_type(read store: nylon_types.TypeStore, read sources: 
                 if let present(dt) = store.find_text_data(SliceBacking.Parameter(*binder)) {
                     return FieldType.Store(dt.id())
                 }
-                throw unsupported(annotation.span)
+                throw unsupported_reason(annotation.span, CheckReason.UnsupportedRegionField)
             }
             let resolved = try product_pointee(sources, declarations, mounts, libraries, from, self_type, pointee)
             let read_sole = try sole_view_region(sources, declarations, owner)
             let read_slot = if let present(view) = read_sole { if view == *binder { 0usize } else { *binder } } else { *binder }
             if let Pointee.Product(target) = resolved {
                 if let present(ft) = store.find_field_region_product(target, read_slot, PointerAccess.Read) { return ft }
-                throw unsupported(annotation.span)
+                throw unsupported_reason(annotation.span, CheckReason.UnsupportedRegionField)
             }
             return store.field_thin_pointer(nylon_types.ThinPointer(PointerAccess.Read, resolved))
         }
@@ -629,17 +629,17 @@ internal fn product_field_type(read store: nylon_types.TypeStore, read sources: 
             Pointee.Array(array) => {
                 if let present(dt) = store.find_array_data(array) {
                     FieldType.Store(dt.id())
-                } else { throw unsupported(annotation.span) }
+                } else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedArrayField) }
             },
             Pointee.Store(tid) => FieldType.Store(tid),
             other => {
                 if let present(dt) = store.find_optional_data(other.optional_payload().or_panic()) {
                     FieldType.Store(dt.id())
-                } else { throw unsupported(annotation.span) }
+                } else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedOptionalField) }
             }
         }
     }
-    let present(index) = annotation.operation else { throw unsupported(annotation.span) }
+    let present(index) = annotation.operation else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedFieldType) }
     let operation = parsed.tokens[index as usize]
     let access = if read bytes[operation.span.begin as usize..operation.span.end as usize] == b"mut" {
         PointerAccess.Mut
@@ -768,11 +768,11 @@ internal fn layout_representation(read bytes: [u8], read parsed: Parsed, item: S
             throw CheckError(CheckPhase.Attribute, attribute.span, "layout requires comma-separated representations")
         }
         let arguments = node(parsed, child(parsed, attribute, 1u32))
-        if !arguments.kind.is(NodeKind.TokenTree) { throw unsupported(attribute.span) }
+        if !arguments.kind.is(NodeKind.TokenTree) { throw unsupported_reason(attribute.span, CheckReason.InvalidLayoutRepresentation) }
         for token_index in arguments.tokens.begin + 1u32..arguments.tokens.end - 1u32 {
             let token = parsed.tokens[token_index as usize]
             if token.kind.is(Kind.Space) || token.kind.is(Kind.Comment) || token.kind.is(Kind.Newline) { continue }
-            if representation.is_present() { throw unsupported(token.span) }
+            if representation.is_present() { throw unsupported_reason(token.span, CheckReason.InvalidLayoutRepresentation) }
             representation = present(token.span)
         }
         if representation.is_none() {
@@ -780,6 +780,58 @@ internal fn layout_representation(read bytes: [u8], read parsed: Parsed, item: S
         }
     }
     representation
+}
+
+internal fn enum_layout(read bytes: [u8], read parsed: Parsed, item: SyntaxNode, end: u32): (bool, Span?, bool) throws CheckError {
+    var seen = false
+    var c = false
+    var tag: Span? = none
+    var transparent = false
+    for index in 0u32..end {
+        let attribute = node(parsed, child(parsed, item, index))
+        if !attribute.kind.is(NodeKind.Attribute) { continue }
+        let identifier = node(parsed, child(parsed, attribute, 0u32))
+        if read bytes[identifier.span.begin as usize..identifier.span.end as usize] != b"layout" { continue }
+        if seen { throw CheckError(CheckPhase.Attribute, attribute.span, "duplicate singleton attribute 'layout'") }
+        seen = true
+        if attribute.children.end - attribute.children.begin != 2u32 {
+            throw CheckError(CheckPhase.Attribute, attribute.span, "layout requires comma-separated representations")
+        }
+        let arguments = node(parsed, child(parsed, attribute, 1u32))
+        if !arguments.kind.is(NodeKind.TokenTree) { throw unsupported_reason(attribute.span, CheckReason.InvalidLayoutRepresentation) }
+        var representations = 0usize
+        var separator = false
+        for token_index in arguments.tokens.begin + 1u32..arguments.tokens.end - 1u32 {
+            let token = parsed.tokens[token_index as usize]
+            if token.kind.is(Kind.Space) || token.kind.is(Kind.Comment) || token.kind.is(Kind.Newline) { continue }
+            let word = read bytes[token.span.begin as usize..token.span.end as usize]
+            if word == b"," {
+                if separator || representations == 0usize { throw CheckError(CheckPhase.Attribute, token.span, "expected a representation separator") }
+                separator = true
+                continue
+            }
+            if representations != 0usize && !separator { throw CheckError(CheckPhase.Attribute, token.span, "expected a representation separator") }
+            separator = false
+            representations += 1usize
+            if word == b"C" {
+                if c { throw CheckError(CheckPhase.Attribute, token.span, "duplicate layout representation") }
+                c = true
+            } else if word == b"transparent" {
+                if transparent { throw CheckError(CheckPhase.Attribute, token.span, "duplicate layout representation") }
+                transparent = true
+            } else if super.super.integers.integer_type(word).is_present() {
+                if tag.is_present() { throw CheckError(CheckPhase.Attribute, token.span, "an enum cannot have multiple integer representations") }
+                tag = present(token.span)
+            } else { throw unsupported_reason(token.span, CheckReason.UnsupportedEnumRepresentation) }
+        }
+        if representations == 0usize || separator {
+            throw CheckError(CheckPhase.Attribute, attribute.span, "layout requires comma-separated representations")
+        }
+        if transparent && representations != 1usize {
+            throw CheckError(CheckPhase.Attribute, attribute.span, "transparent layout cannot combine with another representation")
+        }
+    }
+    (c, tag, transparent)
 }
 
 // The generic parameter list of a generic alias (`alias Cow<region r, T> = Storage<region r, [T]>`):
@@ -810,7 +862,7 @@ internal fn require_alias_parameters(read bytes: [u8], read parsed: Parsed, para
     var names = List<List<u8>>()
     for position in parameters.children.begin..parameters.children.end {
         let parameter = node(parsed, parsed.children[position as usize])
-        if parameter.children.end == parameter.children.begin { throw unsupported(parameter.span) }
+        if parameter.children.end == parameter.children.begin { throw unsupported_reason(parameter.span, CheckReason.InvalidGenericAliasParameters) }
         let spelling = try name(bytes, parsed, node(parsed, child(parsed, parameter, 0u32)))
         for prior in names.as_slice() {
             if prior.as_slice() == spelling.as_slice() {
@@ -822,16 +874,16 @@ internal fn require_alias_parameters(read bytes: [u8], read parsed: Parsed, para
             let operation = try operator_span(parsed, parameter)
             if read bytes[operation.begin as usize..operation.end as usize] != b"region" ||
                 parameter.children.end - parameter.children.begin != 1u32 {
-                throw unsupported(parameter.span)
+                throw unsupported_reason(parameter.span, CheckReason.InvalidGenericAliasParameters)
             }
             continue
         }
         for at in parameter.children.begin + 1u32..parameter.children.end {
-            if !node(parsed, parsed.children[at as usize]).kind.is(NodeKind.Bounds) { throw unsupported(parameter.span) }
+            if !node(parsed, parsed.children[at as usize]).kind.is(NodeKind.Bounds) { throw unsupported_reason(parameter.span, CheckReason.InvalidGenericAliasParameters) }
         }
         type_count += 1usize
     }
-    if type_count == 0usize { throw unsupported(span) }
+    if type_count == 0usize { throw unsupported_reason(span, CheckReason.InvalidGenericAliasParameters) }
 }
 
 internal fn nominal_header(read bytes: [u8], read parsed: Parsed, item: SyntaxNode, start: u32,
@@ -852,18 +904,18 @@ internal fn product_header(read bytes: [u8], read parsed: Parsed, declaration: A
         let word = read bytes[span.begin as usize..span.end as usize]
         if word == b"C" { true }
         else if word == b"transparent" { false }
-        else { throw unsupported(span) }
+        else { throw unsupported_reason(span, CheckReason.InvalidLayoutRepresentation) }
     } else { false }
     let (offset, visibility, copyable) = try nominal_header(bytes, parsed, item, declaration.offset, has_parent)
     let identifier = node(parsed, child(parsed, item, offset))
-    if !identifier.kind.is(NodeKind.Name) { throw unsupported(item.span) }
+    if !identifier.kind.is(NodeKind.Name) { throw unsupported_reason(item.span, CheckReason.InvalidNominalDeclaration) }
     var regions = Map<List<u8>, usize>()
     var type_parameters = List<ProductParameter>()
     var member_index = offset + 1u32
     if item.children.end - item.children.begin > member_index {
         let parameters = node(parsed, child(parsed, item, member_index))
         if parameters.kind.is(NodeKind.GenericParameters) {
-            if c_layout { throw unsupported(parameters.span) }
+            if c_layout { throw unsupported_reason(parameters.span, CheckReason.UnsupportedNominalLayout) }
             for position in parameters.children.begin..parameters.children.end {
                 let parameter = node(parsed, parsed.children[position as usize])
                 let spelling = try name(bytes, parsed, node(parsed, child(parsed, parameter, 0u32)))
@@ -872,7 +924,7 @@ internal fn product_header(read bytes: [u8], read parsed: Parsed, declaration: A
                     let word = read bytes[operation.begin as usize..operation.end as usize]
                     if word == b"region" {
                         if parameter.children.end - parameter.children.begin != 1u32 {
-                            throw unsupported(parameter.span)
+                            throw unsupported_reason(parameter.span, CheckReason.InvalidNominalParameters)
                         }
                         let index = regions.len()
                         if regions.insert(take spelling, index).is_present() {
@@ -880,9 +932,9 @@ internal fn product_header(read bytes: [u8], read parsed: Parsed, declaration: A
                         }
                     } else if word == b"const" {
                         let count = parameter.children.end - parameter.children.begin
-                        if count < 2u32 || count > 3u32 { throw unsupported(parameter.span) }
+                        if count < 2u32 || count > 3u32 { throw unsupported_reason(parameter.span, CheckReason.InvalidNominalParameters) }
                         let _ = try scalar_type(bytes, node(parsed, child(parsed, parameter, 1u32)))
-                    } else { throw unsupported(parameter.span) }
+                    } else { throw unsupported_reason(parameter.span, CheckReason.InvalidNominalParameters) }
                 } else {
                     for prior in type_parameters.as_slice() {
                         if prior.name.as_slice() == spelling.as_slice() {
@@ -895,7 +947,7 @@ internal fn product_header(read bytes: [u8], read parsed: Parsed, declaration: A
                         let part = node(parsed, parsed.children[child_index as usize])
                         if part.kind.is(NodeKind.Bounds) { bound = present(part) }
                         else if part.kind.is(NodeKind.DefaultType) { default_type = present(node(parsed, child(parsed, part, 0u32))) }
-                        else { throw unsupported(part.span) }
+                        else { throw unsupported_reason(part.span, CheckReason.InvalidNominalParameters) }
                     }
                     var unsized = false
                     if let present(bounds) = bound {
@@ -910,9 +962,13 @@ internal fn product_header(read bytes: [u8], read parsed: Parsed, declaration: A
             member_index += 1u32
         }
     }
-    if item.children.end - item.children.begin != member_index + 1u32 { throw unsupported(item.span) }
+    if item.children.end - item.children.begin > member_index &&
+        node(parsed, child(parsed, item, member_index)).kind.is(NodeKind.Constraints) {
+        member_index += 1u32
+    }
+    if item.children.end - item.children.begin != member_index + 1u32 { throw unsupported_reason(item.span, CheckReason.InvalidNominalDeclaration) }
     let members = node(parsed, child(parsed, item, member_index))
-    if !members.kind.is(NodeKind.Members) { throw unsupported(members.span) }
+    if !members.kind.is(NodeKind.Members) { throw unsupported_reason(members.span, CheckReason.InvalidNominalDeclaration) }
     if item.kind.is(NodeKind.Union) && members.children.begin == members.children.end {
         throw CheckError(CheckPhase.Type, item.span, "union must contain at least one field")
     }
@@ -930,19 +986,19 @@ internal fn product_header(read bytes: [u8], read parsed: Parsed, declaration: A
 }
 
 internal fn product_member(read bytes: [u8], read parsed: Parsed, field: SyntaxNode): (List<u8>, SyntaxNode, bool) throws CheckError {
-    if !field.kind.is(NodeKind.FieldDeclaration) { throw unsupported(field.span) }
+    if !field.kind.is(NodeKind.FieldDeclaration) { throw unsupported_reason(field.span, CheckReason.InvalidProductField) }
     var offset = 0u32
     let total = field.children.end - field.children.begin
     while offset < total && node(parsed, child(parsed, field, offset)).kind.is(NodeKind.Attribute) {
         offset += 1u32
     }
-    if offset >= total { throw unsupported(field.span) }
+    if offset >= total { throw unsupported_reason(field.span, CheckReason.InvalidProductField) }
     let first = node(parsed, child(parsed, field, offset))
     let exported = first.kind.is(NodeKind.Visibility)
     let name_index = offset + (exported as u32)
     let identifier = node(parsed, child(parsed, field, name_index))
     if !identifier.kind.is(NodeKind.Name) || total != name_index + 2u32 {
-        throw unsupported(field.span)
+        throw unsupported_reason(field.span, CheckReason.InvalidProductField)
     }
     (try name(bytes, parsed, identifier), node(parsed, child(parsed, field, name_index + 1u32)), exported)
 }
@@ -1108,7 +1164,7 @@ fn resolve_region_product_backing(read store: nylon_types.TypeStore, read source
         throw CheckError(CheckPhase.Region, origin.span, "unknown region or view source")
     }
     if exclusive {
-        let SliceBacking.Parameter(_) = backing else { throw unsupported(origin.span) }
+        let SliceBacking.Parameter(_) = backing else { throw unsupported_reason(origin.span, CheckReason.UnsupportedRegionBacking) }
         return present((product, SliceBacking.Anonymous))
     }
     present((product, backing))
@@ -1157,7 +1213,7 @@ internal fn read_optional_data(read store: nylon_types.TypeStore, read declarati
     module_index: usize, span: Span, payload: nylon_types.CopyPayload): DataType throws CheckError {
     if let present(dt) = store.find_optional_data(payload) { return dt }
     if let present(tid) = declarations[module_index].typed_annotations.get(span.begin) { return DataType.Store(*tid) }
-    throw unsupported(span)
+    throw unsupported_reason(span, CheckReason.UnsupportedOptionalType)
 }
 
 internal fn signature_type(read store: nylon_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
@@ -1180,7 +1236,7 @@ internal fn signature_type(read store: nylon_types.TypeStore, read sources: List
             let ty = store.callable_data(*id)
             if permits_aggregate || store.is_c_value(ty) { return ty }
         }
-        if !permits_aggregate { throw unsupported(annotation.span) }
+        if !permits_aggregate { throw unsupported_reason(annotation.span, CheckReason.UnsupportedCallableType) }
         return store.thin_pointer(nylon_types.ThinPointer(PointerAccess.Read, Pointee.Scalar(Scalar.U8)))
     }
     if permits_aggregate && annotation.kind.is(NodeKind.TypeOptional) {
@@ -1235,14 +1291,14 @@ internal fn signature_type(read store: nylon_types.TypeStore, read sources: List
     if permits_aggregate && annotation.kind.is(NodeKind.TypeOutcome) {
         let parsed = read source.syntax
         let arguments = node(parsed, child(parsed, annotation, 1u32))
-        if arguments.children.end - arguments.children.begin != 2u32 { throw unsupported(annotation.span) }
+        if arguments.children.end - arguments.children.begin != 2u32 { throw unsupported_reason(annotation.span, CheckReason.InvalidOutcomeArguments) }
         let ok_syntax = try generic_type_argument(parsed, child(parsed, arguments, 0u32))
         let err_syntax = try generic_type_argument(parsed, child(parsed, arguments, 1u32))
         if ok_syntax.kind.is(NodeKind.TypeOutcome) || err_syntax.kind.is(NodeKind.TypeOutcome) {
             if let present(tid) = declarations[module_index].typed_annotations.get(annotation.span.begin) {
                 return DataType.Store(*tid)
             }
-            throw unsupported(annotation.span)
+            throw unsupported_reason(annotation.span, CheckReason.UnsupportedNestedOutcome)
         }
         let ok = try signature_type(store, sources, declarations, layouts, mounts, libraries, module_index, ok_syntax, true, false, false, allow_owned)
         let err = try signature_type(store, sources, declarations, layouts, mounts, libraries, module_index, err_syntax, true, false, false, allow_owned)
@@ -1250,7 +1306,7 @@ internal fn signature_type(read store: nylon_types.TypeStore, read sources: List
         let err_payload = if let present(p) = store.effect_payload(err) { p } else { EffectPayload.Value(nylon_types.CopyPayload.Scalar(Scalar.U64)) }
         if let present(dt) = store.find_outcome_data(OutcomeType(ok_payload, err_payload)) { return dt }
         if let present(tid) = declarations[module_index].typed_annotations.get(annotation.span.begin) { return DataType.Store(*tid) }
-        throw unsupported(annotation.span)
+        throw unsupported_reason(annotation.span, CheckReason.UnsupportedOutcomeType)
     }
     if annotation.kind.is(NodeKind.TypeGroup) {
         return try signature_type(store, sources, declarations, layouts, mounts, libraries, module_index,
@@ -1430,22 +1486,22 @@ internal fn signature_type(read store: nylon_types.TypeStore, read sources: List
                 Pointee.from_optional(payload)
             } else if let DataType.Store(tid) = inner_dt {
                 Pointee.Store(tid)
-            } else { throw unsupported(pointee.span) }
+            } else { throw unsupported_reason(pointee.span, CheckReason.UnsupportedPointerPointee) }
         } else { try product_pointee(sources, declarations, mounts, libraries, module_index, none, pointee) }
-        if !thin_pointee(store, target, layouts) { throw unsupported(pointee.span) }
+        if !thin_pointee(store, target, layouts) { throw unsupported_reason(pointee.span, CheckReason.UnsupportedPointerPointee) }
         return store.thin_pointer(nylon_types.ThinPointer(access, target))
     }
     if permits_aggregate && annotation.kind.is(NodeKind.TypeArray) {
         if let success(arr) = capture scalar_array_annotation(bytes, source.syntax, annotation) {
             if let present(dt) = store.find_array_data(arr) { return dt }
             if let present(tid) = declarations[module_index].typed_annotations.get(annotation.span.begin) { return DataType.Store(*tid) }
-            throw unsupported(annotation.span)
+            throw unsupported_reason(annotation.span, CheckReason.UnsupportedArrayField)
         }
         if let present(tid) = declarations[module_index].typed_annotations.get(annotation.span.begin) {
             return DataType.Store(*tid)
         }
         let _ = try scalar_array_annotation(bytes, source.syntax, annotation)
-        throw unsupported(annotation.span)
+        throw unsupported_reason(annotation.span, CheckReason.UnsupportedArrayField)
     }
     if permits_aggregate && implicit_read && annotation.kind.is(NodeKind.TypeName),
         let present(NominalType.Interface(_)) = try annotation_nominal(sources, declarations, mounts, libraries, module_index, annotation) {
@@ -1462,7 +1518,7 @@ internal fn signature_type(read store: nylon_types.TypeStore, read sources: List
                 else { store.place(Pointee.Product(p), PointerAccess.Read) }
             },
             Pointee.Enumeration(e) => if let PointerAccess.Mut = access { store.enumeration_data(e) } else { store.place(Pointee.Enumeration(e), PointerAccess.Read) },
-            _ => { throw unsupported(annotation.span) }
+            _ => { throw unsupported_reason(annotation.span, CheckReason.UnsupportedBorrowedAlias) }
         }
     }
     if permits_aggregate && annotation.kind.is(NodeKind.TypeBorrow) && annotation.children.end - annotation.children.begin == 1u32 {
@@ -1481,7 +1537,7 @@ internal fn signature_type(read store: nylon_types.TypeStore, read sources: List
                 else { store.place(Pointee.Product(p), PointerAccess.Read) }
             },
             Pointee.Enumeration(e) => if let PointerAccess.Mut = access { store.enumeration_data(e) } else { store.place(Pointee.Enumeration(e), PointerAccess.Read) },
-            _ => { throw unsupported(annotation.span) }
+            _ => { throw unsupported_reason(annotation.span, CheckReason.UnsupportedBorrowPointee) }
         }
     }
     let target = try product_pointee(sources, declarations, mounts, libraries, module_index, none, annotation)
@@ -1496,17 +1552,20 @@ internal fn signature_type(read store: nylon_types.TypeStore, read sources: List
             if (!permits_aggregate && !c_layout) || (!c_layout && !layouts[id.module_index][id.index].value_eligible &&
                 !layouts[id.module_index][id.index].read_eligible &&
                 !(allow_owned && (owned_product_value(store, declarations, layouts, id) || layouts[id.module_index][id.index].layout.is_present()))) {
-                throw unsupported(annotation.span)
+                throw unsupported_reason(annotation.span, CheckReason.UnsupportedProductSignature)
             }
             store.product_data(id)
         },
         Pointee.Enumeration(id) => {
             let enumeration = read declarations[id.module_index].enumerations[id.index]
-            if !permits_aggregate || enumeration.variants.is_empty() ||
-                (!enumeration.copyable && !(allow_owned && (enumeration.value_eligible || enumeration.payload_layout.is_present()))) {
-                throw unsupported(annotation.span)
+            let data = store.enumeration_data(id)
+            if enumeration.variants.is_empty() ||
+                (!permits_aggregate && !store.is_c_value(data)) ||
+                (!enumeration.copyable && !(allow_owned && (enumeration.value_eligible || enumeration.payload_layout.is_present())) &&
+                    !store.is_c_value(data)) {
+                throw unsupported_reason(annotation.span, CheckReason.UnsupportedEnumerationSignature)
             }
-            store.enumeration_data(id)
+            data
         },
         other => store.pointee_value_type(other)
     }
@@ -1532,10 +1591,10 @@ internal fn receiver_borrow_product(read store: nylon_types.TypeStore, read sour
     read layouts: List<List<ProductState>>, read mounts: Map<List<u8>, usize>, read libraries: Map<List<u8>, usize>,
     owner: usize, product: ProductId?, inner: SyntaxNode): ProductId throws CheckError {
     let Pointee.Product(id) = try product_pointee(sources, declarations, mounts, libraries, owner, product, inner) else {
-        throw unsupported(inner.span)
+        throw unsupported_reason(inner.span, CheckReason.UnsupportedReceiverProduct)
     }
     let target = read layouts[id.module_index][id.index]
-    if target.layout.is_none() && !has_byte_tail(store, target) { throw unsupported(inner.span) }
+    if target.layout.is_none() && !has_byte_tail(store, target) { throw unsupported_reason(inner.span, CheckReason.UnsupportedReceiverProduct) }
     id
 }
 

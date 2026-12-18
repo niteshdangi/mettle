@@ -3,4 +3,4 @@ type Item { value: i32; mut fn set_item(value: i32) { self.value = value } }
 unsafe fn write_item(pointer: ptr<read Item>) {
     pointer.set_item(1)
 }
-fn main() {}
+fn main(): i32 { 0 }

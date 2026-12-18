@@ -1,7 +1,7 @@
 import alloc.hash_map.{ Map, Set }
 import alloc.vec.{ List }
 import nylon_syntax.{ NodeKind, SyntaxNode }
-import nylon_types.{ Pointee, ProductId, Scalar, ScalarArray, TypeIdentity }
+import nylon_types.{ EnumId, Pointee, ProductId, Scalar, ScalarArray, TypeIdentity }
 import nylon_types.TypeStore
 import super.super.super.declaration.declaration_syntax.scalar_array_annotation
 import super.super.super.{ Declarations, Enumeration, NominalType, ProductParameter, SourceModule, annotation_nominal, child, generic_type_argument, name, node, primitive_scalar, product_pointee, source_file }
@@ -40,20 +40,50 @@ fn pattern_product_identity(read store: nylon_types.TypeStore, read sources: Lis
     if let present(tid) = store.product_id_type(product) { present(TypeIdentity.Store(tid)) } else { none }
 }
 
+fn pattern_enum_identity(read store: nylon_types.TypeStore, read sources: List<SourceModule>,
+    read declarations: List<Declarations>, read mounts: List<Map<List<u8>, usize>>,
+    read libraries: Map<List<u8>, usize>, origin: EnumId,
+    take arguments: List<TypeIdentity>): TypeIdentity? {
+    let parameters = read declarations[origin.module_index].enumerations[origin.index].parameters
+    if arguments.len() > parameters.len() { return none }
+    var resolved = take arguments
+    while resolved.len() < parameters.len() {
+        let present(default) = parameters[resolved.len()].default_type else { return none }
+        let success(pt) = capture product_pointee(sources, declarations, mounts[sources[origin.module_index].package_index],
+            libraries, origin.module_index, none, default) else { return none }
+        let present(identity) = store.find_identity_named(pt) else { return none }
+        resolved.push(identity)
+    }
+    for owner in 0usize..declarations.len() {
+        for index in 0usize..declarations[owner].enumerations.len() {
+            let present(app) = declarations[owner].enumerations[index].application.as_view() else { continue }
+            if !app.origin.is(origin) || app.arguments.len() != resolved.len() { continue }
+            var same = true
+            for position in 0usize..resolved.len() {
+                if !app.arguments[position].id().same(resolved[position].id()) { same = false; break }
+            }
+            if same, let present(tid) = store.enumeration_id_type(EnumId(owner, index)) {
+                return present(TypeIdentity.Store(tid))
+            }
+        }
+    }
+    none
+}
+
 pub parent fn matches_pattern_default(read store: nylon_types.TypeStore, read sources: List<SourceModule>,
     read declarations: List<Declarations>, read mounts: List<Map<List<u8>, usize>>,
-    read libraries: Map<List<u8>, usize>, origin: ProductId, read parameter: ProductParameter,
+    read libraries: Map<List<u8>, usize>, origin_module: usize, read parameter: ProductParameter,
     actual: TypeIdentity, read substitutions: Map<List<u8>, TypeIdentity>): bool {
     let present(default) = parameter.default_type else { return false }
-    let source = source_file(sources, origin.module_index)
+    let source = source_file(sources, origin_module)
     let annotation = default
     if annotation.kind.is(NodeKind.TypeName) && annotation.children.end - annotation.children.begin == 1u32,
         let success(spelling) = capture name(source.bytes.as_slice(), source.syntax, node(source.syntax, child(source.syntax, annotation, 0u32))),
         let present(value) = substitutions.get(spelling) {
         return value.id().same(actual.id())
     }
-    let success(expected) = capture product_pointee(sources, declarations, mounts[sources[origin.module_index].package_index],
-        libraries, origin.module_index, none, annotation) else { return false }
+    let success(expected) = capture product_pointee(sources, declarations, mounts[sources[origin_module].package_index],
+        libraries, origin_module, none, annotation) else { return false }
     let present(found) = store.identity_pointee(actual) else { return false }
     interfaces.same_associated_type(found, expected)
 }
@@ -174,30 +204,54 @@ pub parent fn match_type_pattern(read store: nylon_types.TypeStore, read sources
         return false
     }
     if pattern.kind.is(NodeKind.TypeApply) && pattern.children.end - pattern.children.begin == 2u32 {
-        let present(Pointee.Product(actual_prod)) = store.identity_pointee(actual) else { return false }
-        let present(app) = declarations[actual_prod.module_index].products[actual_prod.index].application.as_view() else { return false }
         let head = node(parsed, child(parsed, pattern, 0u32))
         if !head.kind.is(NodeKind.TypeName) { return false }
-        let success(present(NominalType.Product(origin))) = capture annotation_nominal(sources, declarations,
+        let success(present(nominal)) = capture annotation_nominal(sources, declarations,
             module_mounts, libraries, ext_owner, head) else { return false }
-        if !app.origin.is(origin) { return false }
         let p_args = node(parsed, child(parsed, pattern, 1u32))
-        var arg_i = 0usize
-        for pos in p_args.children.begin..p_args.children.end {
-            let raw = node(parsed, parsed.children[pos as usize])
-            if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
-            let success(elem_pat) = capture generic_type_argument(parsed, parsed.children[pos as usize]) else { return false }
-            if arg_i >= app.arguments.len() { return false }
-            if !match_type_pattern(store, sources, declarations, mounts, libraries, ext_owner, param_names,
-                elem_pat, app.arguments[arg_i], mut substitutions, const_params, mut const_subs) { return false }
-            arg_i += 1usize
+        if let NominalType.Product(origin) = nominal,
+            let present(Pointee.Product(actual_prod)) = store.identity_pointee(actual),
+            let present(app) = declarations[actual_prod.module_index].products[actual_prod.index].application.as_view() {
+            if !app.origin.is(origin) { return false }
+            var arg_i = 0usize
+            for pos in p_args.children.begin..p_args.children.end {
+                let raw = node(parsed, parsed.children[pos as usize])
+                if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
+                let success(elem_pat) = capture generic_type_argument(parsed, parsed.children[pos as usize]) else { return false }
+                if arg_i >= app.arguments.len() { return false }
+                if !match_type_pattern(store, sources, declarations, mounts, libraries, ext_owner, param_names,
+                    elem_pat, app.arguments[arg_i], mut substitutions, const_params, mut const_subs) { return false }
+                arg_i += 1usize
+            }
+            let parameters = read declarations[origin.module_index].products[origin.index].parameters
+            for remaining in arg_i..app.arguments.len() {
+                if remaining >= parameters.len() || !matches_pattern_default(store, sources, declarations, mounts, libraries,
+                    origin.module_index, parameters[remaining], app.arguments[remaining], substitutions) { return false }
+            }
+            return true
         }
-        let parameters = read declarations[origin.module_index].products[origin.index].parameters
-        for remaining in arg_i..app.arguments.len() {
-            if remaining >= parameters.len() || !matches_pattern_default(store, sources, declarations, mounts, libraries,
-                origin, parameters[remaining], app.arguments[remaining], substitutions) { return false }
+        if let NominalType.Enumeration(origin) = nominal,
+            let present(Pointee.Enumeration(actual_enum)) = store.identity_pointee(actual),
+            let present(app) = declarations[actual_enum.module_index].enumerations[actual_enum.index].application.as_view() {
+            if !app.origin.is(origin) { return false }
+            var arg_i = 0usize
+            for pos in p_args.children.begin..p_args.children.end {
+                let raw = node(parsed, parsed.children[pos as usize])
+                if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
+                let success(elem_pat) = capture generic_type_argument(parsed, parsed.children[pos as usize]) else { return false }
+                if arg_i >= app.arguments.len() { return false }
+                if !match_type_pattern(store, sources, declarations, mounts, libraries, ext_owner, param_names,
+                    elem_pat, app.arguments[arg_i], mut substitutions, const_params, mut const_subs) { return false }
+                arg_i += 1usize
+            }
+            let parameters = read declarations[origin.module_index].enumerations[origin.index].parameters
+            for remaining in arg_i..app.arguments.len() {
+                if remaining >= parameters.len() || !matches_pattern_default(store, sources, declarations, mounts, libraries,
+                    origin.module_index, parameters[remaining], app.arguments[remaining], substitutions) { return false }
+            }
+            return true
         }
-        return true
+        return false
     }
     false
 }
@@ -223,7 +277,7 @@ fn resolve_pattern_identity(read store: nylon_types.TypeStore, read sources: Lis
     if annotation.kind.is(NodeKind.TypeApply) && annotation.children.end - annotation.children.begin == 2u32 {
         let head = node(parsed, child(parsed, annotation, 0u32))
         if head.kind.is(NodeKind.TypeName),
-            let success(present(NominalType.Product(origin))) = capture annotation_nominal(sources, declarations,
+            let success(present(nominal)) = capture annotation_nominal(sources, declarations,
                 module_mounts, libraries, ext_owner, head) {
             let args_node = node(parsed, child(parsed, annotation, 1u32))
             var resolved = List<TypeIdentity>()
@@ -236,9 +290,20 @@ fn resolve_pattern_identity(read store: nylon_types.TypeStore, read sources: Lis
                     ext_owner, substitutions, inner) else { ok = false; break }
                 resolved.push(id)
             }
-            if ok, let present(identity) = pattern_product_identity(store, sources, declarations, mounts, libraries,
-                origin, take resolved) {
-                return present(identity)
+            if ok {
+                match nominal {
+                    NominalType.Product(origin) => {
+                        if let present(identity) = pattern_product_identity(store, sources, declarations, mounts, libraries, origin, take resolved) {
+                            return present(identity)
+                        }
+                    },
+                    NominalType.Enumeration(origin) => {
+                        if let present(identity) = pattern_enum_identity(store, sources, declarations, mounts, libraries, origin, take resolved) {
+                            return present(identity)
+                        }
+                    },
+                    _ => {}
+                }
             }
         }
     }
@@ -250,6 +315,88 @@ fn resolve_pattern_identity(read store: nylon_types.TypeStore, read sources: Lis
             return present(TypeIdentity.Store(tid))
         }
         if let Pointee.Store(tid) = pt { return present(TypeIdentity.Store(tid)) }
+    }
+    none
+}
+
+internal fn pattern_projection_pointee(read store: nylon_types.TypeStore, read sources: List<SourceModule>,
+    read declarations: List<Declarations>, read mounts: List<Map<List<u8>, usize>>,
+    read libraries: Map<List<u8>, usize>, ext_owner: usize,
+    read substitutions: Map<List<u8>, TypeIdentity>, annotation: SyntaxNode): Pointee? {
+    let source = source_file(sources, ext_owner)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    let module_mounts = read mounts[sources[ext_owner].package_index]
+    let count = annotation.children.end - annotation.children.begin
+    var contract: interfaces.InterfaceId? = none
+    var supplied = List<Pointee>()
+    var base = annotation
+    var member = annotation
+    if annotation.kind.is(NodeKind.TypeProjection) && count == 3u32 {
+        base = node(parsed, child(parsed, annotation, 0u32))
+        let iface = node(parsed, child(parsed, annotation, 1u32))
+        let head = if iface.kind.is(NodeKind.TypeApply) { node(parsed, child(parsed, iface, 0u32)) } else { iface }
+        if !head.kind.is(NodeKind.TypeName) { return none }
+        let success(present(NominalType.Interface(found))) = capture annotation_nominal(sources, declarations,
+            module_mounts, libraries, ext_owner, head) else { return none }
+        contract = present(found)
+        member = node(parsed, child(parsed, annotation, 2u32))
+        if iface.kind.is(NodeKind.TypeApply) {
+            let arguments = node(parsed, child(parsed, iface, 1u32))
+            for position in arguments.children.begin..arguments.children.end {
+                let raw = node(parsed, parsed.children[position as usize])
+                if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
+                let success(argument) = capture generic_type_argument(parsed, parsed.children[position as usize]) else { return none }
+                let present(pointee) = resolve_pattern_pointee(store, sources, declarations, mounts, libraries,
+                    ext_owner, substitutions, Map<List<u8>, u64>(), argument) else { return none }
+                supplied.push(pointee)
+            }
+        }
+    } else if annotation.kind.is(NodeKind.TypeName) && count == 2u32 {
+        base = node(parsed, child(parsed, annotation, 0u32))
+        member = node(parsed, child(parsed, annotation, 1u32))
+    } else { return none }
+    let success(spelling) = take capture name(bytes, parsed, member) else { return none }
+    let subject: Pointee? = if base.kind.is(NodeKind.TypeName) && base.children.end - base.children.begin == 1u32 {
+        let success(base_name) = take capture name(bytes, parsed, node(parsed, child(parsed, base, 0u32))) else { return none }
+        if let present(found) = substitutions.get(base_name) { store.identity_pointee(*found) }
+        else if let success(pt) = capture product_pointee(sources, declarations, module_mounts, libraries, ext_owner, none, base) { present(pt) }
+        else { none }
+    } else if base.kind.is(NodeKind.Name) {
+        let success(base_name) = take capture name(bytes, parsed, base) else { return none }
+        let present(found) = substitutions.get(base_name) else { return none }
+        store.identity_pointee(*found)
+    } else if base.kind.is(NodeKind.TypeProjection) || base.kind.is(NodeKind.TypeName) && base.children.end - base.children.begin == 2u32 {
+        pattern_projection_pointee(store, sources, declarations, mounts, libraries, ext_owner, substitutions, base)
+    } else if base.kind.is(NodeKind.TypeApply) {
+        if let present(identity) = resolve_pattern_identity(store, sources, declarations, mounts, libraries, ext_owner, substitutions, base) {
+            store.identity_pointee(identity)
+        } else { none }
+    } else { none }
+    let present(pt) = subject else { return none }
+    let target = match pt {
+        Pointee.Product(p) => interfaces.Target.Product(p),
+        Pointee.Enumeration(e) => interfaces.Target.Enumeration(e),
+        Pointee.Scalar(s) => interfaces.Target.Scalar(s),
+        _ => { return none }
+    }
+    if let present(id) = contract {
+        let table = read declarations[id.module_index].interfaces
+        let success(slot) = capture table.associated_index(id.index, spelling, member.span) else { return none }
+        let present(instance) = table.find_instance(id.index, target, take supplied) else { return none }
+        if table.deferred_associated_type(instance, slot).is_present() ||
+            table.deferred_associated_default(instance, slot).is_present() { return none }
+        return present(table.associated_type(instance, slot))
+    }
+    for owner in 0usize..declarations.len() {
+        let table = read declarations[owner].interfaces
+        for index in 0usize..table.declaration_count() {
+            let success(slot) = capture table.associated_index(index, spelling, member.span) else { continue }
+            let success(instance) = capture table.erasure_instance(index, target, annotation.span) else { continue }
+            if table.deferred_associated_type(instance, slot).is_present() ||
+                table.deferred_associated_default(instance, slot).is_present() { continue }
+            return present(table.associated_type(instance, slot))
+        }
     }
     none
 }
@@ -267,6 +414,13 @@ pub parent fn resolve_pattern_pointee(read store: nylon_types.TypeStore, read so
     while annotation.kind.is(NodeKind.TypeGroup) && annotation.children.begin < annotation.children.end {
         annotation = node(parsed, child(parsed, annotation, 0u32))
     }
+    if annotation.kind.is(NodeKind.TypeProjection) {
+        return pattern_projection_pointee(store, sources, declarations, mounts, libraries,
+            ext_owner, substitutions, annotation)
+    }
+    if annotation.kind.is(NodeKind.TypeName) && annotation.children.end - annotation.children.begin == 2u32,
+        let present(pt) = pattern_projection_pointee(store, sources, declarations, mounts, libraries,
+            ext_owner, substitutions, annotation) { return present(pt) }
     if annotation.kind.is(NodeKind.TypeName) && annotation.children.end - annotation.children.begin == 1u32 {
         if let success(sp) = take capture name(bytes, parsed, node(parsed, child(parsed, annotation, 0u32))),
             let present(found) = substitutions.get(sp) {
@@ -309,24 +463,9 @@ pub parent fn resolve_pattern_pointee(read store: nylon_types.TypeStore, read so
     }
     if annotation.kind.is(NodeKind.TypeApply) && annotation.children.end - annotation.children.begin == 2u32 {
         let head = node(parsed, child(parsed, annotation, 0u32))
-        if head.kind.is(NodeKind.TypeName),
-            let success(present(NominalType.Product(origin))) = capture annotation_nominal(sources, declarations,
-                module_mounts, libraries, ext_owner, head) {
-            let args_node = node(parsed, child(parsed, annotation, 1u32))
-            var resolved = List<TypeIdentity>()
-            var ok = true
-            for pos in args_node.children.begin..args_node.children.end {
-                let raw = node(parsed, parsed.children[pos as usize])
-                if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
-                let success(inner) = capture generic_type_argument(parsed, parsed.children[pos as usize]) else { ok = false; break }
-                let present(id) = resolve_pattern_identity(store, sources, declarations, mounts, libraries,
-                    ext_owner, substitutions, inner) else { ok = false; break }
-                resolved.push(id)
-            }
-            if ok, let present(identity) = pattern_product_identity(store, sources, declarations, mounts, libraries,
-                origin, take resolved) {
-                return store.identity_pointee(identity)
-            }
+        if head.kind.is(NodeKind.TypeName), let present(identity) = resolve_pattern_identity(store, sources, declarations,
+            mounts, libraries, ext_owner, substitutions, annotation) {
+            return store.identity_pointee(identity)
         }
     }
     if let success(pt) = capture product_pointee(sources, declarations, module_mounts, libraries, ext_owner, none, annotation) {

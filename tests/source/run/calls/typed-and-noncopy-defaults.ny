@@ -26,6 +26,10 @@ fn failed_product(value: Value = try get_product(0)): i32 throws Error { value.n
 
 fn earlier(value: Value, other: Value = value): i32 { other.number }
 
+fn generic_earlier<T>(value: i32, other: i32 = value): i32 { other }
+
+fn generic_earlier_product<T>(value: Value, other: Value = value): i32 { other.number }
+
 fn named(first: i32 = try get(7), second: i32 = 42): i32 throws Error { first + second }
 
 fn main(): i32 {
@@ -37,6 +41,7 @@ fn main(): i32 {
     let named_result = capture named(second: 42)
     match take result {
         success(value) => if value == 42 && product() == 42 && earlier(Value(42)) == 42 &&
+            generic_earlier<i32>(42) == 42 && generic_earlier_product<i32>(Value(42)) == 42 &&
             match take generic { success(number) => number == 42, failure(_) => false } &&
             match take failed { success(_) => false, failure(Error.Missing) => true } &&
             match take owned { success(number) => number == 42, failure(_) => false } &&

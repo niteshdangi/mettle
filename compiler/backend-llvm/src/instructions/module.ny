@@ -2,7 +2,7 @@ import alloc.string.{ String, new }
 import nylon_foundation.Span
 import nylon_ir.{ Arithmetic, Bitwise, Block, Comparison, ExtOp, Function, FunctionId, Operation, Program, Shift, enumeration, product }
 import nylon_types.{ DataType, EnumId, PointerAccess, Scalar }
-import super.{ CallerArguments, EmitError, OverflowChecks, Value, append_arithmetic, append_array_copy, append_assembly, append_assembly_type, append_compare, append_data_type, append_enum_type, append_format, append_guard, append_variant_type, append_identity_symbol, append_operands, append_product_to_fat_ptr, append_product_type, append_result_type, append_shift, append_value, array_byte_size, atomic_scalar_bits, check_product_to_fat_ptr, data_scalar, is_llvm_fat_ptr_slot, is_llvm_fat_ptr_type, is_llvm_ptr_slot, is_llvm_ptr_type, is_unit_type, llvm_float_name, llvm_type, lookup_function, needs_place_deref, needs_place_spill, require_product_field_type, returns_construction, slot_data_type, storage_type, store_array_count, underlying_place_value, value_at }
+import super.{ CallerArguments, EmitError, OverflowChecks, Value, append_arithmetic, append_array_copy, append_assembly, append_assembly_type, append_compare, append_data_type, append_enum_type, append_format, append_guard, append_variant_type, append_identity_symbol, append_operands, append_product_to_fat_ptr, append_product_type, append_result_type, append_shift, append_value, array_byte_size, atomic_scalar_bits, check_product_to_fat_ptr, data_scalar, enum_scalar_storage, enum_tag, is_llvm_fat_ptr_slot, is_llvm_fat_ptr_type, is_llvm_ptr_slot, is_llvm_ptr_type, is_unit_type, llvm_float_name, llvm_type, lookup_function, needs_place_deref, needs_place_spill, require_product_field_type, returns_construction, slot_data_type, storage_type, store_array_count, underlying_place_value, value_at }
 import super.calls.{ append_array_stores, append_call, append_erased_call, append_indirect_call }
 import super.cleanup.{ append_root_drop, variadic_cursor_root }
 
@@ -11,6 +11,7 @@ import operation_emitters.{ emit_atomic_compare_exchange, emit_cast, emit_constr
 import nylon_types.{ ProductId }
 import super.{ append_hex_u64, is_bool_type, store_scalar }
 import super.cleanup.{ append_drop_address }
+import super.sanitizer
 
 
 fn append_ext_op(mut out: String, read program: Program, read function: Function, read block: Block, block_id: usize,
@@ -24,16 +25,13 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
         let present(item) = enumeration(program, id) else { throw EmitError.InvalidIr(span) }
         let value = value_at(program, block, block_id, base, op.a)
         let deref = is_llvm_ptr_slot(program, function, block, op.a)
-        var width = 32u32
-        if item.variants.is_empty() {
-            let present(tag) = item.representation.tag() else { throw EmitError.InvalidIr(span) }
-            width = tag.integer_width()
-        }
+        let present(tag) = item.representation.tag() else { throw EmitError.InvalidIr(span) }
+        let width = tag.integer_width()
         if deref {
             append_format(mut out, f"  %enum.ord.{index} = load i{width}, ptr ")
             append_value(mut out, value)
             out.push('\n')
-        } else if item.variants.is_empty() {
+        } else if enum_scalar_storage(program, id) {
             append_format(mut out, f"  %enum.ord.{index} = add i{width} 0, ")
             append_value(mut out, value)
             out.push('\n')
@@ -120,13 +118,26 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
         }
         return
     }
+    if k == 91u8 {
+        let operation = if op.flags == 1u8 { "store" } else if op.flags == 2u8 { "swap" } else if op.flags == 3u8 { "and" } else if op.flags == 4u8 { "or" } else { "xor" }
+        if op.flags == 1u8 { out.push_str("  call void ") }
+        else { append_format(mut out, f"  %v{index} = call ptr ") }
+        append_format(mut out, f"@nylon.atomic.pointer.{operation}(ptr ")
+        append_value(mut out, value_at(program, block, block_id, base, op.a))
+        if op.flags <= 2u8 { out.push_str(", ptr ") } else { out.push_str(", i64 ") }
+        append_value(mut out, value_at(program, block, block_id, base, op.b))
+        out.push_str(", i32 ")
+        append_value(mut out, value_at(program, block, block_id, base, op.c))
+        out.push_str(")\n")
+        return
+    }
     if k == 26u8 {
         let cell_val = value_at(program, block, block_id, base, op.a)
         append_format(mut out, f"  %optcell.tag.{index} = load i32, ptr ")
         append_value(mut out, cell_val)
         append_format(mut out, f"\n  %optcell.ok.{index} = icmp eq i32 %optcell.tag.{index}, 1\n  %optcell.ptr.{index} = getelementptr {{ i32, ")
         if op.flags == 1u8 {
-            append_enum_type(mut out, EnumId(op.b, op.c))
+            append_data_type(mut out, program, program.types.enumeration_data(EnumId(op.b, op.c)))
         } else {
             append_product_type(mut out, ProductId(op.b, op.c))
         }
@@ -696,6 +707,7 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
             let res_ty = op.decode_type()
             let ovf_sc = if let present(pid) = program.types.product_of(res_ty) {
                 let present(prod) = nylon_ir.nominal_product(program, pid) else { throw EmitError.InvalidIr(span) }
+                if prod.fields.is_empty() { throw EmitError.InvalidIr(span) }
                 let present(sc) = data_scalar(prod.fields[0usize]) else { throw EmitError.InvalidIr(span) }
                 sc
             } else {
@@ -804,6 +816,36 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
             else { append_value(mut out, value_at(program, block, block_id, base, op.b)) }
             append_format(mut out, f", ptr %sfield{index}\n")
         }
+        return
+    }
+    if k == 56u8 {
+        let prod_id = ProductId(op.mod_idx, op.type_idx)
+        let field_ty = try require_product_field_type(program, prod_id, op.c, span)
+        let present(payload) = program.types.optional_payload_of(field_ty) else { throw EmitError.InvalidIr(span) }
+        if op.b >= function.owned.len() { throw EmitError.InvalidIr(span) }
+        let root_ty = function.owned[op.b].value_type
+        append_format(mut out, f"  %sfield{index} = getelementptr ")
+        append_product_type(mut out, prod_id)
+        out.push_str(", ptr ")
+        append_value(mut out, value_at(program, block, block_id, base, op.a))
+        append_format(mut out, f", i32 0, i32 {op.c}\n  %sfield.live.{index} = load i1, ptr %live{op.b}\n")
+        append_format(mut out, f"  store i1 false, ptr %live{op.b}\n  br i1 %sfield.live.{index}, label %sfield.save.{index}, label %sfield.empty.{index}\nsfield.save.{index}:\n")
+        if root_ty.is(field_ty) {
+            append_format(mut out, f"  %sfield.value.{index} = load ")
+            append_data_type(mut out, program, root_ty)
+            append_format(mut out, f", ptr %root{op.b}\n  store ")
+            append_data_type(mut out, program, field_ty)
+            append_format(mut out, f" %sfield.value.{index}, ptr %sfield{index}\n")
+        } else {
+            append_format(mut out, f"  %sfield.payload.{index} = getelementptr ")
+            append_data_type(mut out, program, field_ty)
+            append_format(mut out, f", ptr %sfield{index}, i32 0, i32 1\n  %sfield.value.{index} = load ")
+            append_data_type(mut out, program, root_ty)
+            append_format(mut out, f", ptr %root{op.b}\n  store ")
+            append_data_type(mut out, program, program.types.copy_value_type(payload))
+            append_format(mut out, f" %sfield.value.{index}, ptr %sfield.payload.{index}\n  store i32 1, ptr %sfield{index}\n")
+        }
+        append_format(mut out, f"  br label %sfield.done.{index}\nsfield.empty.{index}:\n  store i32 0, ptr %sfield{index}\n  br label %sfield.done.{index}\nsfield.done.{index}:\n")
         return
     }
     if k == 22u8 {
@@ -950,7 +992,7 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
 
 pub parent fn append_instructions<region r>(mut out: String, mut allocas: String, read program: Program, function: FunctionId, read signature: Function,
     read block: Block, block_id: usize, base: usize, checks: OverflowChecks,
-    mut callers: CallerArguments<region r>): Unit throws EmitError {
+    mut callers: CallerArguments<region r>, sanitize: bool = false): Unit throws EmitError {
     let result = signature.result
     let tracking = signature.track_caller
     for offset in 0usize..block.instructions.len() {
@@ -960,14 +1002,17 @@ pub parent fn append_instructions<region r>(mut out: String, mut allocas: String
             Operation.Integer(_, _) | Operation.Boolean(_) | Operation.Unit | Operation.Parameter(_) => {},
             Operation.EnumVariant(id, ordinal) => {
                 let present(item) = enumeration(program, id) else { throw EmitError.InvalidIr(instruction.span) }
-                if item.variants.is_empty() {
+                if enum_scalar_storage(program, id) {
                     let present(tag) = item.representation.tag() else { throw EmitError.InvalidIr(instruction.span) }
                     let tag_ty = llvm_type(tag)
-                    append_format(mut out, f"  %v{index} = add {tag_ty} 0, {ordinal}\n")
+                    let bits = if item.variants.is_empty() { ordinal } else { program.types.enum_discriminant(id, ordinal as usize) }
+                    append_format(mut out, f"  %v{index} = add {tag_ty} 0, {bits}\n")
                 } else {
+                    let tag = llvm_type(enum_tag(program, id))
+                    let bits = program.types.enum_discriminant(id, ordinal as usize)
                     append_format(mut out, f"  %v{index} = insertvalue ")
                     append_enum_type(mut out, id)
-                    append_format(mut out, f" zeroinitializer, i32 {ordinal}, 0\n")
+                    append_format(mut out, f" zeroinitializer, {tag} {bits}, 0\n")
                 }
             },
             Operation.StaticAddress(_) | Operation.AtomicOrder(_) | Operation.ProjectOptionalCell(_) => {},
@@ -1451,6 +1496,13 @@ pub parent fn append_instructions<region r>(mut out: String, mut allocas: String
             Operation.SliceIndex(operand, subscript, scalar, element, writable) => { try emit_slice_index(mut out, mut allocas, program, signature, block, block_id, base, offset, operand, subscript, scalar, element, writable) },
             Operation.SliceRange(operand, lower, upper, inclusive, element) => { try emit_slice_range(mut out, mut allocas, program, signature, block, block_id, base, offset, operand, lower, upper, inclusive, element) },
             Operation.Arithmetic(operation, scalar, left, right) => {
+                if sanitize && scalar.integer_width() != 0u32 {
+                    match operation {
+                        Arithmetic.Divide | Arithmetic.Remainder => sanitizer.division(mut out, mut allocas, function, index, scalar,
+                            value_at(program, block, block_id, base, left), value_at(program, block, block_id, base, right)),
+                        _ => {}
+                    }
+                }
                 append_arithmetic(mut out, index, operation, scalar,
                     value_at(program, block, block_id, base, left), value_at(program, block, block_id, base, right), checks)
             },
@@ -1509,6 +1561,10 @@ pub parent fn append_instructions<region r>(mut out: String, mut allocas: String
                 out.push_str("\n")
             },
             Operation.Shift(shift, scalar, count, left, right) => {
+                if sanitize, let OverflowChecks.On = checks, scalar.integer_width() != 0u32, count.integer_width() != 0u32 {
+                    sanitizer.shift(mut out, mut allocas, function, index, scalar, count,
+                        value_at(program, block, block_id, base, left), value_at(program, block, block_id, base, right))
+                }
                 append_shift(mut out, index, shift, scalar, count,
                     value_at(program, block, block_id, base, left), value_at(program, block, block_id, base, right), checks)
             },
@@ -1598,7 +1654,7 @@ pub parent fn append_instructions<region r>(mut out: String, mut allocas: String
                 let present(item) = enumeration(program, id) else { throw EmitError.InvalidIr(instruction.span) }
                 let value = value_at(program, block, block_id, base, operand)
                 let deref = is_llvm_ptr_slot(program, signature, block, operand)
-                if item.variants.is_empty() {
+                if enum_scalar_storage(program, id) {
                     let present(tag_sc) = item.representation.tag() else { throw EmitError.InvalidIr(instruction.span) }
                     if deref {
                         let tag_ty = llvm_type(tag_sc)
@@ -1609,8 +1665,9 @@ pub parent fn append_instructions<region r>(mut out: String, mut allocas: String
                         append_compare(mut out, index, Comparison.Equal, tag_sc, value, Value.Integer(bits))
                     }
                 } else {
+                    let tag = llvm_type(enum_tag(program, id))
                     if deref {
-                        append_format(mut out, f"  %enum.tag.{index} = load i32, ptr ")
+                        append_format(mut out, f"  %enum.tag.{index} = load {tag}, ptr ")
                         append_value(mut out, value)
                         out.push('\n')
                     } else {
@@ -1620,7 +1677,7 @@ pub parent fn append_instructions<region r>(mut out: String, mut allocas: String
                         append_value(mut out, value)
                         out.push_str(", 0\n")
                     }
-                    append_format(mut out, f"  %v{index} = icmp eq i32 %enum.tag.{index}, {bits}\n")
+                    append_format(mut out, f"  %v{index} = icmp eq {tag} %enum.tag.{index}, {bits}\n")
                 }
             },
             Operation.ConstructVariant(id, ordinal, arguments) => { try emit_construct_variant(mut out, mut allocas, program, function, signature, block, block_id, base, offset, id, ordinal, arguments) },

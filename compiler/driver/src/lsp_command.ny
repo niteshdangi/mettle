@@ -121,7 +121,7 @@ fn lsp_check_message(read loaded: PackageSources, error: CheckError, read detail
         describe_name(source_file(loaded.sources, index), error, mut description)
         if !description.is_empty() { return take description }
     }
-    from_text(error.message)
+    from_text(error.message())
 }
 
 // Replaces the body of the imported function holding `span` with `loop {}`, keeping every
@@ -281,7 +281,7 @@ fn lsp_document_diagnostics(read canonical_path: path.Path, read bytes: [u8], re
             success(items) => take items,
             failure(error) => {
                 if first {
-                    push_lsp_issue(mut diagnostics, bytes, error.span, check_phase_name(error.phase), error.message)
+                    push_lsp_issue(mut diagnostics, bytes, error.span, check_phase_name(error.phase), error.message())
                     return (take diagnostics, take extra, take dep_uris, false)
                 }
                 break
@@ -289,7 +289,7 @@ fn lsp_document_diagnostics(read canonical_path: path.Path, read bytes: [u8], re
         }
         let canonical = canonical_path.to_path_buf()
         let module_source = SourceModule(present(SourceFile(bytes.to_vec(), take syntax, List<(u32, usize)>())),
-            0usize, Map<List<u8>, ModuleLink>(), 0usize, none, take items)
+            0usize, Map<List<u8>, ModuleLink>(), 0usize, none, take items, 0u8)
         let expansion = MacroSource(List<u8>(), List<Origin>())
         let present(loaded) = take try load_standalone_modules_with_overrides(take canonical, take module_source, take expansion,
             features, library_dir, true, local_overrides, false, true) else {

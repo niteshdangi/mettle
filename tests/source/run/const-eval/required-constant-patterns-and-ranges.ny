@@ -14,7 +14,7 @@ const fn range_iterations(): i32 {
     for n in 255u8..=255u8 { result += n as i32 }
     for n in 0u8..=0u8 { result += 1 }
     for n in b"abc" { result += n as i32 }
-    for n in 0u8..3u8 { if n == 1u8 { continue } result += 1 }
+    for n in 0u8..3u8 { if n == 1u8 { continue }; result += 1 }
     for _ in 0u128..3 { result += 1 }
     for _ in '\u{d7ff}'..='\u{e000}' { result += 1 }
     for _ in '\u{d7ff}'..'\u{e000}' { result += 1 }

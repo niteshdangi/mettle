@@ -31,18 +31,20 @@ Package manifests declare direct dependencies. The graph is acyclic. The driver 
 The native driver’s `host_tools` module plans build scripts and procedural
 macros from the resolved package graph. It preserves dependency-first script
 order, keeps host dependency aliases separate from target dependencies, and
-derives work directories and host-program paths without invoking a process.
-It also parses build-script stdout, parses macro stdout, and encodes API 1.0
-macro requests. The parsers preserve directive order, reject malformed lines,
-and do not execute or mount anything. Generated module paths are lexically
-normalized relative to the script’s output directory; filesystem and symlink
-containment, module collisions and reproducibility records remain runner
-responsibilities.
+derives work directories and host-program paths. The current-host driver
+compiles these programs as executable host sources, runs scripts in their
+package directories, parses stdout, and mounts generated modules and script
+features before target source discovery. It compiles procedural macro programs
+before expansion and sends API 1.0 requests on stdin; explicit macro errors
+are reported at the invocation. The parsers preserve directive order and
+reject malformed lines. Generated module paths are lexically normalized and
+checked against the canonical output directory.
 
-Native package loading still rejects graphs with build scripts or procedural
-macros. The remaining work is to compile and run these programs for the current
-host, apply script results to the source graph, and connect macro requests and
-responses to expansion. Cross-target host tools are outside this scope. The
+The native runner currently reruns host tools on each invocation; it does not
+yet persist reproducibility records or use declared inputs for reuse. Host
+programs are compiled for the current Linux x86-64 host only; cross-target
+host-tool execution is outside this scope. Script `link-lib` declarations
+are forwarded to native executable and shared-library links. The
 [build-script](../reference/build.md) and [macro](../reference/macros.md)
 contracts remain the behavior to match.
 
@@ -87,7 +89,9 @@ Resolve nominal defaults in declaration order. Substitute earlier parameters thr
 
 The evaluator memoizes checked product constants. A field projection can supply a scalar constant or an array length. Runtime uses materialize the product through a checked initializer. See [constant evaluation](../reference/constants.md).
 
-Fixed array literals with concrete nominal product elements infer a fixed array value when no slice is expected. An explicitly expected array retains its element identity and length; a contextual slice remains a view. Native lowering preserves that stored type and indexes it through a length-bearing view. This does not extend to generic or region-dependent elements.
+Fixed array literals with concrete nominal product elements infer a fixed array value when no slice is expected. An explicitly expected array retains its element identity and length; a contextual slice remains a view. Native lowering preserves that stored type and indexes it through a length-bearing view. Generic array-bearing products and returned read array views can use concrete element types at specialization; generic or region-dependent element inference is not implied.
+
+Regional products may be stored in ordinary products, effect payloads and fixed arrays; they may also be stored in generic wrappers and enum variants. An array of a regional product can itself be an effect payload, and a generic enum application can be a specialized result carrier. These forms preserve the declared region relationships (including `static`); a `Copy` wrapper does not make a non-`Copy` array element copyable.
 
 Each `T?` has a presence tag. For `a ?? b`, check `b` against the payload type but evaluate it only when `a` is absent. Taking an owned payload moves it out of the optional. For `a?.member`, skip the access if an outer or inner base is absent. Preserve a nested optional field’s own tag. A read-only payload permits copying a field but forbids moving an owned field out of it.
 
@@ -104,6 +108,28 @@ retain their value representation. A copied variadic cursor is mutable only
 when bound with `var`; `copy` itself only reads the original cursor.
 Inline assembly without outputs is valid when it is not `pure`; a
 `noreturn` assembly ends its control-flow path.
+
+These are hosted Linux x86-64 baseline conformance claims, not a second-target
+ABI contract. Global assembly, naked assembly, and lowering `const`/`sym`
+assembly operands are separate follow-on work; recognizing those forms in the
+frontend does not establish backend emission or runtime behavior. Keep their
+validation separate from ordinary inline assembly and the C aggregate callback
+fixtures. Source checking alone does not establish runtime ABI conformance.
+
+Linux AArch64 (`aarch64-unknown-linux-gnu`) is selectable for native LLVM IR,
+objects, archives and links. Its target facts use 64-bit, 8-byte-aligned pointers,
+the AAPCS64 variadic cursor and the GNU C++ exception personality. C aggregates
+above 16 bytes are indirect except for up to four identical floating-point or
+64/128-bit vector members on AArch64; x86-64 keeps the indirect boundary. Ordinary inline
+assembly uses AArch64 general and SIMD register constraints and explicit `x0`–
+`x30`/`w0`–`w30` and `v0`–`v31` aliases; it does not accept Intel/AT&T dialect
+selection or x86 flags. `--target` on `check` also accepts the Apple ARM64
+check-only configuration for package host/target isolation; it does not promise
+native emission for Apple. Cross-target runtime links require a separately built
+target archive in `NYLON_RUNTIME_AARCH64`; `NYLON_SYSROOT_AARCH64` optionally
+selects its sysroot. The hosted archive is never reused for cross-target links.
+Cross-target `run` and `bench` are rejected; target execution requires an
+explicit external runner and is not implied by successful object emission.
 
 ## Incremental compilation
 

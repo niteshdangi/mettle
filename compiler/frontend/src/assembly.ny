@@ -44,7 +44,9 @@ extend RegisterClass {
         match self.to_assembly_register() {
             AssemblyRegister.General => if modifier == b'l' || modifier == b'c' { b'b' } else if modifier == b'x' { b'w' }
                 else if modifier == b'r' { b'q' } else { modifier },
-            AssemblyRegister.Vector => if modifier == b'x' { b'x' } else { 0u8 }
+            AssemblyRegister.Vector => if modifier == b'b' || modifier == b'h' || modifier == b's' || modifier == b'd' ||
+                modifier == b'q' || modifier == b'v' || modifier == b'w' || modifier == b'x' { modifier } else { 0u8 },
+            _ => modifier
         }
     }
 
@@ -53,8 +55,17 @@ extend RegisterClass {
         match self {
             RegisterClass.GeneralByte => width == 8u32 || scalar.is(Scalar.Bool),
             RegisterClass.General | RegisterClass.GeneralAbcd =>
-                (width >= 8u32 && width <= 64u32) || scalar.is(Scalar.Char) || scalar.is(Scalar.Bool) || scalar.is_float(),
+                (width >= 16u32 && width <= 64u32) || scalar.is(Scalar.Char) || scalar.is(Scalar.Bool) || scalar.is_float(),
             _ => (width >= 8u32 && width <= 128u32) || scalar.is(Scalar.Char) || scalar.is(Scalar.Bool) || scalar.is_float()
+        }
+    }
+
+    pub fn discard_scalar(): Scalar? {
+        match self {
+            RegisterClass.General | RegisterClass.GeneralAbcd => present(Scalar.I64),
+            RegisterClass.GeneralByte => present(Scalar.I8),
+            RegisterClass.Xmm => present(Scalar.I128),
+            _ => none
         }
     }
 }
@@ -76,8 +87,8 @@ pub type Assembly {
     pub clobber_abis: List<Span>
 }
 
-copy enum TemplateKind { Input(usize, RegisterClass), Output(usize, RegisterClass), Const, Sym }
-copy type TemplateOperand { kind: TemplateKind; ordinal: usize }
+copy enum TemplateKind { Input(usize, RegisterClass), Output(usize, RegisterClass), Discard, Const, Sym }
+copy type TemplateOperand { kind: TemplateKind; ordinal: usize; explicit: bool }
 
 fn text(read bytes: [u8], span: Span): read [u8] from bytes {
     read bytes[span.begin as usize..span.end as usize]
@@ -147,6 +158,19 @@ fn explicit_register_class(read reg: [u8], span: Span): RegisterClass throws Che
     RegisterClass.General
 }
 
+fn malformed_x86_register(read reg: [u8]): bool {
+    let reg = read reg[..]
+    if starts_with(reg, b"xmm") || starts_with(reg, b"ymm") || starts_with(reg, b"zmm") ||
+        starts_with(reg, b"mm") || starts_with(reg, b"tmm") || starts_with(reg, b"st") {
+        return true
+    }
+    if reg.len() >= 2usize && (reg[0usize] == b'r' || reg[0usize] == b'k') &&
+        reg[1usize] >= b'0' && reg[1usize] <= b'9' {
+        return true
+    }
+    false
+}
+
 fn is_decimal_digits(read bytes: [u8]): bool {
     if bytes.is_empty() { return false }
     for byte in bytes {
@@ -168,7 +192,8 @@ fn parse_decimal(read bytes: [u8]): usize? {
 }
 
 fn operand_template(read bytes: [u8], read names: Map<List<u8>, TemplateOperand>, read positional: List<TemplateOperand>,
-    mut next_positional: usize, mut used: List<bool>, mut pieces: List<AssemblyPiece>, raw: bool, span: Span): usize throws CheckError {
+    mut next_positional: usize, mut used: List<bool>, mut pieces: List<AssemblyPiece>, raw: bool, span: Span,
+    target: nylon_types.target.Target): usize throws CheckError {
     var position = 0usize
     while position < bytes.len() {
         let byte = bytes[position]
@@ -221,18 +246,26 @@ fn operand_template(read bytes: [u8], read names: Map<List<u8>, TemplateOperand>
                 position += 1usize
                 let index = operand.ordinal
                 used[index] = true
+                if operand.explicit && !target.is_aarch64() {
+                    throw CheckError(CheckPhase.Assembly, span, "explicit assembly registers cannot appear in template placeholders")
+                }
                 match operand.kind {
                     TemplateKind.Input(input_idx, reg) => {
-                        if !reg.accepts_modifier(modifier) {
+                        let accepted = if target.is_aarch64() { aarch64_modifier(reg, modifier) } else { reg.accepts_modifier(modifier) }
+                        if !accepted {
                             throw CheckError(CheckPhase.Assembly, span, "unsupported native assembly register modifier")
                         }
-                        pieces.push(AssemblyPiece.Operand(AssemblyOperand.Input(input_idx), reg.to_piece_modifier(modifier)))
+                        pieces.push(AssemblyPiece.Operand(AssemblyOperand.Input(input_idx), if target.is_aarch64() { modifier } else { reg.to_piece_modifier(modifier) }))
                     },
                     TemplateKind.Output(output_idx, reg) => {
-                        if !reg.accepts_modifier(modifier) {
+                        let accepted = if target.is_aarch64() { aarch64_modifier(reg, modifier) } else { reg.accepts_modifier(modifier) }
+                        if !accepted {
                             throw CheckError(CheckPhase.Assembly, span, "unsupported native assembly register modifier")
                         }
-                        pieces.push(AssemblyPiece.Operand(AssemblyOperand.Output(output_idx), reg.to_piece_modifier(modifier)))
+                        pieces.push(AssemblyPiece.Operand(AssemblyOperand.Output(output_idx), if target.is_aarch64() { modifier } else { reg.to_piece_modifier(modifier) }))
+                    },
+                    TemplateKind.Discard => {
+                        throw CheckError(CheckPhase.Assembly, span, "discarded assembly register class is unsupported")
                     },
                     TemplateKind.Const | TemplateKind.Sym => {
                         if modifier != 0u8 {
@@ -246,6 +279,13 @@ fn operand_template(read bytes: [u8], read names: Map<List<u8>, TemplateOperand>
         pieces.push(AssemblyPiece.Byte(byte))
     }
     next_positional
+}
+
+fn aarch64_modifier(reg: RegisterClass, modifier: u8): bool {
+    if modifier == 0u8 { return true }
+    if reg.to_assembly_register().is_vector() {
+        modifier == b'b' || modifier == b'h' || modifier == b's' || modifier == b'd' || modifier == b'q' || modifier == b'v'
+    } else { modifier == b'w' || modifier == b'x' }
 }
 
 fn parse_options(read bytes: [u8], read parsed: Parsed, part: SyntaxNode, mut options: AssemblyOptions,
@@ -295,8 +335,7 @@ fn parse_options(read bytes: [u8], read parsed: Parsed, part: SyntaxNode, mut op
 
 fn valid_clobber_abi(read abi: [u8]): bool {
     let abi = read abi[..]
-    abi == b"C" || abi == b"sysv64" || abi == b"win64" || abi == b"efiapi" ||
-        abi == b"aapcs" || abi == b"stdcall" || abi == b"fastcall" || abi == b"system"
+    abi == b"C" || abi == b"sysv64" || abi == b"system"
 }
 
 // The x86-64 register an explicit name occupies: general registers 0..16 (rax rbx rcx rdx rsi rdi rbp rsp r8..r15),
@@ -340,6 +379,18 @@ fn canonical_register(read reg: [u8]): u32? {
         return present(500u32 + (reg[3usize] - b'0') as u32)
     }
     none
+}
+
+fn aarch64_register(read reg: [u8]): (u32, bool)? {
+    if reg.len() < 2usize || reg.len() > 3usize { return none }
+    let kind = reg[0usize]
+    if kind != b'x' && kind != b'w' && kind != b'v' && kind != b'b' && kind != b'h' &&
+        kind != b's' && kind != b'd' && kind != b'q' { return none }
+    let present(number) = parse_decimal(read reg[1usize..]) else { return none }
+    let vector = kind == b'v' || kind == b'b' || kind == b'h' || kind == b's' || kind == b'd' || kind == b'q'
+    if number > if vector { 31usize } else { 30usize } { return none }
+    if number == 0usize && reg.len() != 2usize { return none }
+    present((number as u32, vector))
 }
 
 copy type RegisterRequest { class: RegisterClass; register: u32?; input: bool; output: bool; late: bool; discarded: bool }
@@ -456,17 +507,19 @@ fn validate_registers(read requests: List<RegisterRequest>, read features: List<
     }
 }
 
-pub fn describe(read source: SourceFile, item: SyntaxNode, global_mode: bool = false): Assembly throws CheckError {
-    try describe_with(source, item, global_mode, false, List<List<u8>>())
+pub fn describe(read source: SourceFile, item: SyntaxNode, global_mode: bool = false,
+    target: nylon_types.target.Target = nylon_types.target.hosted_target()): Assembly throws CheckError {
+    try describe_with(source, item, global_mode, false, List<List<u8>>(), target)
 }
 
 // Describes an inline assembly block and validates its registers against the enclosing function's target features.
-pub fn describe_checked(read source: SourceFile, item: SyntaxNode, read features: List<List<u8>>): Assembly throws CheckError {
-    try describe_with(source, item, false, true, features)
+pub fn describe_checked(read source: SourceFile, item: SyntaxNode, read features: List<List<u8>>,
+    target: nylon_types.target.Target = nylon_types.target.hosted_target()): Assembly throws CheckError {
+    try describe_with(source, item, false, true, features, target)
 }
 
 fn describe_with(read source: SourceFile, item: SyntaxNode, global_mode: bool, validate: bool,
-    read features: List<List<u8>>): Assembly throws CheckError {
+    read features: List<List<u8>>, target: nylon_types.target.Target = nylon_types.target.hosted_target()): Assembly throws CheckError {
     var requests = List<RegisterRequest>()
     let bytes = source.bytes.as_slice()
     let parsed = read source.syntax
@@ -480,6 +533,9 @@ fn describe_with(read source: SourceFile, item: SyntaxNode, global_mode: bool, v
     var symbols = List<NodeId>()
     var clobber_abis = List<Span>()
     var auto_used = List<bool>()
+    var has_output = false
+    var implicit_output = false
+    var observable = false
     var options = AssemblyOptions(false, false, false, false, false, false, false)
     var readonly = false
     var noreturn = false
@@ -514,11 +570,12 @@ fn describe_with(read source: SourceFile, item: SyntaxNode, global_mode: bool, v
             templates.push(span)
         } else if part.kind.is(NodeKind.AssemblyOptions) {
             if let failure(error) = capture parse_options(bytes, parsed, part, mut options, mut readonly, mut noreturn, mut att_syntax, mut raw) {
-                throw CheckError(error.phase, item.span, error.message)
+                throw error.at(item.span)
             }
             if global_mode && (options.pure || options.nomem || readonly || options.nostack || options.preserves_flags || noreturn) {
                 throw CheckError(CheckPhase.Type, part.span, "global_asm only supports att_syntax and raw options")
             }
+            if target.is_aarch64() && att_syntax { throw CheckError(CheckPhase.Assembly, part.span, "AArch64 assembly does not support att_syntax") }
         } else if part.kind.is(NodeKind.AssemblyClobberAbi) {
             if global_mode || naked {
                 throw CheckError(CheckPhase.Type, part.span, "clobber_abi is not valid on global or naked assembly")
@@ -529,8 +586,8 @@ fn describe_with(read source: SourceFile, item: SyntaxNode, global_mode: bool, v
                 let present(abi_name) = take constant_text(text(bytes, abi_node.span), abi_node.span, mut diagnostics, true) else {
                     throw CheckError(CheckPhase.Parse, abi_node.span, "invalid clobber_abi text")
                 }
-                if !valid_clobber_abi(abi_name.as_slice()) {
-                    throw CheckError(CheckPhase.Type, abi_node.span, "unsupported clobber ABI")
+                if !valid_clobber_abi(abi_name.as_slice()) || (target.is_aarch64() && abi_name.as_slice() != b"C") {
+                    throw CheckError(CheckPhase.Assembly, item.span, "unsupported assembly clobber ABI")
                 }
                 clobber_abis.push(abi_node.span)
             }
@@ -553,7 +610,7 @@ fn describe_with(read source: SourceFile, item: SyntaxNode, global_mode: bool, v
                     symbols.push(expr_id)
                     TemplateKind.Sym
                 }
-                let entry = TemplateOperand(kind, ordinal)
+                let entry = TemplateOperand(kind, ordinal, false)
                 let entry_copy = entry
                 positional.push(entry_copy)
                 let raw_copy = raw
@@ -578,13 +635,32 @@ fn describe_with(read source: SourceFile, item: SyntaxNode, global_mode: bool, v
             let register = child(parsed, part.children.begin + child_offset)
             let reg_inner = child(parsed, register.children.begin)
             var explicit_register: u32? = none
+            var physical_vector = false
             let (class, explicit_reg) = if reg_inner.kind.is(NodeKind.Text) {
                 var diagnostics = Diagnostics()
                 let present(reg_text) = take constant_text(text(bytes, reg_inner.span), reg_inner.span, mut diagnostics, true) else {
                     throw CheckError(CheckPhase.Parse, reg_inner.span, "invalid explicit assembly register text")
                 }
-                explicit_register = canonical_register(reg_text.as_slice())
-                (try explicit_register_class(reg_text.as_slice(), reg_inner.span), true)
+                if target.is_aarch64() {
+                    if let present((number, vector)) = aarch64_register(reg_text.as_slice()) {
+                        explicit_register = present(number)
+                        physical_vector = vector
+                    } else {
+                        throw CheckError(CheckPhase.Assembly, item.span, "unknown AArch64 assembly register")
+                    }
+                } else {
+                    explicit_register = canonical_register(reg_text.as_slice())
+                }
+                if explicit_register.is_none() && malformed_x86_register(reg_text.as_slice()) {
+                    throw CheckError(CheckPhase.Assembly, item.span, "unknown assembly register")
+                }
+                if is_input && (reg_text.as_slice() == b"ah" || reg_text.as_slice() == b"bh" ||
+                    reg_text.as_slice() == b"ch" || reg_text.as_slice() == b"dh") {
+                    throw CheckError(CheckPhase.Assembly, item.span, "high-byte explicit assembly input registers are unsupported")
+                }
+                let explicit_class = if target.is_aarch64() && physical_vector { RegisterClass.Vector }
+                    else { try explicit_register_class(reg_text.as_slice(), reg_inner.span) }
+                (explicit_class, true)
             } else {
                 let present(register_name) = parsed.tokens[reg_inner.tokens.begin as usize].identifier(bytes) else {
                     throw CheckError(CheckPhase.Type, register.span, "invalid assembly register specification")
@@ -592,12 +668,32 @@ fn describe_with(read source: SourceFile, item: SyntaxNode, global_mode: bool, v
                 let present(cls) = register_class_from_name(register_name.as_slice()) else {
                     throw CheckError(CheckPhase.Feature, register.span, "unsupported native assembly register class")
                 }
+                if target.is_aarch64() {
+                    let supported = match cls {
+                        RegisterClass.General => true,
+                        RegisterClass.Vector => true,
+                        RegisterClass.ScalarFloat => true,
+                        RegisterClass.DoubleFloat => true,
+                        RegisterClass.QuadFloat => true,
+                        _ => false
+                    }
+                    if !supported { throw CheckError(CheckPhase.Assembly, register.span, "unsupported AArch64 assembly register class") }
+                }
                 (cls, false)
             }
-            let reg_kind = class.to_assembly_register()
+            let reg_kind = if target.is_aarch64() {
+                if let present(number) = explicit_register {
+                    if physical_vector { AssemblyRegister.Aarch64Vector(number as u8) } else { AssemblyRegister.Aarch64General(number as u8) }
+                } else if class.to_assembly_register().is_vector() { AssemblyRegister.Aarch64Vector(255u8) }
+                else { AssemblyRegister.Aarch64General(255u8) }
+            } else { class.to_assembly_register() }
             let expr_start = child_offset + 1u32
             if child_count <= expr_start {
                 throw CheckError(CheckPhase.Parse, part.span, "assembly operand is missing value")
+            }
+            if is_output {
+                has_output = true
+                if !explicit_reg { implicit_output = true }
             }
             var tied_output: usize? = none
             var out_idx_opt: usize? = none
@@ -612,7 +708,11 @@ fn describe_with(read source: SourceFile, item: SyntaxNode, global_mode: bool, v
                 let out_pos = if is_input && child_count > expr_start + 1u32 { expr_start + 1u32 } else { expr_start }
                 let out_id = parsed.children[(part.children.begin + out_pos) as usize]
                 let out_node = parsed.nodes[out_id.index as usize]
-                if !out_node.kind.is(NodeKind.AssemblyDiscard) {
+                let discard = out_node.kind.is(NodeKind.AssemblyDiscard)
+                if !discard {
+                    observable = true
+                }
+                if !discard || (!explicit_reg && class.discard_scalar().is_present()) {
                     let out_idx = outputs.len()
                     outputs.push((out_id, reg_kind))
                     let out_class = class
@@ -638,7 +738,7 @@ fn describe_with(read source: SourceFile, item: SyntaxNode, global_mode: bool, v
                 present(TemplateKind.Input(in_idx, tmpl_class))
             } else { none }
             if let present(kind) = template_kind_opt {
-                let entry = TemplateOperand(kind, ordinal)
+                let entry = TemplateOperand(kind, ordinal, explicit_reg)
                 let entry_copy = entry
                 positional.push(entry_copy)
                 let used_flag = raw || explicit_reg
@@ -651,11 +751,11 @@ fn describe_with(read source: SourceFile, item: SyntaxNode, global_mode: bool, v
                     }
                 }
             } else {
-                positional.push(TemplateOperand(TemplateKind.Const, ordinal))
-                auto_used.push(true)
+                positional.push(TemplateOperand(TemplateKind.Discard, ordinal, explicit_reg))
+                auto_used.push(raw || explicit_reg)
                 if named {
                     let identifier = parsed.tokens[part.tokens.begin as usize].identifier(bytes).or_panic()
-                    if names.insert(take identifier, TemplateOperand(TemplateKind.Const, ordinal)).is_present() {
+                    if names.insert(take identifier, TemplateOperand(TemplateKind.Discard, ordinal, explicit_reg)).is_present() {
                         throw CheckError(CheckPhase.Type, part.span, "duplicate assembly operand")
                     }
                 }
@@ -667,17 +767,49 @@ fn describe_with(read source: SourceFile, item: SyntaxNode, global_mode: bool, v
     if options.pure && !options.nomem && !readonly {
         throw CheckError(CheckPhase.Assembly, item.span, "pure assembly requires nomem or readonly")
     }
-    if options.pure && outputs.is_empty() {
+    if options.pure && noreturn {
+        throw CheckError(CheckPhase.Assembly, item.span, "pure assembly cannot combine with noreturn")
+    }
+    if options.pure && !observable {
         throw CheckError(CheckPhase.Assembly, item.span, "pure assembly requires an observable output")
     }
     if options.nomem && readonly {
         throw CheckError(CheckPhase.Assembly, item.span, "nomem and readonly assembly options are mutually exclusive")
     }
-    if noreturn && !outputs.is_empty() {
+    if noreturn && has_output {
         throw CheckError(CheckPhase.Assembly, item.span, "noreturn assembly cannot declare outputs")
     }
+    if !clobber_abis.is_empty() && implicit_output {
+        throw CheckError(CheckPhase.Assembly, item.span, "clobber_abi requires explicit assembly output registers")
+    }
     if templates.is_empty() { throw CheckError(CheckPhase.Assembly, item.span, "assembly requires at least one template") }
-    if validate { try validate_registers(requests, features, item.span) }
+    if validate && !target.is_aarch64() { try validate_registers(requests, features, item.span) }
+    if validate && target.is_aarch64() {
+        for index in 0usize..requests.len() {
+            let request = requests[index]
+            if let present(register) = request.register {
+                for earlier in 0usize..index {
+                    let other = requests[earlier]
+                    if other.register == present(register) && request.class.to_assembly_register().is_vector() == other.class.to_assembly_register().is_vector() {
+                        let share = (request.input && !request.output && other.output && !other.input && other.late) ||
+                            (request.output && !request.input && request.late && other.input && !other.output)
+                        if !share { throw CheckError(CheckPhase.Assembly, item.span, "conflicting assembly registers") }
+                    }
+                }
+            }
+        }
+        for phase in [true, false] {
+            var general = 0usize
+            var vector = 0usize
+            for request in requests.as_slice() {
+                if request.discarded || !(if phase { request.input || (request.output && !request.late) } else { request.output }) { continue }
+                if request.class.to_assembly_register().is_vector() { vector += 1usize } else { general += 1usize }
+            }
+            if general > 31usize || vector > 32usize {
+                throw CheckError(CheckPhase.Assembly, item.span, "assembly operands exceed the available register inventory")
+            }
+        }
+    }
     var pieces = List<AssemblyPiece>()
     var used = take auto_used
     var next_positional = 0usize
@@ -688,10 +820,12 @@ fn describe_with(read source: SourceFile, item: SyntaxNode, global_mode: bool, v
         let present(contents) = take constant_text(text(bytes, span), span, mut diagnostics, true) else {
             throw CheckError(CheckPhase.Parse, span, "invalid assembly template text")
         }
-        next_positional = try operand_template(contents.as_slice(), names, positional, next_positional, mut used, mut pieces, raw, item.span)
+        next_positional = try operand_template(contents.as_slice(), names, positional, next_positional, mut used, mut pieces, raw, item.span, target)
     }
-    for used_operand in used.as_slice() {
-        if !used_operand { throw CheckError(CheckPhase.Type, item.span, "unused assembly operand") }
+    if !raw {
+        for used_operand in used.as_slice() {
+            if !used_operand { throw CheckError(CheckPhase.Assembly, item.span, "unused assembly operand") }
+        }
     }
     options.readonly = readonly
     options.noreturn = noreturn

@@ -5,8 +5,9 @@ import nylon_foundation.Span;
 import nylon_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode };
 import nylon_types.{ DataType, FieldType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeIdentity };
 import super.loans.{ LoanMode, PlacePath, PlaceRoot };
-import super.super.{ Binding, Body, CellSource, CheckError, CheckPhase, CheckedPlace, ConstantType, Context, Fact, Local, MutArgument,
-    NominalType, SourceFile, ValueType, child, integer_magnitude, name, node, place_key, primitive_scalar, source_file, unsupported, value_field_type };
+import super.super.{ Binding, Body, CellSource, CheckError, CheckPhase, CheckReason, CheckedPlace, ConstantType, Context, Fact, Local, MutArgument,
+    NominalType, SourceFile, ValueType, child, integer_magnitude, name, node, place_key, primitive_scalar, source_file, value_field_type };
+import super.super.syntax_access.unsupported_reason;
 import super.super.types.nominal_types.signature_type;
 import super.super.generics.generic_bodies.body_helpers.{ require_call_safety }
 import super.super.resolution.name_lookup.{ constant_target, inside_module, module_target, visible_at, visible_nominal };
@@ -16,16 +17,16 @@ import super.store_support.{ mode_is_mut, store_field_info, store_product_id, st
 
 internal fn require_borrow_field(value: ValueType, span: Span): Unit throws CheckError {
     match value {
-        ValueType.Concrete(scalar) => { if !scalar.has_scalar_storage() { throw unsupported(span) } },
+        ValueType.Concrete(scalar) => { if !scalar.has_scalar_storage() { throw unsupported_reason(span, CheckReason.GenericPrecheck) } },
         ValueType.Product(_) | ValueType.ReadProduct(_) | ValueType.ReadByteProduct(_) | ValueType.RegionProduct(_, _) => {},
         ValueType.Enumeration(_) | ValueType.Optional(_) | ValueType.Outcome(_) | ValueType.Array(_) => {},
         ValueType.Callable(_) | ValueType.DoublePointer(_, _) | ValueType.ByteSlicePointer(_) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static) => {},
         ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | ValueType.Text(_) => {},
         ValueType.TrackedSlice(SliceElement.Product(_), SliceBacking.Anonymous) | ValueType.TrackedSlice(_, _) | ValueType.MutableBytes(_) => {},
         ValueType.Store(tid) => {
-            if let present(scalar) = store_scalar(tid), !scalar.has_scalar_storage() { throw unsupported(span) }
+            if let present(scalar) = store_scalar(tid), !scalar.has_scalar_storage() { throw unsupported_reason(span, CheckReason.GenericPrecheck) }
         },
-        _ => { throw unsupported(span) }
+        _ => { throw unsupported_reason(span, CheckReason.GenericPrecheck) }
     }
 }
 
@@ -314,7 +315,7 @@ internal fn static_aggregate_target<region r>(read context: Context<region r>, r
     let present(index) = try constant_target(context, context.owner.module_index, spelling, item.span) else { return none }
     let constant = context.constants[index]
     if !constant.is_static { return none }
-    if let ConstantType.StaticProduct(_, _) = constant.ty { return present(constant.mutable) }
+    if let ConstantType.StaticProduct(_, _, _) = constant.ty { return present(constant.mutable) }
     if let ConstantType.Deferred(annotation) = constant.ty, projected {
         let owner = constant.module_index
         let source = source_file(context.sources, owner)
@@ -339,7 +340,7 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
     if !item.kind.is(NodeKind.Name) { return none }
     let spelling = try name(context.source.bytes.as_slice(), parsed, item)
     let present(found) = context.resolve(body, spelling) else { return none }
-    if let Binding.DirectCallbackParameter(_) | Binding.OptionalCellParameter(_, _) = found.binding { throw unsupported(item.span) }
+    if let Binding.DirectCallbackParameter(_) | Binding.OptionalCellParameter(_, _) = found.binding { throw unsupported_reason(item.span, CheckReason.UnsupportedPlaceBinding) }
     if context.format_parameter(found.binding) {
         if steps.is_empty() { return none }
         throw CheckError(CheckPhase.Type, item.span, "a 'format' parameter can only be forwarded to another 'format' parameter or used as a method receiver")
@@ -498,7 +499,7 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
             present(ValueType.VaList) => {
                 throw CheckError(CheckPhase.Name, Span(projection.span.source, projection.span.begin, node(parsed, child(parsed, projection, 1u32)).span.end), "unknown field")
             },
-            _ => throw unsupported(projection.span)
+            _ => throw unsupported_reason(projection.span, CheckReason.UnsupportedFieldProjection)
         }
         let (index, value) = try product_field(context, owner, projection)
         let field_type = context.layouts[owner.module_index][owner.index].fields[index].field_type
@@ -601,7 +602,7 @@ internal fn loan_place(mut body: Body, read found: CheckedPlace, id: NodeId, ope
         Binding.Local(index) => MutArgument.Local(index, span),
         Binding.Parameter(index) => MutArgument.Parameter(index),
         Binding.ProjectPlace(_, _) | Binding.Project(_, _) | Binding.LoadField(_, _) => MutArgument.Projected(operand),
-        _ => { throw unsupported(span) }
+        _ => { throw unsupported_reason(span, CheckReason.UnsupportedLoanBinding) }
     }
     let _ = body.mutable_arguments.insert(id.index, argument)
 }
@@ -616,8 +617,8 @@ internal fn cell_payload<region r>(read context: Context<region r>, owner: usize
     let annotation = node(source_file(context.sources, owner).syntax, id)
     let mounts = read context.package_mounts[context.sources[owner].package_index]
     let present(payload) = context.types.store.product_of(try signature_type(context.types.store, context.sources, context.declarations, context.layouts,
-        mounts, context.libraries, owner, annotation, true, false, false, true)) else { throw unsupported(annotation.span) }
-    if context.declarations[payload.module_index].products[payload.index].copyable { throw unsupported(annotation.span) }
+        mounts, context.libraries, owner, annotation, true, false, false, true)) else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedCellPayload) }
+    if context.declarations[payload.module_index].products[payload.index].copyable { throw unsupported_reason(annotation.span, CheckReason.UnsupportedCellPayload) }
     payload
 }
 

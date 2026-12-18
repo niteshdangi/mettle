@@ -154,16 +154,27 @@ callables, sums, tuples and arrays; it omits regions unless a separate
 diagnostic explicitly concerns them. The support path formatter chooses short
 nominal names unless two names in the same diagnostic collide.
 
-Frontend `CheckError` retains phase, span and displayed message and carries a
-`CheckReason` for compiler decisions. Recovery markers (`SeveralErrors`,
+Frontend `CheckError` retains phase, span and displayed text and carries a
+`CheckReason` for compiler decisions. `message()` returns that text. Recovery markers (`SeveralErrors`,
 `UnsupportedConstantExpression` and `NonConstCall`) are distinct from a true
 `Unsupported` feature (`UnsupportedFeature` for explicit feature diagnostics);
 generic pre-checking explicitly defers only its own
 unsupported work to specialization. When relocating a diagnostic, preserve its
-reason with `CheckError.at`. New producers should pass a reason explicitly;
-three-argument sites remain compatible and known message-based decisions are
-centralized in `legacy_reason` until their producers migrate. Do not compare
-diagnostic messages for control flow at new sites.
+reason with `CheckError.at`. New producers should pass a reason explicitly.
+Three-argument sites remain compatible: ordinary diagnostics receive a
+phase-specific reason, explicit feature diagnostics receive `UnsupportedFeature`,
+and known compatibility spellings retain their decisions in `legacy_reason`.
+The `Legacy` variant is the default bridge, not the reason assigned to ordinary
+diagnostics. Value checking uses specific reasons for unsupported required
+constants, pointer casts, foreign calls and callable values while retaining the
+displayed message. The frontend's unsupported semantic sites use the same
+displayed message and `Feature` phase but give distinct reasons for their decisions:
+syntax access, nominal and generic checking, receiver and call checking,
+patterns, and materialization are separate categories. Product, method, array,
+outcome and other materialization demands identify retryable generic work; a
+generic pre-check does not treat arbitrary unsupported features as a retry.
+Use `unsupported_reason` for these sites. Do not compare diagnostic messages
+for control flow at new sites.
 
 The type system owns compilation-local region identities, declaration binders,
 universe ancestry and intersection regions; an unspecified source adds no
@@ -883,6 +894,9 @@ The following phases share the same future identity and storage contract.
   an instruction-level liveness set or a suspension tag alone is insufficient.
   The design must account for destructor panics, re-entry and the lifetimes of
   references and referents during cleanup.
+  An owned local moved on only some predecessors needs a guarded transfer into
+  its frame field. Resume joins the present and absent paths without restoring
+  an already-moved root; the absent path still forwards the child's output.
 - **Pipeline and backend.** Add a backend-independent transform after checking
   the symbolic suspension CFG and before concrete executable admission.
   Transformation must not mutate a published `VerifiedProgram`; revalidate

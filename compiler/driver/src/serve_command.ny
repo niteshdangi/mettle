@@ -427,7 +427,7 @@ fn try_resident_check(read args: [List<u8>], mut state: ResidentState): (i32, Li
         success(stats) => present((0, List<u8>(), List<u8>(), stats.library_import_hits, stats.function_hits, stats.instance_hits)),
         failure(error) => {
             let is_remap_miss = match error {
-                CompileError.Lower(LoweringError.SummaryRemapMiss) => true,
+                CompileError.Lower(LoweringError.SummaryRemapMiss(_)) => true,
                 _ => false
             }
             if is_remap_miss {

@@ -134,8 +134,7 @@ pub parent fn bind(mut state: Lowering, read source: SourceFile, read facts: Bod
         try pattern_bind(mut state, source, mut types, pattern, matched, ParameterMode.Take)
         return state.unit(types, item.span)
     }
-    let spelled = text(source, item.span)
-    let mutable_binding = spelled.len() > 3usize && spelled[0usize] == b'v' && spelled[1usize] == b'a' && spelled[2usize] == b'r'
+    let mutable_binding = if let present(Operator.Var) = optional_operator(source, item) { true } else { false }
     let kind = node(source, last).kind
     let uninitialized = count == 2usize && (kind.is(NodeKind.TypeName) || kind.is(NodeKind.TypeApply) ||
         kind.is(NodeKind.TypeTuple) || kind.is(NodeKind.TypeOptional) || kind.is(NodeKind.TypePointer) ||
@@ -194,7 +193,7 @@ pub parent fn assign(mut state: Lowering, read source: SourceFile, read facts: B
     }
     var value = try expression(mut state, source, facts, context, mut types, child(source.syntax, item, 1usize))
     state.exclusive = true
-    let place = if let present(Binding.StaticScalar(sid) | Binding.StaticAtomic(sid)) = binding_of(facts, target),
+    let place = if let present(Binding.StaticScalar(sid) | Binding.StaticAtomic(sid) | Binding.StaticAggregate(sid)) = binding_of(facts, target),
         fact_type(mut types, facts, target).is_none() {
         Place.of_local(state.static_local(sid, value.ty, true, node(source, target).span))
     } else {

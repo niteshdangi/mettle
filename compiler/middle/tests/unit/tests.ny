@@ -1,4 +1,4 @@
-import alloc.hash_map.Map
+import alloc.hash_map.{ Map, Set }
 import alloc.vec.List
 import nylon_frontend.{ ModuleLink, SourceFile, SourceModule }
 import nylon_frontend as frontend
@@ -6,7 +6,7 @@ import nylon_foundation.Span
 import nylon_ir.{ Arithmetic, Instruction, Operation, Terminator, VerifiedProgram }
 import nylon_types.{ DataType, EffectPayload, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement }
 import super.{ BorrowGap, BorrowGapKind, LoweringError, lower }
-import super.initialization_checks.{ check_initialization_reporting, record_gap }
+import super.initialization_checks.{ check_initialization_reporting, function_span, record_gap }
 import super.operand_helpers.{ Operator, optional_operator, parse_operator }
 
 @test
@@ -35,7 +35,7 @@ fn borrow_gap_records_checked_function_without_body(): Unit {
     let mounts = alloc.vec.from_array([alloc.hash_map.Map<List<u8>, usize>()])
     var checked = match take capture frontend.check_modules(sources, mounts, true) {
         success(found) => found,
-        failure(error) => core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}")
+        failure(error) => core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}")
     }
     checked[0usize].bodies[0usize] = nylon_frontend.BodyFacts.empty()
     checked[0usize].body_states[0usize] = nylon_frontend.FunctionBodyState.Checked
@@ -53,13 +53,43 @@ fn borrow_gap_records_checked_function_without_body(): Unit {
     }
 }
 
+@test
+fn summary_remap_miss_retains_first_function_location(): Unit {
+    let source = b"fn first(): i32 { 0 }\nfn second(): i32 { 1 }\nfn main(): i32 { first() + second() }"
+    let sources = alloc.vec.from_array([mounted_test_source(source, 0usize)])
+    let mounts = alloc.vec.from_array([Map<List<u8>, usize>()])
+    var checked = match take capture frontend.check_modules(sources, mounts, true) {
+        success(found) => found,
+        failure(error) => core.panic.panic(error.message())
+    }
+    var reused = Set<(usize, usize)>()
+    let _ = reused.insert((0usize, 0usize))
+    let _ = reused.insert((0usize, 1usize))
+    let specs = Map<(usize, usize), (usize, bool, usize, List<(usize, usize, usize)>)>()
+    let cache = super.BorrowSummaryCache.new()
+    let failure(error) = take capture super.check_initialization_with_queries(sources, mut checked, reused, specs, cache) else {
+        panic("missing cached borrow summaries must reject")
+    }
+    let LoweringError.SummaryRemapMiss(present(at)) = error else { panic("remap miss must retain a source location") }
+    let declaration = checked[0usize].functions[0usize].declaration.index as usize
+    let present(expected) = function_span(sources, 0usize, declaration) else { panic("first function must have a source location") }
+    assert(at.source == expected.source && at.begin == expected.begin && at.end == expected.end && at.begin < at.end,
+        "the first missing function, not a fabricated source zero, must identify the remap miss")
+    assert(function_span(sources, 0usize, 4294967295usize).is_none(), "an absent syntax node must not invent a span")
+    assert(function_span(sources, 1usize, declaration).is_none(), "an absent module must not invent a span")
+    let unavailable = LoweringError.SummaryRemapMiss(none)
+    let LoweringError.SummaryRemapMiss(none) = unavailable else { panic("a remap miss must also represent no source") }
+    assert(Span.no_source().has_source() == false && Span(0u32, 0u32, 0u32).has_source(),
+        "explicit no source must differ from a valid empty source zero")
+}
+
 fn mounted_test_source(read bytes: [u8], index: usize): SourceModule {
     let syntax = nylon_syntax.parse(bytes, index as u32)
     let success(items) = capture frontend.active_items(bytes, syntax, List<alloc.string.String>()) else {
         core.panic.panic("could not select fixture declarations")
     }
     SourceModule(present(SourceFile(bytes.to_vec(), take syntax, List<(u32, usize)>())),
-        index, alloc.hash_map.Map<List<u8>, ModuleLink>(), index, none, take items)
+        index, alloc.hash_map.Map<List<u8>, ModuleLink>(), index, none, take items, 0u8)
 }
 
 fn lower_mounted_test(read app: [u8], read library: [u8]): VerifiedProgram throws LoweringError {
@@ -73,7 +103,7 @@ fn lower_mounted_test(read app: [u8], read library: [u8]): VerifiedProgram throw
     mounts.push(alloc.hash_map.Map<List<u8>, usize>())
     var checked = match take capture frontend.check_modules(sources, mounts, true) {
         success(checked) => checked,
-        failure(error) => { core.panic.panic_fmt(f"{error.message} at byte {error.span.begin}") }
+        failure(error) => { core.panic.panic_fmt(f"{error.message()} at byte {error.span.begin}") }
     }
     try lower(sources, mut checked)
 }
@@ -100,7 +130,7 @@ fn reporting_keeps_independent_borrow_failures(): Unit {
     mounts.push(Map<List<u8>, usize>())
     var checked = match take capture frontend.check_modules(sources, mounts, true) {
         success(checked) => checked,
-        failure(error) => core.panic.panic(error.message)
+        failure(error) => core.panic.panic(error.message())
     }
     var reported = List<LoweringError>()
     let failure(LoweringError.Borrow(first, _)) = capture check_initialization_reporting(sources, mut checked, mut reported) else {
@@ -141,6 +171,32 @@ fn coroutine_await_plans_only_preceding_arguments(): Unit throws LoweringError {
 }
 
 @test
+fn coroutine_conditional_owned_carry_is_guarded(): Unit throws LoweringError {
+    let verified = try lower_mounted_test(
+        b"type Guard { value: i32; drop {} }\nasync fn later(): i32 { 1 }\nasync fn conditional(move: bool): i32 { let guard = Guard(0); if move { let _ = take guard } await later() }\nfn main(): i32 { let _ = conditional(false); 0 }", b"")
+    let program = verified.program()
+    var saved = false
+    var restored = false
+    for index in 0usize..program.modules[0usize].functions.len() {
+        let present(function) = program.modules[0usize].functions[index].as_view() else { continue }
+        for block in function.blocks.as_slice() {
+            for instruction in block.instructions.as_slice() {
+                if let Operation.Ext(ext) = instruction.operation, ext.kind == 56u8 {
+                    assert(ext.b < function.owned.len() && ext.c < 3usize, "conditional carry must retain its root and field")
+                    saved = true
+                }
+            }
+            if let Terminator.SwitchOwnedOptional(_, _, _, yes, no) = block.terminator {
+                if no.block < function.blocks.len(), let Terminator.Jump(edge) = function.blocks[no.block].terminator {
+                    restored = edge.block == yes.block
+                }
+            }
+        }
+    }
+    assert(saved && restored, "a local moved on only one path must be saved conditionally and restored without aborting the vacant path")
+}
+
+@test
 fn parses_operator_spellings_and_compound_kinds(): Unit {
     let cases = [
         ("+", Operator.Add), ("-", Operator.Subtract), ("*", Operator.Multiply), ("/", Operator.Divide), ("%", Operator.Remainder),
@@ -178,17 +234,24 @@ fn parses_operator_spellings_and_compound_kinds(): Unit {
         Operator.Less.ordering() && Operator.LessEqual.ordering() && Operator.Greater.ordering() &&
         Operator.GreaterEqual.ordering() && !Operator.Add.ordering() && Operator.Equal.comparison(),
         "comparison classification must include only the expected operators")
-    let source = mounted_test_source(b"fn main(): i32 { var x = 1i32; let p = mut x as ptr<mut i32>; unsafe { -*p + 2 } }", 0usize)
+    let source = mounted_test_source(b"fn main(): i32 { var /* binding */ x = 1i32; let p = mut x as ptr<mut i32>; unsafe { -*p + 2 } }", 0usize)
     let present(file) = source.content.as_view() else { core.panic.panic("missing operator syntax") }
     var negated = false
     var dereferenced = false
     var added = false
+    var mutable_binding = false
+    var immutable_binding = false
     for item in file.syntax.nodes.as_slice() {
         if let present(Operator.Negate) = optional_operator(file, item) { negated = true }
         if let present(Operator.Dereference) = optional_operator(file, item) { dereferenced = true }
         if let present(Operator.Add) = optional_operator(file, item) { added = true }
+        if item.kind.is(nylon_syntax.NodeKind.Binding) {
+            if let present(Operator.Var) = optional_operator(file, item) { mutable_binding = true }
+            if let present(Operator.Let) = optional_operator(file, item) { immutable_binding = true }
+        }
     }
-    assert(negated && dereferenced && added, "unary and binary uses of the same token must stay distinct")
+    assert(negated && dereferenced && added && mutable_binding && immutable_binding,
+        "unary and binary uses of the same token and mutable and immutable bindings must stay distinct")
 }
 
 @test
@@ -332,7 +395,7 @@ fn lower_partition_point_with_capture(): Unit {
         failure(LoweringError.Unsupported(span, reason)) => core.panic.panic_fmt(f"unsupported partition lowering at {span.begin}"),
         failure(LoweringError.Borrow(span, _)) => core.panic.panic_fmt(f"unexpected borrow error at {span.begin}"),
         failure(LoweringError.BorrowGap(gap)) => core.panic.panic_fmt(f"borrow lowering gap at {gap.span.begin}"),
-        failure(LoweringError.SummaryRemapMiss) => core.panic.panic("borrow summary remap miss")
+        failure(LoweringError.SummaryRemapMiss(_)) => core.panic.panic("borrow summary remap miss")
     }
     let program = verified.program()
     let function = read program.modules[0usize].functions[0usize]
@@ -434,8 +497,8 @@ fn specialized_destructor_cannot_escape_place_authority(): Unit {
         let failure(error) = take capture frontend.check_modules(sources, mounts, false) else {
             core.panic.panic("accepted an operation outside the specialized owner's place authority")
         }
-        let frontend.CheckPhase.Ownership = error.phase else { core.panic.panic(error.message) }
-        assert(error.message == message, "unexpected ownership diagnostic")
+        let frontend.CheckPhase.Ownership = error.phase else { core.panic.panic(error.message()) }
+        assert(error.message() == message, "unexpected ownership diagnostic")
     }
 }
 
@@ -488,8 +551,8 @@ fn nominal_pointer_field_rejects_mismatches(): Unit {
         let failure(error) = take capture frontend.check_modules(sources, mounts, false) else {
             core.panic.panic("accepted a pointer field with mismatched pointee or access")
         }
-        let frontend.CheckPhase.Type = error.phase else { core.panic.panic(error.message) }
-        if error.message != message { core.panic.panic(error.message) }
+        let frontend.CheckPhase.Type = error.phase else { core.panic.panic(error.message()) }
+        if error.message() != message { core.panic.panic(error.message()) }
     }
 }
 
@@ -522,8 +585,8 @@ fn lower_throwing_copy_tuple(): Unit throws LoweringError {
     let failure(error) = take capture frontend.check_modules(sources, mounts, false) else {
         core.panic.panic("accepted a different nominal tuple element")
     }
-    let frontend.CheckPhase.Type = error.phase else { core.panic.panic(error.message) }
-    assert(error.message == "expression does not match the generic signature", "unexpected tuple element diagnostic")
+    let frontend.CheckPhase.Type = error.phase else { core.panic.panic(error.message()) }
+    assert(error.message() == "expression does not match the generic signature", "unexpected tuple element diagnostic")
 }
 
 @test
@@ -591,7 +654,7 @@ fn lower_copy_tuple_patterns(): Unit throws LoweringError {
         let failure(error) = take capture frontend.check_modules(sources, mounts, false) else {
             core.panic.panic("accepted an invalid tuple pattern")
         }
-        if error.message != message { core.panic.panic(error.message) }
+        if error.message() != message { core.panic.panic(error.message()) }
     }
 }
 
@@ -671,8 +734,8 @@ fn dependent_owned_result_checks_constructor_access(): Unit {
     let failure(error) = take capture frontend.check_modules(sources, mounts, false) else {
         core.panic.panic("accepted a readonly pointer for a mutable dependent field")
     }
-    let frontend.CheckPhase.Type = error.phase else { core.panic.panic(error.message) }
-    assert(error.message == "expression does not match the generic signature", "unexpected constructor mismatch diagnostic")
+    let frontend.CheckPhase.Type = error.phase else { core.panic.panic(error.message()) }
+    assert(error.message() == "expression does not match the generic signature", "unexpected constructor mismatch diagnostic")
 }
 
 @test
@@ -717,8 +780,8 @@ fn dependent_owned_result_pointer_inference_checks_access_identity_and_bound(): 
         let failure(error) = take capture frontend.check_modules(sources, mounts, false) else {
             core.panic.panic("accepted an invalid dependent owner inference")
         }
-        let frontend.CheckPhase.Type = error.phase else { core.panic.panic(error.message) }
-        if error.message != message { core.panic.panic(error.message) }
+        let frontend.CheckPhase.Type = error.phase else { core.panic.panic(error.message()) }
+        if error.message() != message { core.panic.panic(error.message()) }
     }
 }
 
@@ -767,8 +830,8 @@ fn dependent_owned_parameter_rejects_wrong_application(): Unit {
     let failure(error) = take capture frontend.check_modules(sources, mounts, false) else {
         core.panic.panic("admitted a different concrete application at a consuming parameter")
     }
-    let frontend.CheckPhase.Type = error.phase else { core.panic.panic(error.message) }
-    if error.message != "argument does not match the parameter type" { core.panic.panic(error.message) }
+    let frontend.CheckPhase.Type = error.phase else { core.panic.panic(error.message()) }
+    if error.message() != "argument does not match the parameter type" { core.panic.panic(error.message()) }
 }
 
 @test
@@ -823,7 +886,7 @@ fn raw_witness_receiver_requires_explicit_unsafe_and_mutability(): Unit {
         let failure(error) = take capture frontend.check_modules(sources, mounts, false) else {
             core.panic.panic("accepted a raw witness call without checked mutable authority")
         }
-        if error.phase as u32 != phase as u32 || error.message != message { core.panic.panic(error.message) }
+        if error.phase as u32 != phase as u32 || error.message() != message { core.panic.panic(error.message()) }
     }
 }
 
@@ -1054,7 +1117,7 @@ fn owned_defaults_survive_invoke_and_drop_on_both_edges(): Unit throws LoweringE
     let mounts = alloc.vec.from_array([Map<List<u8>, usize>()])
     var checked = match take capture frontend.check_modules(sources, mounts, true) {
         success(checked) => checked,
-        failure(error) => core.panic.panic(error.message)
+        failure(error) => core.panic.panic(error.message())
     }
     checked[0usize].products[0usize].copyable = false
     checked[0usize].products[0usize].destructor = present(frontend.FunctionId(0usize, 0usize))

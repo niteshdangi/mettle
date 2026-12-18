@@ -49,6 +49,8 @@ from driver_cases import (
     driver_git_host_outputs_preserve_package_paths,
     driver_host_scripts_consume_generated_context,
     host_dependency_script_uses_host_target,
+    host_tool_contexts_keep_target_outputs_separate,
+    host_script_link_libraries_invalidate_executable_cache,
     driver_docs_preserve_target_cfg,
     driver_inline_doctests_keep_scope,
 )
@@ -2035,6 +2037,18 @@ def procedural_macro_failure():
     explained(app, expected=1,
               contains="unsupported macro API major version 2")
 
+def native_current_host_tools():
+    app = packages("build-script/app")
+    invoke(["check", app])
+    edit(app / "build.ny", 'nylon:feature=generated',
+         'nylon:unknown=value')
+    invoke(["check", app], 1, ["error[build]", "unknown or malformed declaration"])
+    app = packages("proc-macro/app")
+    invoke(["check", app])
+    (app / "src/main.ny").write_text("make_fn!()\n\nfn main(): i32 { 0 }\n")
+    invoke(["check", app], 1, ["error[macro]", "main.ny:1:",
+                                "procedural macro 'make_fn!': make_fn! expects the name of the function"])
+
 
 def public_declarative_macro_dependency():
     app = packages("declarative-macro/app")
@@ -2271,7 +2285,8 @@ CASES = [check_report_gaps_continues_through_borrow_failures,
          driver_compile_fail_requires_checking, driver_feature_backtracks,
          driver_git_host_outputs_preserve_package_paths,
          driver_host_scripts_consume_generated_context,
-         host_dependency_script_uses_host_target,
+         host_dependency_script_uses_host_target, host_tool_contexts_keep_target_outputs_separate,
+         host_script_link_libraries_invalidate_executable_cache,
          driver_docs_preserve_target_cfg, driver_rename_preserves_bindings,
          driver_conditional_pattern_rename, driver_qualified_cross_file_rename,
          driver_checked_methods_disambiguate,
@@ -2305,7 +2320,7 @@ CASES = [check_report_gaps_continues_through_borrow_failures,
          security_output_paths,
          cache_compiler_identity,
          build_script, build_script_untracked_inputs, tool_input_observation_errors,
-         procedural_macro, procedural_macro_failure,
+         procedural_macro, procedural_macro_failure, native_current_host_tools,
          public_declarative_macro_dependency,
          multi_package_extension,
          type_id_survives_public_reexport,

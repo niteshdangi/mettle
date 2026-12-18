@@ -3,7 +3,7 @@ import alloc.vec.List
 import nylon_foundation.{ Span }
 import nylon_syntax.{ NodeId, NodeKind, SyntaxNode }
 import nylon_types.{ EffectPayload, FieldType, Pointee, PointerAccess, Scalar, SliceBacking, SliceElement }
-import super.super.super.{ Binding, Body, CellSource, CheckError, CheckPhase, Context, Fact, Local, ValueType, checked_fact, checked_place, child, expression, node, operator_span, optional_cell_match, require_type, take_owned_place, ungroup, unsupported }
+import super.super.super.{ Binding, Body, CellSource, CheckError, CheckPhase, CheckReason, Context, Fact, Local, ValueType, checked_fact, checked_place, child, expression, node, operator_span, optional_cell_match, require_type, take_owned_place, ungroup, unsupported_reason }
 import super.super.loans.LoanMode
 import super.super.places.loan_place
 import super.super.store_support.{ require_value_type, store_enum_id, store_scalar, store_to_data_type, store_tuple_components, store_unwrap_view, store_value_type, value_is_owned }
@@ -28,7 +28,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
         let op_sp = read bytes[access.begin as usize..access.end as usize]
         if op_sp == b"take" { taking = true }
         else if op_sp == b"mut" { mutating = true }
-        else { throw unsupported(access) }
+        else { throw unsupported_reason(access, CheckReason.UnsupportedMatchAccess) }
     }
     if !taking && !mutating, let present((storage, payload)) = try optional_cell_match(context, body, scrutinee) {
         let source = if let CellSource.Parameter(index) = storage { present(index) } else { none }
@@ -63,10 +63,21 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
         let value = try take_owned_place(context, mut body, scrutinee, scrutinee, reachable, true)
         if value.is_present() { value } else { try expression(context, mut body, scrutinee, reachable) }
     } else if mutating {
+        var mutable_enum_place = false
         if let present(place) = try checked_place(context, mut body, scrutinee) {
             try loan_place(mut body, place, id, scrutinee, source.span, reachable, LoanMode.Exclusive)
+            let owner = match place.target.scalar {
+                present(ValueType.Enumeration(owner)) => present(owner),
+                present(ValueType.Store(tid)) => store_enum_id(context, tid),
+                _ => none
+            }
+            if let present(owner) = owner {
+                mutable_enum_place = context.declarations[owner.module_index].enumerations[owner.index].has_payloads
+            }
         }
-        try expression(context, mut body, scrutinee, reachable, false, false, none, false, false, true)
+        let input = try expression(context, mut body, scrutinee, reachable, false, false, none, false, false, true)
+        if mutable_enum_place { body.record(scrutinee, Fact(input, present(Binding.ReadMatchPlace(scrutinee)), none)) }
+        input
     } else if explicit_read {
         let operand = child(parsed, source, 0u32)
         if let present(place) = try checked_place(context, mut body, operand, true) {
@@ -93,7 +104,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
             } else {
                 let owner = try pattern_enum_in_context(context, place.target.scalar, source.span)
                 let definition = read context.declarations[owner.module_index].enumerations[owner.index]
-                if definition.copyable && !definition.has_payloads { throw unsupported(source.span) }
+                if definition.copyable && !definition.has_payloads { throw unsupported_reason(source.span, CheckReason.UnsupportedPatternType) }
                 body.record(scrutinee, Fact(place.target.scalar, present(Binding.ReadMatchPlace(operand)), none))
                 place.target.scalar
             }
@@ -172,7 +183,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
             for position in (item.children.begin + 1u32)..item.children.end {
                 let arm = node(parsed, parsed.children[position as usize])
                 let arm_count = arm.children.end - arm.children.begin
-                if arm_count != 2u32 && arm_count != 3u32 { throw unsupported(arm.span) }
+                if arm_count != 2u32 && arm_count != 3u32 { throw unsupported_reason(arm.span, CheckReason.UnsupportedPatternShape) }
                 let scope = body.shadows.len()
                 let pat_id = child(parsed, arm, 0u32)
                 let pat = node(parsed, pat_id)
@@ -256,7 +267,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
         for position in (item.children.begin + 1u32)..item.children.end {
             let arm = node(parsed, parsed.children[position as usize])
             let arm_count = arm.children.end - arm.children.begin
-            if arm_count != 2u32 && arm_count != 3u32 { throw unsupported(arm.span) }
+            if arm_count != 2u32 && arm_count != 3u32 { throw unsupported_reason(arm.span, CheckReason.UnsupportedPatternShape) }
             let scope = body.shadows.len()
             let pattern_id = child(parsed, arm, 0u32)
             try check_scalar_pattern(context, mut body, pattern_id, sc, true)
@@ -312,7 +323,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
         for position in (item.children.begin + 1u32)..item.children.end {
             let arm = node(parsed, parsed.children[position as usize])
             let arm_count = arm.children.end - arm.children.begin
-            if arm_count != 2u32 && arm_count != 3u32 { throw unsupported(arm.span) }
+            if arm_count != 2u32 && arm_count != 3u32 { throw unsupported_reason(arm.span, CheckReason.UnsupportedPatternShape) }
             let scope = body.shadows.len()
             let pat_id = child(parsed, arm, 0u32)
             let irref = try check_subpattern(context, mut body, pat_id, arr_ty, taking, true, mutating)
@@ -360,7 +371,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
             for position in (item.children.begin + 1u32)..item.children.end {
                 let arm = node(parsed, parsed.children[position as usize])
                 let arm_count = arm.children.end - arm.children.begin
-                if arm_count != 2u32 && arm_count != 3u32 { throw unsupported(arm.span) }
+                if arm_count != 2u32 && arm_count != 3u32 { throw unsupported_reason(arm.span, CheckReason.UnsupportedPatternShape) }
                 let scope = body.shadows.len()
                 let pat_id = child(parsed, arm, 0u32)
                 let pat = node(parsed, pat_id)
@@ -421,7 +432,7 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
         let arm = node(parsed, parsed.children[position as usize])
         let arm_count = arm.children.end - arm.children.begin
         if arm_count != 2u32 && arm_count != 3u32 {
-            throw unsupported(node(parsed, child(parsed, arm, 1u32)).span)
+            throw unsupported_reason(node(parsed, child(parsed, arm, 1u32)).span, CheckReason.UnsupportedPatternShape)
         }
         let pattern = child(parsed, arm, 0u32)
         let alternatives = node(parsed, pattern)
@@ -441,13 +452,17 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
                 let check_node = if pnode.kind.is(NodeKind.PatternAt) {
                     node(parsed, child(parsed, pnode, 1u32))
                 } else { pnode }
-                if check_node.kind.is(NodeKind.PatternVariant) {
+                if check_node.kind.is(NodeKind.PatternVariant) || check_node.kind.is(NodeKind.PatternProduct) {
                     for pi in check_node.children.begin..check_node.children.end {
-                        let pn = node(parsed, parsed.children[pi as usize])
+                        var pn = node(parsed, parsed.children[pi as usize])
+                        if pn.kind.is(NodeKind.PatternField) && pn.children.end > pn.children.begin {
+                            pn = node(parsed, parsed.children[(pn.children.end - 1u32) as usize])
+                        }
                         if pn.kind.is(NodeKind.PatternVariant) || pn.kind.is(NodeKind.PatternLiteral) ||
                             pn.kind.is(NodeKind.PatternRange) || pn.kind.is(NodeKind.PatternAt) || pn.kind.is(NodeKind.PatternArray) ||
                             pn.kind.is(NodeKind.Boolean) || pn.kind.is(NodeKind.Integer) || pn.kind.is(NodeKind.Character) ||
-                            pn.kind.is(NodeKind.Byte) || pn.kind.is(NodeKind.PatternTuple) || pn.kind.is(NodeKind.PatternOr) {
+                            pn.kind.is(NodeKind.Byte) || pn.kind.is(NodeKind.PatternTuple) || pn.kind.is(NodeKind.PatternOr) ||
+                            pn.kind.is(NodeKind.PatternProduct) {
                             found = true
                             break
                         }

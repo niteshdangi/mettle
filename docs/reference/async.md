@@ -42,6 +42,10 @@ A borrowed child’s captured regions must cover its task scope. Child polls run
 
 Dropping pending state releases initialized resources. It does not undo a write already performed. Code that retries an operation after cancellation must account for its visible effects.
 
+An owned local that is moved on only one branch is retained across suspension only
+when it is still initialized. Both completion and cancellation release it exactly
+once; the branch that moved it does not release it again.
+
 ## Related material
 
 [`library/core/future.ny`](../../library/core/future.ny)

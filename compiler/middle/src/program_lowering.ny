@@ -13,15 +13,16 @@ import super.initialization_checks.{ private_error, report_borrows, report_lower
 import super.value_helpers.{ owns_value }
 
 fn module_span(read sources: List<SourceModule>, index: usize): Span {
-    if index >= sources.len() { return Span(0u32, 0u32, 0u32) }
+    if index >= sources.len() { return Span.no_source() }
     let file = sources[index].file
     if file < sources.len(), let present(source) = sources[file].content.as_view() {
         let parsed = read source.syntax
         if let present(root) = parsed.root, (root.index as usize) < parsed.nodes.len() {
             return parsed.nodes[root.index as usize].span
         }
+        return Span(file as u32, 0u32, 0u32)
     }
-    Span(file as u32, 0u32, 0u32)
+    Span.no_source()
 }
 
 fn declaration_span(read source: nylon_frontend.SourceFile, id: usize, fallback: Span): Span {
@@ -412,8 +413,11 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
         for array in checked[0usize].constant_arrays.as_slice() {
             static_arrays.push(StaticArray(array.element, array.values.as_slice().to_vec(), array.span, array.static_storage))
         }
-        for (initializer, span) in checked[0usize].statics.as_slice() {
-            statics.push(StaticStorage(initializer, span))
+        for index in 0usize..checked[0usize].statics.len() {
+            let (initializer, span) = checked[0usize].statics[index]
+            var values = List<(Scalar, u128)>()
+            for value in checked[0usize].static_values[index].as_slice() { values.push(value) }
+            statics.push(StaticStorage(initializer, span, take values))
         }
         for shape in checked[0usize].erased_shapes.as_slice() { erased.push(shape.duplicate()) }
         for signature in checked[0usize].callables.as_slice() {

@@ -33,7 +33,15 @@ In a `const fn`, a scalar match can use literal ranges and `name @ pattern`.
 `for` can iterate an array, a byte literal, or a concrete integer or character
 range. The exclusive upper bound is not visited; an inclusive upper bound is
 visited once, including at the maximum integer. Character ranges skip surrogate
-code points.
+code points. A `for` pattern must match every visited value. A refutable
+`let ... else` evaluates its fallback only when the pattern misses; the
+fallback must diverge. Conditional pattern bindings are available only on the
+successful path, including in comma-separated `if` and `while` conditions.
+Fixed arrays and byte literals can be matched with array patterns, including
+one rest binding. Local array elements and product fields can be assigned
+during evaluation; an index is checked against its current extent. Optional
+field access and `??` preserve the optional payload and evaluate a fallback
+only when the input is absent.
 
 ## Type identity
 
@@ -49,11 +57,12 @@ field projections are checked normally; a scalar projection can itself be used
 in another required constant or as an array extent. Imports and forward
 references follow the same resolution and cycle checks as scalar constants.
 
-`static mut` permits unsafe access to mutable static storage. Reading a field
-of a mutable aggregate static is supported; writing through that field or
-replacing the aggregate is not currently implemented. Use supported scalar
-static storage or an explicit interior-mutable cell when mutable storage is
-required. An immutable aggregate static cannot be written through a field.
+`static mut` permits unsafe access to mutable static storage. A mutable
+product static with scalar or nested product fields can be read, assigned
+through a field, or replaced as a whole. Its initializer is evaluated once
+for global storage; assignments are ordinary non-atomic writes, so callers
+must establish synchronization when sharing that storage. An immutable
+aggregate static cannot be written through a field.
 
 ## In the book
 

@@ -56,7 +56,9 @@ pub type TypeStore {
     pub lookup: LookupData
     pub instance_depth: u32
     pub pointer_bits: u32
+    pub pointer_alignment: u64
     pub variadic_abi: VaListAbi
+    target_kind: u8
     pub coroutine_interiors: Map<u32, List<TypeId>>
     pub regional_substitution_depth: u32
     pub regional_substitutions: Map<List<u32>, u32>
@@ -190,9 +192,18 @@ fn append(mut out: List<u8>, read text: [u8]) { for byte in text { { let copied0
 
 extend TypeStore {
     pub static fn new(): TypeStore {
+        TypeStore.for_target(super.super.target.hosted_target())
+    }
+
+    pub static fn for_target(target: super.super.target.Target): TypeStore {
         TypeStore(List<Entry>(), List<ProductType>(), List<ViewType>(), List<SliceType>(), RegionStore.new(),
-            List<CallableType>(), List<TypeParameter>(), List<ErasedType>(), LookupData.new(), 0u32, 64u32,
-            VaListAbi.SysV64, Map<u32, List<TypeId>>(), 0u32, Map<List<u32>, u32>(), List<u8>(), Map<u32, u32>(), 0u64, 0usize, builtin_names(), Map<u32, (u64, u64)>(), super.super.native.NativeNominals.new())
+            List<CallableType>(), List<TypeParameter>(), List<ErasedType>(), LookupData.new(), 0u32, target.pointer_bits, target.pointer_alignment,
+            target.variadic_abi, target.ordinal(),
+            Map<u32, List<TypeId>>(), 0u32, Map<List<u32>, u32>(), List<u8>(), Map<u32, u32>(), 0u64, 0usize, builtin_names(), Map<u32, (u64, u64)>(), super.super.native.NativeNominals.new())
+    }
+
+    pub fn target(): super.super.target.Target {
+        super.super.target.target_from_key(self.target_kind)
     }
 
     pub mut fn fail(message: read [u8] from static): TypeId {

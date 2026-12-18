@@ -2,7 +2,8 @@ import alloc.hash_map.{ Map }
 import alloc.vec.{ List, with_capacity }
 import nylon_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode }
 import nylon_types.{ DataType, EnumId, ProductId, Scalar, ScalarArray, SliceElement }
-import super.super.super.{ CallbackBound, CallbackOutput, CheckError, CheckPhase, GenericBounds, ConstParameter, GenericObligations, GenericSignature, GenericType, child, name, node, primitive_scalar, unsupported }
+import super.super.super.{ CallbackBound, CallbackOutput, CheckError, CheckPhase, CheckReason, GenericBounds, ConstParameter, GenericObligations, GenericSignature, GenericType, child, name, node, primitive_scalar }
+import super.super.super.syntax_access.unsupported_reason
 import super.super.super.types.nominal_types.{ byte_slice_annotation, single_read_payload }
 import super.super.super.declaration.declaration_syntax.{ contains_generic_parameter, dependent_pointer, generic_parameter, parameter_annotation }
 import super.super.super.checking.store_support.{ scalar_to_store, store_scalar }
@@ -86,7 +87,7 @@ internal fn generic_signature(mut store: nylon_types.TypeStore, read bytes: [u8]
             let marker = parsed.tokens[operation as usize].span
             let word = read bytes[marker.begin as usize..marker.end as usize]
             if word == b"region" {
-                if count != 1u32 { throw unsupported(parameter.span) }
+                if count != 1u32 { throw unsupported_reason(parameter.span, CheckReason.UnsupportedGenericSignature) }
                 for existing in regions.as_slice() {
                     if existing.as_slice() == identifier.as_slice() {
                         throw CheckError(CheckPhase.Name, parameter.span, "duplicate region parameter")
@@ -95,7 +96,7 @@ internal fn generic_signature(mut store: nylon_types.TypeStore, read bytes: [u8]
                 regions.push(take identifier)
                 continue
             } else if word == b"const" {
-                if count < 2u32 || count > 3u32 { throw unsupported(parameter.span) }
+                if count < 2u32 || count > 3u32 { throw unsupported_reason(parameter.span, CheckReason.UnsupportedGenericSignature) }
                 let annotation = node(parsed, child(parsed, parameter, 1u32))
                 let present(scalar) = primitive_scalar(read bytes[annotation.span.begin as usize..annotation.span.end as usize]) else {
                     throw CheckError(CheckPhase.Type, parameter.span, "const parameter requires a supported scalar type")
@@ -113,9 +114,9 @@ internal fn generic_signature(mut store: nylon_types.TypeStore, read bytes: [u8]
                 names.push(take identifier)
                 bounds.push(GenericBounds(none, false, GenericObligations.Unresolved(List<NodeId>()), none, false, false, false, false, false, false))
                 continue
-            } else { throw unsupported(parameter.span) }
+            } else { throw unsupported_reason(parameter.span, CheckReason.UnsupportedGenericSignature) }
         }
-        if count > 2u32 { throw unsupported(parameter.span) }
+        if count > 2u32 { throw unsupported_reason(parameter.span, CheckReason.UnsupportedGenericSignature) }
         for existing in names.as_slice() {
             if existing.as_slice() == identifier.as_slice() {
                 throw CheckError(CheckPhase.Name, parameter.span, "duplicate type parameter")
@@ -134,7 +135,7 @@ internal fn generic_signature(mut store: nylon_types.TypeStore, read bytes: [u8]
         var freeze = false
         if count == 2u32 {
             let list = node(parsed, child(parsed, parameter, 1u32))
-            if !list.kind.is(NodeKind.Bounds) { throw unsupported(list.span) }
+            if !list.kind.is(NodeKind.Bounds) { throw unsupported_reason(list.span, CheckReason.UnsupportedGenericBounds) }
             for position in list.children.begin..list.children.end {
                 let id = parsed.children[position as usize]
                 let raw_bound = node(parsed, id)
@@ -143,7 +144,7 @@ internal fn generic_signature(mut store: nylon_types.TypeStore, read bytes: [u8]
                 } else { raw_bound }
                 if bound.kind.is(NodeKind.TypeCallable) {
                     let arity = bound.children.end - bound.children.begin
-                    if callback.is_present() || arity < 2u32 { throw unsupported(bound.span) }
+                    if callback.is_present() || arity < 2u32 { throw unsupported_reason(bound.span, CheckReason.UnsupportedGenericCallable) }
                     var taking = false
                     var mutable = false
                     var cursor = 0u32
@@ -157,23 +158,23 @@ internal fn generic_signature(mut store: nylon_types.TypeStore, read bytes: [u8]
                             let word = read bytes[part.span.begin as usize..part.span.end as usize]
                             if word == b"take" { taking = true }
                             else if word == b"mut" { mutable = true }
-                            else if word != b"unsafe" && word != b"async" && word != b"extern" { throw unsupported(part.span) }
+                            else if word != b"unsafe" && word != b"async" && word != b"extern" { throw unsupported_reason(part.span, CheckReason.UnsupportedGenericCallable) }
                             cursor += 1u32
                             continue
                         }
                         break
                     }
-                    if cursor + 2u32 > arity { throw unsupported(bound.span) }
+                    if cursor + 2u32 > arity { throw unsupported_reason(bound.span, CheckReason.UnsupportedGenericCallable) }
                     let inputs_id = child(parsed, bound, cursor)
                     let inputs = node(parsed, inputs_id)
                     let output_id = child(parsed, bound, cursor + 1u32)
                     let output = node(parsed, output_id)
                     if !inputs.kind.is(NodeKind.TypeParameters) {
-                        throw unsupported(bound.span)
+                        throw unsupported_reason(bound.span, CheckReason.UnsupportedGenericCallable)
                     }
                     let result = if let present(slot) = try generic_parameter(bytes, parsed, output, names) {
                         if slot >= bounds.len() || bounds[slot].callback.is_present() || bounds[slot].unsized {
-                            throw unsupported(output.span)
+                            throw unsupported_reason(output.span, CheckReason.UnsupportedGenericCallable)
                         }
                         CallbackOutput.Parameter(slot)
                     } else if let present(scalar) = primitive_scalar(read bytes[output.span.begin as usize..output.span.end as usize]) {
@@ -185,7 +186,7 @@ internal fn generic_signature(mut store: nylon_types.TypeStore, read bytes: [u8]
                     continue
                 }
                 if !bound.kind.is(NodeKind.TypeName) && !bound.kind.is(NodeKind.TypeApply) {
-                    throw unsupported(bound.span)
+                    throw unsupported_reason(bound.span, CheckReason.UnsupportedGenericBounds)
                 }
                 let spelling = read bytes[bound.span.begin as usize..bound.span.end as usize]
                 if spelling == b"Static" { static_bound = present(id) }
@@ -200,17 +201,17 @@ internal fn generic_signature(mut store: nylon_types.TypeStore, read bytes: [u8]
             }
         }
         if callback.is_present() && unsized {
-            throw unsupported(parameter.span)
+            throw unsupported_reason(parameter.span, CheckReason.UnsupportedGenericCallable)
         }
         bounds.push(GenericBounds(static_bound, unsized, GenericObligations.Unresolved(take nominal), callback, copyable, transferable, shareable, thin, unpin, freeze))
     }
-    if names.is_empty() { throw unsupported(generics.span) }
+    if names.is_empty() { throw unsupported_reason(generics.span, CheckReason.UnsupportedGenericSignature) }
     if let present(where_id) = constraints {
         let clause = node(parsed, where_id)
         for at in clause.children.begin..clause.children.end {
             let entry = node(parsed, parsed.children[at as usize])
             if !entry.kind.is(NodeKind.Constraint) || entry.children.end - entry.children.begin != 2u32 {
-                throw unsupported(entry.span)
+                throw unsupported_reason(entry.span, CheckReason.UnsupportedGenericBounds)
             }
             let subject = node(parsed, child(parsed, entry, 0u32))
             if subject.kind.is(NodeKind.Modifier) { continue }
@@ -263,7 +264,7 @@ internal fn generic_signature(mut store: nylon_types.TypeStore, read bytes: [u8]
             if read bytes[access.begin as usize..access.end as usize] == b"read" &&
                 view.kind.is(NodeKind.TypeSlice) && view.children.end - view.children.begin == 1u32 {
                 let element = node(parsed, child(parsed, view, 0u32))
-                let present(slot) = try generic_parameter(bytes, parsed, element, names) else { throw unsupported(element.span) }
+                let present(slot) = try generic_parameter(bytes, parsed, element, names) else { throw unsupported_reason(element.span, CheckReason.UnsupportedGenericSliceArgument) }
                 if bounds[slot].unsized {
                     throw CheckError(CheckPhase.Type, element.span, "slice element requires a sized type")
                 }
@@ -298,15 +299,15 @@ internal fn generic_signature(mut store: nylon_types.TypeStore, read bytes: [u8]
             GenericType.ConstArray(element, slot, 0u8)
         } else if annotation.kind.is(NodeKind.TypeOutcome) {
             let arguments = node(parsed, child(parsed, annotation, 1u32))
-            if arguments.children.end - arguments.children.begin != 2u32 { throw unsupported(annotation.span) }
+            if arguments.children.end - arguments.children.begin != 2u32 { throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericTypeArgument) }
             let ok = try generic_type_argument(parsed, child(parsed, arguments, 0u32))
-            let present(slot) = try generic_parameter(bytes, parsed, ok, names) else { throw unsupported(ok.span) }
+            let present(slot) = try generic_parameter(bytes, parsed, ok, names) else { throw unsupported_reason(ok.span, CheckReason.UnsupportedGenericTypeArgument) }
             if bounds[slot].unsized {
                 throw CheckError(CheckPhase.Type, ok.span, "Outcome payload requires a sized type")
             }
             let err_argument = child(parsed, arguments, 1u32)
             let err = try generic_type_argument(parsed, err_argument)
-            if (try generic_parameter(bytes, parsed, err, names)).is_present() { throw unsupported(err.span) }
+            if (try generic_parameter(bytes, parsed, err, names)).is_present() { throw unsupported_reason(err.span, CheckReason.UnsupportedGenericTypeArgument) }
             GenericType.DeferredOutcome(slot, child(parsed, node(parsed, err_argument), 0u32))
         } else if let present(slot) = try generic_parameter(bytes, parsed, annotation, names) {
             GenericType.Store(store.generic_param(slot))
@@ -323,7 +324,7 @@ internal fn generic_signature(mut store: nylon_types.TypeStore, read bytes: [u8]
             annotation.kind.is(NodeKind.TypeGroup) || annotation.kind.is(NodeKind.TypeBorrow) ||
             annotation.kind.is(NodeKind.TypeProjection) {
             GenericType.DeferredParameter(annotation_id, false)
-        } else { throw unsupported(annotation.span) }
+        } else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericArgument) }
         var owned = false
         if let present(mode) = parameter.operation {
             let span = parsed.tokens[mode as usize].span
@@ -336,14 +337,14 @@ internal fn generic_signature(mut store: nylon_types.TypeStore, read bytes: [u8]
                             GenericType.Store(store.read_generic_param(index))
                         } else {
                             // `read value: i32` beside type parameters resolves like a read of a scalar alias.
-                            let present(scalar) = store_scalar(tid) else { throw unsupported(span) }
-                            if !scalar.has_scalar_storage() { throw unsupported(span) }
+                            let present(scalar) = store_scalar(tid) else { throw unsupported_reason(span, CheckReason.UnsupportedGenericArgument) }
+                            if !scalar.has_scalar_storage() { throw unsupported_reason(span, CheckReason.UnsupportedGenericArgument) }
                             GenericType.DeferredParameter(annotation_id, true)
                         }
                     },
                     GenericType.ConstArray(element, slot, _) => GenericType.ConstArray(element, slot, 1u8),
                     GenericType.DeferredParameter(annotation, _) => GenericType.DeferredParameter(annotation, true),
-                    _ => { throw unsupported(span) }
+                    _ => { throw unsupported_reason(span, CheckReason.UnsupportedGenericArgument) }
                 }
             }
             else if access == b"mut" && (annotation.kind.is(NodeKind.TypeName) || annotation.kind.is(NodeKind.TypeApply) ||
@@ -356,16 +357,16 @@ internal fn generic_signature(mut store: nylon_types.TypeStore, read bytes: [u8]
                         if let present(index) = store.generic_param_slot(tid) {
                             GenericType.Store(store.mut_generic_param(index))
                         } else {
-                            let present(scalar) = store_scalar(tid) else { throw unsupported(span) }
-                            if !scalar.has_scalar_storage() { throw unsupported(span) }
+                            let present(scalar) = store_scalar(tid) else { throw unsupported_reason(span, CheckReason.UnsupportedGenericArgument) }
+                            if !scalar.has_scalar_storage() { throw unsupported_reason(span, CheckReason.UnsupportedGenericArgument) }
                             GenericType.DeferredMutParameter(annotation_id)
                         }
                     },
                     GenericType.DeferredParameter(id, _) => GenericType.DeferredMutParameter(id),
-                    _ => { throw unsupported(span) }
+                    _ => { throw unsupported_reason(span, CheckReason.UnsupportedGenericArgument) }
                 }
             }
-            else if !owned { throw unsupported(span) }
+            else if !owned { throw unsupported_reason(span, CheckReason.UnsupportedGenericArgument) }
         }
         if let GenericType.Store(tid) = ty, let present(index) = store.generic_param_slot(tid), bounds[index].unsized {
             throw CheckError(CheckPhase.Type, annotation.span, "by-value parameter requires a sized type")
@@ -375,10 +376,10 @@ internal fn generic_signature(mut store: nylon_types.TypeStore, read bytes: [u8]
             let borrowed_callback = if let GenericType.Store(tid) = ty {
                 store.mut_generic_param_slot(tid).is_present() || store.read_generic_param_slot(tid).is_present()
             } else { false }
-            if (!owned && !borrowed_callback) || constant { throw unsupported(annotation.span) }
+            if (!owned && !borrowed_callback) || constant { throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericCallable) }
             ty = GenericType.DirectCallback(slot, callback)
         }
-        if let GenericType.DeferredOutcome(_, _) = ty, !owned { throw unsupported(annotation.span) }
+        if let GenericType.DeferredOutcome(_, _) = ty, !owned { throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericEffectPayload) }
         types.push(ty)
         takes.push(owned)
     }
@@ -388,7 +389,7 @@ internal fn generic_signature(mut store: nylon_types.TypeStore, read bytes: [u8]
     } else if let present((element, slot)) = try const_array_type(bytes, parsed, annotation, names, const_parameters) {
         GenericType.ConstArray(element, slot, 0u8)
     } else if let present(index) = try generic_parameter(bytes, parsed, annotation, names) {
-        if bounds[index].callback.is_present() { throw unsupported(annotation.span) }
+        if bounds[index].callback.is_present() { throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericCallable) }
         if bounds[index].unsized {
             throw CheckError(CheckPhase.Type, annotation.span, "function result requires a sized type")
         }
@@ -410,11 +411,11 @@ internal fn generic_signature(mut store: nylon_types.TypeStore, read bytes: [u8]
         (try single_read_payload(bytes, parsed, annotation)).is_present() {
         GenericType.DeferredResult(result)
     }
-    else { throw unsupported(annotation.span) }
+    else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericResult) }
     let error_type = if let present(id) = error {
         let annotation = node(parsed, id)
         if let present(index) = try generic_parameter(bytes, parsed, annotation, names) {
-            if bounds[index].callback.is_present() { throw unsupported(annotation.span) }
+            if bounds[index].callback.is_present() { throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericCallable) }
             if bounds[index].unsized {
                 throw CheckError(CheckPhase.Type, annotation.span, "function failure requires a sized type")
             }
@@ -423,7 +424,7 @@ internal fn generic_signature(mut store: nylon_types.TypeStore, read bytes: [u8]
             present(GenericType.Store(scalar_to_store(scalar)))
         } else if annotation.kind.is(NodeKind.TypeName) || annotation.kind.is(NodeKind.TypeApply) {
             present(GenericType.DeferredResult(id))
-        } else { throw unsupported(annotation.span) }
+        } else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericFailure) }
     } else { none }
     GenericSignature(false, constant, take regions, take names, take bounds, take const_parameters, take types, take takes, result_type, error_type)
 }

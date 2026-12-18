@@ -6,10 +6,10 @@ import nylon_types.{ DataType, EnumId, Pointee, PointerAccess, ProductId, Scalar
 import nylon_types.TypeIdentity
 import nylon_types.TypeStore
 import super.super.super.declaration.declaration_syntax.scalar_array_annotation
-import super.super.super.interface_solving.interface_conformance.generic_extensions.{ register_generic_implementations_for }
+import super.super.super.interface_solving.interface_conformance.generic_extensions.{ register_generic_enum_implementations_for, register_generic_implementations_for }
 import super.super.super.types.type_resolution.{ TypeBindings, TypeWork, resolve_concrete_type }
 import super.super.super.types.layouts.{ LayoutWork, finish_product_layouts, product_application_fields }
-import super.super.super.{ CheckError, CheckPhase, Declarations, Enumeration, InherentOwner, NominalType, ProductApplications, ProductHeader, ProductState, SourceModule, child, has_byte_tail, name, node, source_file, unsupported }
+import super.super.super.{ CheckError, CheckPhase, CheckReason, Declarations, Enumeration, InherentOwner, NominalType, ProductApplications, ProductHeader, ProductState, SourceModule, child, has_byte_tail, name, node, source_file, unsupported_reason }
 import super.super.super.types.nominal_types.{ annotation_nominal }
 import super.super.super.types.type_registry.{ TypeRegistry, pointer_identity }
 import super.super.applications.{ collect_application_roots, collect_implementation_roots, intern_enum_application, intern_product_application, resolve_application_fields, resolve_enum_application_variants }
@@ -45,6 +45,7 @@ pub parent fn flush_new_applications(read sources: List<SourceModule>, mut decla
     var work = List<LayoutWork>()
     var destructors = List<ProductId>()
     var new_products = List<ProductId>()
+    var new_enums = List<EnumId>()
     for owner in 0usize..applications.pending.len() {
         let pending = core.mem.replace(mut applications.pending[owner], List<ProductHeader>())
         let parsed = read source_file(sources, owner).syntax
@@ -99,6 +100,10 @@ pub parent fn flush_new_applications(read sources: List<SourceModule>, mut decla
                 let _ = declarations[owner].unary_enum_instances.insert(
                     (app.origin.index, app.arguments[0usize].key()), enum_id)
             }
+            if item.application.is_present() {
+                let registered_enum = id
+                new_enums.push(registered_enum)
+            }
             declarations[owner].enumerations.push(take item)
             if has_p { work.push(LayoutWork.StartEnum(id, span)) }
         }
@@ -118,6 +123,9 @@ pub parent fn flush_new_applications(read sources: List<SourceModule>, mut decla
     }
     for product in new_products.as_slice() {
         register_generic_implementations_for(registry.store, sources, mut declarations, layouts, mounts, libraries, product)
+    }
+    for enumeration in new_enums.as_slice() {
+        register_generic_enum_implementations_for(registry.store, sources, mut declarations, layouts, mounts, libraries, enumeration)
     }
 }
 
@@ -162,7 +170,7 @@ internal fn materialize_generic_apply_product(read sources: List<SourceModule>, 
             rel = false
             let link = if let present(l) = declared_module(sources, m_scope, sp) { present(l) }
                 else { imported_module(declarations, m_scope, sp) }
-            let present(l) = link else { throw unsupported(span) }
+            let present(l) = link else { throw unsupported_reason(span, CheckReason.UnsupportedGenericApplicationTarget) }
             m_scope = l.index
         }
         let leaf = try name(bytes, parsed, comps[comps.len() - 1usize])
@@ -175,7 +183,7 @@ internal fn materialize_generic_apply_product(read sources: List<SourceModule>, 
     let (is_enum, prod_origin, enum_origin) = match target {
         present(NominalType.Product(origin)) => (false, present(origin), none),
         present(NominalType.Enumeration(origin)) => (true, none, present(origin)),
-        _ => { throw unsupported(span) }
+        _ => { throw unsupported_reason(span, CheckReason.UnsupportedGenericApplicationTarget) }
     }
     let param_count = if is_enum {
         let eo = enum_origin
@@ -226,7 +234,7 @@ internal fn materialize_generic_apply_product(read sources: List<SourceModule>, 
                 } else if let present(tid) = declarations[scope].typed_annotations.get(actual.span.begin) {
                     TypeIdentity.Store(*tid)
                 } else {
-                    throw unsupported(actual.span)
+                    throw unsupported_reason(actual.span, CheckReason.UnsupportedGenericPointerArgument)
                 }
             }
             else {
@@ -238,7 +246,7 @@ internal fn materialize_generic_apply_product(read sources: List<SourceModule>, 
             let elem = node(parsed, child(parsed, actual, 0u32))
             let element = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
                 mut applications, outer_env, TypeWork.Target(scope, elem, mode, 0usize, false))
-            if SliceElement.from_pointee(element).is_none() { throw unsupported(actual.span) }
+            if SliceElement.from_pointee(element).is_none() { throw unsupported_reason(actual.span, CheckReason.UnsupportedGenericSliceElement) }
             registry.store.identity_slice(element)
         } else if actual.kind.is(NodeKind.TypeArray) {
             if let success(arr) = capture scalar_array_annotation(bytes, parsed, actual) {
@@ -352,7 +360,7 @@ internal fn materialize_generic_apply_product(read sources: List<SourceModule>, 
 pub parent fn identity_to_data(mut store: nylon_types.TypeStore, identity: TypeIdentity, read declarations: List<Declarations>,
     read layouts: List<List<ProductState>>, read access: [u8], span: Span): DataType throws CheckError {
     if identity.is_unknown() {
-        throw unsupported(span)
+        throw unsupported_reason(span, CheckReason.UnsupportedGenericIdentity)
     }
     if store.identity_is_text(identity) {
         return if read access == b"mut" { store.mutable_bytes(SliceBacking.Anonymous) } else { store.text_data(SliceBacking.Anonymous) }

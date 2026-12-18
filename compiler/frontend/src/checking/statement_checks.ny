@@ -3,7 +3,8 @@ import alloc.vec.List
 import nylon_foundation.Span
 import nylon_syntax.{ NodeId, NodeKind, SyntaxNode }
 import nylon_types.{ DataType, EffectPayload, OutcomeType, Pointee, PointerAccess, Scalar, SliceBacking, SliceElement }
-import super.super.{ Binding, Body, CheckError, CheckPhase, ConstantType, ReportedError, Context, Fact, FunctionId, GenericArgument, IndirectEffect, Local, NominalType, ProductDemand, SourceFile, SpecializedEffect, ValueType, annotation_nominal, cell_result_match, checked_fact, checked_place, child, constant_target, constructor_field, consuming_operand, declared_module, expression, finish_expression, function_target, has_generic_extension_member, module_target, name, node, operator_span, optional_cell_deref, place_key, receiver_loan_initializer, require_cell_result_source, require_type, scalar_array_annotation, signature_type, source_file, tagged_expression, ungroup, unsupported }
+import super.super.{ Binding, Body, CheckError, CheckPhase, CheckReason, ConstantType, ReportedError, Context, Fact, FunctionId, GenericArgument, IndirectEffect, Local, NominalType, ProductDemand, SourceFile, SpecializedEffect, ValueType, annotation_nominal, cell_result_match, checked_fact, checked_place, child, constant_target, constructor_field, consuming_operand, declared_module, expression, finish_expression, function_target, has_generic_extension_member, module_target, name, node, operator_span, optional_cell_deref, place_key, receiver_loan_initializer, require_cell_result_source, require_type, scalar_array_annotation, signature_type, source_file, tagged_expression, ungroup }
+import super.super.syntax_access.unsupported_reason
 import super.super.interface_solving.interfaces
 import super.patterns.store_patterns.{ bind_copy_tuple_pattern, is_mut_borrow_expr, pattern_variant }
 import super.patterns.variant_matching.{ bind_variant_payload, optional_pattern }
@@ -75,18 +76,20 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
             if !body.unsafe_context {
                 throw CheckError(CheckPhase.Unsafe, item.span, "operation requires an unsafe block or unsafe function")
             }
-            if body.required_constant || context.owner.index >= context.declarations[context.owner.module_index].functions.len() {
-                throw unsupported(item.span)
+            if body.required_constant { throw unsupported_reason(item.span, CheckReason.UnsupportedRequiredConstant) }
+            if context.owner.index >= context.declarations[context.owner.module_index].functions.len() {
+                throw unsupported_reason(item.span, CheckReason.UnsupportedStatementOwner)
             }
             let owner_declaration = context.declarations[context.owner.module_index].functions[context.owner.index].declaration
             let features = super.super.declaration.source_items.function_target_features(
                 context.source.bytes.as_slice(), context.source.syntax, node(context.source.syntax, owner_declaration))
-            let spec = try assembly.describe_checked(context.source, item, features)
+            let spec = try assembly.describe_checked(context.source, item, features, context.types.store.target())
             var destinations = Set<usize>()
             for out_idx in 0usize..spec.outputs.len() {
                 let output_id = spec.outputs[out_idx].0
                 let class = spec.output_classes[out_idx]
                 let place = node(parsed, output_id)
+                if place.kind.is(NodeKind.AssemblyDiscard) { continue }
                 let place_inner = node(parsed, ungroup(parsed, output_id))
                 if place_inner.kind.is(NodeKind.Name) {
                     let identifier = try name(bytes, parsed, place_inner)
@@ -96,21 +99,21 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
                     let (is_param, slot) = match destination.binding {
                         Binding.Local(s) => (false, s),
                         Binding.Parameter(s) => (true, s),
-                        _ => { throw unsupported(place.span) }
+                        _ => { throw unsupported_reason(place.span, CheckReason.Assembly) }
                     }
                     let empty = [0usize; 0]
                     if !destination.writable { throw CheckError(CheckPhase.Type, place.span, "assembly output requires a writable local") }
                     if !is_param && !destinations.insert(slot) {
                         throw CheckError(CheckPhase.Type, place.span, "assembly outputs require distinct local destinations")
                     }
-                    let present(output) = destination.scalar else { throw unsupported(place.span) }
+                    let present(output) = destination.scalar else { throw unsupported_reason(place.span, CheckReason.Assembly) }
                     try assembly_accepts_value(context, mut body, class, output, item.span)
                     body.record(output_id, Fact(present(output), present(destination.binding), none))
                 } else if let present(checked) = try checked_place(context, mut body, output_id) {
                     if checked.read_only || !checked.target.writable {
                         throw CheckError(CheckPhase.Type, place.span, "assembly output requires a writable place")
                     }
-                    let present(output) = checked.target.scalar else { throw unsupported(place.span) }
+                    let present(output) = checked.target.scalar else { throw unsupported_reason(place.span, CheckReason.Assembly) }
                     try assembly_accepts_value(context, mut body, class, output, item.span)
                     body.record(output_id, Fact(present(output), present(checked.target.binding), none))
                 } else {
@@ -171,8 +174,9 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
         },
         NodeKind.Assign => { return try check_assignment(context, mut body, item, id, reachable, byte_view) },
         NodeKind.Return => {
-            if body.required_constant || context.owner.index >= context.declarations[context.owner.module_index].functions.len() {
-                throw unsupported(item.span)
+            if body.required_constant { throw unsupported_reason(item.span, CheckReason.UnsupportedRequiredConstant) }
+            if context.owner.index >= context.declarations[context.owner.module_index].functions.len() {
+                throw unsupported_reason(item.span, CheckReason.UnsupportedStatementOwner)
             }
             let signature = read context.declarations[context.owner.module_index].functions[context.owner.index]
             if node(parsed, signature.declaration).kind.is(NodeKind.Constructor) {
@@ -277,7 +281,7 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
             if let present(effect) = propagated {
                 if outer { try body.add_effect(effect, item.span) }
             }
-            let present(call) = body.expressions[operand.index as usize - body.first] else { throw unsupported(item.span) }
+            let present(call) = body.expressions[operand.index as usize - body.first] else { throw unsupported_reason(item.span, CheckReason.UnsupportedCaptureCall) }
             let captures = if let present(Binding.CaptureCall(_, _, _) | Binding.IndirectCall(IndirectEffect.Capture)) = call.binding {
                 true
             } else if !body.specializations.is_empty() {
@@ -403,7 +407,7 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
                 }
                 none
             }
-            let present((poll_fn, output_ty)) = target else { throw unsupported(item.span) }
+            let present((poll_fn, output_ty)) = target else { throw unsupported_reason(item.span, CheckReason.UnsupportedAwaitTarget) }
             if let present(akind) = context.declarations[context.owner.module_index].async_functions.get(context.owner.index),
                 let super.super.AsyncKind.Poll(self_coro, _, _, _, _) = *akind,
                 self_coro.is(fut_id) {
@@ -412,7 +416,7 @@ internal fn statement_expression<region r>(read context: Context<region r>, mut 
             binding = present(Binding.Await(poll_fn, fut_id))
             present(ValueType.from_data(context.types.store, output_ty))
         },
-        _ => { throw unsupported(item.span) }
+        _ => { throw unsupported_reason(item.span, CheckReason.UnsupportedStatement) }
     }
     finish_expression(mut body, id, scalar, binding, byte_view)
 }
@@ -659,7 +663,7 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
             }
         }
         if has_else {
-            if count < 3u32 || count > 4u32 { throw unsupported(item.span) }
+            if count < 3u32 || count > 4u32 { throw unsupported_reason(item.span, CheckReason.UnsupportedBindingShape) }
             let else_node = node(parsed, child(parsed, item, count - 1u32))
             let else_block = child(parsed, else_node, 0u32)
             let initializer = child(parsed, item, count - 2u32)
@@ -683,7 +687,7 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                 match value {
                     ValueType.Optional(payload) => {
                         let arity = pattern.children.end - pattern.children.begin
-                        if !pattern.kind.is(NodeKind.PatternVariant) || arity == 0u32 { throw unsupported(pattern.span) }
+                        if !pattern.kind.is(NodeKind.PatternVariant) || arity == 0u32 { throw unsupported_reason(pattern.span, CheckReason.UnsupportedPatternShape) }
                         let tag = node(parsed, child(parsed, pattern, 0u32)).span
                         let alternate = try optional_pattern(read bytes[tag.begin as usize..tag.end as usize], arity, pattern.span)
                         let pay_dt = if let_else_projecting, let nylon_types.CopyPayload.Product(p) = payload,
@@ -698,7 +702,7 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                     },
                     ValueType.ByteSlicePointer(_) => {
                         let arity = pattern.children.end - pattern.children.begin
-                        if !pattern.kind.is(NodeKind.PatternVariant) || arity == 0u32 { throw unsupported(pattern.span) }
+                        if !pattern.kind.is(NodeKind.PatternVariant) || arity == 0u32 { throw unsupported_reason(pattern.span, CheckReason.UnsupportedPatternShape) }
                         let tag = node(parsed, child(parsed, pattern, 0u32)).span
                         let alternate = try optional_pattern(read bytes[tag.begin as usize..tag.end as usize], arity, pattern.span)
                         let index = if !alternate {
@@ -708,10 +712,10 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                     },
                     ValueType.Outcome(outcome) => {
                         let arity = pattern.children.end - pattern.children.begin
-                        if !pattern.kind.is(NodeKind.PatternVariant) || arity != 2u32 { throw unsupported(pattern.span) }
+                        if !pattern.kind.is(NodeKind.PatternVariant) || arity != 2u32 { throw unsupported_reason(pattern.span, CheckReason.UnsupportedPatternShape) }
                         let tag = node(parsed, child(parsed, pattern, 0u32)).span
                         let spelling = read bytes[tag.begin as usize..tag.end as usize]
-                        if spelling != b"success" && spelling != b"failure" { throw unsupported(pattern.span) }
+                        if spelling != b"success" && spelling != b"failure" { throw unsupported_reason(pattern.span, CheckReason.UnsupportedPatternShape) }
                         let alternate = spelling == b"failure"
                         let ty = if alternate { context.types.store.effect_value_type(outcome.err) } else { context.types.store.effect_value_type(outcome.ok) }
                         let index = try bind_variant_payload(context, mut body, pattern, ty, true, writable)
@@ -731,7 +735,7 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                         let store = read context.types.store
                         if let present(payload_tid) = store.optional_payload(tid) {
                             let arity = pattern.children.end - pattern.children.begin
-                            if !pattern.kind.is(NodeKind.PatternVariant) || arity == 0u32 { throw unsupported(pattern.span) }
+                            if !pattern.kind.is(NodeKind.PatternVariant) || arity == 0u32 { throw unsupported_reason(pattern.span, CheckReason.UnsupportedPatternShape) }
                             let tag = node(parsed, child(parsed, pattern, 0u32)).span
                             let alternate = try optional_pattern(read bytes[tag.begin as usize..tag.end as usize], arity, pattern.span)
                             let index = if !alternate {
@@ -741,10 +745,10 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                             body.record(pattern_id, Fact(none, present(Binding.TaggedPattern(alternate, index)), none))
                         } else if let present((ok_tid, err_tid)) = store.outcome_parts(tid) {
                             let arity = pattern.children.end - pattern.children.begin
-                            if !pattern.kind.is(NodeKind.PatternVariant) || arity != 2u32 { throw unsupported(pattern.span) }
+                            if !pattern.kind.is(NodeKind.PatternVariant) || arity != 2u32 { throw unsupported_reason(pattern.span, CheckReason.UnsupportedPatternShape) }
                             let tag = node(parsed, child(parsed, pattern, 0u32)).span
                             let spelling = read bytes[tag.begin as usize..tag.end as usize]
-                            if spelling != b"success" && spelling != b"failure" { throw unsupported(pattern.span) }
+                            if spelling != b"success" && spelling != b"failure" { throw unsupported_reason(pattern.span, CheckReason.UnsupportedPatternShape) }
                             let alternate = spelling == b"failure"
                             let ty = store_to_data_type(context, if alternate { err_tid } else { ok_tid })
                             let index = try bind_variant_payload(context, mut body, pattern, ty, true, writable)
@@ -760,7 +764,7 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                             }
                         } else if store.is_sum(tid) {
                             let arity = pattern.children.end - pattern.children.begin
-                            if !pattern.kind.is(NodeKind.PatternVariant) || arity == 0u32 { throw unsupported(pattern.span) }
+                            if !pattern.kind.is(NodeKind.PatternVariant) || arity == 0u32 { throw unsupported_reason(pattern.span, CheckReason.UnsupportedPatternShape) }
                             let tag_node = node(parsed, child(parsed, pattern, 0u32))
                             let vname = try name(bytes, parsed, if tag_node.kind.is(NodeKind.Field) { node(parsed, child(parsed, tag_node, 1u32)) } else { tag_node })
                             let present((_, fields)) = super.store_support.store_enum_variant(context, tid, vname.as_slice()) else {
@@ -780,24 +784,23 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                                     body.bind_local(try name(bytes, parsed, sub), Local(fvt, Binding.Local(slot), writable))
                                     body.record(sub_id, Fact(fvt, present(Binding.Local(slot)), none))
                                 } else if !sub.kind.is(NodeKind.PatternWildcard) {
-                                    throw unsupported(sub.span)
+                                    throw unsupported_reason(sub.span, CheckReason.UnsupportedPatternPayload)
                                 }
                             }
-                        } else { throw unsupported(pattern.span) }
+                        } else { throw unsupported_reason(pattern.span, CheckReason.UnsupportedPatternType) }
                     },
                     ValueType.Product(product) => {
                         // A refutable tuple pattern over a copyable tuple: lowering tests the
                         // components as a nested pattern whose miss runs the else block.
-                        if !pattern.kind.is(NodeKind.PatternTuple) || writable || value_is_owned(context, present(value)) {
-                            throw unsupported(pattern.span)
-                        }
+                        if !pattern.kind.is(NodeKind.PatternTuple) { throw unsupported_reason(pattern.span, CheckReason.UnsupportedPatternShape) }
+                        if writable || value_is_owned(context, present(value)) { throw unsupported_reason(pattern.span, CheckReason.UnsupportedPatternBinding) }
                         let header = read context.declarations[product.module_index].products[product.index]
                         if !header.members.kind.is(NodeKind.TypeTuple) && !header.members.kind.is(NodeKind.Tuple) {
                             throw CheckError(CheckPhase.Type, pattern.span, "tuple pattern requires a tuple value")
                         }
                         try bind_copy_tuple_pattern(context, mut body, pattern_id, product, true)
                     },
-                    _ => { throw unsupported(pattern.span) }
+                    _ => { throw unsupported_reason(pattern.span, CheckReason.UnsupportedPatternType) }
                 }
                 binding = present(Binding.LetElse)
             }
@@ -839,11 +842,11 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                     }
                 }
             }
-            throw unsupported(pattern.span)
+            throw unsupported_reason(pattern.span, CheckReason.UnsupportedPatternShape)
         }
-        if !wildcard && !tuple && !pattern.kind.is(NodeKind.Name) { throw unsupported(pattern.span) }
-        if tuple && writable { throw unsupported(pattern.span) }
-        if count < 2u32 || count > 3u32 { throw unsupported(item.span) }
+        if !wildcard && !tuple && !pattern.kind.is(NodeKind.Name) { throw unsupported_reason(pattern.span, CheckReason.UnsupportedPatternShape) }
+        if tuple && writable { throw unsupported_reason(pattern.span, CheckReason.UnsupportedPatternBinding) }
+        if count < 2u32 || count > 3u32 { throw unsupported_reason(item.span, CheckReason.UnsupportedBindingShape) }
         let initializer = child(parsed, item, count - 1u32)
         if count == 3u32 {
             let syntax = node(parsed, child(parsed, item, 1u32))
@@ -901,7 +904,7 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                         } else {
                             let resolved = try signature_type(context.types.store, context.sources, context.declarations, context.layouts, context.mounts,
                                 context.libraries, context.owner.module_index, elem, true, false, false, true)
-                            let present(found) = context.types.store.slice_element_from_data(resolved) else { throw unsupported(syntax.span) }
+                            let present(found) = context.types.store.slice_element_from_data(resolved) else { throw unsupported_reason(syntax.span, CheckReason.UnsupportedSliceElement) }
                             // A byte element stays `Scalar(u8)`: `TrackedSlice(Byte, Anonymous)` is the plain `read [u8]` view, which accepts arrays.
                             let se = if let SliceElement.Byte = found { SliceElement.Scalar(Scalar.U8) } else { found }
                             present(ValueType.TrackedSlice(se, SliceBacking.Anonymous))
@@ -920,7 +923,7 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                             if argument.kind.is(NodeKind.TypeRegionArgument) {
                                 let origin = node(parsed, child(parsed, argument, 0u32))
                                 if read bytes[origin.span.begin as usize..origin.span.end as usize] != b"static" {
-                                    throw unsupported(origin.span)
+                                    throw unsupported_reason(origin.span, CheckReason.UnsupportedRegionOrigin)
                                 }
                                 backing = SliceBacking.Static
                             }
@@ -1013,7 +1016,7 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
         } else { actual }
         if tuple {
             if let present(value) = scalar {
-                if let ValueType.ReadProduct(_) = value { throw unsupported(pattern.span) }
+                if let ValueType.ReadProduct(_) = value { throw unsupported_reason(pattern.span, CheckReason.UnsupportedPatternType) }
                 let prev_locals = body.local_count
                 match value {
                     ValueType.Product(product) => {
@@ -1037,7 +1040,7 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                                     body.bind_local(try name(bytes, parsed, sub), Local(evt, Binding.Local(slot), false))
                                     body.record(sub_id, Fact(evt, present(Binding.Local(slot)), none))
                                 } else if !sub.kind.is(NodeKind.PatternWildcard) {
-                                    throw unsupported(sub.span)
+                                    throw unsupported_reason(sub.span, CheckReason.UnsupportedPatternPayload)
                                 }
                             }
                         } else {
@@ -1088,7 +1091,7 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                     let _ = body.addressed_locals.insert(addressed)
                 }
             }
-            else if value_is_non_scalar(context, actual) || value_is_owned(context, scalar) { throw unsupported(item.span) }
+            else if value_is_non_scalar(context, actual) || value_is_owned(context, scalar) { throw unsupported_reason(item.span, CheckReason.UnsupportedBindingValue) }
         }
         if !wildcard {
             let identifier = try name(bytes, parsed, pattern)
@@ -1168,12 +1171,12 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
         let simple = spelling == b"="
         if !simple && spelling != b"+=" && spelling != b"-=" && spelling != b"*=" &&
             spelling != b"/=" && spelling != b"%=" && spelling != b"|=" &&
-            spelling != b"&=" && spelling != b"^=" && spelling != b"<<=" && spelling != b">>=" { throw unsupported(operator) }
+            spelling != b"&=" && spelling != b"^=" && spelling != b"<<=" && spelling != b">>=" { throw unsupported_reason(operator, CheckReason.UnsupportedAssignmentOperator) }
         let lhs = child(parsed, item, 0)
         let rhs = child(parsed, item, 1)
         let target = node(parsed, ungroup(parsed, lhs))
         if let present((source, payload)) = try optional_cell_deref(context, body, lhs, body.unsafe_context) {
-            if !simple { throw unsupported(operator) }
+            if !simple { throw unsupported_reason(operator, CheckReason.UnsupportedCompoundAssignment) }
             let expected = ValueType.Optional(nylon_types.CopyPayload.Product(payload))
             let actual = try expression(context, mut body, rhs, reachable, false, false, present(expected))
             try require_value_type(context, mut body, actual, expected, target.span)
@@ -1182,7 +1185,7 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
             return result
         }
         if let present((product, member, expected)) = try constructor_field(context, body, target) {
-            if !simple { throw unsupported(operator) }
+            if !simple { throw unsupported_reason(operator, CheckReason.UnsupportedCompoundAssignment) }
             let actual = try expression(context, mut body, rhs, reachable, false, false, present(expected))
             try require_value_type(context, mut body, actual, expected, target.span)
             let result = if actual.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
@@ -1281,7 +1284,7 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                 if let present(exp_r) = expected_rhs {
                     try require_value_type(context, mut body, rv, exp_r, node(parsed, rhs).span)
                     if !simple {
-                        let present(scalar) = value_scalar(context, mut body, exp_r) else { throw unsupported(operator) }
+                        let present(scalar) = value_scalar(context, mut body, exp_r) else { throw unsupported_reason(operator, CheckReason.UnsupportedCompoundAssignment) }
                         if scalar.is(Scalar.Unit) || scalar.is(Scalar.Bool) {
                             throw CheckError(CheckPhase.Type, item.span, "operator is not available for this scalar type")
                         }
@@ -1307,7 +1310,7 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                     read bytes[rop.begin as usize..rop.end as usize] == b"*"
                 }
             }
-            if place_opt.is_none() && !deref_root { throw unsupported(target.span) }
+            if place_opt.is_none() && !deref_root { throw unsupported_reason(target.span, CheckReason.UnsupportedAssignmentTarget) }
             let base_val = if let present(place) = place_opt.as_view(), root_base.index == base.index { place.target.scalar }
                 else { try expression(context, mut body, base, reachable, false, false, none, false, false, true) }
             let can_write_field_slice = if let present(place) = place_opt.as_view() {
@@ -1325,17 +1328,17 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                         Binding.ListIndex(prod)
                     } else {
                         try require_index_deref_mut(context, prod, target.span)
-                        throw unsupported(target.span)
+                        throw unsupported_reason(target.span, CheckReason.UnsupportedIndexedAssignment)
                     }
                 },
                 present(ValueType.RegionProduct(prod, _)) => {
                     try require_index_deref_mut(context, prod, target.span)
-                    throw unsupported(target.span)
+                    throw unsupported_reason(target.span, CheckReason.UnsupportedIndexedAssignment)
                 },
                 present(ValueType.TrackedSlice(SliceElement.Byte, _) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Anonymous) | ValueType.TrackedSlice(SliceElement.Byte, SliceBacking.Static)) =>
                     if can_write_field_slice { Binding.MutableSliceIndex }
                     else { throw CheckError(CheckPhase.Ownership, target.span, "cannot write through a read slice") },
-                present(ValueType.TrackedSlice(SliceElement.Product(_), SliceBacking.Anonymous)) => throw unsupported(target.span),
+                present(ValueType.TrackedSlice(SliceElement.Product(_), SliceBacking.Anonymous)) => throw unsupported_reason(target.span, CheckReason.UnsupportedIndexedAssignment),
                 present(ValueType.TrackedSlice(_, _)) => Binding.ArrayIndex(true),
                 present(ValueType.Store(tid)) => {
                     if let present((_, _, writable)) = store_index_info(context, tid) {
@@ -1349,10 +1352,10 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                             let oname = context.declarations[app.origin.module_index].products[app.origin.index].name.as_slice(),
                             oname == b"List" || oname == b"Deque" {
                             Binding.ListIndex(prod)
-                        } else { throw unsupported(target.span) }
-                    } else { throw unsupported(target.span) }
+                        } else { throw unsupported_reason(target.span, CheckReason.UnsupportedIndexedAssignment) }
+                    } else { throw unsupported_reason(target.span, CheckReason.UnsupportedIndexedAssignment) }
                 },
-                _ => throw unsupported(target.span)
+                _ => throw unsupported_reason(target.span, CheckReason.UnsupportedIndexedAssignment)
             }
             let expected = try expression(context, mut body, lhs, reachable)
             let actual = try expression(context, mut body, rhs, reachable && expected.is_present(), false, false,
@@ -1387,7 +1390,14 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                     if !body.unsafe_context {
                         throw CheckError(CheckPhase.Unsafe, target.span, "operation requires an unsafe block or unsafe function")
                     }
-                    throw CheckError(CheckPhase.Feature, target.span, "mutable aggregate static field writes are not implemented")
+                    let expected = try expression(context, mut body, lhs, reachable, false, false, none, false, false, true)
+                    let actual = try expression(context, mut body, rhs, reachable && expected.is_present(), false, false,
+                        if simple { expected } else { none })
+                    if let present(ty) = expected { try require_value_type(context, mut body, actual, ty, item.span) }
+                    let binding = if let present(fact) = checked_fact(body, ungroup(parsed, lhs)) { fact.binding } else { none }
+                    let result = if actual.is_present() && expected.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+                    body.record(id, Fact(result, binding, none))
+                    return result
                 }
                 let expected = try expression(context, mut body, lhs, reachable, false, false, none, false, false, true)
                 let actual = try expression(context, mut body, rhs, reachable && expected.is_present(), false, false,
@@ -1401,11 +1411,18 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                 if let present(index) = try constant_target(context, context.owner.module_index,
                     try name(bytes, parsed, target), target.span) {
                     let constant = context.constants[index]
-                    if constant.mutable, let ConstantType.StaticProduct(_, _) = constant.ty {
+                    if constant.mutable, let ConstantType.StaticProduct(_, _, slot) = constant.ty {
                         if !body.unsafe_context {
                             throw CheckError(CheckPhase.Unsafe, target.span, "operation requires an unsafe block or unsafe function")
                         }
-                        throw CheckError(CheckPhase.Feature, target.span, "mutable aggregate static writes are not implemented")
+                        let present(storage) = slot else { throw unsupported_reason(target.span, CheckReason.UnsupportedStaticStorage) }
+                        let expected = try super.value_checks.deferred_constant_type(context, constant, target.span)
+                        let actual = try expression(context, mut body, rhs, reachable, false, false, if simple { present(expected) } else { none })
+                        try require_value_type(context, mut body, actual, expected, item.span)
+                        let result = if actual.is_present() { present(ValueType.Concrete(Scalar.Unit)) } else { none }
+                        body.record(lhs, Fact(present(expected), present(Binding.StaticAggregate(storage)), none))
+                        body.record(id, Fact(result, present(Binding.StaticAggregate(storage)), none))
+                        return result
                     }
                     if let ConstantType.StaticScalar(scalar, slot) = constant.ty {
                         if !constant.mutable || is_immutable_static_decl(context, constant) {
@@ -1432,7 +1449,7 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                 }
                 throw CheckError(CheckPhase.Name, target.span, "unresolved value")
             }
-            throw unsupported(target.span)
+            throw unsupported_reason(target.span, CheckReason.UnsupportedAssignmentTarget)
         }
         let found = place.target
         if simple, let Binding.LoadField(owner, member) | Binding.Project(owner, member) | Binding.ProjectPlace(owner, member) = found.binding,
@@ -1536,7 +1553,7 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                     try require_value_type(context, mut body, actual, check_expected, item.span)
                 }
                 if !simple {
-                    if value_is_non_scalar(context, expected) { throw unsupported(operator) }
+                    if value_is_non_scalar(context, expected) { throw unsupported_reason(operator, CheckReason.UnsupportedCompoundAssignment) }
                     if let present(scalar) = value_scalar(context, mut body, expected), scalar.integer_width() == 0u32 {
                         throw CheckError(CheckPhase.Type, item.span, "operator is not available for this scalar type")
                     }

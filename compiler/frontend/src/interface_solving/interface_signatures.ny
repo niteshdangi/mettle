@@ -3,8 +3,10 @@ import alloc.vec.{ List, with_capacity }
 import nylon_foundation.Span
 import nylon_syntax.{ NodeKind, SyntaxNode }
 import nylon_types.{ DataType, EffectPayload, FieldType, OutcomeType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement }
-import super.super.{ CheckError, CheckPhase, Declarations, Enumeration, NominalType, ProductState, SourceFile, SourceModule, annotation_nominal, byte_slice_annotation, byte_slice_parameter, canonical_format_message, child, generic_type_argument, has_byte_tail, name, node, operator_span, owned_product_value, parameter_annotation, primitive_scalar, read_product_type, receiver_borrow_product, region_product_type, signature_type, source_file, sourced_borrow, unsupported }
+import super.super.{ CheckError, CheckPhase, CheckReason, Declarations, Enumeration, NominalType, ProductState, SourceFile, SourceModule, annotation_nominal, byte_slice_annotation, byte_slice_parameter, canonical_format_message, child, generic_type_argument, has_byte_tail, name, node, operator_span, owned_product_value, parameter_annotation, primitive_scalar, read_product_type, receiver_borrow_product, region_product_type, signature_type, source_file, sourced_borrow }
+import super.super.syntax_access.unsupported_reason
 import super.super.types.nominal_types.{ erased_view, read_optional_data }
+import super.super.types.nominal_types.product_pointee
 import super.interfaces
 
 internal fn resolve_superinterfaces(read sources: List<SourceModule>, mut declarations: List<Declarations>,
@@ -16,12 +18,21 @@ internal fn resolve_superinterfaces(read sources: List<SourceModule>, mut declar
         let bytes = source.bytes.as_slice()
         let module_mounts = read mounts[sources[owner].package_index]
         for index in 0usize..declarations[owner].interfaces.declaration_count() {
+            for position in 0usize..declarations[owner].interfaces.parameter_count(index) {
+                let present(id) = declarations[owner].interfaces.default_annotation(index, position) else { continue }
+                let annotation = node(parsed, id)
+                let pointee = if annotation.kind.is(NodeKind.TypeName),
+                    let present(NominalType.Text) = try annotation_nominal(sources, declarations, module_mounts, libraries, owner, annotation) {
+                    Pointee.Scalar(Scalar.U8)
+                } else { try product_pointee(sources, declarations, module_mounts, libraries, owner, none, annotation) }
+                declarations[owner].interfaces.resolve_default(index, position, pointee)
+            }
             let (parents, static_bound, sized) = {
                 let annotations = declarations[owner].interfaces.parent_annotations(index)
                 var parents = with_capacity<interfaces.Parent>(annotations.len())
                 var static_bound = false
                 var sized = false
-                var distinct = Set<(usize, usize, List<usize>)>()
+                var distinct = Set<(usize, usize, List<usize>, List<(usize, (usize, usize, usize))>)>()
                 for id in annotations {
                     let bound = node(parsed, id)
                     let spelling = read bytes[bound.span.begin as usize..bound.span.end as usize]
@@ -39,7 +50,7 @@ internal fn resolve_superinterfaces(read sources: List<SourceModule>, mut declar
                     }
                     let applied = bound.kind.is(NodeKind.TypeApply)
                     let head = if applied { node(parsed, child(parsed, bound, 0u32)) } else { bound }
-                    if !head.kind.is(NodeKind.TypeName) { throw unsupported(head.span) }
+                    if !head.kind.is(NodeKind.TypeName) { throw unsupported_reason(head.span, CheckReason.UnsupportedInterfaceBound) }
                     let present(NominalType.Interface(parent)) = try annotation_nominal(sources, declarations,
                         module_mounts, libraries, owner, head) else {
                         throw CheckError(CheckPhase.Name, head.span, "unresolved interface")
@@ -48,7 +59,7 @@ internal fn resolve_superinterfaces(read sources: List<SourceModule>, mut declar
                     let parent_table = read declarations[parent.module_index].interfaces
                     let self_slot = table.self_slot(index)
                     var arguments = List<usize>()
-                    var concrete_parent = false
+                    var concrete = Map<usize, Pointee>()
                     if applied {
                         let list = node(parsed, child(parsed, bound, 1u32))
                         for position in list.children.begin..list.children.end {
@@ -57,36 +68,53 @@ internal fn resolve_superinterfaces(read sources: List<SourceModule>, mut declar
                             if raw.kind.is(NodeKind.TypeArgument) && raw.children.end - raw.children.begin == 2u32 { continue }
                             let value = try generic_type_argument(parsed, parsed.children[position as usize])
                             if !value.kind.is(NodeKind.TypeName) || value.children.end - value.children.begin != 1u32 {
-                                concrete_parent = true
-                                break
+                                let pointee = try product_pointee(sources, declarations, module_mounts, libraries, owner, none, value)
+                                let _ = concrete.insert(arguments.len(), pointee)
+                                let slot = self_slot
+                                arguments.push(slot)
+                                continue
                             }
                             let spelling = try name(bytes, parsed, node(parsed, child(parsed, value, 0u32)))
                             if spelling.as_slice() == b"Self" { let s = self_slot; arguments.push(s) }
                             else if let present(parameter) = table.parameter_slot(index, spelling) { arguments.push(parameter) }
                             else if primitive_scalar(spelling.as_slice()).is_present() ||
                                 (try annotation_nominal(sources, declarations, module_mounts, libraries, owner, value)).is_present() {
-                                concrete_parent = true
-                                break
-                            } else { throw unsupported(value.span) }
+                                let pointee = try product_pointee(sources, declarations, module_mounts, libraries, owner, none, value)
+                                let _ = concrete.insert(arguments.len(), pointee)
+                                let slot = self_slot
+                                arguments.push(slot)
+                            } else { throw unsupported_reason(value.span, CheckReason.UnsupportedInterfaceBound) }
                         }
                     }
-                    if concrete_parent { continue }
+                    let supplied = arguments.len()
                     try parent_table.complete_bound_arguments(parent.index, self_slot, mut arguments, bound.span)
                     for position in 0usize..arguments.len() {
+                        let stored_position = position
+                        if position >= supplied, let present(pointee) = parent_table.default_pointee(parent.index, position) {
+                            let _ = concrete.insert(stored_position, pointee)
+                        } else if position >= supplied, let present(slot) = parent_table.default_parameter(parent.index, position),
+                            let present(pointee) = concrete.get(slot) {
+                            let _ = concrete.insert(stored_position, *pointee)
+                        }
+                        if concrete.contains_key(position) { continue }
                         if parent_table.accepts_unsized_argument(parent.index, position) { continue }
                         let slot = arguments[position]
                         if slot == self_slot {
-                            if !sized { throw unsupported(bound.span) }
+                            if !sized { throw unsupported_reason(bound.span, CheckReason.UnsupportedInterfaceBound) }
                             continue
                         }
                         if table.accepts_unsized_argument(index, slot) {
                             throw CheckError(CheckPhase.Type, bound.span, "interface type argument must be sized")
                         }
                     }
-                    if !distinct.insert((parent.module_index, parent.index, arguments.as_slice().to_vec())) {
+                    var concrete_key = List<(usize, (usize, usize, usize))>()
+                    for position in 0usize..arguments.len() {
+                        if let present(pointee) = concrete.get(position) { concrete_key.push((position, pointee.identity_key())) }
+                    }
+                    if !distinct.insert((parent.module_index, parent.index, arguments.as_slice().to_vec(), take concrete_key)) {
                         throw CheckError(CheckPhase.Type, bound.span, "duplicate interface bound")
                     }
-                    parents.push(interfaces.Parent(parent, take arguments, bound.span))
+                    parents.push(interfaces.Parent(parent, take arguments, take concrete, bound.span))
                 }
                 (take parents, static_bound, sized)
             }
@@ -270,13 +298,13 @@ fn typed_interface_type(read store: nylon_types.TypeStore, read sources: List<So
     if node_syntax.kind.is(NodeKind.TypeName) && node_syntax.children.end - node_syntax.children.begin == 1u32 {
         let spelling = read source.bytes[node_syntax.span.begin as usize..node_syntax.span.end as usize]
         if spelling == b"Self" {
-            let present(subject) = target else { throw unsupported(node_syntax.span) }
+            let present(subject) = target else { throw unsupported_reason(node_syntax.span, CheckReason.UnsupportedInterfaceType) }
             return match subject {
                 interfaces.Target.Product(product) => {
                     let state = read layouts[product.module_index][product.index]
                     let byte_tail = has_byte_tail(store, state)
                     if !state.value_eligible && !owned_product_value(store, declarations, layouts, product) &&
-                        state.layout.is_none() && !byte_tail { throw unsupported(node_syntax.span) }
+                        state.layout.is_none() && !byte_tail { throw unsupported_reason(node_syntax.span, CheckReason.UnsupportedInterfaceType) }
                     if byte_tail { store.read_byte_product(product) }
                     else if read access == b"read" { store.place(Pointee.Product(product), PointerAccess.Read) }
                     else if read access == b"mut" { store.place(Pointee.Product(product), PointerAccess.Mut) }
@@ -378,7 +406,7 @@ fn typed_interface_type(read store: nylon_types.TypeStore, read sources: List<So
         return ty
     }
     if read access == b"take" { return ty }
-    if !access.is_empty() { throw unsupported(node_syntax.span) }
+    if !access.is_empty() { throw unsupported_reason(node_syntax.span, CheckReason.UnsupportedInterfaceMethodParameter) }
     ty
 }
 
@@ -388,19 +416,19 @@ internal fn consuming_self_constraint(read source: SourceFile, read shape: inter
     let annotation = node(parsed, shape.result)
     if shape.unsafe_call || shape.region_binder.is_present() || shape.receiver_annotation.is_present() ||
         shape.error.is_present() {
-        throw unsupported(annotation.span)
+        throw unsupported_reason(annotation.span, CheckReason.UnsupportedInterfaceMethodConstraint)
     }
-    let present(constraints_id) = shape.constraints else { throw unsupported(annotation.span) }
+    let present(constraints_id) = shape.constraints else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedInterfaceMethodConstraint) }
     let constraints = node(parsed, constraints_id)
-    if constraints.children.end - constraints.children.begin != 1u32 { throw unsupported(constraints.span) }
+    if constraints.children.end - constraints.children.begin != 1u32 { throw unsupported_reason(constraints.span, CheckReason.UnsupportedInterfaceMethodConstraint) }
     let constraint = node(parsed, child(parsed, constraints, 0u32))
-    if constraint.children.end - constraint.children.begin != 2u32 { throw unsupported(constraint.span) }
+    if constraint.children.end - constraint.children.begin != 2u32 { throw unsupported_reason(constraint.span, CheckReason.UnsupportedInterfaceMethodConstraint) }
     let subject = node(parsed, child(parsed, constraint, 0u32))
     let bounds = node(parsed, child(parsed, constraint, 1u32))
     if bounds.children.end - bounds.children.begin != 1u32 ||
-        read bytes[subject.span.begin as usize..subject.span.end as usize] != b"Self" { throw unsupported(constraint.span) }
+        read bytes[subject.span.begin as usize..subject.span.end as usize] != b"Self" { throw unsupported_reason(constraint.span, CheckReason.UnsupportedInterfaceMethodConstraint) }
     let sized = node(parsed, child(parsed, bounds, 0u32))
-    if read bytes[sized.span.begin as usize..sized.span.end as usize] != b"Sized" { throw unsupported(sized.span) }
+    if read bytes[sized.span.begin as usize..sized.span.end as usize] != b"Sized" { throw unsupported_reason(sized.span, CheckReason.UnsupportedInterfaceMethodConstraint) }
 }
 
 internal fn consuming_result_origin(read sources: List<SourceModule>, read declarations: List<Declarations>,
@@ -411,17 +439,17 @@ internal fn consuming_result_origin(read sources: List<SourceModule>, read decla
     let bytes = source.bytes.as_slice()
     let annotation = node(parsed, shape.result)
     try consuming_self_constraint(source, shape)
-    if !shape.parameters.is_empty() || !annotation.kind.is(NodeKind.TypeApply) { throw unsupported(annotation.span) }
+    if !shape.parameters.is_empty() || !annotation.kind.is(NodeKind.TypeApply) { throw unsupported_reason(annotation.span, CheckReason.UnsupportedInterfaceMethodResult) }
     let base = node(parsed, child(parsed, annotation, 0u32))
     let arguments = node(parsed, child(parsed, annotation, 1u32))
-    if arguments.children.end - arguments.children.begin != 1u32 { throw unsupported(annotation.span) }
+    if arguments.children.end - arguments.children.begin != 1u32 { throw unsupported_reason(annotation.span, CheckReason.UnsupportedInterfaceMethodResult) }
     let argument = try generic_type_argument(parsed, child(parsed, arguments, 0u32))
-    if read bytes[argument.span.begin as usize..argument.span.end as usize] != b"Self" { throw unsupported(argument.span) }
+    if read bytes[argument.span.begin as usize..argument.span.end as usize] != b"Self" { throw unsupported_reason(argument.span, CheckReason.UnsupportedInterfaceMethodResult) }
     let present(NominalType.Product(origin)) = try annotation_nominal(sources, declarations,
-        mounts[sources[owner].package_index], libraries, owner, base) else { throw unsupported(base.span) }
+        mounts[sources[owner].package_index], libraries, owner, base) else { throw unsupported_reason(base.span, CheckReason.UnsupportedInterfaceMethodResult) }
     let wrapper = read declarations[origin.module_index].products[origin.index]
     if wrapper.parameters.len() != 1usize || wrapper.parameters[0usize].bound.is_present() ||
-        wrapper.copyable || wrapper.destructor.is_present() { throw unsupported(annotation.span) }
+        wrapper.copyable || wrapper.destructor.is_present() { throw unsupported_reason(annotation.span, CheckReason.UnsupportedInterfaceMethodResult) }
     origin
 }
 
@@ -429,15 +457,15 @@ internal fn consuming_associated_slot(read source: SourceFile, read table: inter
     read shape: interfaces.MethodShape): usize? throws CheckError {
     let result = node(source.syntax, shape.result)
     let present(slot) = try table.associated_projection(contract, source.bytes.as_slice(), source.syntax, result) else { return none }
-    let present(id) = shape.receiver_annotation else { throw unsupported(result.span) }
+    let present(id) = shape.receiver_annotation else { throw unsupported_reason(result.span, CheckReason.UnsupportedInterfaceMethodReceiver) }
     let annotation = node(source.syntax, id)
     if !annotation.kind.is(NodeKind.TypeName) ||
         read source.bytes[annotation.span.begin as usize..annotation.span.end as usize] != b"Self" {
-        throw unsupported(annotation.span)
+        throw unsupported_reason(annotation.span, CheckReason.UnsupportedInterfaceMethodReceiver)
     }
     if !table.sized_bound(contract) || shape.unsafe_call || shape.region_binder.is_present() ||
         !shape.parameters.is_empty() || shape.error.is_present() || shape.constraints.is_present() || shape.body.is_present() {
-        throw unsupported(result.span)
+        throw unsupported_reason(result.span, CheckReason.UnsupportedInterfaceMethodShape)
     }
     present(slot)
 }
@@ -475,7 +503,7 @@ internal fn typed_interface_signature(read store: nylon_types.TypeStore, read so
             let receiver_origin = node(parsed, child(parsed, receiver_type, 1u32))
             for syntax in [inner, pointee] {
                 if !syntax.kind.is(NodeKind.TypeName) || read bytes[syntax.span.begin as usize..syntax.span.end as usize] != b"Self" {
-                    throw unsupported(syntax.span)
+                    throw unsupported_reason(syntax.span, CheckReason.UnsupportedInterfaceMethodReceiver)
                 }
             }
             for source in [receiver_origin, origin] {
@@ -484,10 +512,10 @@ internal fn typed_interface_signature(read store: nylon_types.TypeStore, read so
                 }
             }
             if target.is_none() { return (List<DataType>(), DataType.from_scalar(Scalar.Unit), none, present(0usize)) }
-            let present(concrete) = product else { throw unsupported(receiver_type.span) }
+            let present(concrete) = product else { throw unsupported_reason(receiver_type.span, CheckReason.UnsupportedInterfaceMethodReceiver) }
             if !layouts[concrete.module_index][concrete.index].value_eligible ||
                 !declarations[concrete.module_index].products[concrete.index].copyable {
-                throw unsupported(receiver_type.span)
+                throw unsupported_reason(receiver_type.span, CheckReason.UnsupportedInterfaceMethodReceiver)
             }
             let place = store.place(Pointee.Product(concrete), PointerAccess.Mut)
             return (alloc.vec.from_array([place]), place, none, present(0usize))
@@ -500,7 +528,7 @@ internal fn typed_interface_signature(read store: nylon_types.TypeStore, read so
             receiver_node = node(parsed, child(parsed, receiver_node, 0u32))
         }
         if !receiver_node.kind.is(NodeKind.TypeName) && !receiver_node.kind.is(NodeKind.TypeApply) {
-            throw unsupported(receiver_node.span)
+            throw unsupported_reason(receiver_node.span, CheckReason.UnsupportedInterfaceMethodReceiver)
         }
     }
     var parameters = List<DataType>()
@@ -513,7 +541,7 @@ internal fn typed_interface_signature(read store: nylon_types.TypeStore, read so
                         let byte_tail = has_byte_tail(store, state)
                         if !state.value_eligible && !owned_product_value(store, declarations, layouts, id) &&
                             state.layout.is_none() && !byte_tail {
-                            throw unsupported(annotation.span)
+                            throw unsupported_reason(annotation.span, CheckReason.UnsupportedInterfaceMethodReceiver)
                         }
                         if byte_tail { store.read_byte_product(id) }
                         else if shape.receiver_mode as u32 == interfaces.Receiver.Mut as u32 { store.place(Pointee.Product(id), PointerAccess.Mut) }
@@ -536,7 +564,7 @@ internal fn typed_interface_signature(read store: nylon_types.TypeStore, read so
         },
         interfaces.Receiver.Static => {}
     }
-    if shape.region_binder.is_present() && shape.unsafe_call { throw unsupported(annotation.span) }
+    if shape.region_binder.is_present() && shape.unsafe_call { throw unsupported_reason(annotation.span, CheckReason.UnsupportedInterfaceMethodShape) }
     var region_source = false
     var slot = (shape.receiver_mode as u32 != interfaces.Receiver.Static as u32) as usize
     for id in shape.parameters.as_slice() {
@@ -553,20 +581,20 @@ internal fn typed_interface_signature(read store: nylon_types.TypeStore, read so
             let product = try canonical_format_message(sources, declarations, mounts[sources[owner].package_index], libraries,
                 owner, base, node(parsed, child(parsed, parameter, 0u32)).span)
             let present(rp) = store.find_region_product(product, SliceBacking.Parameter(slot)) else {
-                throw unsupported(input.span)
+                throw unsupported_reason(input.span, CheckReason.UnsupportedInterfaceMethodParameter)
             }
             parameters.push(rp)
         } else if shape.region_binder.is_present(), (exclusive || read access == b"read"),
             let present(descriptor) = try region_product_type(store, sources, declarations, layouts,
                 mounts[sources[owner].package_index], libraries, owner, input, shape.region_binder, present(slot), exclusive) {
-            if region_source { throw unsupported(input.span) }
+            if region_source { throw unsupported_reason(input.span, CheckReason.UnsupportedInterfaceMethodParameter) }
             if !exclusive {
-                let present((id, SliceBacking.Parameter(_))) = store.region_product_of(descriptor) else { throw unsupported(input.span) }
+                let present((id, SliceBacking.Parameter(_))) = store.region_product_of(descriptor) else { throw unsupported_reason(input.span, CheckReason.UnsupportedInterfaceMethodParameter) }
                 let state = read layouts[id.module_index][id.index]
                 if state.fields.len() != 1usize || state.region_field != present(0usize) ||
-                    !declarations[id.module_index].products[id.index].copyable { throw unsupported(input.span) }
+                    !declarations[id.module_index].products[id.index].copyable { throw unsupported_reason(input.span, CheckReason.UnsupportedInterfaceMethodParameter) }
                 let present((Pointee.Scalar(Scalar.U8), SliceBacking.Parameter(0usize))) = store.field_slice_of(state.fields[0usize].field_type) else {
-                    throw unsupported(input.span)
+                    throw unsupported_reason(input.span, CheckReason.UnsupportedInterfaceMethodParameter)
                 }
             }
             region_source = true
@@ -598,13 +626,13 @@ internal fn family_method_error(read store: nylon_types.TypeStore, read sources:
     let mut_receiver = shape.receiver_mode as u32 == interfaces.Receiver.Mut as u32
     if shape.unsafe_call || (!read_receiver && !mut_receiver) ||
         !shape.parameters.is_empty() || shape.constraints.is_present() {
-        throw unsupported(annotation.span)
+        throw unsupported_reason(annotation.span, CheckReason.UnsupportedInterfaceMethodShape)
     }
-    let present(binder) = shape.region_binder else { throw unsupported(annotation.span) }
-    let present(receiver_annotation) = shape.receiver_annotation else { throw unsupported(annotation.span) }
+    let present(binder) = shape.region_binder else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedInterfaceMethodShape) }
+    let present(receiver_annotation) = shape.receiver_annotation else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedInterfaceMethodReceiver) }
     let subject = node(parsed, receiver_annotation)
     if !subject.kind.is(NodeKind.TypeSources) || subject.children.end - subject.children.begin != 2u32 {
-        throw unsupported(subject.span)
+        throw unsupported_reason(subject.span, CheckReason.UnsupportedInterfaceMethodReceiver)
     }
     let inner = node(parsed, child(parsed, subject, 0u32))
     let origin = node(parsed, child(parsed, subject, 1u32))
@@ -617,7 +645,7 @@ internal fn family_method_error(read store: nylon_types.TypeStore, read sources:
         let effect = node(parsed, error)
         let ty = try signature_type(store, sources, declarations, layouts, mounts[sources[owner].package_index], libraries,
             owner, effect, true, true, false, true)
-        if store.effect_payload(ty).is_none() { throw unsupported(effect.span) }
+        if store.effect_payload(ty).is_none() { throw unsupported_reason(effect.span, CheckReason.UnsupportedInterfaceMethodResult) }
         return present(ty)
     }
     none

@@ -4,7 +4,7 @@ import nylon_foundation.{ Diagnostics, Span }
 import nylon_syntax.{ Kind, NodeId, NodeKind, SyntaxNode }
 import nylon_types.{ Pointee, PointerAccess, Scalar }
 import super.super.super.checking.patterns.variant_matching.{ optional_pattern }
-import super.super.super.{ CheckError, CheckPhase, Context, GenericMoves, GenericPayload, GenericSignature, GenericType, ValueType, child, integer, name, node, scalar_type, unsupported }
+import super.super.super.{ CheckError, CheckPhase, CheckReason, Context, GenericMoves, GenericPayload, GenericSignature, GenericType, ValueType, child, integer, name, node, scalar_type, unsupported_reason }
 import super.super.super.resolution.intrinsics.{ operator_span }
 import super.super.specialization.substitution.{ concrete_generic_type }
 import super.super.super.checking.places.{ optional_cell_access, optional_cell_read, ungroup, validate_cell_access }
@@ -35,7 +35,7 @@ pub parent fn check_generic_present<region r>(read context: Context<region r>, r
     let operand = child(parsed, item, 0u32)
     if tail, let present(payload) = gt_optional(context.types.store, signature.result) {
         let concrete = context.types.store.copy_value_type(payload)
-        let present(effect) = context.types.store.effect_payload(concrete) else { throw unsupported(item.span) }
+        let present(effect) = context.types.store.effect_payload(concrete) else { throw unsupported_reason(item.span, CheckReason.UnsupportedGenericPatternPayload) }
         let required = try generic_payload(context.types.store, effect, item.span)
         let scalar = gt_scalar(required)
         let taking = context.owns_value(present(ValueType.from_data(context.types.store, concrete)))
@@ -54,9 +54,9 @@ pub parent fn check_generic_present<region r>(read context: Context<region r>, r
     }
     let value = try check_generic_value(context, signature, parameters, mut moved, operand, false, false)
     if gt_is_never(value) { return value }
-    let present(concrete) = concrete_generic_type(context.types.store, value) else { throw unsupported(item.span) }
-    let present(payload) = context.types.store.copy_payload(concrete) else { throw unsupported(item.span) }
-    if context.owns_value(present(ValueType.from_data(context.types.store, concrete))) { throw unsupported(item.span) }
+    let present(concrete) = concrete_generic_type(context.types.store, value) else { throw unsupported_reason(item.span, CheckReason.UnsupportedGenericPatternPayload) }
+    let present(payload) = context.types.store.copy_payload(concrete) else { throw unsupported_reason(item.span, CheckReason.UnsupportedGenericPatternPayload) }
+    if context.owns_value(present(ValueType.from_data(context.types.store, concrete))) { throw unsupported_reason(item.span, CheckReason.UnsupportedGenericPatternPayload) }
     GenericType.Store(context.types.store.find_optional_data(payload).or_panic().id())
 }
 
@@ -73,7 +73,7 @@ fn check_generic_scalar_match<region r>(read context: Context<region r>, read si
     var false_arm = false
     for position in (item.children.begin + 1u32)..item.children.end {
         let arm = node(parsed, parsed.children[position as usize])
-        if arm.children.end - arm.children.begin != 2u32 { throw unsupported(arm.span) }
+        if arm.children.end - arm.children.begin != 2u32 { throw unsupported_reason(arm.span, CheckReason.UnsupportedGenericPattern) }
         if exhaustive { throw CheckError(CheckPhase.Type, arm.span, "unreachable match arm") }
         let pattern = node(parsed, child(parsed, arm, 0u32))
         moved.slots = before.as_slice().to_vec()
@@ -124,7 +124,7 @@ fn check_generic_scalar_match<region r>(read context: Context<region r>, read si
 fn check_generic_literal_pattern(read source: super.super.super.SourceFile, pattern: SyntaxNode,
     scalar: Scalar): bool? throws CheckError {
     let span = pattern.span
-    if !pattern.kind.is(NodeKind.PatternLiteral) { throw unsupported(span) }
+    if !pattern.kind.is(NodeKind.PatternLiteral) { throw unsupported_reason(span, CheckReason.UnsupportedGenericPattern) }
     let bytes = source.bytes.as_slice()
     let spelling = read bytes[span.begin as usize..span.end as usize]
     let token = source.syntax.tokens[pattern.tokens.begin as usize]
@@ -210,7 +210,7 @@ pub parent fn check_generic_match<region r>(read context: Context<region r>, rea
     }
     let outcome = if let present(token) = item.operation {
         let access = parsed.tokens[token as usize].span
-        if read bytes[access.begin as usize..access.end as usize] != b"take" { throw unsupported(access) }
+        if read bytes[access.begin as usize..access.end as usize] != b"take" { throw unsupported_reason(access, CheckReason.UnsupportedGenericPattern) }
         let value = try check_generic_value(context, signature, parameters, mut moved, source, false, true)
         if let GenericType.DeferredResult(_) = value {
             let before = moved.slots.as_slice().to_vec()
@@ -255,7 +255,7 @@ pub parent fn check_generic_match<region r>(read context: Context<region r>, rea
             return arm_result
         }
         if let GenericType.Outcome(_, _) | GenericType.CapturedOutcome(_, _) = value {}
-        else { throw unsupported(node(parsed, source).span) }
+        else { throw unsupported_reason(node(parsed, source).span, CheckReason.UnsupportedGenericPattern) }
         value
     } else if let present(value) = read_outcome { value }
     else if let present(value) = ordinary_tagged { value }
@@ -276,7 +276,7 @@ pub parent fn check_generic_match<region r>(read context: Context<region r>, rea
                 gt_optional(context.types.store, value).is_present() ||
                 (if let GenericType.Outcome(_, _) | GenericType.CapturedOutcome(_, _) = value { true } else { false }) {
                 value
-            } else { throw unsupported(item.span) }
+            } else { throw unsupported_reason(item.span, CheckReason.UnsupportedGenericPattern) }
         }
     }
     let before = moved.slots.as_slice().to_vec()
@@ -289,14 +289,14 @@ pub parent fn check_generic_match<region r>(read context: Context<region r>, rea
         let pattern = node(parsed, child(parsed, arm, 0u32))
         let arity = pattern.children.end - pattern.children.begin
         if arm.children.end - arm.children.begin != 2u32 || !pattern.kind.is(NodeKind.PatternVariant) ||
-            arity == 0u32 { throw unsupported(pattern.span) }
+            arity == 0u32 { throw unsupported_reason(pattern.span, CheckReason.UnsupportedGenericPattern) }
         let tag = node(parsed, child(parsed, pattern, 0u32)).span
         let spelling = read bytes[tag.begin as usize..tag.end as usize]
         let alternate = if (if let GenericType.OptionalRefCell(_, _) = outcome { true } else if let GenericType.Store(otid) = outcome { context.types.store.optional_generic_param_slot(otid).is_present() } else { false }) ||
             gt_optional(context.types.store, outcome).is_present() {
             try optional_pattern(spelling, arity, pattern.span)
         } else {
-            if arity != 2u32 || (spelling != b"success" && spelling != b"failure") { throw unsupported(pattern.span) }
+            if arity != 2u32 || (spelling != b"success" && spelling != b"failure") { throw unsupported_reason(pattern.span, CheckReason.UnsupportedGenericPattern) }
             spelling == b"failure"
         }
         if (alternate && failed) || (!alternate && succeeded) {
@@ -310,7 +310,7 @@ pub parent fn check_generic_match<region r>(read context: Context<region r>, rea
             let binding = node(parsed, binding_id)
             if !binding.kind.is(NodeKind.PatternWildcard) {
                 let ty = if let present(payload) = gt_optional(context.types.store, outcome) {
-                    let present(effect) = context.types.store.effect_payload(context.types.store.copy_value_type(payload)) else { throw unsupported(binding.span) }
+                    let present(effect) = context.types.store.effect_payload(context.types.store.copy_value_type(payload)) else { throw unsupported_reason(binding.span, CheckReason.UnsupportedGenericPatternPayload) }
                     try generic_payload(context.types.store, effect, binding.span)
                 } else {
                     match outcome {
@@ -335,7 +335,7 @@ pub parent fn check_generic_match<region r>(read context: Context<region r>, rea
                         let origin = moved.borrow_origin(root)
                         GenericType.BorrowedProduct(product, origin)
                     } else if gt_scalar(ty).is_present() { ty }
-                    else { throw unsupported(binding.span) }
+                    else { throw unsupported_reason(binding.span, CheckReason.UnsupportedGenericPatternPayload) }
                 } else if ordinary_tagged.is_present() {
                     if let present(product) = gt_product(context.types.store, ty) {
                         if context.declarations[product.module_index].products[product.index].copyable { ty }

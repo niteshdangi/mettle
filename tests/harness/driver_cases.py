@@ -1307,6 +1307,55 @@ def host_dependency_script_uses_host_target():
     invoke(["check", app, "--target", cross])
 
 
+def host_tool_contexts_keep_target_outputs_separate():
+    if sys.platform != "linux" or os.uname().machine != "x86_64":
+        return
+    root = packages("driver-contracts/host-contexts")
+    app = root / "app"
+    build_and_run(app)
+    cross = "aarch64-unknown-linux-gnu"
+    for name, expected in (("helper/build.ny", "x86_64-unknown-linux-gnu"),
+                           ("app/build.ny", cross),
+                           ("genfn/macros/make.ny", "x86_64-unknown-linux-gnu")):
+        script = root / name
+        text = script.read_text().replace("fn main(): i32 {\n",
+            'fn main(): i32 {\n'
+            '    match std.env.var_os(std.ffi.os_str_from_text("NYLON_TARGET")) {\n'
+            f'        present(value) => {{ if !value.as_os_str().same(std.ffi.os_str_from_text("{expected}")) '
+            '{ return 7 } },\n'
+            '        none => { return 8 }\n'
+            '    }\n')
+        script.write_text(text)
+    invoke(["check", app, "--target", cross])
+
+
+def host_script_link_libraries_invalidate_executable_cache():
+    app = packages("driver-contracts/link-library-cache")
+    links = app / "link.txt"
+    links.write_text("m\ndl\n")
+    text, output = explained(app)
+    assert "nylon: cache miss" in text and "nylon: cache stored" in text, text
+    assert exit_code(output) == 0
+    text, _ = explained(app)
+    assert "nylon: cache hit" in text, text
+    links.write_text("dl\nm\n")
+    text, output = explained(app)
+    assert "nylon: cache miss" in text and "nylon: cache stored" in text, text
+    assert exit_code(output) == 0
+    text, _ = explained(app)
+    assert "nylon: cache hit" in text, text
+    text, _ = explained(app, "--emit", "object")
+    assert "nylon: cache miss" in text and "nylon: cache stored" in text, text
+    text, _ = explained(app, "--emit", "object")
+    assert "nylon: cache hit" in text, text
+    links.write_text("m\n")
+    text, _ = explained(app, "--emit", "object")
+    assert "nylon: cache hit" in text, text
+    text, output = explained(app)
+    assert "nylon: cache miss" in text and "nylon: cache stored" in text, text
+    assert exit_code(output) == 0
+
+
 def driver_docs_preserve_target_cfg():
     app = packages("driver-contracts/doc-target-cfg")
     source = app / "src/main.ny"

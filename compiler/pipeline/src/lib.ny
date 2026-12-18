@@ -30,7 +30,7 @@ fn lowering_error(error: LoweringError): CompileError {
     if let LoweringError.BorrowGap(_) = error {
         return CompileError.Lower(error)
     }
-    if let LoweringError.SummaryRemapMiss = error {
+    if let LoweringError.SummaryRemapMiss(_) = error {
         return CompileError.Lower(error)
     }
     if let LoweringError.DelayedBinding(span, repeated) = error {
@@ -51,8 +51,8 @@ fn lowering_report(error: LoweringError): ReportedError {
         CompileError.Lower(LoweringError.Unsupported(span, reason)) => CheckError(CheckPhase.Feature, span, reason.message()),
         CompileError.Lower(LoweringError.Inconsistent(span)) => CheckError(CheckPhase.Feature, span, "internal compiler error: inconsistent lowering facts"),
         CompileError.Lower(LoweringError.Invalid(issue)) => CheckError(CheckPhase.Feature, issue.span, "internal compiler error: invalid IR"),
-        CompileError.Lower(LoweringError.SummaryRemapMiss) => CheckError(CheckPhase.Feature, nylon_foundation.Span(0, 0, 0),
-            "internal compiler error: cached borrow summaries no longer match the program"),
+        CompileError.Lower(LoweringError.SummaryRemapMiss(at)) => CheckError(CheckPhase.Feature, at.or(nylon_foundation.Span.no_source()),
+            "internal compiler error: cached borrow summaries no longer match the program; clear the query cache and retry"),
         CompileError.Lower(LoweringError.Borrow(span, violation)) => CheckError(CheckPhase.Ownership, span, borrow_message(violation)),
         CompileError.Lower(LoweringError.DelayedBinding(span, repeated)) => {
             if repeated { CheckError(CheckPhase.Type, span, "cannot assign immutable binding more than once") }

@@ -1,7 +1,7 @@
 import nylon_foundation.Span
 import nylon_types.{ Scalar }
-import super.{ CheckError, CheckPhase }
-import super.syntax_access.{ unsupported }
+import super.{ CheckError, CheckPhase, CheckReason }
+import super.syntax_access.{ unsupported_reason }
 
 internal fn integer_type(read spelling: [u8]): Scalar? {
     if read spelling == b"i32" { present(Scalar.I32) }
@@ -70,7 +70,7 @@ internal fn integer(read bytes: [u8], span: Span): (Scalar?, u128) throws CheckE
     let suffix = read bytes[position..bytes.len()]
     if let present(scalar) = integer_type(suffix) { return (present(scalar), magnitude) }
     if suffix == b"i128" || suffix == b"u128" {
-        throw unsupported(span)
+        throw unsupported_reason(span, CheckReason.UnsupportedIntegerLiteral)
     }
     throw CheckError(CheckPhase.Lex, span, "malformed integer literal")
 }

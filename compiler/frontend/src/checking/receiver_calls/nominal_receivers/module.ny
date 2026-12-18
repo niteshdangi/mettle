@@ -1,12 +1,12 @@
 import alloc.vec.List
 import nylon_syntax.{ NodeId, NodeKind, SyntaxNode }
 import nylon_types.{ ProductId, Scalar, SliceBacking, SliceElement, TypeIdentity }
-import super.super.super.{ Binding, CheckError, CheckPhase, CheckedPlace, Context, Body, Fact, FunctionId, GenericArgument, InherentOwner, MutArgument, NominalType, ProductDemand, ValueType, append_usize_decimal, bound_instance_method, checked_place, child, declared_module, default_witness_method, encode_hash_type, finish_expression, has_generic_extension_member, inherent_instance_target, loan_place, name, node, place_argument, specialize_consuming_method, ungroup, unsupported }
+import super.super.super.{ Binding, CheckError, CheckPhase, CheckReason, CheckedPlace, Context, Body, Fact, FunctionId, GenericArgument, InherentOwner, MutArgument, NominalType, ProductDemand, ValueType, append_usize_decimal, bound_instance_method, checked_place, child, declared_module, default_witness_method, encode_hash_type, finish_expression, has_generic_extension_member, inherent_instance_target, loan_place, name, node, place_argument, specialize_consuming_method, ungroup, unsupported_reason }
 import super.super.loans.LoanMode
 import super.super.store_support.{ identity_to_value_type, store_product_id, store_unwrap_view }
 import super.super.super.interface_solving.interfaces
 import super.{ ReceiverCall }
-import super.deref_support.{ bind_method_receiver, list_iter_as_slice }
+import super.deref_support.{ bind_method_receiver, list_iter_as_slice, raw_receiver_mode }
 import super.sort_calls.{ can_inline_sort_closure, check_partition_call, check_resize_with_call, check_retain_call, check_sort_call }
 import nylon_types.{ EffectPayload, OutcomeType, Pointee, PointerAccess }
 import super.super.super.{ consuming_operand, dependent_product_instance, expression, inherent_method_declaration, ref_cell_payload, specialize_read_call, specialize_typed_call }
@@ -24,15 +24,25 @@ pub parent fn check_nominal_receiver<region r>(read context: Context<region r>, 
     let bytes = context.source.bytes.as_slice()
     let parsed = read context.source.syntax
     let spelling = read bytes[member.span.begin as usize..member.span.end as usize]
-    let raw_receiver = match input {
-        present(ValueType.Store(tid)) => if context.types.store.is_pointer(store_unwrap_view(context, tid).0) {
-            present(context.types.store.pointer(store_unwrap_view(context, tid).0).mode)
-        } else { none },
-        _ => none
-    }
-    if let present(_) = raw_receiver, !body.unsafe_context,
-        (try inherent_instance_target(context, InherentOwner.Product(product), member)).is_present() {
-        throw CheckError(CheckPhase.Unsafe, receiver_node.span, "operation requires an unsafe block or unsafe function")
+    let raw_receiver = raw_receiver_mode(context, input)
+    if let present(access) = raw_receiver,
+        let present(declaration) = try inherent_method_declaration(context, InherentOwner.Product(product), member, true) {
+        if !body.unsafe_context {
+            throw CheckError(CheckPhase.Unsafe, receiver_node.span, "operation requires an unsafe block or unsafe function")
+        }
+        if !mode_is_mut(access),
+            let present(method_receiver) = context.declarations[declaration.module_index].function_headers[declaration.index].method_receiver,
+            let interfaces.Receiver.Mut = method_receiver.access {
+            throw CheckError(CheckPhase.Ownership, receiver_node.span, "mutable place required for mutable borrow or receiver")
+        }
+        if let present(method_receiver) = context.declarations[declaration.module_index].function_headers[declaration.index].method_receiver,
+            let interfaces.Receiver.Take = method_receiver.access {
+            throw CheckError(CheckPhase.Ownership, receiver_node.span, "consuming method requires an owned receiver")
+        }
+        if let present(method_receiver) = context.declarations[declaration.module_index].function_headers[declaration.index].method_receiver,
+            let interfaces.Receiver.Mut = method_receiver.access, let present(LoanMode.Shared) = explicit {
+            throw CheckError(CheckPhase.Ownership, receiver_node.span, "mutable place required for mutable borrow or receiver")
+        }
     }
     if spelling == b"partition_point",
         let present(application) = context.declarations[product.module_index].products[product.index].application.as_view(),
@@ -139,7 +149,7 @@ pub parent fn check_nominal_receiver<region r>(read context: Context<region r>, 
             has_generic_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
                 context.libraries, product, spelling.to_vec(), false) {
             body.product_demand = present(ProductDemand.GenericMethod(product, spelling.to_vec(), callee.span))
-            throw unsupported(callee.span)
+            throw unsupported_reason(callee.span, CheckReason.GenericMethodDemand)
         }
     }
     let bound = if let present(place) = placed.as_view() {
@@ -178,7 +188,7 @@ pub parent fn check_nominal_receiver<region r>(read context: Context<region r>, 
                 present(FunctionId(d.module_index, fi))
             } else {
                 body.product_demand = present(ProductDemand.GenericMethod(product, mangled.as_slice().to_vec(), callee.span))
-                throw unsupported(callee.span)
+                throw unsupported_reason(callee.span, CheckReason.GenericMethodDemand)
             }
         } else if spelling == b"hash" && arguments.children.end - arguments.children.begin == 1u32,
             let a0 = child(parsed, arguments, 0u32),
@@ -202,7 +212,7 @@ pub parent fn check_nominal_receiver<region r>(read context: Context<region r>, 
             } else if has_generic_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
                 context.libraries, product, b"hash".to_vec(), false) {
                 body.product_demand = present(ProductDemand.GenericMethod(product, take hm, callee.span))
-                throw unsupported(callee.span)
+                throw unsupported_reason(callee.span, CheckReason.GenericMethodDemand)
             } else {
                 // Structural hashing feeds every field through `write(bytes)` so each
                 // scalar keeps its own width, exactly as the library `Hash` impls do.
@@ -261,7 +271,7 @@ pub parent fn check_nominal_receiver<region r>(read context: Context<region r>, 
             } else if has_generic_extension_member(context.types.store, context.sources, context.declarations, context.package_mounts,
                 context.libraries, product, b"write_to".to_vec(), false) {
                 body.product_demand = present(ProductDemand.GenericMethod(product, take wm, callee.span))
-                throw unsupported(callee.span)
+                throw unsupported_reason(callee.span, CheckReason.GenericMethodDemand)
             } else {
                 try inherent_instance_target(context, InherentOwner.Product(product), member)
             }
@@ -278,9 +288,9 @@ pub parent fn check_nominal_receiver<region r>(read context: Context<region r>, 
         let table = read context.declarations[contract.module_index].interfaces
         let success(instance) = capture table.read_instance(contract.index, product, callee.span) else {
             body.product_demand = present(ProductDemand.RegionalWitness(contract, product, callee.span))
-            throw unsupported(callee.span)
+            throw unsupported_reason(callee.span, CheckReason.GenericWitnessDemand)
         }
-        let present(next) = table.witness_method(instance, spelling.to_vec()) else { throw unsupported(callee.span) }
+        let present(next) = table.witness_method(instance, spelling.to_vec()) else { throw unsupported_reason(callee.span, CheckReason.UnsupportedReceiverMethod) }
         present(interfaces.InstanceMethod.Concrete(next))
     } else { none }
     let witness: (usize, interfaces.InstanceMethod)? = if let present(rw) = regional_witness {
@@ -310,7 +320,13 @@ pub parent fn check_nominal_receiver<region r>(read context: Context<region r>, 
         }
     } else { none }
     if let present((witness_mod, interfaces.InstanceMethod.Generic(declaration, definition, instance_index))) = witness {
-        if explicit.is_present() { throw unsupported(receiver_node.span) }
+        if raw_receiver.is_present() {
+            if !body.unsafe_context {
+                throw CheckError(CheckPhase.Unsafe, receiver_node.span, "operation requires an unsafe block or unsafe function")
+            }
+            throw CheckError(CheckPhase.Ownership, receiver_node.span, "consuming method requires an owned receiver")
+        }
+        if explicit.is_present() { throw unsupported_reason(receiver_node.span, CheckReason.UnsupportedReceiverAccess) }
         let result = try specialize_consuming_method(context, mut body, id, declaration,
             interfaces.InterfaceId(witness_mod, definition), instance_index,
             product, base, placed.is_none(), arguments, reachable)
@@ -326,8 +342,13 @@ pub parent fn check_nominal_receiver<region r>(read context: Context<region r>, 
             let reads = if let present(mr) = context.declarations[decl.module_index].function_headers[decl.index].method_receiver {
                 match mr.access { interfaces.Receiver.Mut => false, _ => true }
             } else { true }
-            let mode = explicit.or(if reads { LoanMode.Shared } else { LoanMode.Reserved })
-            if let present(place) = placed.as_view() {
+            if raw_receiver.is_present() {
+                // The pointer lends its pointee directly; the binding that holds it need not be writable.
+                let _ = try bind_method_receiver(context, mut body, base, receiver_node, receiver_id, operand, placed, input, sized,
+                    explicit, reachable, if reads { read_product_type(context.types.store, product, context.layouts[product.module_index][product.index]) }
+                        else { context.types.store.place(Pointee.Product(product), PointerAccess.Mut) })
+            } else if let present(place) = placed.as_view() {
+                let mode = explicit.or(if reads { LoanMode.Shared } else { LoanMode.Reserved })
                 try loan_place(mut body, place, base, operand, receiver_node.span, reachable, mode)
             } else {
                 let _ = body.mutable_arguments.insert(base.index, MutArgument.Temporary(receiver_id))
@@ -405,7 +426,7 @@ pub parent fn check_nominal_receiver<region r>(read context: Context<region r>, 
                 let elem_ga = GenericArgument.Store(guard_id.id())
                 let present(guard_prod) = dependent_product_instance(context.declarations, guard_origin, elem_ga) else {
                     body.product_demand = present(ProductDemand.UnaryDefault(guard_origin, elem_ga, callee.span))
-                    throw unsupported(callee.span)
+                    throw unsupported_reason(callee.span, CheckReason.GenericApplicationDemand)
                 }
                 if is_try {
                     let err_name = if is_mut { b"BorrowMutError".to_vec() } else { b"BorrowError".to_vec() }
@@ -634,7 +655,7 @@ pub parent fn check_nominal_receiver<region r>(read context: Context<region r>, 
                     if let present(elem_ga) = ga {
                         let present(guard_prod) = dependent_product_instance(context.declarations, guard_origin, elem_ga) else {
                             body.product_demand = present(ProductDemand.UnaryDefault(guard_origin, elem_ga, callee.span))
-                            throw unsupported(callee.span)
+                            throw unsupported_reason(callee.span, CheckReason.GenericApplicationDemand)
                         }
                         if is_try {
                             let err_name = if is_mut { b"BorrowMutError".to_vec() } else { b"BorrowError".to_vec() }
@@ -817,7 +838,7 @@ pub parent fn check_nominal_receiver<region r>(read context: Context<region r>, 
             context.libraries, product, try name(bytes, parsed, member), false) {
             let method_name = try name(bytes, parsed, member)
             body.product_demand = present(ProductDemand.GenericMethod(product, take method_name, callee.span))
-            throw unsupported(callee.span)
+            throw unsupported_reason(callee.span, CheckReason.GenericMethodDemand)
         }
         if (spelling == b"drop" || spelling == b"`drop`") &&
             context.declarations[product.module_index].products[product.index].destructor.is_present() {
@@ -835,9 +856,9 @@ pub parent fn check_nominal_receiver<region r>(read context: Context<region r>, 
             let method_name = if mutable { b"deref_mut".to_vec() } else { b"deref".to_vec() }
             let present(projector) = try deref_projector(context, mut body, product, method_name, member.span) else {
                 if mutable { throw CheckError(CheckPhase.Ownership, callee.span, "selected mutable receiver requires matching DerefMut") }
-                throw unsupported(callee.span)
+                throw unsupported_reason(callee.span, CheckReason.UnsupportedReceiverMethod)
             }
-            if context.declarations[projector.module_index].functions[projector.index].parameters.is_empty() { throw unsupported(callee.span) }
+            if context.declarations[projector.module_index].functions[projector.index].parameters.is_empty() { throw unsupported_reason(callee.span, CheckReason.UnsupportedReceiverShape) }
             let projector_self = context.declarations[projector.module_index].functions[projector.index].parameters[0usize]
             let _ = try bind_method_receiver(context, mut body, base, receiver_node, receiver_id, operand, placed, input, sized,
                 explicit, reachable, projector_self)
@@ -850,7 +871,7 @@ pub parent fn check_nominal_receiver<region r>(read context: Context<region r>, 
                 receiver_id, operand, placed, input, product, sized, explicit, reachable) {
             return ReceiverCall.Resolve(present(projected), false)
         }
-        throw unsupported(callee.span)
+        throw unsupported_reason(callee.span, CheckReason.UnsupportedReceiverMethod)
     }
     let function = read context.declarations[target.module_index].functions[target.index]
     if let present(access) = raw_receiver {
@@ -861,11 +882,15 @@ pub parent fn check_nominal_receiver<region r>(read context: Context<region r>, 
             context.types.store.mut_product_place(function.parameters[0usize]).is_present() {
             throw CheckError(CheckPhase.Ownership, receiver_node.span, "mutable place required for mutable borrow or receiver")
         }
+        if !function.parameters.is_empty() && context.types.store.mut_product_place(function.parameters[0usize]).is_present(),
+            let present(LoanMode.Shared) = explicit {
+            throw CheckError(CheckPhase.Ownership, receiver_node.span, "mutable place required for mutable borrow or receiver")
+        }
     }
     if returned_view && (function.result_source.is_present() || context.types.store.is_receiver_borrow(function.result) ||
         context.types.store.region_parameter_of(function.result).is_present() ||
         (if let present((SliceElement.Byte, SliceBacking.Anonymous)) = context.types.store.tracked_slice_of(function.result) { true } else { false })) {
-        throw unsupported(callee.span)
+        throw unsupported_reason(callee.span, CheckReason.UnsupportedReceiverShape)
     }
     let input_type = function.parameters[0usize]
     if try bind_method_receiver(context, mut body, base, receiver_node, receiver_id, operand, placed, input, sized,

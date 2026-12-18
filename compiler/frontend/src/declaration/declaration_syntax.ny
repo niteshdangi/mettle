@@ -7,12 +7,13 @@ import nylon_types.{ CSymbol, DataType, EnumRepresentation, InlineHint, Pointee,
 import super.super.interface_solving.interfaces;
 import super.super.{ ActiveItem, CheckError, CheckPhase, CheckReason, Context, Declarations, EnumVariant, Enumeration, FunctionHeader, GenericArgument, GenericBounds,
     GenericSignature, GenericType, InherentOwner, MethodReceiver, ModuleVisibility, NominalType, ProductParameter, ProductState,
-    SourceModule, child, integer, integer_magnitude, integer_type, name, node, scalar_type, source_file, unsupported };
-import super.super.types.nominal_types.{ annotation_nominal, atomic_scalar_field, byte_slice_annotation, layout_representation, nominal_header,
+    SourceModule, child, integer, integer_magnitude, integer_type, name, node, scalar_type, source_file };
+import super.super.types.nominal_types.{ annotation_nominal, atomic_scalar_field, byte_slice_annotation, enum_layout, nominal_header,
     signature_type };
 import super.super.generics.generic_bodies.signatures.{ generic_signature }
 import super.super.resolution.intrinsics.operator_span;
 import super.super.checking.body_checking.expression;
+import super.super.syntax_access.unsupported_reason;
 
 // @export_name / @link_name, as the seed's machine_declarations.cpp checks them: one constant
 // text argument naming a valid symbol, link_name only on imports and export_name only on definitions.
@@ -156,7 +157,7 @@ fn check_naked(read bytes: [u8], read parsed: Parsed, attribute: SyntaxNode, abi
     if !assembly {
         throw CheckError(CheckPhase.Attribute, function_keyword_span(bytes, parsed, function), "a naked function body must be exactly naked_asm")
     }
-    throw unsupported(attribute.span)
+    throw unsupported_reason(attribute.span, CheckReason.UnsupportedNakedAssembly)
 }
 
 // The seed rejects a second definition of one external symbol.
@@ -226,12 +227,12 @@ internal fn enum_discriminant(read bytes: [u8], read parsed: Parsed, expression:
             literal = node(parsed, child(parsed, literal, 0u32))
         } else if literal.kind.is(NodeKind.Unary) && !negative {
             let operation = try operator_span(parsed, literal)
-            if read bytes[operation.begin as usize..operation.end as usize] != b"-" { throw unsupported(expression.span) }
+            if read bytes[operation.begin as usize..operation.end as usize] != b"-" { throw unsupported_reason(expression.span, CheckReason.UnsupportedEnumDiscriminantExpression) }
             negative = true
             literal = node(parsed, child(parsed, literal, 0u32))
         } else { break }
     }
-    if !literal.kind.is(NodeKind.Integer) { throw unsupported(expression.span) }
+    if !literal.kind.is(NodeKind.Integer) { throw unsupported_reason(expression.span, CheckReason.UnsupportedEnumDiscriminantExpression) }
     let spelling = read bytes[literal.span.begin as usize..literal.span.end as usize]
     let (end, magnitude) = try integer_magnitude(spelling, literal.span)
     if end != spelling.len() {
@@ -304,14 +305,15 @@ fn check_enum_layout(read bytes: [u8], read parsed: Parsed, item: SyntaxNode, en
 internal fn enumeration(read bytes: [u8], read parsed: Parsed, declaration: ActiveItem, has_parent: bool): Enumeration throws CheckError {
     let item = node(parsed, declaration.id)
     try check_enum_layout(bytes, parsed, item, declaration.offset)
-    let explicit = try layout_representation(bytes, parsed, item, declaration.offset)
+    let (c, explicit, transparent) = try enum_layout(bytes, parsed, item, declaration.offset)
     let tag = if let present(span) = explicit {
-        let present(tag) = integer_type(read bytes[span.begin as usize..span.end as usize]) else { throw unsupported(span) }
+        let present(tag) = integer_type(read bytes[span.begin as usize..span.end as usize]) else { throw unsupported_reason(span, CheckReason.UnsupportedEnumRepresentation) }
         tag
     } else { Scalar.I32 }
+    if transparent { throw unsupported_reason(item.span, CheckReason.UnsupportedEnumRepresentation) }
     let (offset, visibility, copyable) = try nominal_header(bytes, parsed, item, declaration.offset, has_parent)
     let identifier = node(parsed, child(parsed, item, offset))
-    if !identifier.kind.is(NodeKind.Name) { throw unsupported(identifier.span) }
+    if !identifier.kind.is(NodeKind.Name) { throw unsupported_reason(identifier.span, CheckReason.UnsupportedEnumDeclaration) }
     var first = item.children.begin + offset + 1u32
     var regions = Map<List<u8>, usize>()
     var type_parameter: SyntaxNode? = none
@@ -319,13 +321,13 @@ internal fn enumeration(read bytes: [u8], read parsed: Parsed, declaration: Acti
     if first < item.children.end {
         let parameters = node(parsed, parsed.children[first as usize])
         if parameters.kind.is(NodeKind.GenericParameters) {
-            if explicit.is_present() { throw unsupported(parameters.span) }
+            if c || explicit.is_present() { throw unsupported_reason(parameters.span, CheckReason.UnsupportedEnumGenericParameters) }
             for position in parameters.children.begin..parameters.children.end {
                 let parameter = node(parsed, parsed.children[position as usize])
                 if let present(operation) = parameter.operation {
                     let operation = parsed.tokens[operation as usize].span
                     if !type_parameters.is_empty() || read bytes[operation.begin as usize..operation.end as usize] != b"region" ||
-                        parameter.children.end - parameter.children.begin != 1u32 { throw unsupported(parameter.span) }
+                        parameter.children.end - parameter.children.begin != 1u32 { throw unsupported_reason(parameter.span, CheckReason.UnsupportedEnumGenericParameters) }
                     let spelling = try name(bytes, parsed, node(parsed, child(parsed, parameter, 0u32)))
                     let index = regions.len()
                     if regions.insert(take spelling, index).is_present() {
@@ -352,7 +354,7 @@ internal fn enumeration(read bytes: [u8], read parsed: Parsed, declaration: Acti
                         }
                     } else if part.kind.is(NodeKind.DefaultType) {
                         default_type = present(node(parsed, child(parsed, part, 0u32)))
-                    } else { throw unsupported(part.span) }
+                    } else { throw unsupported_reason(part.span, CheckReason.UnsupportedEnumGenericParameters) }
                 }
                 if type_parameters.is_empty() { type_parameter = present(parameter) }
                 else { type_parameter = none }
@@ -362,7 +364,7 @@ internal fn enumeration(read bytes: [u8], read parsed: Parsed, declaration: Acti
         }
     }
     let empty = first == item.children.end
-    if empty && explicit.is_present() {
+    if empty && (c || explicit.is_present()) {
         throw CheckError(CheckPhase.Attribute, item.span, "an uninhabited enum cannot specify a tag representation")
     }
     let representation = if empty { EnumRepresentation.Uninhabited }
@@ -378,11 +380,11 @@ internal fn enumeration(read bytes: [u8], read parsed: Parsed, declaration: Acti
     var next: u128? = present(0u128)
     for index in first..item.children.end {
         let variant = node(parsed, parsed.children[index as usize])
-        if !variant.kind.is(NodeKind.VariantDeclaration) { throw unsupported(variant.span) }
+        if !variant.kind.is(NodeKind.VariantDeclaration) { throw unsupported_reason(variant.span, CheckReason.UnsupportedEnumVariant) }
         let identifier = node(parsed, child(parsed, variant, 0u32))
-        if !identifier.kind.is(NodeKind.Name) { throw unsupported(identifier.span) }
-        let name = try name(bytes, parsed, identifier)
-        if variant_indices.insert(name.as_slice().to_vec(), variants.len()).is_present() {
+        if !identifier.kind.is(NodeKind.Name) { throw unsupported_reason(identifier.span, CheckReason.UnsupportedEnumVariant) }
+        let variant_name = try name(bytes, parsed, identifier)
+        if variant_indices.insert(variant_name.as_slice().to_vec(), variants.len()).is_present() {
             throw CheckError(CheckPhase.Name, identifier.span, "duplicate enum variant")
         }
         let begin = variant.children.begin + 1u32
@@ -394,8 +396,8 @@ internal fn enumeration(read bytes: [u8], read parsed: Parsed, declaration: Acti
             explicit_discriminant = present(last.span)
         }
         if begin < end {
-            if explicit.is_present() || discriminant {
-                throw unsupported(node(parsed, parsed.children[begin as usize]).span)
+            if discriminant {
+                throw unsupported_reason(node(parsed, parsed.children[begin as usize]).span, CheckReason.UnsupportedEnumPayloadDiscriminant)
             }
             has_payloads = true
         }
@@ -409,10 +411,20 @@ internal fn enumeration(read bytes: [u8], read parsed: Parsed, declaration: Acti
         if !discriminants.insert(take key) {
             throw CheckError(CheckPhase.Type, variant.span, "duplicate enum discriminant")
         }
-        variants.push(EnumVariant(take name, bits, IndexRange(begin, end), List<DataType>()))
+        var field_names = List<List<u8>>()
+        for position in begin..end {
+            let entry = node(parsed, parsed.children[position as usize])
+            if entry.kind.is(NodeKind.Members) {
+                for member_position in entry.children.begin..entry.children.end {
+                    let member = node(parsed, parsed.children[member_position as usize])
+                    field_names.push(try name(bytes, parsed, node(parsed, child(parsed, member, 0u32))))
+                }
+            }
+        }
+        variants.push(EnumVariant(take variant_name, bits, IndexRange(begin, end), List<DataType>(), take field_names))
         next = if bits == maximum { none } else { present(if bits == mask { 0u128 } else { bits + 1u128 }) }
     }
-    if has_payloads, let present(span) = explicit_discriminant { throw unsupported(span) }
+    if has_payloads, let present(span) = explicit_discriminant { throw unsupported_reason(span, CheckReason.UnsupportedEnumPayloadDiscriminant) }
     let single_template = if type_parameters.len() == 1usize && !regions.is_empty() && !copyable { type_parameter } else { none }
     Enumeration(declaration.id, try name(bytes, parsed, identifier), take variants, representation,
         copyable, visibility, take variant_indices, has_payloads, none,
@@ -446,7 +458,7 @@ internal fn item_visibility(read bytes: [u8], read parsed: Parsed, marker: Synta
 internal fn signature_header(mut store: nylon_types.TypeStore, read bytes: [u8], read parsed: Parsed,
     declaration: ActiveItem, has_parent: bool, owner: InherentOwner? = none): (List<u8>, FunctionHeader, Map<List<u8>, usize>) throws CheckError {
     let item = node(parsed, declaration.id)
-    if !item.kind.is(NodeKind.Function) { throw unsupported(item.span) }
+    if !item.kind.is(NodeKind.Function) { throw unsupported_reason(item.span, CheckReason.UnsupportedFunctionSignature) }
     let (hint, tracking) = try function_attributes(bytes, parsed, item, declaration.offset)
     let first = node(parsed, child(parsed, item, declaration.offset))
     let visibility = if declaration.test_entry { ModuleVisibility.Internal }
@@ -473,16 +485,16 @@ internal fn signature_header(mut store: nylon_types.TypeStore, read bytes: [u8],
         offset += 1u32
     }
     let count = item.children.end - item.children.begin
-    if count < offset + 3u32 { throw unsupported(item.span) }
+    if count < offset + 3u32 { throw unsupported_reason(item.span, CheckReason.UnsupportedFunctionSignature) }
     let generic = node(parsed, child(parsed, item, offset + 1u32)).kind.is(NodeKind.GenericParameters)
     let extra = if generic { 1u32 } else { 0u32 }
-    if count < offset + 3u32 + extra { throw unsupported(item.span) }
+    if count < offset + 3u32 + extra { throw unsupported_reason(item.span, CheckReason.UnsupportedFunctionSignature) }
     let result_slot = offset + 2u32 + extra
     let result_candidate = node(parsed, child(parsed, item, result_slot))
     let omitted_result = result_candidate.kind.is(NodeKind.Block) || result_candidate.kind.is(NodeKind.TypeEffect) ||
         result_candidate.kind.is(NodeKind.Constraints)
     let tail = result_slot + if omitted_result { 0u32 } else { 1u32 }
-    if count < tail + 1u32 { throw unsupported(item.span) }
+    if count < tail + 1u32 { throw unsupported_reason(item.span, CheckReason.UnsupportedFunctionSignature) }
     let effect = node(parsed, child(parsed, item, tail))
     let error = if effect.kind.is(NodeKind.TypeEffect) {
         present(child(parsed, effect, 0u32))
@@ -492,9 +504,9 @@ internal fn signature_header(mut store: nylon_types.TypeStore, read bytes: [u8],
         present(child(parsed, item, after_effect))
     } else { none }
     let body_offset = after_effect + if constraints.is_present() { 1u32 } else { 0u32 }
-    if count != body_offset + 1u32 { throw unsupported(item.span) }
+    if count != body_offset + 1u32 { throw unsupported_reason(item.span, CheckReason.UnsupportedFunctionSignature) }
     let body = child(parsed, item, body_offset)
-    if !node(parsed, body).kind.is(NodeKind.Block) { throw unsupported(item.span) }
+    if !node(parsed, body).kind.is(NodeKind.Block) { throw unsupported_reason(item.span, CheckReason.UnsupportedFunctionSignature) }
     let list = node(parsed, child(parsed, item, offset + 1u32 + extra))
     var receiver_access = if mutable_method { interfaces.Receiver.Mut }
         else if taking_method { interfaces.Receiver.Take }
@@ -522,7 +534,7 @@ internal fn signature_header(mut store: nylon_types.TypeStore, read bytes: [u8],
         let annotation = parameter_annotation(parsed, parameter)
         if parameter.children.end - parameter.children.begin > annotation + 1u32 {
             if annotation == 2u32 {
-                throw unsupported(node(parsed, child(parsed, parameter, annotation + 1u32)).span)
+                throw unsupported_reason(node(parsed, child(parsed, parameter, annotation + 1u32)).span, CheckReason.UnsupportedFormatParameter)
             }
             defaulted = true
         } else if defaulted {
@@ -545,7 +557,7 @@ internal fn signature_header(mut store: nylon_types.TypeStore, read bytes: [u8],
                 if read bytes[marker.begin as usize..marker.end as usize] == b"region" { is_region = true }
             }
             if !is_region { only_regions = false; break }
-            if candidate.children.end - candidate.children.begin != 1u32 { throw unsupported(generics.span) }
+            if candidate.children.end - candidate.children.begin != 1u32 { throw unsupported_reason(generics.span, CheckReason.UnsupportedFunctionRegionParameter) }
             let spelling = try name(bytes, parsed, node(parsed, child(parsed, candidate, 0u32)))
             for existing in region_names.as_slice() {
                 if existing.as_slice() == spelling.as_slice() {
@@ -561,7 +573,7 @@ internal fn signature_header(mut store: nylon_types.TypeStore, read bytes: [u8],
             for id in parameters.as_slice() {
                 let parameter = node(parsed, id)
                 let annotation = parameter_annotation(parsed, parameter)
-                if annotation == 2u32 && const_function { throw unsupported(parameter.span) }
+                if annotation == 2u32 && const_function { throw unsupported_reason(parameter.span, CheckReason.UnsupportedFormatParameter) }
                 try require_literal_default(bytes, parsed, parameter)
             }
             present(try generic_signature(mut store, bytes, parsed, generics, parameters, result, error, const_function, constraints))
@@ -577,16 +589,16 @@ internal fn constructor_header(read bytes: [u8], read parsed: Parsed, id: NodeId
     let first = node(parsed, child(parsed, item, 0u32))
     let visibility = try item_visibility(bytes, parsed, first, has_parent, item.span)
     let offset = first.kind.is(NodeKind.Visibility) as u32
-    if item.children.end - item.children.begin != offset + 3u32 { throw unsupported(item.span) }
+    if item.children.end - item.children.begin != offset + 3u32 { throw unsupported_reason(item.span, CheckReason.UnsupportedConstructorSignature) }
     let (_, body, parameters, locals) = try signature_syntax(bytes, parsed, item, offset)
-    if !node(parsed, body).kind.is(NodeKind.Block) { throw unsupported(item.span) }
+    if !node(parsed, body).kind.is(NodeKind.Block) { throw unsupported_reason(item.span, CheckReason.UnsupportedConstructorSignature) }
     if locals.contains_key(b"self".to_vec()) {
         throw CheckError(CheckPhase.Name, item.span, "a constructor parameter cannot shadow 'self'")
     }
     for parameter in parameters.as_slice() {
         let syntax = node(parsed, parameter)
         if syntax.children.end - syntax.children.begin < 2u32 {
-            throw unsupported(syntax.span)
+            throw unsupported_reason(syntax.span, CheckReason.UnsupportedConstructorSignature)
         }
     }
     (FunctionHeader(id, body, body, take parameters, visibility, InlineHint.Default, false,
@@ -596,7 +608,7 @@ internal fn constructor_header(read bytes: [u8], read parsed: Parsed, id: NodeId
 fn generic_annotation(mut store: nylon_types.TypeStore, read bytes: [u8], read parsed: Parsed, annotation: SyntaxNode,
     read names: List<List<u8>>): GenericType throws CheckError {
     if !annotation.kind.is(NodeKind.TypeName) || annotation.children.end - annotation.children.begin != 1u32 {
-        throw unsupported(annotation.span)
+        throw unsupported_reason(annotation.span, CheckReason.UnsupportedGenericAnnotation)
     }
     if let present(index) = try generic_parameter(bytes, parsed, annotation, names) {
         return GenericType.Store(store.generic_param(index))
@@ -659,11 +671,11 @@ internal fn bare_signature(read store: nylon_types.TypeStore, read sources: List
             let present(NominalType.Interface(bound)) = try annotation_nominal(sources, declarations,
                 mounts, libraries, owner, annotation) {
             try declarations[bound.module_index].interfaces.require_bare(bound.index, annotation.span)
-            if let present(default) = parameter_default(parsed, parameter) { throw unsupported(node(parsed, default).span) }
-            let present(operation) = parameter.operation else { throw unsupported(parameter.span) }
+            if let present(default) = parameter_default(parsed, parameter) { throw unsupported_reason(node(parsed, default).span, CheckReason.UnsupportedBareInterfaceParameter) }
+            let present(operation) = parameter.operation else { throw unsupported_reason(parameter.span, CheckReason.UnsupportedBareInterfaceParameter) }
             let span = parsed.tokens[operation as usize].span
             let mode = read bytes[span.begin as usize..span.end as usize]
-            if mode != b"read" && mode != b"mut" && mode != b"take" { throw unsupported(span) }
+            if mode != b"read" && mode != b"mut" && mode != b"take" { throw unsupported_reason(span, CheckReason.UnsupportedBareInterfaceParameter) }
             parameters.push(GenericType.ReadInterface(bound))
             found = true
             continue
@@ -672,7 +684,7 @@ internal fn bare_signature(read store: nylon_types.TypeStore, read sources: List
     }
     if !found { return none }
     let item = node(parsed, header.declaration)
-    if header.unsafe_call || header.c_symbol.is_present() { throw unsupported(item.span) }
+    if header.unsafe_call || header.c_symbol.is_present() { throw unsupported_reason(item.span, CheckReason.UnsupportedBareInterfaceFunction) }
     var takes = with_capacity<bool>(header.parameters.len())
     for index in 0usize..header.parameters.len() {
         let parameter = node(parsed, header.parameters[index])
@@ -777,16 +789,16 @@ internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration
     let unsafe_block = modifier.kind.is(NodeKind.Modifier) &&
         read bytes[modifier.span.begin as usize..modifier.span.end as usize] == b"unsafe"
     if unsafe_block { offset += 1u32 }
-    if item.children.end - item.children.begin != offset + 2u32 { throw unsupported(item.span) }
+    if item.children.end - item.children.begin != offset + 2u32 { throw unsupported_reason(item.span, CheckReason.UnsupportedForeignDeclaration) }
     let abi = node(parsed, child(parsed, item, offset))
     let members = node(parsed, child(parsed, item, offset + 1u32))
     if let present(attribute) = naked_attribute(bytes, parsed, item, declaration.offset) {
         try check_naked(bytes, parsed, attribute, abi, members, unsafe_block)
     }
-    if !abi.kind.is(NodeKind.Text) { throw unsupported(item.span) }
+    if !abi.kind.is(NodeKind.Text) { throw unsupported_reason(item.span, CheckReason.UnsupportedForeignAbi) }
     let abi_text = read bytes[abi.span.begin as usize..abi.span.end as usize]
     if abi_text != b"\"C\"" && abi_text != b"\"C-unwind\"" {
-        throw unsupported(item.span)
+        throw unsupported_reason(item.span, CheckReason.UnsupportedForeignAbi)
     }
     let unwind = abi_text == b"\"C-unwind\""
     if members.kind.is(NodeKind.Function) {
@@ -801,9 +813,9 @@ internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration
         let generic = count > start + 1u32 && node(parsed, child(parsed, members, start + 1u32)).kind.is(NodeKind.GenericParameters)
         let extra = generic as u32
         let has_result = count == start + 4u32 + extra
-        if !has_result && count != start + 3u32 + extra { throw unsupported(members.span) }
+        if !has_result && count != start + 3u32 + extra { throw unsupported_reason(members.span, CheckReason.UnsupportedForeignFunctionSignature) }
         let body = child(parsed, members, start + (if has_result { 3u32 } else { 2u32 }) + extra)
-        if !node(parsed, body).kind.is(NodeKind.Block) { throw unsupported(members.span) }
+        if !node(parsed, body).kind.is(NodeKind.Block) { throw unsupported_reason(members.span, CheckReason.UnsupportedForeignFunctionSignature) }
         let formals = node(parsed, child(parsed, members, start + 1u32 + extra))
         var variadic_cursor: List<u8>? = none
         var variadic = false
@@ -819,25 +831,25 @@ internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration
         let result = if has_result { parsed_result } else { body }
         let name_span = node(parsed, child(parsed, members, start)).span
         let symbol = (try symbol_attribute(bytes, parsed, item, declaration.offset, false)).or(identifier.as_slice().to_vec())
-        if !nylon_types.hosted_c_symbol(symbol.as_slice()) { throw unsupported(name_span) }
+        if !nylon_types.hosted_c_symbol(symbol.as_slice()) { throw unsupported_reason(name_span, CheckReason.UnsupportedForeignSymbol) }
         if conflicting_symbol(headers, symbol.as_slice(), true) {
             throw CheckError(CheckPhase.Signature, function_keyword_span(bytes, parsed, members), "conflicting external symbol")
         }
         for id in ids.as_slice() {
             let parameter = node(parsed, id)
             if parameter.operation.is_present() || parameter.children.end - parameter.children.begin != 2u32 {
-                throw unsupported(parameter.span)
+                throw unsupported_reason(parameter.span, CheckReason.UnsupportedForeignParameter)
             }
         }
         var region_binder: NodeId? = none
         if generic {
             let generics = node(parsed, child(parsed, members, start + 1u32))
             let parameter = node(parsed, child(parsed, generics, 0u32))
-            if generics.children.end - generics.children.begin != 1u32 { throw unsupported(generics.span) }
-            let present(token) = parameter.operation else { throw unsupported(generics.span) }
+            if generics.children.end - generics.children.begin != 1u32 { throw unsupported_reason(generics.span, CheckReason.UnsupportedForeignRegionParameter) }
+            let present(token) = parameter.operation else { throw unsupported_reason(generics.span, CheckReason.UnsupportedForeignRegionParameter) }
             let marker = parsed.tokens[token as usize].span
             if read bytes[marker.begin as usize..marker.end as usize] != b"region" ||
-                parameter.children.end - parameter.children.begin != 1u32 { throw unsupported(generics.span) }
+                parameter.children.end - parameter.children.begin != 1u32 { throw unsupported_reason(generics.span, CheckReason.UnsupportedForeignRegionParameter) }
             region_binder = present(child(parsed, parameter, 0u32))
         }
         if constant_names.contains_key(identifier) { throw CheckError(CheckPhase.Name, members.span, "duplicate value") }
@@ -850,7 +862,7 @@ internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration
         return
     }
     if first.kind.is(NodeKind.Visibility) || !members.kind.is(NodeKind.Members) {
-        throw unsupported(item.span)
+        throw unsupported_reason(item.span, CheckReason.UnsupportedForeignDeclaration)
     }
     for index in members.children.begin..members.children.end {
         let id = parsed.children[index as usize]
@@ -870,11 +882,11 @@ internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration
                         ext_name = present(bytes[arg.span.begin as usize + 1usize..arg.span.end as usize - 1usize].to_vec())
                     }
                 } else if attr_spelling != b"link" {
-                    throw unsupported(attr.span)
+                    throw unsupported_reason(attr.span, CheckReason.UnsupportedForeignAttribute)
                 }
                 pos += 1u32
             }
-            if pos >= end { throw unsupported(member.span) }
+            if pos >= end { throw unsupported_reason(member.span, CheckReason.UnsupportedForeignStatic) }
             let marker = node(parsed, child(parsed, member, pos))
             let _ = try item_visibility(bytes, parsed, marker, has_parent, member.span)
             var start = pos + (marker.kind.is(NodeKind.Visibility) as u32)
@@ -882,7 +894,7 @@ internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration
             let mutable_static = mut_node.kind.is(NodeKind.Modifier) &&
                 read bytes[mut_node.span.begin as usize..mut_node.span.end as usize] == b"mut"
             if mutable_static { start += 1u32 }
-            if end != start + 2u32 { throw unsupported(member.span) }
+            if end != start + 2u32 { throw unsupported_reason(member.span, CheckReason.UnsupportedForeignStatic) }
             let name_node = node(parsed, child(parsed, member, start))
             let identifier = try name(bytes, parsed, name_node)
             if constant_names.contains_key(identifier) || names.contains_key(identifier) {
@@ -893,7 +905,7 @@ internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration
             foreign_statics.push((id, take sym_name, mutable_static, ann_id))
             continue
         }
-        if !member.kind.is(NodeKind.Function) { throw unsupported(member.span) }
+        if !member.kind.is(NodeKind.Function) { throw unsupported_reason(member.span, CheckReason.UnsupportedForeignMember) }
         var lead = 0u32
         for position in 0u32..member.children.end - member.children.begin {
             let attribute = node(parsed, child(parsed, member, position))
@@ -904,7 +916,7 @@ internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration
             if spelling == b"track_caller" {
                 throw tracking_requires_native(attribute.span)
             }
-            if spelling != b"link_name" && spelling != b"export_name" { throw unsupported(attribute.span) }
+            if spelling != b"link_name" && spelling != b"export_name" { throw unsupported_reason(attribute.span, CheckReason.UnsupportedForeignAttribute) }
         }
         let linked = try symbol_attribute(bytes, parsed, member, lead, true)
         let marker = node(parsed, child(parsed, member, lead))
@@ -918,17 +930,17 @@ internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration
             node(parsed, child(parsed, member, start + 3u32)).kind.is(NodeKind.TypeEffect) {
             throw CheckError(CheckPhase.Signature, function_keyword_span(bytes, parsed, member), "foreign ABI cannot carry a native typed failure")
         }
-        if member.children.end - member.children.begin != start + 3u32 { throw unsupported(member.span) }
+        if member.children.end - member.children.begin != start + 3u32 { throw unsupported_reason(member.span, CheckReason.UnsupportedForeignFunctionSignature) }
         let formals = node(parsed, child(parsed, member, start + 1u32))
         let variadic = formals.children.end != formals.children.begin &&
             node(parsed, parsed.children[(formals.children.end - 1u32) as usize]).kind.is(NodeKind.TypeVariadic)
         let (identifier, result, ids, locals) = try signature_syntax(bytes, parsed, member, start, variadic: variadic)
         let name_span = node(parsed, child(parsed, member, start)).span
         let symbol = linked.or(identifier.as_slice().to_vec())
-        if !nylon_types.hosted_c_symbol(symbol.as_slice()) { throw unsupported(name_span) }
+        if !nylon_types.hosted_c_symbol(symbol.as_slice()) { throw unsupported_reason(name_span, CheckReason.UnsupportedForeignSymbol) }
         for id in ids.as_slice() {
             let parameter = node(parsed, id)
-            if parameter.operation.is_present() || parameter_annotation(parsed, parameter) != 1u32 { throw unsupported(parameter.span) }
+            if parameter.operation.is_present() || parameter_annotation(parsed, parameter) != 1u32 { throw unsupported_reason(parameter.span, CheckReason.UnsupportedForeignParameter) }
         }
         if constant_names.contains_key(identifier) { throw CheckError(CheckPhase.Name, member.span, "duplicate value") }
         if names.insert(identifier.as_slice().to_vec(), headers.len()).is_present() {
@@ -961,7 +973,7 @@ fn require_literal_default(read bytes: [u8], read parsed: Parsed, parameter: Syn
         let op = try operator_span(parsed, value)
         if read bytes[op.begin as usize..op.end as usize] == b"-" { return }
     }
-    throw unsupported(value.span)
+    throw unsupported_reason(value.span, CheckReason.UnsupportedParameterDefault)
 }
 
 internal fn required_parameter_count(read parsed: Parsed, read parameters: List<NodeId>): usize {
@@ -980,7 +992,7 @@ pub fn explicit_receiver(read bytes: [u8], read parsed: Parsed, parameters: Synt
     let marker = node(parsed, child(parsed, parameter, 0u32))
     if !marker.kind.is(NodeKind.Modifier) ||
         read bytes[marker.span.begin as usize..marker.span.end as usize] != b"receiver" { return none }
-    if implicit_modifier { throw unsupported(parameter.span) }
+    if implicit_modifier { throw unsupported_reason(parameter.span, CheckReason.UnsupportedReceiverModifier) }
     let binding = node(parsed, child(parsed, parameter, 1u32)).span
     if read bytes[binding.begin as usize..binding.end as usize] != b"self" {
         throw CheckError(CheckPhase.Signature, receiver_pattern_end(parsed, parameter), "explicit receiver must be first and bind self")
@@ -992,7 +1004,7 @@ pub fn explicit_receiver(read bytes: [u8], read parsed: Parsed, parameters: Synt
     let mode = if spelling == b"read" { interfaces.Receiver.Read }
         else if spelling == b"mut" { interfaces.Receiver.Mut }
         else if spelling == b"take" { interfaces.Receiver.Take }
-        else { throw unsupported(parameter.span) }
+        else { throw unsupported_reason(parameter.span, CheckReason.UnsupportedExplicitReceiverAccess) }
     present((annotation, mode))
 }
 
@@ -1012,7 +1024,7 @@ internal fn signature_syntax(read bytes: [u8], read parsed: Parsed, item: Syntax
     let identifier = node(parsed, child(parsed, item, offset))
     let parameters = node(parsed, child(parsed, item, offset + 1u32 + extra))
     if !identifier.kind.is(NodeKind.Name) || !parameters.kind.is(NodeKind.Parameters) {
-        throw unsupported(item.span)
+        throw unsupported_reason(item.span, CheckReason.UnsupportedFunctionSignature)
     }
     var ids = List<NodeId>()
     var locals = Map<List<u8>, usize>()
@@ -1032,13 +1044,13 @@ internal fn signature_syntax(read bytes: [u8], read parsed: Parsed, item: Syntax
         let annotation = parameter_annotation(parsed, parameter)
         if !parameter.kind.is(NodeKind.Parameter) || (count != annotation + 1u32 &&
             (count != annotation + 2u32 || !node(parsed, child(parsed, parameter, annotation + 1u32)).kind.is(NodeKind.DefaultValue))) {
-            throw unsupported(parameter.span)
+            throw unsupported_reason(parameter.span, CheckReason.UnsupportedFunctionParameter)
         }
         if annotation == 2u32 && parameter.operation.is_present() {
             throw CheckError(CheckPhase.Type, parameter.span, "format parameters select their own read access")
         }
         let binding = node(parsed, child(parsed, parameter, 0))
-        if !binding.kind.is(NodeKind.Name) { throw unsupported(binding.span) }
+        if !binding.kind.is(NodeKind.Name) { throw unsupported_reason(binding.span, CheckReason.UnsupportedParameterBinding) }
         let spelling = try name(bytes, parsed, binding)
         if locals.insert(take spelling, ids.len() + (has_receiver as usize)).is_present() {
             throw CheckError(CheckPhase.Name, binding.span, "duplicate parameter")
@@ -1049,7 +1061,7 @@ internal fn signature_syntax(read bytes: [u8], read parsed: Parsed, item: Syntax
 }
 
 internal fn literal_array_count(read bytes: [u8], extent: SyntaxNode): usize throws CheckError {
-    if !extent.kind.is(NodeKind.Integer) { throw unsupported(extent.span) }
+    if !extent.kind.is(NodeKind.Integer) { throw unsupported_reason(extent.span, CheckReason.UnsupportedArrayExtent) }
     let (_, count) = try integer(read bytes[extent.span.begin as usize..extent.span.end as usize], extent.span)
     if count > usize.MAX as u128 { throw CheckError(CheckPhase.Type, extent.span, "array size exceeds target address space", CheckReason.ArraySize) }
     count as usize
@@ -1240,7 +1252,7 @@ fn const_array_count_guarded<region r>(read context: Context<region r>, module_i
                     let (tscope, owner_node) = if components.len() > 1usize {
                         let prefix_end = components.len() - 1usize
                         let success(m) = capture super.super.resolution.name_lookup.module_path_target(context, read components.as_slice()[0usize..prefix_end], base_node.span) else {
-                            throw unsupported(item.span)
+                            throw unsupported_reason(item.span, CheckReason.UnsupportedArrayLengthExpression)
                         }
                         (m, components[prefix_end])
                     } else { (module_index, components[0usize]) }
@@ -1276,7 +1288,7 @@ fn const_array_count_guarded<region r>(read context: Context<region r>, module_i
                 failure(err) => { throw err }
             }
         }
-        throw unsupported(item.span)
+        throw unsupported_reason(item.span, CheckReason.UnsupportedArrayLengthExpression)
     }
     if item.kind.is(NodeKind.Binary) && item.children.end - item.children.begin == 2u32 {
         let op = try operator_span(parsed, item)
@@ -1292,7 +1304,7 @@ fn const_array_count_guarded<region r>(read context: Context<region r>, module_i
             return result as usize
         }
     }
-    throw unsupported(item.span)
+    throw unsupported_reason(item.span, CheckReason.UnsupportedArrayLengthExpression)
 }
 
 internal fn array_annotation_bytes(read bytes: [u8], read parsed: Parsed, annotation: SyntaxNode): u64 throws CheckError {
@@ -1316,7 +1328,7 @@ internal fn scalar_array_annotation(read bytes: [u8], read parsed: Parsed, annot
     let elem = node(parsed, child(parsed, annotation, 0u32))
     if elem.kind.is(NodeKind.TypeArray) {
         let _ = try array_annotation_bytes(bytes, parsed, annotation)
-        throw unsupported(annotation.span)
+        throw unsupported_reason(annotation.span, CheckReason.UnsupportedNestedScalarArray)
     }
     let element = try scalar_type(bytes, elem)
     let count = try literal_array_count(bytes, node(parsed, child(parsed, annotation, 1u32)))

@@ -8,7 +8,7 @@ import nylon_types.store.records.AggregateKind
 import nylon_types.TypeIdentity
 import nylon_types.TypeStore
 import super.super.super.interface_solving.interfaces
-import super.super.super.{ ActiveItem, CheckError, CheckPhase, Declarations, DefinitionWork, Enumeration, Function, FunctionDeclaration, FunctionId, GenericArgument, GenericType, InherentOwner, ModuleVisibility, ProductApplications, ProductState, SourceModule, child, name, node, source_file, unsupported }
+import super.super.super.{ ActiveItem, CheckError, CheckPhase, CheckReason, Declarations, DefinitionWork, Enumeration, Function, FunctionDeclaration, FunctionId, GenericArgument, GenericType, InherentOwner, ModuleVisibility, ProductApplications, ProductState, SourceModule, child, name, node, source_file, unsupported_reason }
 import super.super.super.types.type_registry.{ TypeRegistry }
 import super.super.super.declaration.declaration_syntax.{ contains_generic_parameter, parameter_annotation, signature_header }
 import super.application_flush.{ identity_to_data }
@@ -247,7 +247,7 @@ internal fn materialize_generic_slice_member(read sources: List<SourceModule>, m
     while offset < count && node(parsed, child(parsed, member, offset)).kind.is(NodeKind.Attribute) { offset += 1u32 }
     let (_, header, locals) = try signature_header(mut registry.store, bytes, parsed, ActiveItem(member_id, offset, false),
         sources[ext_owner].parent.is_present(), present(target))
-    let present(method_receiver) = header.method_receiver else { throw unsupported(span) }
+    let present(method_receiver) = header.method_receiver else { throw unsupported_reason(span, CheckReason.UnsupportedGenericReceiver) }
     let writes = if let interfaces.Receiver.Mut = method_receiver.access { true } else { false }
     var stored_header = take header
     if stored_header.generics.is_present() {
@@ -573,7 +573,7 @@ fn materialize_generic_structural_member(read sources: List<SourceModule>, mut d
     while offset < count && node(parsed, child(parsed, member, offset)).kind.is(NodeKind.Attribute) { offset += 1u32 }
     let (_, header, locals) = try signature_header(mut registry.store, bytes, parsed, ActiveItem(member_id, offset, false),
         sources[ext_owner].parent.is_present(), present(target))
-    let present(method_receiver) = header.method_receiver else { throw unsupported(span) }
+    let present(method_receiver) = header.method_receiver else { throw unsupported_reason(span, CheckReason.UnsupportedGenericReceiver) }
     var stored_header = take header
     stored_header.visibility = ModuleVisibility.Public
     if stored_header.region_binder.is_none() {
@@ -692,7 +692,7 @@ internal fn materialize_generic_scalar_member(read sources: List<SourceModule>, 
         throw CheckError(CheckPhase.Name, span, "unresolved or inaccessible function")
     }
     var substitutions = take raw_subs
-    let present(slice_identity) = registry.store.find_identity_named(Pointee.Scalar(scalar)) else { throw unsupported(span) }
+    let present(slice_identity) = registry.store.find_identity_named(Pointee.Scalar(scalar)) else { throw unsupported_reason(span, CheckReason.UnsupportedGenericIdentity) }
     let self_identity = slice_identity
     let _ = substitutions.insert(b"Self".to_vec(), self_identity)
     let target = InherentOwner.Scalar(scalar)
@@ -705,8 +705,8 @@ internal fn materialize_generic_scalar_member(read sources: List<SourceModule>, 
     while offset < count && node(parsed, child(parsed, member, offset)).kind.is(NodeKind.Attribute) { offset += 1u32 }
     let (_, header, locals) = try signature_header(mut registry.store, bytes, parsed, ActiveItem(member_id, offset, false),
         sources[ext_owner].parent.is_present(), present(target))
-    if header.generics.is_present() { throw unsupported(span) }
-    let present(method_receiver) = header.method_receiver else { throw unsupported(span) }
+    if header.generics.is_present() { throw unsupported_reason(span, CheckReason.UnsupportedGenericScalarMember) }
+    let present(method_receiver) = header.method_receiver else { throw unsupported_reason(span, CheckReason.UnsupportedGenericReceiver) }
     let writes = if let interfaces.Receiver.Mut = method_receiver.access { true } else { false }
     var stored_header = take header
     // A blanket implementation member is part of the interface surface of the receiver type.
