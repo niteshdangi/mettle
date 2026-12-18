@@ -21,12 +21,12 @@ In [activation-conflicts-with-read.ny](../../tests/source/fail/ownership/activat
 
 Follow the representation at each boundary.
 
-| Question | Native source | Seed source |
-| --- | --- | --- |
-| Which access does the expression request? | [Borrow lowering](../../compiler/middle/src/borrow_lowering.ny) | [Lowering](../../bootstrap/lowering) |
-| Which source does the view depend on? | [Borrow origins](../../compiler/ir/src/borrow_origins.ny) | [Origins](../../bootstrap/analysis/origins.cpp) |
-| Is the read still live at the mutation? | [Conflict checking](../../compiler/ir/src/borrow_check.ny) | [Loan analysis](../../bootstrap/analysis/loans.cpp) |
-| Is the representation structurally valid? | [IR verification](../../compiler/ir/src/verification.ny) | [IR verifier](../../bootstrap/ir/verify.cpp) |
+| Question | Native source |
+| --- | --- |
+| Which access does the expression request? | [Borrow lowering](../../compiler/middle/src/borrow_lowering.ny) |
+| Which source does the view depend on? | [Borrow origins](../../compiler/ir/src/borrow_origins.ny) |
+| Is the read still live at the mutation? | [Conflict checking](../../compiler/ir/src/borrow_check.ny) |
+| Is the representation structurally valid? | [IR verification](../../compiler/ir/src/verification.ny) |
 
 If the view loses its source during lowering, changing the overlap test cannot reconstruct that source. Conversely, correct source tracking does not determine when a loan ends. Inspect both the origin and the last reachable use, including cleanup paths.
 
@@ -38,6 +38,6 @@ The assertion runs before the function’s final cleanup. By itself it cannot es
 
 For a branch that moves the guard on only one path, the merged block needs to know which path still owns it. The [initialization rules](../reference/bindings.md#definite-initialization) govern later reads. [Cleanup](../reference/cleanup.md) must preserve the path-specific obligation even when a later unconditional read would be invalid.
 
-See [native cleanup emission](../../compiler/backend-llvm/src/cleanup.ny), [seed cleanup planning](../../bootstrap/cleanup/plan.cpp) and the [typed control-flow contract](../contributing/compiler-architecture.md#3-typed-cfg-and-verification).
+See [native cleanup emission](../../compiler/backend-llvm/src/cleanup.ny) and the [typed control-flow contract](../contributing/compiler-architecture.md#3-typed-cfg-and-verification).
 
 [Compiler internals](README.md)

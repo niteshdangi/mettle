@@ -10,6 +10,5 @@ The formatter normalizes indentation and horizontal gaps. It preserves line
 endings (including blank lines and a missing final newline), semicolons, and
 the spelling of non-whitespace tokens. Macro invocations, token trees, and
 interpolations keep their original contents. Syntax comparison uses the
-unexpanded native tree; matching the bootstrap driver's post-expansion
-validation requires an in-memory macro expansion hook. Wrapping and file
+unexpanded syntax tree. Wrapping and file
 replacement are outside this API.

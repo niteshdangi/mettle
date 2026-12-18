@@ -5,13 +5,7 @@ and identify [which compiler stage](../internals/stages.md) produced the result.
 
 ## 1. Repository and component boundaries
 
-Keep one repository for the compiler, first-party runtime/libraries, tools and
-tests. These share language contracts and must evolve atomically. Packages
-compiled by nylon are not C++ compiler components. A separate repository is
-justified by an independently owned/released product, not by folder size.
-
-`bootstrap/` contains the C++ seed/reference compiler. `compiler/` contains the
-nylon implementation. Executable packages such as the [driver](../../compiler/driver/nylon.pkg)
+The compiler lives in [compiler/](../../compiler). Executable packages such as the [driver](../../compiler/driver/nylon.pkg)
 default to `src/main.ny`. Packages with `kind: "library"`, such as the
 [type system](../../compiler/types/nylon.pkg), default to `src/lib.ny`.
 An explicit [entry map](../reference/packages.md#manifest) can pair a library
@@ -20,7 +14,6 @@ owns manifest/version/entry validation; the driver selects requested artifacts
 and publishes outputs; the LLVM adapter suppresses hosted entry wrappers for
 libraries. Runtime archives are position independent for native shared output.
 
-- [Bootstrap compiler](bootstrap-compiler.md): C++ components and compiled interfaces.
 - [Native compiler](native-compiler.md): nylon packages, stage contracts and incremental compilation.
 
 ## 2. Syntax and checked representations
@@ -31,7 +24,7 @@ kind, children, spelling, annotations, separators and provenance. Type variables
 resolved locals/callees, normalized values and flow facts do not belong in AST
 nodes.
 
-The nylon lexer seed stores token kinds and spans into caller-owned UTF-8
+The lexer stores token kinds and spans into caller-owned UTF-8
 source bytes, without allocating a text string per token. Literal decoding
 consumes slices of that validated source; the source owner retains the bytes
 while syntax consumers use their spans.
@@ -123,12 +116,9 @@ aggregate children and remain watched after resolution so refinement and
 representative merging can update the result. Implementation method selection
 uses owner-local function ordinals in original order, retaining duplicate-method
 diagnostics and explicit method membership.
-Syntax ownership propagates const access through child/body owners; a const
-checked module must not expose mutable children through `unique_ptr` accessors.
-Moving the owner preserves heap-owned node addresses; deleting/replacing nodes
-would invalidate the facts and requires a new checked result.
+A published checked module exposes immutable syntax. Replacing a node invalidates the facts that depend on it.
 
-This is a deliberate current representation, not a persistent identity scheme.
+Node addresses are local to one compilation.
 Module/source identities have explicit owners; macros/incremental work must
 extend these with expansion/definition/query identities at their owning boundaries.
 Never serialize
@@ -158,13 +148,13 @@ are traversed once; uninhabited proofs propagate monotonically through cycles.
 Later type-store mutations cannot reuse stale query results.
 
 Diagnostics format `TypeId`s through the types component's source-oriented
-display function rather than `TypeStore::name`, which remains an internal
+display function rather than the internal type name, which remains an internal
 canonical identity. The display reconstructs source forms for views, owners,
 callables, sums, tuples and arrays; it omits regions unless a separate
 diagnostic explicitly concerns them. The support path formatter chooses short
 nominal names unless two names in the same diagnostic collide.
 
-`types/regions` owns compilation-local region identities, declaration binders,
+The type system owns compilation-local region identities, declaration binders,
 universe ancestry and intersection regions; an unspecified source adds no
 constraint to an intersection. A `from` clause on an owner parameter's plain
 payload (`heap T from r`) names the parameter's backing region. Names resolve
@@ -172,7 +162,7 @@ to identities within each declaration; equal source spellings do not equate inde
 Syntax retains each lexical region/source occurrence's span and syntax context.
 Semantics binds its spelling and expansion identity, including nested result
 sources; only resolved `RegionId`s cross into the type store and region solver.
-`semantics/region_solver` proves outlives and structural type-variance obligations
+The region solver proves outlives and structural type-variance obligations
 under an explicit environment. Its cache includes assumptions, substitutions and
 the binder universe. Higher-ranked callable comparison uses fresh rigid target
 regions and checked source instantiations; younger regions cannot solve outer
@@ -183,7 +173,7 @@ Receiver candidate matching uses those shapes; selecting a method does not
 waive its subsequent quantified callable obligation.
 Replaying an inferred callable conversion retains the source region contract;
 only an elaborated adaptation target replaces it.
-`semantics/regions` invokes these checks on source declarations, expressions,
+The frontend invokes these checks on source declarations, expressions,
 calls and returns, retaining semantic signatures separately from region-erased
 runtime types. Concrete CFG origin/loan checks remain mandatory: an abstract
 outlives proof does not authorize returning or storing a local owner's address.
@@ -234,7 +224,7 @@ For method bounds that name an extension-owner region, `s` comes from the
 receiver's nominal type argument before any covariant shortening of its read
 view. A call-site reborrow therefore cannot weaken the bound.
 Transferable/Shareable/Static and UnwindSafe/RefUnwindSafe are structural
-property proofs in `semantics/interface_solver`; immutable statics must be
+property proofs in the interface solver; immutable statics must be
 Shareable. Manual positive declarations are unsafe, while negative declarations
 are safe and are retained in checked-library contracts. Interface implementation
 candidates are indexed by interface declaration.
@@ -264,7 +254,6 @@ separate implementation ownership even where one checking traversal uses them
 together. Introducing modules or generics must extend those owners, not add
 unrelated logic to a single `check()` body.
 
-Declaration collection and alias expansion live in `semantics/declarations.cpp`.
 Products receive nominal identities before alias targets and field annotations
 resolve. Aliases introduce no `TypeStore` entry: their names resolve to an existing
 identity, with cycle/depth diagnostics. Qualified associated lookup canonicalizes
@@ -329,7 +318,7 @@ Concrete closure calls instead invoke generated bodies with an explicit
 environment parameter when captures exist; noncapturing bodies have thin
 signatures. Neither representation requires heap allocation.
 
-The native bootstrap path interns safe scalar contracts, including their
+The type checker interns safe scalar contracts, including their
 optional typed errors, and records their IDs on callable SSA values.
 Verification checks addressed functions against those signatures and indirect
 calls against their operand's contract; LLVM opaque pointers carry no signature
@@ -416,8 +405,8 @@ Potential interface candidates match both the target and interface arguments
 before checking their constraints; a match on the target alone cannot establish
 that a conversion to a different destination exists.
 
-Thin function pointers satisfy the private `core::clone::FunctionPointer` and
-public `core::ops::FnPtr` markers; neither declaration is a Copy-bound alias.
+Thin function pointers satisfy the private `core.clone.FunctionPointer` and
+public `core.ops.FnPtr` markers; neither declaration is a Copy-bound alias.
 The solver derives their membership and checks their declared parent bounds.
 Declared implementations of either marker are rejected. Coherence uses known
 outer type constructors to rule out the marker even when generic arguments are
@@ -448,14 +437,14 @@ transport inventory does not impose a borrowed-result requirement on static
 producers or turn every potential input into a declared source.
 
 Compact arrays: a concrete array of non-droppable elements with more than 64
-elements (1024 expanded when nested; `TypeStore::compactArrayShape`) is a
+elements (1024 expanded when nested) is a
 single leaf place carrying an element type and a constant length instead of one
 field per element. It keeps `ArrayRepeat`, `ArrayBorrow*` and `ArrayTake`
 loops unexpanded, so initialization, loan and cleanup dataflow is O(1) per
 statement; constant-index projection, array patterns and by-value loops over
 droppable elements are rejected with `error[feature]`. Arrays of droppable
 elements stay expanded (capped at `droppableArrayElements`). The LLVM adapter
-treats aggregates over `LoweringContext::indirectThreshold` bytes as memory:
+treats aggregates above the indirect passing threshold as memory:
 the SSA value is a pointer to a snapshot temporary, copies are memcpy/memmove,
 repeat is memset or a store loop, large results use a trailing `sret`
 parameter, and static repeats emit `zeroinitializer`/constant arrays.
@@ -473,10 +462,7 @@ SSA and locals, retaining break/continue destinations, remaining-element cleanup
 and evaluation order. Resource bounds diagnose excessive instance/CFG growth.
 
 `for` over a user iterator is not rewritten in the AST. The checker stores an
-iteration plan in `CheckedModule::iterations` (mode, protocol, selected method
-and a synthetic elaboration block that borrows the original body through
-`NodeOwner::borrow`); ownership, region, capture and lowering passes walk the
-elaboration, and lowering emits the loop, `next` call, match and cleanup from it.
+iteration plan with the access mode, protocol and selected method. Ownership, region and capture analysis use the same plan as lowering, which emits the loop, `next` call, match and cleanup.
 
 Borrowed slices use a private `{data, count}` representation. Borrowed erased
 interfaces use `{data, count, witness}`; the count is zero for sized implementors.
@@ -641,10 +627,10 @@ payload at the call site. Abstract `match take` consumes the scrutinee and
 checks each arm with an independent, scoped payload binding. Specializations
 use concrete types and the same verified transfer as non-generic calls.
 
-Lexical break/continue targets are resolved in `semantics/control_flow.cpp` to
+Lexical break/continue targets are resolved to
 function-local checked identities. Flow summaries carry target sets, so an inner
 loop cannot accidentally consume an outer loop's exit or hide a path from
-initialization/result inference. `lowering/control_flow.cpp` maps those checked
+initialization/result inference. Lowering maps those checked
 targets to CFG successors and cleanup depths. Break values are evaluated before
 cleanup; owned pending values use protected storage until the exited scopes
 finish, then incoming-edge ownership transfers feed the result phi. Neither
@@ -659,15 +645,14 @@ explicit across boundaries.
 
 | Boundary | Required invariant | Responsible component |
 | --- | --- | --- |
-| Source to syntax | Lossless tokens, spans, malformed/recovered input never executable | `source`, `syntax`, macro expansion |
-| Syntax to checked representation | Symbols/types/results resolved; no private inference handles escape | `resolution`, `semantics`, `types` |
-| Checked representation to typed CFG | Evaluation order and effects explicit; no syntax dependency in CFG | `lowering`, `ir` |
-| Typed CFG to ownership-checked CFG | Places/projections, moves/loans and initialization agree at joins | `analysis` |
-| Ownership-checked CFG to cleanup plan | Scope/order metadata and initialized-only destruction on normal and exceptional paths | `lowering`, `analysis`, `cleanup` |
-| Cleanup CFG to instantiated/runtime form | Concrete generic instances, closure/task storage, panic policy and ABI calls justified | `instances`, `pipeline`, runtime and ABI lowering |
-| Runtime form to backend | Layout and target features explicit; language safety decisions already made | Target layout and backend adapter |
+| Source to syntax | Lossless tokens, spans, malformed/recovered input never executable | `foundation`, `syntax`, `frontend` |
+| Syntax to checked representation | Symbols/types/results resolved; no private inference handles escape | `frontend`, `types` |
+| Checked representation to typed CFG | Evaluation order and effects explicit; no syntax dependency in CFG | `middle`, `ir` |
+| Typed CFG to ownership-checked CFG | Places/projections, moves/loans and initialization agree at joins | `middle`, `ir` |
+| Ownership-checked CFG to cleanup plan | Scope/order metadata and initialized-only destruction on normal and exceptional paths | `middle` |
+| Cleanup CFG to instantiated/runtime form | Concrete generic instances, closure/task storage, panic policy and ABI calls justified | `middle`, `pipeline`, `backend-llvm` |
+| Runtime form to backend | Layout and target features explicit; language safety decisions already made | `types`, `backend-llvm` |
 
-Do not introduce a new full IR for every row merely to match another compiler.
 Use distinct operations, analysis products and verified wrapper types until
 a representation actually needs different structure. Do not retain one
 ever-growing AST with flags standing in for all these stages.
@@ -708,7 +693,7 @@ only by that store, no operation can unwind between production and
 installation, so the value does not need a separate pending cleanup slot.
 
 The machine boundary shares operation signatures between checking and IR
-verification in `types/machine`. Raw memory operations retain explicit unsafe
+verification in the type system. Raw memory operations retain explicit unsafe
 requirements: callers establish provenance, extent, alignment, initialized
 validity, exclusive access and non-overlap where required. Bytewise copies and
 swaps do not manufacture typed reads of uninitialized payloads. Transmutation
@@ -824,19 +809,12 @@ zero-size C probes; static symbols, initialization, visibility and freestanding
 objects; C-to-nylon variadic definitions with cursor copies and aggregates;
 assembly operand order, early/late clobbers, options, symbols and naked entries;
 and SIMD/feature acceptance, guarded execution and rejection. Reuse
-`tests/source`, `tests/compiler/backend/machine.py` and its C/C++ callbacks, plus
-`tools/test_linux_target.py`. Test freestanding Linux execution and atomic memory ordering separately.
+the [source fixtures](../../tests/source) and [machine tests](../../tests/compiler/backend/machine.py). Test freestanding execution and atomic ordering separately.
 
 ### Async state-machine interfaces
 
-The parser desugars async bodies into
-`core.future.coroutine(take fn(): T { .. })` and `await` into a poll loop
-around `core.intrinsics.coroutine_suspend`, so the closure body is checked and
-analyzed as ordinary code; `ir::Exit::Suspend` is the suspension edge and
-`ir::Function::coroutine` marks the body. `core.future.CoroutineState<T, C>`
-(`AggregateKind::Coroutine`) is laid out by the backend as the body's
-persistent cleanup frame through `TypeStore::coroutineLayout`; layout checks
-before the backend skip coroutine-dependent types (`types::coroutineDependent`).
+An async function lowers to a state machine. Each suspension edge identifies a resumption point. Store the values and cleanup obligations that remain live across that edge in the future’s frame.
+
 Pinned `Future.poll` through `any Future<Output = T>` requires a fixed associated
 output. Borrowed dispatch is distinct from the explicit Static heap owner
 `alloc.future.Erased<T>` with typed poll/release callbacks and from
@@ -908,33 +886,26 @@ cross-thread state at the intended ownership/type phase.
 Each feature keeps its dependencies, interfaces, invariants and tests within
 the owning component boundaries.
 
-| Work | Owning components and boundary |
+| Feature | Responsible packages |
 | --- | --- |
-| Products, ownership and destruction | Products/views in `types`; access/source contracts in `semantics`; canonical `places`; loan/move/init/effects in `analysis`; scope elaboration in `lowering`; static plans in `cleanup` |
-| Modules, enums, patterns, errors and methods | `resolution` owns modules/imports; parser families own syntax; semantics owns coverage/effects/default plans; lowering owns guarded binding and typed-failure continuations |
-| Generics, interfaces, regions and dispatch | Declaration-checked bodies, canonical type/region identities, constraint/coherence solver and instance planning; backend consumes instances rather than solving bounds |
-| Layout, unsafe operations and C ABI | Target facts and object layout in `types`, distinct from language type identity; physical ABI lowering in `backend`; unsafe validity checks and explicit intrinsics; target-specific probes |
-| Core/alloc/hosted libraries | Native nylon modules and minimal runtime contracts, not hardcoded collections or OS calls inside the parser/checker. `alloc` reaches memory only through the `nylon_rt_alloc/dealloc/realloc` hooks (`runtime/alloc.cpp`). `std` reaches the OS through declared libc externs and the shims in `runtime/sys.cpp` (errno, flags, `stat`, `readdir`, `spawn`, sockets, clocks); the panic hook lives in `runtime/panic.cpp` |
-| Constants, macros and packages | Const evaluator over defined IR; hygienic expansion with source ancestry; package graph/build planner outside compiler semantics |
-| Threads and async | Transferable/Shareable/Static and UnwindSafe/RefUnwindSafe are intrinsic properties proved structurally by `semantics/interface_solver.cpp` (`proveStructuralProperty`), with manual `unsafe extend`/negative `extend X not P` recorded in `interfaces::Database::structuralDeclarations`; thread/lock/TLS operations reach pthreads only through the `nylon_rt_thread_*`/`nylon_rt_mutex_*`/`nylon_rt_cond_*`/`nylon_rt_rwlock_*`/`nylon_rt_tls_*` hooks (`runtime/thread.cpp`), while channel selection uses its process-wide generation condition there to sleep without polling. Static TLS descriptors are keyed by their static addresses; TLS values share a per-thread active-key list so thread exit and the hosted main exit destroy them in reverse first-installation order. `std.thread`/`std.sync` and `alloc.arc` are native nylon modules. `async` bodies are coroutine closures desugared in `syntax/parser/async.cpp`; suspension is `ir::Exit::Suspend`, the state is the backend frame (`backend/llvm/cleanup.cpp`), and its Transferable/Shareable proof includes a scope-based interior recorded by `semantics/captures.cpp`; `std.task` is the separately selected executor |
-| IDE/tooling/incremental | Reusable in-memory pipeline, immutable inputs/results and revision-bound diagnostics; module/item query boundaries and dependency tracking |
-| Additional backends/self-hosting | Preserve checked/runtime/ABI boundaries; replace compiler implementation/backend without importing LLVM into language representations |
+| Products, patterns and methods | `syntax` parses declarations, `frontend` resolves names and checks access, and `middle` lowers projections and calls. |
+| Generic functions and interfaces | `frontend` checks bounds, `types` records identities, and `middle` specializes verified bodies. |
+| Unsafe operations and foreign calls | `types` supplies layout, `ir` verifies operands, and `backend-llvm` selects the physical ABI. |
+| Threads and async | `frontend` checks captures, `middle` tracks live values across suspension, and the runtime coordinates wakeups and cleanup. |
+| Packages and editor queries | `packages` resolves dependencies, `pipeline` tracks inputs, and `editor` maps results to source revisions. |
 
-Modules are not packages, compiler components are not nylon modules, and
-syntax extensions are not a public plugin system. Keep these identities distinct.
+See the [package map](native-compiler.md#packages-and-responsibilities) for the dependency boundaries.
 
 ## Source spans and debug information
 
-Every IR instruction, terminator and function (`ir::Function::span`, set by
-lowering from the declaration, closure or default body) carries one source
+Lowering gives each IR instruction, terminator and function a source
 `Span`; IR transforms and generic instantiation copy it. Spans are LLVM-free.
 Each instruction also retains its lexical scope index, and functions carry the
 source-level inline hint as compiler-owned metadata; CFG verification checks
 scope indices before backend emission.
-Only the LLVM adapter (`backend/llvm/debug.*`, active under the driver's `-g`)
+Only the LLVM adapter with `-g`
 turns spans into `DILocation`s with line tables built from the loaded sources,
-and builds `DISubprogram`, `DILocalVariable` and type metadata (layout offsets
-come from `types/layout.h`). The driver supplies the diagnostics provenance
+and builds `DISubprogram`, `DILocalVariable` and type metadata using target layout offsets. The driver supplies the diagnostics provenance
 mapping: copied text retains its source offset and macro-produced tokens use
 the invocation span. Lexical scope indices become nested DWARF lexical blocks;
 local locations end at moves, drops and scope exits and are restored on
@@ -946,7 +917,7 @@ are derived from each function's DISubprogram and call-site locations. Sums use
 a discriminator and per-variant payload structures in a DWARF variant part;
 offsets come from the compiler layout, including overlapping payloads. A final
 pass drops locations that would not verify. Without `-g` the adapter emits no
-metadata. CodeView/PDB remains open for its separately gated profile.
+metadata.
 
 ## 6. Compilation state, errors and side effects
 
@@ -979,9 +950,7 @@ discovery requires exactly one candidate, and rejects repeated canonical file
 identities rather than synthesizing duplicate module instances.
 
 The loader also mounts the native libraries `core`, `alloc` and `std` from a
-library directory (`<dir>/<name>/module.ny`). The driver defaults it to the
-source-tree `library/` (a CMake definition) and `--library-dir` overrides it;
-the in-memory pipeline passes a directory prefix and supplies the files in its
+library directory (`<dir>/<name>/module.ny`). The driver selects the directory with `--library-dir`. The in-memory pipeline supplies the files in its
 catalog, so no filesystem access is added. A root is mounted on demand, only
 when the loaded program (or an already mounted library) names it by a
 `core.`, `alloc.` or `std.` path: `core.x` mounts core only if `x` is declared or
@@ -1065,7 +1034,7 @@ program, so its resource limits are source diagnostics during both checking and
 building, not backend failures. Native frames borrow those immutable plans for
 the lifetime of lowering rather than reconstructing them.
 
-Keep LLVM headers/libraries in the LLVM backend and its driver integration.
+Keep LLVM dependencies in the LLVM backend and its driver integration.
 The LLVM adapter implements the specified scalar arithmetic profiles;
 resource panic/unwind lowering consumes explicit scopes and static cleanup plans,
 then emits native runtime callbacks and per-frame flags.
@@ -1081,20 +1050,20 @@ interface; concrete allocation operations remain in `library/alloc`. The
 `alloc` library depends on core and an explicit allocator; `std` adds hosted
 services and reexports the raw global allocation surface.
 Library contracts include access/regions, allocation, failure, invalidation and
-complexity; they do not depend on compiler C++ AST/type structures.
+complexity; they do not depend on compiler syntax or type representations.
 
 `runtime` contains the minimal defined low-level support for language operations,
 with versioned compiler/runtime ABI contracts and target-specific implementations.
 It does not become a hidden universal dependency of core/no-OS output.
 The async executor remains a separate opt-in facility.
 The hosted runtime's panic ABI is private compiler support, not a stable
-public C ABI. It uses C++ exceptions, a thread-local unwind-depth indicator and
+public C ABI. It uses exception unwinding, a thread-local unwind-depth indicator and
 integer panic codes. `std.panic.catch_panic` is a hosted language API layered on
 that boundary and returns an owned code/message payload after cleanup. This API
 does not establish compatible C-unwind interoperability or a stable public ABI.
 
 Package resolution/build planning (`packages`, planned before compilation and
-handed to the loader as source/version/context-specific `Library::packages`
+handed to the loader as source/version/context-specific package
 mounts; each package instance gets a unique internal canonical prefix, while
 a path headed by a package name resolves to the owning package's root (its own
 name) or to a direct dependency alias. The driver owns Git CLI execution; the lock records its immutable
@@ -1127,27 +1096,18 @@ contract, the module graph and affected tests together.
 
 The boundary suite exercises IR rejection, dominance/phis, independent
 initialization, checked-tree lifetime/moves, immutable spelling, in-memory UTF-8
-and rejection before verified publication. Frontend/IR/analysis compilation
-receives no LLVM includes; the standalone boundary executable has no LLVM
-symbol dependency.
+and rejection before verified publication. The frontend, IR and analysis packages must work independently of LLVM.
 
-## F-string lowering
+## Formatting, interpolation and lints
 
-The bootstrap lexer emits `FormatOpen/Piece/HoleOpen/HoleClose/Close` tokens; its parser desugars an f-string into a labelled call chain `core.fmt.message(read [field(hole, piece)...], tail)` (labels `f-string`, `f-string-internal`). The checker (`calls.cpp`, `expressions.cpp`) confines these nodes to `format` argument positions. It unwraps value-yielding groups and macro blocks around recipes or forwarded format parameters, discarding the flow facts of removed wrappers before destroying them; discarded-value blocks remain expressions.
+The parser preserves text fragments and expressions inside interpolated strings. The checker resolves `format` parameters through the mounted `core.fmt.Message` type. Each interpolated value must satisfy the formatting contract at its use site. A literal without holes can use `core.fmt.literal`.
 
-The native parser keeps interpolation pieces and holes in the syntax tree. The native checker recognizes `format` parameters by canonical mounted `core.fmt.Message` identity and forwards those bindings through transparent groups and blocks. A no-hole interpolation calls the mounted `core.fmt.literal` with static decoded Text. Named Text and byte/slice results substitute the checked source parameter's backing at calls; `Text.as_bytes` preserves that backing. The raw slice construction in `no_fields`, Hole construction and `Message` methods are not covered by this path.
+Keep formatting independent of name resolution. The [formatter](../../compiler/editor/README.md) compares tokens and syntax before accepting a rewrite. The driver handles file replacement and `--check`.
 
-Cross-branch inference: a generic call at the tail of an `if`/`else` or `match` arm without an expected type (or an argument of such a call) may leave generic arguments open (`if c { left(a) } else { right(b) }`). `Checker::genericCall` then defers its errors and obligations (`deferredCalls`); `joinDeferred` merges the arm types structurally (`mergePartial`) and `finishDeferred` completes the bindings from the merged type, recomputes the call facts and refines its arguments top-down before the ordinary join. Arguments still open are reported as before.
+Lint rules that depend on ownership use checked parameter modes and the argument mapping. A spelling alone cannot tell whether a call copies, borrows or moves its argument. Report findings against the original source span.
 
-A hole's type is checked through the `core.fmt.Hole` bound of `core.fmt.field`: one blanket library implementation covers every sized `Display` type and `Text` has its own; when the bound fails, `Checker::interfaceObligation` reports a dedicated "cannot fill an f-string hole" error instead of the generic obligation message.
+## Names and inference across branches
 
-Dotted-path resolution and generic application ([generic arguments](../reference/grammar.md#tokens-after-generic-arguments)): the parser applies the syntax-only generic-follower rule, including for `a<b>(c)`. A dotted expression chain stays a syntax-only `Field` chain; `dottedPath` (`syntax/ast.h`) flattens such a chain. The checker decides field versus qualified path in `Checker::qualifyDottedPath` (`semantics/names.cpp`), called by the `controlFlow` pre-check walk (which tracks lexical bindings) and over static initializers, before flow analysis and the call graph so both see the qualified call target: a lexically bound root is a value and keeps its field/method meaning (a local named like a type or module shadows it); otherwise the longest prefix whose leading segments are modules, types, interfaces, `Self` or generic parameters is resolved as a path (per-segment generic arguments map to `ownerGenericArguments`/`genericArguments`), and remaining links stay `Field` accesses. This syntax rewrite is done before any checked fact exists. The library loader also mounts a library root named by `core.x`/`alloc.x`/`std.x`.
+For a dotted expression, resolve the first name in lexical scope before selecting a field, method or qualified item. A local can shadow a module. Preserve the arguments attached to each generic segment when resolving the call target. See [generic arguments](../reference/grammar.md#tokens-after-generic-arguments).
 
-`lint/lint.{h,cpp}` implements `nylon lint` through a checked-module observer.
-Findings are published only after the front end and ownership checks succeed.
-Rules read `CheckedModule` facts and `Resolution::importUsed`. Argument access
-uses the checked parameter modes and argument mapping, not argument spelling
-to infer ownership. Findings print as `warning[rule]` or, when denied,
-`error[rule]`. The driver filters out library, dependency and generated-source spans.
-
-`syntax/fingerprint.{h,cpp}` provides the syntax-tree fingerprint used by formatting checks. `syntax/format.{h,cpp}` is the token-based formatter behind `nylon fmt`: it lays out lines from the lexer's tokens (indentation from bracket nesting, normalized horizontal gaps, collapsed blank lines, no line break added or removed) and returns text only after re-lexing it and proving the same token sequence, the same fingerprint and idempotence; it has no LLVM or semantic dependency and the driver owns file I/O (atomic replace, `--check`) and passes declarative-macro expansion as the parse hook.
+A generic call at the end of an `if` or `match` arm can depend on the result of another arm. Collect constraints from all reachable arms, unify their result types and propagate the resulting bindings back into each call. Report unresolved arguments at their call sites.

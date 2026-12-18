@@ -1,13 +1,13 @@
 # Compiler internals
 
-The repository has two compiler implementations. The [bootstrap compiler](../contributing/bootstrap-compiler.md) is the C++ seed in [bootstrap/](../../bootstrap). The [native compiler](../contributing/native-compiler.md) is written in nylon under [compiler/](../../compiler). The [architecture contract](../contributing/compiler-architecture.md) describes the responsibilities shared by both.
+The [compiler](../contributing/native-compiler.md) is written in nylon. Use the [architecture guide](../contributing/compiler-architecture.md) to trace how a program moves from source text to an executable.
 
 ## Which document answers the question?
 
 | Question | Evidence |
 | --- | --- |
 | What must a compiler phase preserve? | The [architecture contract](../contributing/compiler-architecture.md) defines required behavior. |
-| Where can I trace a compiler operation? | Use the [seed component map](../contributing/bootstrap-compiler.md) or [native package map](../contributing/native-compiler.md#packages-and-responsibilities) to find the source. Check the relevant [regression case](../contributing/regressions.md) with the exact compiler stage in question. |
+| Where can I trace a compiler operation? | Use the [package map](../contributing/native-compiler.md#packages-and-responsibilities) to find the source. Check the relevant [regression case](../contributing/regressions.md) with the exact compiler stage in question. |
 | How does the compiler preserve type identity? | [Type identity and layout](type-store.md) covers generic substitution and owned interface values. |
 
 ## Runtime and library
@@ -22,7 +22,7 @@ The repository has two compiler implementations. The [bootstrap compiler](../con
 
 ## Locate a fault
 
-Find the earliest stage where the program’s meaning changes. The table uses native package names. The bootstrap compiler splits some responsibilities across more components.
+Find the earliest stage where the program’s meaning changes.
 
 | Observation | First place to inspect |
 | --- | --- |

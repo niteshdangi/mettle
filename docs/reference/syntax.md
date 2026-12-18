@@ -31,7 +31,7 @@ try type union unsafe var weak where while
 
 The single underscore `_` is reserved for wildcard and discard positions. Case matters. For example, `copy` is reserved and `Copy` names a capability. The word `parent` is contextual in [visibility modifiers](modules.md#visibility) and can still name a field.
 
-See the [seed token table](../../bootstrap/syntax/token.cpp) and the [native identifier predicate](../../compiler/syntax/src/parser.ny).
+See the [identifier predicate](../../compiler/syntax/src/parser.ny).
 
 ## Numeric tokens
 

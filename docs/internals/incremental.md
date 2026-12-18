@@ -22,7 +22,7 @@ fn main(): i32 {
 }
 ```
 
-Choose a compiler path and keep that binary, the profile and the working directory fixed. These commands use the seed driver’s cache controls.
+Choose a compiler path and keep that binary, the profile and the working directory fixed.
 
 ```sh
 compiler=$(command -v nylon)

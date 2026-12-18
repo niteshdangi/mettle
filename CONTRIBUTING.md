@@ -1,62 +1,49 @@
 # Contributing to nylon
 
-The [code quality standard](docs/contributing/code-quality.md) is normative.
-The [compiler architecture](docs/contributing/compiler-architecture.md) defines responsibilities,
-representations and feature boundaries. CMake declares the
-component targets and dependencies.
-The [language reference](docs/reference/README.md) defines the behavior that compilers must preserve.
+## Getting started
 
-Batch dependent shared-interface changes coherently and run focused checks for
-the affected behavior. Limit bootstrap compiler changes to required language features,
-correctness and soundness fixes, and measured performance improvements.
+For a bug, start with the smallest program that reproduces it. Include the
+command you ran, what happened and what you expected. For a language or public
+API change, open an issue with an example of how callers would use it and
+explain how the change affects existing programs.
 
-## Local checks
+Follow the [build guide](docs/contributing/build.md) to set up a compiler.
+For documentation edits, go straight to [Documentation](#documentation).
 
-Run from the project root with the selected local toolchain installed:
+## Making changes
 
-```sh
-cmake --build build/linux-x86_64/Debug
-ctest --test-dir build/linux-x86_64/Debug --output-on-failure
-```
+Create a branch from `main`. Use the [native compiler package map](docs/contributing/native-compiler.md#packages-and-responsibilities)
+to find the component responsible for the behavior. For a library change,
+start with the public declaration in [library/](library/).
 
-Format C++ with the pinned `clang-format`. CMake builds independent component
-targets with explicit link dependencies.
+Keep related interface changes and their callers together. Leave unrelated
+refactoring for a separate pull request. Follow the [code quality standard](docs/contributing/code-quality.md)
+and check language behavior against the [reference](docs/reference/README.md).
 
-For a new build configuration use the existing reproducibility workflow:
+## Testing
 
-```sh
-python3 tools/build.py --configuration Debug --quality
-python3 tools/build.py --configuration Release
-python3 tools/build.py --configuration Debug --sanitizers
-```
+[Find a similar test](docs/contributing/README.md#choose-the-evidence-for-a-change)
+and run it with the compiler you changed. For a bug fix, add a
+[regression case](docs/contributing/regressions.md) that fails before the fix
+and passes afterwards. If the compiler rejects a program, check that it flags
+the intended operation for the right reason.
 
-`--quality` includes CTest, static analysis and clean-rebuild checks; do not
-also run standalone CTest. Repeat static analysis in another configuration only
-when its changed definitions or sources require it.
-The [quality standard](docs/contributing/code-quality.md#5-unsafe-memory-and-concurrency)
-owns sanitizer requirements and the toolchain compatibility decision.
-The gated compiler host and target are Linux x86-64, native or WSL2.
-Historical macOS results do not qualify a Linux host.
+Use the [validation table](docs/contributing/code-quality.md#7-required-validation-by-change)
+to select additional checks. The [build guide](docs/contributing/build.md#contributor-checks)
+lists the commands.
 
-Cross-target/backend changes also require the existing Linux source runner:
+## Documentation
 
-```sh
-python3 tools/test_linux_target.py --source
-```
+Update the relevant rules and examples when behavior changes. Document public
+APIs in source comments. Follow the [writing guide](docs/contributing/writing.md)
+to check links and examples, including programs that should fail to compile.
 
-Start the dedicated VM first and stop it after dependent work; see the
-[README](README.md) for the complete runner commands.
+## Submitting a pull request
 
-## Changes
+Open a pull request against `main`. Link the issue if there is one, describe
+the change from the caller’s perspective and include a before-and-after example
+when it helps explain the result.
 
-Use existing runners and the
-[compiler test categories](docs/contributing/code-quality.md#6-diagnostics-and-behavioral-tests);
-each regression must guard meaningful behavior.
-
-- Explain the problem, changed behavior and affected compiler/library boundary.
-- Include a regression that fails without the fix and tests the relevant edge.
-- Record commands, configuration, target and results. List any checks skipped and explain why.
-- Update affected specifications/examples when changing a contract.
-- Check safety, cleanup, evaluation order, arithmetic policy and compatibility.
-
-Publication, licensing and changes to repository or registry access require separate authorization.
+List the checks you ran and their results. For compiler changes, include the
+[compiler stage](docs/internals/stages.md), configuration, host and target.
+Mention any required checks you skipped and why.

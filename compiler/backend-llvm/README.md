@@ -24,16 +24,15 @@ signed integers and logical for unsigned integers.
 Hosted object emission compiles verified LLVM IR to an object without invoking
 the linker or requiring the runtime archive at emission time.
 Artifacts with panic paths require `nylon_rt_panic` and `nylon_rt_main`
-from `libnylon_runtime.a`, linked with the C++ driver for exception support.
+from `libnylon_runtime.a` and the target exception runtime.
 The Clang driver also links its target compiler support library for any
 wide-integer operations LLVM lowers to runtime calls.
-Uncaught numeric panics abort (`SIGABRT`), as in the bootstrap backend.
-Entryless programs are not supported.
+Uncaught numeric panics abort (`SIGABRT`).
 
 `link_executable(clang, input, output, runtime)` compiles staged textual LLVM IR
 and links a hosted Linux x86-64 executable. Pass the pinned Clang path (with
 `ld.lld` next to it), staged input and output paths, and `libnylon_runtime.a`.
-The Clang invocation uses C++ linkage and inherits tool diagnostics. A failed
+The linker forwards tool diagnostics. A failed
 tool exit or signal returns `LinkError.Failed(ExitStatus)`; path and process
 errors (including a missing Clang executable or runtime archive) return
 `LinkError.Io(io.Error)`. The caller owns staging and publication.

@@ -4,10 +4,10 @@ Choose a case by the behavior a user can observe. An accepted program with the w
 
 ## Reproduce a single case
 
-The commands below assume an existing Linux x86-64 Release seed build. Run them at the repository root. The compiler binary’s build configuration and the profile of a program it compiles are separate choices.
+Run these commands from the repository root after [building the compiler](build.md#building-the-compiler). The compiler binary’s build configuration and the profile of a program it compiles are separate choices.
 
 ```sh
-compiler=build/linux-x86_64/Release/nylon
+compiler=build/compiler/nylon
 python3 tests/harness/source.py run "$compiler" build/cases/snapshot \
     --filter '^borrow-copy-snapshot$' -j 1
 python3 tests/harness/source.py fail "$compiler" build/cases/receiver \

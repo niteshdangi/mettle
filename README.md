@@ -39,8 +39,8 @@ expression in `main` supplies its return value.
 
 ## Contributing
 
-The [bootstrap compiler](bootstrap/) builds the [compiler written in nylon](compiler/).
-The [standard libraries](library/) and [test suites](tests/) live alongside both.
+The [compiler](compiler/) is written in nylon. The [standard libraries](library/)
+and [test suites](tests/) share the same repository.
 
 Start with the [contribution guide](CONTRIBUTING.md) and
 [build and test instructions](docs/contributing/build.md). See the

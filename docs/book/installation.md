@@ -1,53 +1,38 @@
 # Installation
 
-The instructions below build the compiler from a source checkout on Linux x86-64. On Windows, use an x86-64 Ubuntu installation under WSL2. Keep the checkout in the Linux filesystem to avoid slow builds across the Windows mount.
-
-## Do you need to build?
-
-If someone has already set up the compiler on your machine, try `nylon --version`. If the command prints a version, continue to [Your first program](first-program.md). Compiling that program will also check that the compiler can find its runtime and linker.
-
-To build your own copy, start with Git and a shell. If you already have a checkout, use it. Otherwise, with access to the repository, run
+Open a terminal and check whether nylon is on your search path.
 
 ```sh
-git clone https://github.com/niteshdangi/mettle.git nylon
-cd nylon
+nylon --version
 ```
 
-The last argument names the local directory. The compiler command is `nylon` regardless of the directory name.
+If the command prints the version you intend to use, continue to [Your first program](first-program.md). Running the program also checks that the compiler can find its libraries, runtime and linker.
 
-## Build from source
+## Set up a toolchain
 
-Open a terminal at the repository root, where `CMakeLists.txt` and `tools/` live. On Ubuntu, install the build prerequisites.
+Choose a nylon toolchain for the machine that will run the compiler. Verify the archive against the checksum published for that exact version and host before extracting it. Keep the compiler, libraries and runtime together.
+
+On Linux, if you extracted the toolchain under `$HOME/nylon`, locate the executable and add its containing directory to your shell’s search path.
 
 ```sh
-sudo apt update
-sudo apt install build-essential python3 curl zlib1g-dev libzstd-dev libxml2-dev
+find "$HOME/nylon" -type f -name nylon
 ```
 
-Use Python 3.9 or later. The first command below downloads the pinned tools into `.tools/` and checks their hashes. The second builds the C++ seed compiler and runs the repository checks.
+For example, if the result is `$HOME/nylon/bin/nylon`, run the following commands in the same shell.
 
 ```sh
-python3 tools/bootstrap.py
-python3 tools/build.py --configuration Release
-```
-
-This is a development build. If the build stops, check the first failed command before changing your shell configuration. In particular, the pinned linker requires `libxml2.so.2`. On distributions that package it separately, install the matching runtime.
-
-## Make the command available
-
-From the same directory, add the release directory to the front of the current shell’s search path.
-
-```sh
-export PATH="$PWD/build/linux-x86_64/Release:$PATH"
+export PATH="$HOME/nylon/bin:$PATH"
 command -v nylon
 nylon --version
 ```
 
-The path printed by `command -v` should end in `Release/nylon`. If another copy appears, check that you ran `export` from the checkout root. This setting lasts until you close the shell.
+To reuse this setting in new Bash sessions, add the `export` line to `$HOME/.bashrc`. If the wrong version runs, use `type -a nylon` to see which entry takes precedence.
 
-Leave the compiler alongside its runtime and keep the checkout in place. You can now change to an empty directory for the first program.
+## Check the installation
 
-[Build instructions and incremental builds](../contributing/build.md#building-the-compiler)
+Save the [first program](first-program.md) as `hello.ny` in a new directory. Run `nylon check hello.ny` and then `nylon run hello.ny`. If checking succeeds but linking fails, inspect the first missing library or tool in the diagnostic. See [Isolate a failure](../reference/commands.md#isolate-a-failure).
+
+To work on the compiler itself, see [Building the compiler](../contributing/build.md#building-the-compiler).
 
 ---
 
