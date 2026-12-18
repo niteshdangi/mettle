@@ -20,6 +20,18 @@ Bound work driven by input, including nested syntax, generic instantiation and
 constant evaluation. Report exhausted limits at the operation that exceeded
 them. Never publish a partial result as a successful cache entry.
 
+### When to split a file or function
+
+Before extending a large file, identify which part of the compiler owns the
+new behavior. For example, keep argument parsing in the driver and put name
+resolution in the frontend so editor requests use the same rules.
+
+Extract a function when you can name the operation and describe its inputs
+and result independently. Keep related cases together when seeing them side
+by side makes it easier to check a shared rule. A long match over syntax
+kinds can be easier to review than a chain of helpers that all mutate the
+same state.
+
 ## 3. Ownership and cleanup
 
 For a change to moves or borrows, trace the affected place from initialization to
