@@ -20,3 +20,22 @@ NYLON_ROOT=../nylon npm run build
 ```
 
 The homepage examples run a browser simulation. The benchmark charts and CSV use illustrative data. Replace these with compiler execution and measured benchmark data before public deployment.
+
+## Release snapshots
+
+Run `npm run snapshot -- v1.2.3` from the website checkout for that release,
+with `NYLON_ROOT` pointing to the matching language checkout. Replace the
+example tag with the actual release tag. The command labels the current
+inputs and does not switch Git branches. It refuses to overwrite an existing
+snapshot.
+
+Keep the resulting `.releases/v1.2.3/` directory as a release artifact.
+Restore all published snapshots before running `npm run build` on the latest
+checkout. Set `NYLON_ARCHIVES` to a shared artifact directory outside the
+build output to use it in place of `.releases/`.
+
+The build indexes the latest pages first, then copies each snapshot and its
+own Pagefind index under `/versions/<tag>/`. Use `npm run preview` to test
+version selection. The selector stays hidden when no snapshots are present.
+Switching preserves the page path and section when available, falling back
+to the target documentation index if the page is missing.

@@ -3,10 +3,17 @@ import starlight from "@astrojs/starlight";
 import { prepareDocs, book, grammar } from "./docs.mjs";
 prepareDocs();
 export default defineConfig({
+    base: process.env.NYLON_VERSION
+        ? "/versions/" + process.env.NYLON_VERSION
+        : "/",
+    cacheDir: process.env.NYLON_VERSION
+        ? "./node_modules/.astro-" + process.env.NYLON_VERSION
+        : "./node_modules/.astro",
     site: "https://nylon-lang.org",
     integrations: [
         starlight({
             title: "nylon",
+            components: { SiteTitle: "./src/SiteTitle.astro" },
             logo: { src: "./public/mark.svg" },
             favicon: "/mark.svg",
             customCss: ["./src/docs.css"],
