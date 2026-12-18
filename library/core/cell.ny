@@ -147,6 +147,24 @@ extend<T, const N: usize> core.cell.Cell<[T; N]>
     fn as_ref(): read [core.cell.Cell<T>] from self { self.as_array_of_cells() }
 }
 
+extend<T> core.cell.Cell<T> {
+    // Exchanges the payloads of two cells without moving either out.
+    pub fn swap(read other: core.cell.Cell<T>): Unit {
+        unsafe { core.ptr.swap(self.as_ptr(), other.as_ptr()) }
+    }
+
+    // Exclusive access to the payload needs no interior mutability.
+    pub mut fn get_mut(): mut T from self {
+        unsafe { mut *self.as_ptr() }
+    }
+
+    pub take fn into_inner(): T {
+        let value = unsafe { core.ptr.`read`(self.as_ptr().cast_const()) }
+        core.mem.forget(take self)
+        value
+    }
+}
+
 extend<T: Default> core.cell.Cell<T> {
     pub fn `take`(): T {
         self.replace(T.(Default).default())

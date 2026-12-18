@@ -68,7 +68,7 @@ import checking.body_checking.{ check_body, check_body_reporting, check_body_wit
 pub import checking.body_checking.{ literal_condition, loop_label };
 import declaration.declarations.{ check_foreign_symbols, collect, resolve_defaults };
 import generics.materialization.{ append_usize_decimal, encode_hash_type, has_generic_extension_member, materialize_binary_product,
-    materialize_generic_apply_product, materialize_generic_enum_member, materialize_generic_member, materialize_generic_slice_member, materialize_ref_cell, materialize_tuple, materialize_tuple_expr,
+    materialize_generic_apply_product, materialize_generic_enum_member, materialize_generic_member, materialize_generic_slice_member, materialize_generic_scalar_member, materialize_ref_cell, materialize_tuple, materialize_tuple_expr,
     materialize_multi_generic, materialize_multi_generic_enum, materialize_unary_default, materialize_unary_enum_default,
     prematerialize_specialized_body_types };
 
@@ -604,7 +604,7 @@ enum ProductDemand {
     OutcomeType(nylon_types.OutcomeType, Span),
     GenericMethod(ProductId, List<u8>, Span), GenericConstructor(ProductId, Span),
     GenericEnumMethod(EnumId, List<u8>, Span),
-    GenericSliceMethod(TypeId, List<u8>, Span),
+    GenericSliceMethod(TypeId, List<u8>, Span), GenericScalarMethod(Scalar, List<u8>, Span),
     RegionalWitness(interfaces.InterfaceId, ProductId, Span),
     DefaultProduct(usize, ProductId, Span), GenericApplyProduct(usize, NodeId, Span), UnaryDefault(ProductId, GenericArgument, Span),
     MultiGeneric(usize, ProductId, List<TypeIdentity>, Span),
@@ -3033,6 +3033,13 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                         let key = (4u8, element.index as usize, name.as_slice().to_vec())
                         if !declarations[0usize].inherent_methods.contains_key(key) { throw unsupported(span) }
                     },
+                    present(ProductDemand.GenericScalarMethod(scalar, name, span)) => {
+                        try materialize_generic_scalar_member(sources, mut declarations, mut product_states, mounts, libraries,
+                            mut registry, mut applications, mut pending, scalar, name, span)
+                        link_all(sources, declarations, libraries, mut registry)
+                        let key = (2u8, scalar as usize, name.as_slice().to_vec())
+                        if !declarations[0usize].inherent_methods.contains_key(key) { throw unsupported(span) }
+                    },
                     present(ProductDemand.GenericApplyProduct(scope, callee_id, span)) => {
                         let empty_env = Map<List<u8>, TypeIdentity>()
                         try materialize_generic_apply_product(sources, mut declarations, mut product_states, mounts, libraries,
@@ -3137,7 +3144,7 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                                         ProductDemand.UnaryEnumDefault(origin, argument, span) =>
                                             capture materialize_unary_enum_default(sources, mut declarations, mut product_states, mounts, libraries,
                                                 mut registry, mut applications, origin, argument, span),
-                                        ProductDemand.GenericMethod(_, _, span) | ProductDemand.GenericEnumMethod(_, _, span) | ProductDemand.GenericSliceMethod(_, _, span) | ProductDemand.GenericConstructor(_, span) | ProductDemand.RegionalWitness(_, _, span) | ProductDemand.ArrayType(_, span) | ProductDemand.StoredArray(_, _, span) | ProductDemand.OutcomeType(_, span) =>
+                                        ProductDemand.GenericMethod(_, _, span) | ProductDemand.GenericEnumMethod(_, _, span) | ProductDemand.GenericSliceMethod(_, _, span) | ProductDemand.GenericScalarMethod(_, _, span) | ProductDemand.GenericConstructor(_, span) | ProductDemand.RegionalWitness(_, _, span) | ProductDemand.ArrayType(_, span) | ProductDemand.StoredArray(_, _, span) | ProductDemand.OutcomeType(_, span) =>
                                             throw CheckError(CheckPhase.Constant, span, "unresolved demand in deferred constant initializer")
                                     }
                                     if let failure(err) = mat { throw err }
@@ -3637,6 +3644,9 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                     ProductDemand.GenericSliceMethod(element, method_name, span) =>
                         capture materialize_generic_slice_member(sources, mut declarations, mut product_states, mounts, libraries,
                             mut registry, mut applications, mut pending, element, method_name, span),
+                    ProductDemand.GenericScalarMethod(scalar, method_name, span) =>
+                        capture materialize_generic_scalar_member(sources, mut declarations, mut product_states, mounts, libraries,
+                            mut registry, mut applications, mut pending, scalar, method_name, span),
                     ProductDemand.GenericConstructor(product, span) =>
                         capture materialize_generic_member(sources, mut declarations, mut product_states, mounts, libraries,
                             mut registry, mut applications, mut pending, product, b"".to_vec(), true, span),

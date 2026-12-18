@@ -1191,6 +1191,98 @@ internal fn materialize_generic_slice_member(read sources: List<SourceModule>, m
     let _ = declarations[ext_owner].member_substitutions.insert(fn_idx, take substitutions)
 }
 
+// A member of a blanket `extend<T> T` for a primitive receiver, registered as an inherent method
+// of `InherentOwner.Scalar(scalar)`.
+internal fn has_generic_scalar_member(read store: nylon_types.TypeStore, read sources: List<SourceModule>,
+    read declarations: List<Declarations>, read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
+    scalar: Scalar, read member_name: List<u8>): bool {
+    find_blanket_extension_member(store, sources, declarations, mounts, libraries, Pointee.Scalar(scalar), true, member_name, true).is_present()
+}
+
+internal fn materialize_generic_scalar_member(read sources: List<SourceModule>, mut declarations: List<Declarations>,
+    mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
+    mut registry: TypeRegistry, mut applications: ProductApplications, mut pending: Deque<DefinitionWork>,
+    scalar: Scalar, read member_name: List<u8>, span: Span): Unit throws CheckError {
+    let present((ext_owner, extension, member_id, raw_subs)) = take find_blanket_extension_member(registry.store,
+        sources, declarations, mounts, libraries, Pointee.Scalar(scalar), true, member_name, true) else {
+        throw CheckError(CheckPhase.Name, span, "unresolved or inaccessible function")
+    }
+    var substitutions = take raw_subs
+    let present(slice_identity) = registry.store.find_identity_named(Pointee.Scalar(scalar)) else { throw unsupported(span) }
+    let self_identity = slice_identity
+    let _ = substitutions.insert(b"Self".to_vec(), self_identity)
+    let target = InherentOwner.Scalar(scalar)
+    let source = source_file(sources, ext_owner)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    let member = node(parsed, member_id)
+    var offset = 0u32
+    let count = member.children.end - member.children.begin
+    while offset < count && node(parsed, child(parsed, member, offset)).kind.is(NodeKind.Attribute) { offset += 1u32 }
+    let (_, header, locals) = try signature_header(mut registry.store, bytes, parsed, ActiveItem(member_id, offset, false),
+        sources[ext_owner].parent.is_present(), present(target))
+    if header.generics.is_present() { throw unsupported(span) }
+    let present(method_receiver) = header.method_receiver else { throw unsupported(span) }
+    let writes = if let interfaces.Receiver.Mut = method_receiver.access { true } else { false }
+    var stored_header = take header
+    // A blanket implementation member is part of the interface surface of the receiver type.
+    stored_header.visibility = ModuleVisibility.Public
+    if stored_header.region_binder.is_none() {
+        let ext = node(parsed, extension.id)
+        let binder_offset = extension.offset + (interfaces.unsafe_extension(bytes, parsed, extension) as u32)
+        let binder = node(parsed, child(parsed, ext, binder_offset))
+        if binder.kind.is(NodeKind.GenericParameters) {
+            for pos in binder.children.begin..binder.children.end {
+                let parameter = node(parsed, parsed.children[pos as usize])
+                if parameter.children.end > parameter.children.begin, let present(operation) = parameter.operation {
+                    let token = parsed.tokens[operation as usize].span
+                    if read bytes[token.begin as usize..token.end as usize] == b"region" {
+                        stored_header.region_binder = present(child(parsed, parameter, 0u32))
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let mut_access = b"mut"
+    let access_len = if writes { 3usize } else { 0usize }
+    var params = List<DataType>()
+    params.push(try identity_to_data(mut registry.store, slice_identity, declarations, layouts,
+        mut_access[0usize..access_len], span))
+    for pid in stored_header.parameters.as_slice() {
+        let parameter = node(parsed, pid)
+        let annotation = node(parsed, child(parsed, parameter, parameter_annotation(parsed, parameter)))
+        let acc = if let present(mode) = parameter.operation {
+            let token = parsed.tokens[mode as usize].span
+            read bytes[token.begin as usize..token.end as usize]
+        } else { b"" }
+        params.push(try resolve_substituted_target_type(sources, mut declarations, mut layouts, mounts, libraries,
+            mut registry, mut applications, ext_owner, target, substitutions, annotation, acc, false))
+    }
+    let result = try resolve_substituted_target_type(sources, mut declarations, mut layouts, mounts, libraries,
+        mut registry, mut applications, ext_owner, target, substitutions,
+        node(parsed, stored_header.result), b"", true)
+    let error = if let present(eid) = stored_header.error {
+        present(try resolve_substituted_target_type(sources, mut declarations, mut layouts, mounts, libraries,
+            mut registry, mut applications, ext_owner, target, substitutions, node(parsed, eid), b"", true))
+    } else { none }
+    let header_idx = declarations[ext_owner].function_headers.len()
+    let fn_idx = declarations[ext_owner].functions.len()
+    let _ = declarations[0usize].inherent_methods.insert((2u8, scalar as usize, member_name.as_slice().to_vec()),
+        FunctionDeclaration(ext_owner, header_idx))
+    let h_decl = stored_header.declaration
+    let h_body = stored_header.body
+    let h_hint = stored_header.inline_hint
+    let h_unsafe = stored_header.unsafe_call
+    let h_track = stored_header.track_caller
+    let param_owner = push_aligned_header(mut declarations[ext_owner], take stored_header, present(fn_idx), take locals)
+    declarations[ext_owner].parameter_owners.push(param_owner)
+    declarations[ext_owner].functions.push(Function(h_decl, h_body, result, take params, true, 0usize, h_hint,
+        h_unsafe, h_track, none, error, none, none, List<usize>()))
+    pending.push_back(DefinitionWork(FunctionId(ext_owner, fn_idx), List<GenericArgument>()))
+    let _ = declarations[ext_owner].member_substitutions.insert(fn_idx, take substitutions)
+}
+
 internal fn materialize_implementation_types(read sources: List<SourceModule>, mut declarations: List<Declarations>,
     mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>, read libraries: Map<List<u8>, usize>,
     mut registry: TypeRegistry, mut applications: ProductApplications, owner: usize, members: SyntaxNode): Unit throws CheckError {

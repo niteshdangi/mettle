@@ -2946,7 +2946,11 @@ fn call(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, rea
             facts.expression(base_id).is_present() ||
                 (base_node.kind.is(NodeKind.Name) && state.lookup(text(source, base_node.span)).is_present())
         }
-        method = callee_node.kind.is(NodeKind.Field) && (is_value_receiver || (context.signatures[index].has_receiver && base_is_value))
+        // A receiver that is itself a call (`slot.as_mut().poll(..)`) carries no fact of its own here;
+        // one argument fewer than the parameters still marks a method call.
+        let receiver_by_count = context.signatures[index].has_receiver && !context.signatures[index].variadic &&
+            arguments.len() + 1usize == context.signatures[index].parameters.len()
+        method = callee_node.kind.is(NodeKind.Field) && (is_value_receiver || (context.signatures[index].has_receiver && (base_is_value || receiver_by_count)))
         if method {
             if !callee_node.kind.is(NodeKind.Field) || arity(callee_node) != 2usize { throw Unsupported(item.span, 1782u32) }
             var with_receiver = List<NodeId>()
@@ -2983,6 +2987,12 @@ fn call(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, rea
                 let value = try expression(mut state, source, facts, context, mut types, value_id)
                 { let copied0 = value; extra_operands.push(copied0) }
                 continue
+            }
+            if std.env.var_os(std.ffi.os_str_from_text("NYLON_LOWERING_NOTES")).is_present() {
+                let have = arguments.len()
+                let want = expects
+                let has_self = context.signatures[index].has_receiver
+                std.io.eprint(f"nylon: note: call has {have} arguments for {want} parameters (receiver {has_self}, method {method})\n")
             }
             throw Unsupported(item.span, 1817u32)
         }

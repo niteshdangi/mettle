@@ -13,7 +13,7 @@ import super.erasure.{ erased_call, erased_local, store_erased_shape }
 import super.store_support.{ copy_payload_to_store_id, identity_to_generic_arg, identity_to_value_type, is_mutable_slice_value, require_value_type, slice_element_to_pointee, store_deref_info, store_enum_id, store_generic_arg, store_index_info, store_is_bytes, store_is_text, store_product_id, store_scalar, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar }
 import super.super.interface_solving.interfaces
 import super.super.types.nominal_types.{ product_pointee, read_product_type, signature_type }
-import super.super.generics.materialization.{ has_generic_enum_extension_member, has_generic_slice_extension_member }
+import super.super.generics.materialization.{ has_generic_enum_extension_member, has_generic_scalar_member, has_generic_slice_extension_member }
 
 internal copy enum ReceiverCall { Checked(ValueType?), Resolve(FunctionId?, bool) }
 
@@ -685,9 +685,24 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
         } else if explicit.is_present() {
             throw unsupported(receiver_node.span)
         } else {
-            return try check_non_nominal_receiver(context, mut body, item, id, callee, path, arguments,
+            let attempt = capture check_non_nominal_receiver(context, mut body, item, id, callee, path, arguments,
                 member, receiver_node, receiver_id, operand, placed, input, reachable,
                 integer_method, empty, view_measure, integer_bytes)
+            match attempt {
+                success(checked) => { return checked },
+                failure(problem) => {
+                    // A primitive receiver reaches a blanket `extend<T> T` member through its materialization.
+                    if !body.required_constant, let present(value) = input, let present(scalar) = value_scalar(context, mut body, value) {
+                        let member_name = try name(bytes, parsed, member)
+                        if has_generic_scalar_member(context.types.store, context.sources, context.declarations,
+                            context.package_mounts, context.libraries, scalar, member_name.as_slice().to_vec()) {
+                            body.product_demand = present(ProductDemand.GenericScalarMethod(scalar, member_name, callee.span))
+                            throw unsupported(callee.span)
+                        }
+                    }
+                    throw problem
+                }
+            }
         }
     }
     ReceiverCall.Resolve(instance, value_receiver)
@@ -2097,6 +2112,33 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
             let res = present(ValueType.Product(product))
             body.record(id, Fact(res, present(Binding.Ext(15u8, 4u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
             return ReceiverCall.Checked(res)
+        }
+        // `ManuallyDrop<T>` shares `T`'s storage: its views are views of the payload.
+        if (spelling == b"get_mut" || spelling == b"get_ref") && arguments.children.begin == arguments.children.end,
+            let present(app) = context.declarations[product.module_index].products[product.index].application.as_view(),
+            app.arguments.len() == 1usize,
+            let present(core_root) = context.libraries.get(b"core".to_vec()),
+            let present(mem_mod) = declared_module(context.sources, *core_root, b"mem".to_vec()),
+            app.origin.module_index == mem_mod.index,
+            context.declarations[app.origin.module_index].products[app.origin.index].name.as_slice() == b"ManuallyDrop",
+            let present(payload) = context.types.store.identity_pointee(app.arguments[0usize]) {
+            let is_mut = spelling == b"get_mut"
+            let view: ValueType? = match payload {
+                Pointee.Product(p) => present(if is_mut { ValueType.Product(p) } else { ValueType.ReadProduct(p) }),
+                Pointee.Scalar(sc) => present(ValueType.ScalarView(sc, is_mut)),
+                _ => none
+            }
+            if let present(res) = view {
+                if let present(place) = placed.as_view() {
+                    if is_mut && !place.target.writable {
+                        throw CheckError(CheckPhase.Ownership, receiver_node.span, "mut view requires a mutable place")
+                    }
+                    try loan_place(mut body, place, base, operand, receiver_node.span, reachable,
+                        if is_mut { LoanMode.Exclusive } else { LoanMode.Shared })
+                }
+                body.record(id, Fact(present(res), present(Binding.Ext(15u8, 4u8, receiver_id, NodeId(0u32), NodeId(0u32))), none))
+                return ReceiverCall.Checked(present(res))
+            }
         }
         // A pinned owner (`core.pin.pin`) is natively its payload: `get_ref` views the payload and
         // `get_mut` lends it mutably, which only an Unpin payload permits.

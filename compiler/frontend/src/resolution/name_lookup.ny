@@ -372,11 +372,7 @@ internal fn generated_constructor<region r>(read context: Context<region r>, nom
             throw CheckError(CheckPhase.Type, span, "cannot construct an unsized product by value")
         }
         let state = read context.layouts[id.module_index][id.index]
-        // A generic template has no layout of its own; `NonNull.new(..)` infers its arguments later.
-        let template = !context.declarations[id.module_index].products[id.index].parameters.is_empty() &&
-            context.declarations[id.module_index].products[id.index].application.is_none() &&
-            context.declarations[id.module_index].products[id.index].regions.is_empty() && !state.fields.is_empty()
-        if !template && !state.value_eligible && state.region_field.is_none() && state.layout.is_none() &&
+        if !state.value_eligible && state.region_field.is_none() && state.layout.is_none() &&
             !owned_product_value(context.types.store, context.declarations, context.layouts, id) { throw unsupported(span) }
         present(id)
     } else { none }

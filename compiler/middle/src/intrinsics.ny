@@ -145,8 +145,10 @@ pub parent fn schedule_ptr_intrinsic<region r>(mut builder: Builder<region r>, r
     }
     if k == 15u8 && (flags == 7u8 || flags == 8u8 || flags == 9u8) {
         builder.work.push(Work.PtrIntrinsic(id))
-        if flags == 8u8 || flags == 9u8 { builder.work.push(Work.Evaluate(b)) }
+        // The stored value is evaluated before the receiver, so a use of the cell inside the
+        // value (`c.set(c.get() + 2)`) completes before the receiver is read.
         builder.work.push(Work.Evaluate(a))
+        if flags == 8u8 || flags == 9u8 { builder.work.push(Work.Evaluate(b)) }
         return true
     }
     if k == 15u8 && flags == 6u8 {
@@ -5330,8 +5332,8 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
     }
     if k == 15u8 {
         if flags == 7u8 || flags == 8u8 || flags == 9u8 {
-            let new_val = if flags == 8u8 || flags == 9u8 { present(try builder.pop_value(span)) } else { none }
             let recv = try builder.pop_value(span)
+            let new_val = if flags == 8u8 || flags == 9u8 { present(try builder.pop_value(span)) } else { none }
             let place = try builder.read_value(recv, span, flags != 7u8)
             let present(cell_prod) = builder.types.product_or_place(place.value_type) else {
                 throw LoweringError.Inconsistent(span)
@@ -5363,7 +5365,14 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
                     builder.drop_value(dead, span)
                 }
             }
-            if recv.root.is_present() { builder.drop_value(recv, span) }
+            // Only a temporary receiver is consumed by the access; a named cell stays alive.
+            var receiver_node = a
+            while parsed.nodes[receiver_node.index as usize].kind.is(NodeKind.Group) {
+                receiver_node = child(parsed, parsed.nodes[receiver_node.index as usize], 0usize)
+            }
+            let receiver_kind = parsed.nodes[receiver_node.index as usize].kind
+            let is_place_receiver = receiver_kind.is(NodeKind.Name) || receiver_kind.is(NodeKind.Field) || receiver_kind.is(NodeKind.Index)
+            if recv.root.is_present() && !is_place_receiver { builder.drop_value(recv, span) }
             return
         }
         if flags == 6u8 {
@@ -5492,6 +5501,21 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
                 let payload = try cell_payload_place(mut builder, checked, place, result, span)
                 builder.values.push(if payload.slot == place.slot { operand } else { payload })
                 return
+            }
+            // `ManuallyDrop<T>` shares its payload's storage: its views are views of field 0.
+            if let present(found) = cell, checked[found.module_index].products[found.index].name.as_slice() == b"ManuallyDrop",
+                checked[found.module_index].products[found.index].fields.len() == 1usize {
+                let place = if operand.root.is_present() { try builder.read_value(operand, span, true) } else { operand }
+                let fdt = try field_data_type(mut builder.types, checked[found.module_index].products[found.index].fields[0usize].field_type, span)
+                if let present(payload) = builder.types.as_place(fdt) {
+                    let base = if builder.types.is_read_place(place.value_type) {
+                        let writable = builder.types.place(Pointee.Product(found), PointerAccess.Mut)
+                        builder.emit_value(Operation.Ext(ExtOp.make(3u8, writable, place.slot)), writable, span)
+                        try builder.pop_value(span)
+                    } else { place }
+                    builder.emit_value(Operation.ProjectStorage(found, 0usize, base.slot), payload, span)
+                    return
+                }
             }
             builder.values.push(operand)
             return

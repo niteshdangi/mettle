@@ -53,6 +53,41 @@ extend<T: unsized> core.mem.ManuallyDrop<T> {
     }
 }
 
+extend<T> core.mem.ManuallyDrop<T> {
+    // Moves the payload out; nothing drops it again afterwards.
+    pub take fn into_inner(): T {
+        unsafe { core.ptr.`read`(core.ptr.from_ref(self.deref())) }
+    }
+
+    // The payload must be initialized and not used or dropped again.
+    pub unsafe mut fn `take`(): T {
+        unsafe { core.ptr.`read`(core.ptr.from_ref(self.deref())) }
+    }
+}
+
+extend<T> core.mem.MaybeUninit<T> {
+    // The payload must be initialized.
+    pub unsafe fn assume_init_ref(): read T from self {
+        unsafe { read *self.as_ptr() }
+    }
+
+    pub unsafe mut fn assume_init_mut(): mut T from self {
+        unsafe { mut *self.as_mut_ptr() }
+    }
+
+    pub unsafe take fn assume_init(): T {
+        unsafe { core.ptr.`read`(self.as_ptr()) }
+    }
+
+    pub unsafe take fn assume_init_read(): T {
+        unsafe { core.ptr.`read`(self.as_ptr()) }
+    }
+
+    pub unsafe mut fn assume_init_drop(): Unit {
+        unsafe { core.ptr.drop_in_place(self.as_mut_ptr()) }
+    }
+}
+
 extend<T: Clone> core.mem.ManuallyDrop<T> implements Clone {
     fn clone(): core.mem.ManuallyDrop<T> {
         core.mem.ManuallyDrop.new(T.(Clone).clone(self.deref()))
@@ -212,5 +247,7 @@ type SliceCloneGuard<T> {
 
 // Exchanges two values in place without moving either out of an initialized place.
 pub fn swap<T>(mut a: T, mut b: T): Unit {
-    unsafe { core.ptr.swap(core.ptr.from_mut(mut a), core.ptr.from_mut(mut b)) }
+    let first = core.ptr.from_mut(mut a)
+    let second = core.ptr.from_mut(mut b)
+    unsafe { core.ptr.swap(first, second) }
 }
