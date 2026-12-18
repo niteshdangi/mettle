@@ -5,12 +5,14 @@ import nylon_syntax.{ NodeId, NodeKind, SyntaxNode }
 import nylon_types.{ DataType, EffectPayload, OutcomeType, Pointee, PointerAccess, Scalar, SliceBacking, SliceElement }
 import super.super.{ Binding, Body, CheckError, CheckPhase, ConstantType, ReportedError, Context, Fact, FunctionId, GenericArgument, IndirectEffect, Local, NominalType, ProductDemand, SourceFile, SpecializedEffect, ValueType, annotation_nominal, cell_result_match, checked_fact, checked_place, child, constant_target, constructor_field, consuming_operand, declared_module, expression, finish_expression, function_target, has_generic_extension_member, module_target, name, node, operator_span, optional_cell_deref, place_key, receiver_loan_initializer, require_cell_result_source, require_type, scalar_array_annotation, signature_type, source_file, tagged_expression, ungroup, unsupported }
 import super.super.interface_solving.interfaces
-import super.patterns.{ bind_copy_tuple_pattern, bind_variant_payload, coerce_placeholder_value, is_mut_borrow_expr, optional_pattern, pattern_variant }
+import super.patterns.store_patterns.{ bind_copy_tuple_pattern, is_mut_borrow_expr, pattern_variant }
+import super.patterns.variant_matching.{ bind_variant_payload, optional_pattern }
+import super.patterns.branch_joining.{ coerce_placeholder_value }
 import super.loans.{ LoanMode, PlacePath, PlaceRoot }
 import super.places.{ loan_place, safe_view_operand }
 import super.value_checks.is_immutable_static_decl
 import super.body_checking.export_body_detail
-import super.receiver_calls.require_index_deref_mut
+import super.receiver_calls.deref_support.{ require_index_deref_mut }
 import super.super.assembly
 import super.erasure.{ erased_argument, store_erased_shape }
 import super.store_support.{ is_mutable_slice_value, require_value_type, store_deref_info, store_enum_id, store_index_info, store_is_bytes, store_product_id, store_scalar, store_to_data_type, store_tuple_components, store_unify, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar }
@@ -496,7 +498,7 @@ fn binding_annotation_type<region r>(read context: Context<region r>, syntax: Sy
                 context.declarations[context.owner.module_index].member_substitutions.contains_key(context.owner.index)
             var generic_ty: DataType? = none
             if has_generic_context,
-                let success(GenericArgument.Store(tid)) = capture super.super.generics.specialization.generic_call_argument(context, syntax) {
+                let success(GenericArgument.Store(tid)) = capture super.super.generics.specialization.call_arguments.generic_call_argument(context, syntax) {
                 let candidate = ValueType.from_data(context.types.store, DataType.Store(tid))
                 let bogus_fallback = syntax.kind.is(NodeKind.TypeApply) &&
                     if let ValueType.Concrete(Scalar.U8) = candidate { true } else { false }
@@ -630,7 +632,7 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                             context.declarations[context.owner.module_index].member_substitutions.contains_key(context.owner.index)
                         var generic_ty: ValueType? = none
                         if has_generic_context,
-                            let success(GenericArgument.Store(tid)) = capture super.super.generics.specialization.generic_call_argument(context, second) {
+                            let success(GenericArgument.Store(tid)) = capture super.super.generics.specialization.call_arguments.generic_call_argument(context, second) {
                             let candidate = ValueType.from_data(context.types.store, DataType.Store(tid))
                             let bogus_fallback = second.kind.is(NodeKind.TypeApply) &&
                                 if let ValueType.Concrete(Scalar.U8) = candidate { true } else { false }
@@ -875,7 +877,7 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
                                 success(n) => n,
                                 failure(e) => {
                                     if let CheckPhase.Feature = e.phase {
-                                        let evaluated = match capture super.super.declaration.constants.scalar_expression(context, extent_id, Scalar.Usize) {
+                                        let evaluated = match capture super.super.declaration.constants.eval_nodes.scalar_expression(context, extent_id, Scalar.Usize) {
                                             success(v) => v,
                                             failure(se) => {
                                                 if let CheckPhase.Name = se.phase {
@@ -1561,7 +1563,7 @@ fn check_returned_borrows<region r>(read context: Context<region r>, read body: 
     var pending = alloc.vec.from_array([at])
     while let present(next) = pending.pop() {
         let current = ungroup(parsed, next)
-        if try super.calls.borrows_local(context, body, current) {
+        if try super.calls.call_backing.borrows_local(context, body, current) {
             throw CheckError(CheckPhase.Region, span,
                 "view region or invariant payload does not satisfy its declared relationship")
         }

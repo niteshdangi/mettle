@@ -5,7 +5,7 @@ import nylon_foundation.Span;
 import nylon_syntax.{ NodeId, NodeKind, SyntaxNode };
 import nylon_types.{ DataType, EnumId, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement };
 import nylon_types.TypeIdentity;
-import super.super.interface_solving.interface_conformance.{ require_interface_proof, require_text_interface_proof };
+import super.super.interface_solving.interface_conformance.registration.{ require_interface_proof, require_text_interface_proof }
 import super.super.interface_solving.interface_signatures.typed_interface_signature;
 import super.super.interface_solving.interfaces;
 import super.super.{ ActiveItem, AliasId, Body, CheckError, CheckPhase, Context, Declarations, FunctionDeclaration, GenericArgument, GenericBounds, GenericMoves, GenericObligations,
@@ -16,9 +16,10 @@ import super.super.types.nominal_types.{ annotation_nominal, generic_alias_param
 import super.super.declaration.declaration_syntax.{ generic_parameter, parameter_annotation };
 import super.super.checking.places.ungroup;
 import super.super.checking.arguments.format_literal_choice;
-import super.generic_bodies.{ check_generic_value, generic_payload, generic_region, generic_type_argument, require_call_safety,
-    require_generic_type };
-import super.specialization.{ require_generic_bounds, static_argument };
+import super.generic_bodies.generic_values.{ check_generic_value, generic_payload }
+import super.generic_bodies.body_helpers.{ generic_region, generic_type_argument, require_call_safety, require_generic_type }
+import super.specialization.type_helpers.{ require_generic_bounds }
+import super.specialization.call_arguments.{ static_argument }
 import super.super.checking.body_checking.expression;
 import super.super.checking.store_support.{ generic_arg_erased, generic_arg_is_slice, generic_arg_is_text, generic_arg_optional_payload, generic_arg_pointee, generic_arg_product, generic_arg_slice_element, scalar_to_store, store_enum_id, store_product_id, store_scalar };
 

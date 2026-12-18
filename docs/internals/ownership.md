@@ -23,10 +23,10 @@ Follow the representation at each boundary.
 
 | Question | Native source |
 | --- | --- |
-| Which access does the expression request? | [Borrow lowering](../../compiler/middle/src/borrow_lowering.ny) |
+| Which access does the expression request? | [Borrow lowering](../../compiler/middle/src/borrow_lowering/module.ny) |
 | Which source does the view depend on? | [Borrow origins](../../compiler/ir/src/borrow_origins.ny) |
 | Is the read still live at the mutation? | [Conflict checking](../../compiler/ir/src/borrow_check.ny) |
-| Is the representation structurally valid? | [IR verification](../../compiler/ir/src/verification.ny) |
+| Is the representation structurally valid? | [IR verification](../../compiler/ir/src/verification/module.ny) |
 
 If the view loses its source during lowering, changing the overlap test cannot reconstruct that source. Conversely, correct source tracking does not determine when a loan ends. Inspect both the origin and the last reachable use, including cleanup paths.
 

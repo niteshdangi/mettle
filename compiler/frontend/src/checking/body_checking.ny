@@ -6,12 +6,17 @@ import nylon_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode };
 import nylon_types.{ DataType, FieldType, Pointee, PointerAccess, Scalar, SliceBacking, SliceElement };
 import nylon_types.TypeIdentity;
 import super.super.types.type_resolution.copy_payload_from_pointee;
-import super.calls.{ call_expression, owner_expression };
+import super.calls.direct_calls.{ call_expression }
+import super.calls.static_methods.{ owner_expression }
 import super.erasure.{ erased_argument, erased_owner, owner_erasure, store_erased_shape };
 import super.value_checks.{ check_index, check_name_or_field, value_expression };
 import super.statement_checks.{ check_binding, check_block, statement_expression };
-import super.patterns.{ bind_copy_tuple_pattern, bind_store_tuple_pattern, bind_variant_payload, check_array_pattern, check_match, check_scalar_pattern, check_store_sum_pattern, check_subpattern, coerce_placeholder_value, is_array_or_slice_value, is_store_array_or_slice, join_tuple_or_demand,
-    join_tuple_products, join_view_types, pattern_enum, pattern_enum_in_context, pattern_variant, rewrite_branch_result, tuple_has_placeholder };
+import super.patterns.store_patterns.{ bind_copy_tuple_pattern, bind_store_tuple_pattern, check_store_sum_pattern, pattern_variant }
+import super.patterns.variant_matching.{ bind_variant_payload, tuple_has_placeholder }
+import super.patterns.exhaustiveness.{ check_array_pattern, check_scalar_pattern, check_subpattern, is_array_or_slice_value, is_store_array_or_slice }
+import super.patterns.match_checks.{ check_match }
+import super.patterns.branch_joining.{ coerce_placeholder_value, join_tuple_or_demand, join_tuple_products, join_view_types, rewrite_branch_result }
+import super.patterns.arm_bindings.{ pattern_enum, pattern_enum_in_context }
 import super.loans.{ LoanMode };
 import super.store_support.{ copy_payload_to_store_id, generic_arg_erased, generic_arg_is_slice, generic_arg_is_text, generic_arg_optional_payload, generic_arg_pointee, generic_arg_product, generic_arg_scalar, generic_arg_slice_element, identity_to_value_type, require_value_type, scalar_to_store, store_enum_id, store_index_info, store_is_bytes, store_is_text, store_product_id, store_scalar, store_to_data_type, store_tuple_components, store_types_compatible, store_unify, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar, value_type_to_store_id };
 import super.super.declaration.constants;
@@ -19,7 +24,7 @@ import super.super.{ ArrayOperand, Binding, Body, BodyFacts, CheckError, CheckPh
     IntegerType, IntegerTypes, Literal, Local, LoopScope, MutArgument, NominalType, ProductDemand, Shadow, SourceFile, Specialization,
     ValueType, child, integer, name, node, owned_product_value, ref_cell_payload, require_type, unsupported,
     value_field_type };
-import super.super.generics.materialization.has_generic_extension_member;
+import super.super.generics.materialization.extension_members.{ has_generic_extension_member }
 import super.super.declaration.declaration_syntax.enumeration;
 import super.super.FunctionId;
 import super.super.interfaces;
@@ -306,7 +311,7 @@ internal fn expression<region r>(read context: Context<region r>, mut body: Body
     array_operand: ArrayOperand = ArrayOperand.None): ValueType? throws CheckError {
     let parsed = read context.source.syntax
     let item = node(parsed, id)
-    if body.required_constant && !constants.supports(item.kind) && !item.kind.is(NodeKind.Call) {
+    if body.required_constant && !constants.arithmetic.supports(item.kind) && !item.kind.is(NodeKind.Call) {
         throw CheckError(CheckPhase.Feature, item.span, "unsupported expression in native required constant")
     }
     if body.default_argument && (item.kind.is(NodeKind.Unsafe) || item.kind.is(NodeKind.Throw) ||
@@ -766,7 +771,7 @@ fn control_expression<region r>(read context: Context<region r>, mut body: Body,
                     let non_take = match loc.binding {
                         Binding.Parameter(slot) =>
                             context.owner.index >= context.declarations[context.owner.module_index].functions.len() ||
-                            super.calls.declared_mode(context, context.owner, slot, b"take") != present(true),
+                            super.calls.call_backing.declared_mode(context, context.owner, slot, b"take") != present(true),
                         Binding.Local(slot) => body.read_enum_bindings.contains(slot),
                         _ => false
                     }
@@ -1478,7 +1483,7 @@ internal fn infer_body_result<region r>(read context: Context<region r>, root: N
     var yielded = checked
     if yielded.is_none() { yielded = body.inferred_return }
     if let present(ValueType.Closure(literal)) = yielded, !asynchronous {
-        let demand = try super.super.generics.specialization.escaping_local_closure(context, mut body, literal)
+        let demand = try super.super.generics.specialization.escaping_closures.escaping_local_closure(context, mut body, literal)
         match take demand {
             present(found) => { demands.push(take found); return none },
             none => {}

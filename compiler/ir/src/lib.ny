@@ -271,13 +271,13 @@ pub fn is_owned(read program: Program, value: DataType): bool {
 
 pub fn verify(take program: Program): VerifiedProgram throws InvalidIr {
     var issues = List<InvalidIr>()
-    try verification.check_program(program, mut issues)
+    try verification.functions.check_program(program, mut issues)
     VerifiedProgram(take program)
 }
 
 // Like `verify`, but every invalid function is listed in `issues`.
 pub fn verify_collecting(take program: Program, mut issues: List<InvalidIr>): VerifiedProgram throws InvalidIr {
-    let failed = capture verification.check_program(program, mut issues)
+    let failed = capture verification.functions.check_program(program, mut issues)
     if let failure(issue) = failed {
         if issues.is_empty() { issues.push(issue) }
         throw issues[0usize]

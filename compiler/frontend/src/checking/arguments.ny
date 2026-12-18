@@ -5,12 +5,12 @@ import nylon_foundation.Span;
 import nylon_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode };
 import nylon_types.{ DataType, FieldType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement, TypeId };
 import nylon_types.TypeIdentity;
-import super.patterns.coerce_placeholder_value;
+import super.patterns.branch_joining.{ coerce_placeholder_value }
 import super.loans.LoanMode;
 import super.super.{ ArrayOperand, Binding, Body, CellSource, CheckError, CheckPhase, ConstantType, Context, Fact, FunctionId, GenericArgument, GenericType, MutArgument,
     NominalType, SourceFile, Specialization, SpecializationArguments, SpecializedEffect, ValueType, child, name, node, require_type, source_file, unsupported };
 import super.super.types.nominal_types.product_member;
-import super.super.generics.generic_bodies.{ dependent_constructor_field, require_call_safety };
+import super.super.generics.generic_bodies.body_helpers.{ dependent_constructor_field, require_call_safety }
 import super.super.resolution.name_lookup.{ constant_target, constructor_target, declared_module, function_target, inside_module };
 import super.super.resolution.intrinsics.operator_span;
 import super.super.generics.obligations.nominal_bound;

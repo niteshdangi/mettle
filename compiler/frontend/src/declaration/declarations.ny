@@ -18,7 +18,7 @@ import super.super.{ ActiveItem, AliasId, AliasState, AsyncKind, CheckError, Che
 import super.super.types.nominal_types.{ atomic_annotation, atomic_name, nominal_header, optional_cell_annotation, product_header, require_alias_parameters,
     static_read_pointee };
 import super.declaration_syntax.{ enumeration, foreign_functions, item_visibility, parameter_annotation, signature_header };
-import super.super.generics.generic_bodies.generic_type_argument;
+import super.super.generics.generic_bodies.body_helpers.{ generic_type_argument }
 import super.super.resolution.name_lookup.{ declared_module, mounted_module };
 import super.super.BinaryProductKey;
 

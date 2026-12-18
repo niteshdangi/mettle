@@ -8,7 +8,7 @@ import super.loans.{ LoanMode }
 import super.super.{ ArrayOperand, Binding, Body, CheckError, CheckPhase, Constant, ConstantType, Context, Fact, FunctionId, GenericArgument, Literal, NominalType, ProductDemand, Specialization, SpecializationArguments, SpecializedEffect, ValueType, atomic_path, byte_slice_annotation, check_slice_range, checked_fact, checked_place, child, const_array_count, constant_target, constructor_field, declared_module, dependent_product_instance, enumeration, expression, field_value_base, finish_expression, floating_literal, function_target, generic_call_argument, generic_type_argument, has_generic_extension_member, integer, module_target, name, node, operator_span, owned_product_field_place, place_is_borrowed, place_key, primitive_scalar, product_field, product_pointee, require_borrow_field, require_type, scalar_array_annotation, scalar_type, signature_type, source_file, substitute, take_owned_place, thin_pointer_access, ungroup, unsupported }
 import super.super.InherentOwner
 import super.super.resolution.name_lookup.{ associated_constant_target, inherent_constant_lookup }
-import super.patterns.{ enum_owner, enum_type }
+import super.patterns.arm_bindings.{ enum_owner, enum_type }
 import super.places.{ has_destructor, indexed_loan_base, loan_place }
 import super.super.types.nominal_types.static_read_pointee
 import super.super.types.type_resolution.copy_payload_from_pointee

@@ -4,7 +4,7 @@ import nylon_syntax.{ NodeId, NodeKind, SyntaxNode }
 import nylon_types.{ DataType, EnumId, Pointee, ProductId, Scalar }
 import super.super.{ BinaryProductDemand, Body, CheckError, CheckPhase, Context, Declarations, Enumeration, FunctionDeclaration, GenericType, InherentOwner, NominalType, ProductDemand, ProductState, SourceFile, SourceModule, Specialization, SpecializationArguments, SpecializedEffect, ValueType, annotation_nominal, binary_product_key, child, enumeration, expression, function_attributes, generic_type_argument, inside_module, integer, name, node, nominal_bound, operator_span, owned_product_value, primitive_scalar, product_member, signature_type, source_file, take_owned_place, ungroup, unsupported, visible_inherent_method }
 import super.interfaces
-import super.super.checking.patterns.optional_pattern
+import super.super.checking.patterns.variant_matching.{ optional_pattern }
 import super.interface_signatures.{ consuming_associated_slot, consuming_result_origin, consuming_self_constraint, family_method_error, typed_interface_signature }
 
 fn check_consuming_default(read sources: List<SourceModule>, read declarations: List<Declarations>,

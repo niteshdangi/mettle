@@ -10,7 +10,7 @@ import super.super.{ ActiveItem, CheckError, CheckPhase, Context, Declarations, 
     SourceModule, child, integer, integer_magnitude, integer_type, name, node, scalar_type, source_file, unsupported };
 import super.super.types.nominal_types.{ annotation_nominal, atomic_scalar_field, byte_slice_annotation, layout_representation, nominal_header,
     signature_type };
-import super.super.generics.generic_bodies.generic_signature;
+import super.super.generics.generic_bodies.signatures.{ generic_signature }
 import super.super.resolution.intrinsics.operator_span;
 import super.super.checking.body_checking.expression;
 
@@ -1134,7 +1134,7 @@ fn const_array_count_guarded<region r>(read context: Context<region r>, module_i
             success(n) => n,
             failure(err) => {
                 if let CheckPhase.Feature = err.phase, c.module_index == context.owner.module_index {
-                    let evaluated = try super.constants.scalar_expression(context, c.initializer, Scalar.Usize)
+                    let evaluated = try super.constants.eval_nodes.scalar_expression(context, c.initializer, Scalar.Usize)
                     if evaluated > usize.MAX as u128 {
                         throw CheckError(CheckPhase.Limit, item.span, "array size exceeds target address space")
                     }
@@ -1285,7 +1285,7 @@ fn const_array_count_guarded<region r>(read context: Context<region r>, module_i
             sp == b"<<" || sp == b">>" || sp == b"&" || sp == b"|" || sp == b"^" {
             let left = try const_array_count_guarded(context, module_index, node(parsed, child(parsed, item, 0u32)), mut visiting, use_span, depth + 1usize)
             let right = try const_array_count_guarded(context, module_index, node(parsed, child(parsed, item, 1u32)), mut visiting, use_span, depth + 1usize)
-            let result = try super.constants.binary(sp, Scalar.Usize, Scalar.Usize, left as u128, right as u128, item.span)
+            let result = try super.constants.arithmetic.binary(sp, Scalar.Usize, Scalar.Usize, left as u128, right as u128, item.span)
             if result > usize.MAX as u128 {
                 throw CheckError(CheckPhase.Limit, item.span, "array size exceeds target address space")
             }

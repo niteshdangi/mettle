@@ -16,7 +16,7 @@ import super.super.{ AliasId, AliasState, CheckError, Constant, ConstantType, De
 import super.super.types.nominal_types.{ annotation_nominal, atomic_name, atomic_scalar_field, generic_alias_parameters, optional_cell_annotation,
     product_member, product_pointee, ref_cell_application, sourced_borrow };
 import super.super.declaration.declaration_syntax.{ contains_generic_parameter, enumeration, parameter_annotation, scalar_array_annotation, thin_pointer_access };
-import super.generic_bodies.generic_type_argument;
+import super.generic_bodies.body_helpers.{ generic_type_argument }
 import super.super.resolution.name_lookup.{ declared_module, imported_module };
 import super.super.resolution.intrinsics.operator_span;
 import super.super.BinaryProductKey;

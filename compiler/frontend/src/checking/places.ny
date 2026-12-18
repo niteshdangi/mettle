@@ -8,7 +8,7 @@ import super.loans.{ LoanMode, PlacePath, PlaceRoot };
 import super.super.{ Binding, Body, CellSource, CheckError, CheckPhase, CheckedPlace, ConstantType, Context, Fact, Local, MutArgument,
     NominalType, SourceFile, ValueType, child, integer_magnitude, name, node, place_key, primitive_scalar, source_file, unsupported, value_field_type };
 import super.super.types.nominal_types.signature_type;
-import super.super.generics.generic_bodies.require_call_safety;
+import super.super.generics.generic_bodies.body_helpers.{ require_call_safety }
 import super.super.resolution.name_lookup.{ constant_target, inside_module, module_target, visible_at, visible_nominal };
 import super.super.resolution.intrinsics.{ macro_reference_scope, operator_span };
 import super.body_checking.expression;
@@ -733,7 +733,7 @@ internal fn owned_product_field_place<region r>(read context: Context<region r>,
 
 // Whether the checked function declares this parameter `take`; none only if the slot cannot be resolved.
 fn parameter_taken<region r>(read context: Context<region r>, slot: usize): bool? {
-    super.calls.declared_mode(context, context.owner, slot, b"take")
+    super.calls.call_backing.declared_mode(context, context.owner, slot, b"take")
 }
 
 internal fn take_owned_place<region r>(read context: Context<region r>, mut body: Body,

@@ -4,7 +4,8 @@ import nylon_foundation.Span
 import nylon_types.{ CopyPayload, DataType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement }
 import super.{ Block, Edge, Function, InvalidIr, InvokeTarget, Operation, Program, Terminator, Violation, enumeration, is_owned, read_variant_field }
 import super.ownership.product_holds_region_borrow
-import super.verification.{ cell_result_source, compatible_operand, lookup, owned_root, result_edge_payload, verify_call, verify_erased_call, verify_indirect, verify_outcome, verify_payload }
+import super.verification.call_verification.{ cell_result_source, verify_call, verify_erased_call, verify_indirect }
+import super.verification.operands.{ compatible_operand, lookup, owned_root, result_edge_payload, verify_outcome, verify_payload }
 
 fn verify_edge(read program: Program, read function: Function, read values: List<DataType>, read live: Map<u32, usize>, read edge: Edge, span: Span,
     payload: DataType? = none): Unit throws InvalidIr {

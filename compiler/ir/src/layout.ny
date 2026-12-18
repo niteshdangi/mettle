@@ -2,7 +2,8 @@ import alloc.vec.{ List, with_capacity }
 import nylon_foundation.Span
 import nylon_types.{ DataType, EnumId, ObjectLayout, Pointee, PointerAccess, ProductId, ProductLayout, Scalar, SliceBacking }
 import super.{ InvalidIr, Program, Violation, enumeration, is_owned, nominal_product, product }
-import super.verification.{ exclusive_byte_descriptor, has_byte_tail, lookup, verify_callable, verify_outcome, verify_payload }
+import super.verification.operands.{ exclusive_byte_descriptor, has_byte_tail, lookup, verify_outcome, verify_payload }
+import super.verification.call_verification.{ verify_callable }
 
 pub parent fn verify_thin_pointer(read program: Program, pointer: nylon_types.ThinPointer, span: Span): Unit throws InvalidIr {
     match pointer.pointee {

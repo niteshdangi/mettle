@@ -13,7 +13,7 @@ import super.super.{ ActiveItem, AliasId, AliasState, CheckError, CheckPhase, De
     source_file, unsupported };
 import super.super.generics.applications.all_default_parameters;
 import super.super.declaration.declaration_syntax.{ enumeration, item_visibility, scalar_array_annotation, thin_pointer_access };
-import super.super.generics.generic_bodies.generic_type_argument;
+import super.super.generics.generic_bodies.body_helpers.{ generic_type_argument }
 import super.super.resolution.name_lookup.{ declared_module, imported_module, inside_module, shadows_library, visible_at };
 import super.super.resolution.intrinsics.operator_span;
 

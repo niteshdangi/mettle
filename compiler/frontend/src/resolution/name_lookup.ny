@@ -9,7 +9,7 @@ import super.super.{ AliasState, Body, CheckError, CheckPhase, Context, Declarat
     InherentOwner, ModuleLink, ModuleVisibility, NominalType, ProductDemand, SourceModule, ValueType, child, has_byte_tail, library_root, name, node,
     owned_product_value, primitive_scalar, source_file, unsupported };
 import super.super.declaration.declaration_syntax.enumeration;
-import super.super.generics.generic_bodies.dependent_product_parts;
+import super.super.generics.generic_bodies.body_helpers.{ dependent_product_parts }
 import super.intrinsics.{ intrinsic_root, macro_reference_scope };
 import super.super.checking.places.field_value_base;
 import super.super.checking.store_support.generic_arg_find_identity;
@@ -433,7 +433,7 @@ internal fn static_method_path<region r>(read context: Context<region r>, mut bo
             return present(method)
         }
         let method_name = try name(bytes, parsed, member)
-        if super.super.generics.materialization.has_generic_extension_member(context.types.store, context.sources, context.declarations,
+        if super.super.generics.materialization.extension_members.has_generic_extension_member(context.types.store, context.sources, context.declarations,
             context.package_mounts, context.libraries, actual, method_name, false) {
             body.product_demand = present(ProductDemand.GenericMethod(actual, take method_name, callee.span))
             throw unsupported(callee.span)

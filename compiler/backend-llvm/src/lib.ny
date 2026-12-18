@@ -14,7 +14,7 @@ module instructions
 module terminators
 module edges
 
-import instructions.append_instructions
+import instructions.{ append_instructions }
 import terminators.append_terminator
 import edges.{ append_phis, plan_blocks }
 import calls.{ append_c_declaration, append_c_parameter, append_c_result, append_c_symbol, append_definition, append_product_array_type }

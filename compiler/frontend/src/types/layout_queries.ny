@@ -11,7 +11,7 @@ import super.super.{ Body, CheckError, CheckPhase, Context, Declarations, Generi
 import super.nominal_types.{ annotation_nominal, product_field_type, product_member, product_pointee, ref_cell_application };
 import super.type_resolution.copy_payload_from_pointee;
 import super.super.declaration.declaration_syntax.generic_parameter;
-import super.super.generics.generic_bodies.generic_type_argument;
+import super.super.generics.generic_bodies.body_helpers.{ generic_type_argument }
 import super.super.resolution.intrinsics.unshadowed_core;
 import super.super.generics.obligations.require_product_argument_bounds;
 import super.type_resolution.copy_payload_copyable_resolved;

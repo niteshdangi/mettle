@@ -10,9 +10,9 @@ import super.super.types.type_resolution.copy_payload_from_pointee;
 import super.super.types.nominal_types.{ annotation_nominal, atomic_scalar, product_pointee };
 import super.super.types.layout_queries.{ field_layout, optional_payload_layout, outcome_layout };
 import super.super.declaration.declaration_syntax.generic_parameter;
-import super.super.generics.generic_bodies.{ generic_type_argument, require_call_safety };
+import super.super.generics.generic_bodies.body_helpers.{ generic_type_argument, require_call_safety }
 import super.name_lookup.{ declared_module, function_target, imported_module, module_target, shadows_library };
-import super.super.generics.specialization.generic_call_argument;
+import super.super.generics.specialization.call_arguments.{ generic_call_argument }
 import super.super.checking.places.{ cell_payload, checked_fact, checked_place, field_value_base, indexed_loan_base, loan_place, ungroup };
 import super.super.checking.loans.LoanMode;
 import super.super.checking.body_checking.{ check_body, expression };

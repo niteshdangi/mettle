@@ -3,7 +3,7 @@ import alloc.vec.{ List, with_capacity }
 import nylon_foundation.Span
 import nylon_types.{ CopyPayload, DataType, Pointee, PointerAccess, ProductId, SliceBacking, SliceElement }
 import super.{ Edge, Function, InvalidIr, InvokeTarget, Operation, Program, Terminator, Violation, enumeration, is_owned, nominal_product }
-import super.verification.{ lookup, verify_outcome }
+import super.verification.operands.{ lookup, verify_outcome }
 
 fn initialized(read state: List<u8>, root: usize, span: Span): Unit throws InvalidIr {
     if state[root] != 1u8 { throw InvalidIr(Violation.Ownership, span) }

@@ -7,7 +7,7 @@ import nylon_types.{ CopyPayload, DataType, FieldType, Pointee, PointerAccess, P
 import nylon_frontend as frontend
 import super.{ Builder, LoweringError, Value, emit_zero_value, owns_value, store_builtin_scalar, unwrap_byte_list_chain }
 import super.patterns.{ field_data_type }
-import super.places.cell_like
+import super.places.{ cell_like }
 
 fn is_known_empty_optional<region r>(read builder: Builder<region r>, slot: usize): bool {
     let block = read builder.blocks[builder.current]

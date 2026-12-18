@@ -4,7 +4,7 @@ import nylon_frontend.CheckedModule
 import nylon_ir.{ ExtOp, Operation }
 import nylon_types.{ DataType, PointerAccess, Pointee, ProductId, Scalar, TypeStore }
 import super.{ Builder, LoweringError, Value, emit_zero_value, store_backing_array }
-import super.patterns.field_data_type
+import super.patterns.{ field_data_type }
 
 pub parent fn is_union(read types: TypeStore, id: ProductId): bool {
     if let present(tid) = types.product_id_type(id), types.is_product(tid) { types.product(tid).layout.union_type } else { false }
