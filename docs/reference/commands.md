@@ -32,6 +32,52 @@ A diagnostic such as `error[parse]` identifies a category. Read its primary sour
 
 See [packages](packages.md), [test selection](testing.md) and [debugging](editor.md).
 
+## Structural lints
+
+Run `nylon lint .` from a package directory or supply a single source file.
+Each rule reports the measured value and the threshold it exceeded. A denied
+finding gives the command a failing exit status.
+
+| Rule | Warn above | Deny above |
+| --- | ---: | ---: |
+| `file-length` | 500 lines | 800 lines |
+| `function-length` | 50 lines | 100 lines |
+| `nesting-depth` | 4 levels | 5 levels |
+| `parameter-count` | 6 parameters | 8 parameters |
+| `cyclomatic-complexity` | 15 | 25 |
+
+A 50-line function passes the length check, a 51-line function warns and a
+101-line function fails. Physical lines include blank lines and comments within
+the measured span. A final newline ends the last line. The file count uses the
+original source before macro expansion.
+
+Functions, methods, constructors, destructors and closures are measured
+independently. A closure occupies lines in the enclosing function, but its
+branches and parameters count only toward the closure. Count explicit
+parameters, excluding generic parameters and implicit receivers.
+
+- Nesting increases inside `if`, `match`, loops and `let else`. An `else if`
+  continues the chain at the same depth. Plain blocks add no level.
+- Complexity starts at one. Add one per `if`, loop, `let else`, match guard,
+  `&&`, `||` and `??`. Add one for each match arm or comma-separated
+  condition after the first. For example, a function containing only
+  `if a && b { 1 } else { 0 }` scores three.
+
+### Adjust severity
+
+```sh
+nylon lint . --deny function-length
+nylon lint . --warn file-length --format json
+nylon lint . --allow warnings --deny nesting-depth
+```
+
+An explicit level replaces the default severity above the warning threshold.
+For example, `--warn file-length` also downgrades files over 800 lines.
+A rule-specific option takes precedence over the group selector `warnings`.
+A declaration attribute such as `@allow(parameter_count)` takes precedence
+over command-line settings for that declaration. Set file length policy on
+the command line.
+
 ## Isolate a failure
 
 From a package containing `src/main.ny`, use a fresh output name and stop at the first command that fails. These commands assume a Bash shell.

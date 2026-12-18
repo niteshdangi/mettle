@@ -4,13 +4,14 @@ import nylon_foundation.Span
 import nylon_syntax.{ Kind, NodeId, NodeKind, Parsed }
 
 pub copy enum LintRule {
-    UnusedBinding, UnusedMutability, UnusedImport, UnreachableCode, UnusedOutcome, ImplicitArgumentAccess
+    UnusedBinding, UnusedMutability, UnusedImport, UnreachableCode, UnusedOutcome, ImplicitArgumentAccess,
+    FileLength, FunctionLength, NestingDepth, ParameterCount, CyclomaticComplexity
 }
 pub copy enum LintLevel { Allow, Warn, Deny }
 pub copy type LintOverride { pub rule: LintRule?; pub level: LintLevel }
 pub copy enum LintKind {
     UnusedBinding, UnusedMutability, UnusedImport, UnusedGlob, UnreachableCode,
-    UnusedOutcome, ImplicitExclusive, ImplicitConsume
+    UnusedOutcome, ImplicitExclusive, ImplicitConsume, Structural(LintRule, bool)
 }
 pub type LintFact {
     pub kind: LintKind
@@ -72,6 +73,14 @@ pub fn lint_block(read statements: [LintStatement], unreachable_level: LintLevel
 }
 
 extend LintRule {
+    pub fn structural(): bool {
+        match self {
+            LintRule.FileLength | LintRule.FunctionLength | LintRule.NestingDepth |
+            LintRule.ParameterCount | LintRule.CyclomaticComplexity => true,
+            _ => false
+        }
+    }
+
     pub fn name(): read Text from static {
         match self {
             LintRule.UnusedBinding => "unused-binding",
@@ -79,14 +88,21 @@ extend LintRule {
             LintRule.UnusedImport => "unused-import",
             LintRule.UnreachableCode => "unreachable-code",
             LintRule.UnusedOutcome => "unused-outcome",
-            LintRule.ImplicitArgumentAccess => "implicit-argument-access"
+            LintRule.ImplicitArgumentAccess => "implicit-argument-access",
+            LintRule.FileLength => "file-length",
+            LintRule.FunctionLength => "function-length",
+            LintRule.NestingDepth => "nesting-depth",
+            LintRule.ParameterCount => "parameter-count",
+            LintRule.CyclomaticComplexity => "cyclomatic-complexity"
         }
     }
 }
 
 pub fn lint_rule(read name: [u8]): LintRule? {
     for rule in [LintRule.UnusedBinding, LintRule.UnusedMutability, LintRule.UnusedImport,
-        LintRule.UnreachableCode, LintRule.UnusedOutcome, LintRule.ImplicitArgumentAccess] {
+        LintRule.UnreachableCode, LintRule.UnusedOutcome, LintRule.ImplicitArgumentAccess,
+        LintRule.FileLength, LintRule.FunctionLength, LintRule.NestingDepth, LintRule.ParameterCount,
+        LintRule.CyclomaticComplexity] {
         if rule.name().as_bytes() == name { return present(rule) }
     }
     none
@@ -135,7 +151,8 @@ extend LintKind {
             LintKind.UnusedImport | LintKind.UnusedGlob => LintRule.UnusedImport,
             LintKind.UnreachableCode => LintRule.UnreachableCode,
             LintKind.UnusedOutcome => LintRule.UnusedOutcome,
-            LintKind.ImplicitExclusive | LintKind.ImplicitConsume => LintRule.ImplicitArgumentAccess
+            LintKind.ImplicitExclusive | LintKind.ImplicitConsume => LintRule.ImplicitArgumentAccess,
+            LintKind.Structural(rule, _) => rule
         }
     }
 }
@@ -149,7 +166,8 @@ fn message(read fact: LintFact): List<u8> {
         LintKind.UnreachableCode => ("unreachable code: the previous statement never completes", ""),
         LintKind.UnusedOutcome => ("the Outcome of this expression is ignored; handle it, propagate it with 'try' or discard it with 'let _ ='", ""),
         LintKind.ImplicitExclusive => ("this argument is implicitly borrowed exclusively", ""),
-        LintKind.ImplicitConsume => ("this argument is implicitly consumed", "")
+        LintKind.ImplicitConsume => ("this argument is implicitly consumed", ""),
+        LintKind.Structural(_, _) => ("", "")
     }
     var out = with_capacity<u8>(begin.as_bytes().len() + fact.name.len() + end.as_bytes().len())
     out.extend_from_slice(begin.as_bytes())
@@ -159,11 +177,11 @@ fn message(read fact: LintFact): List<u8> {
 }
 
 pub fn lint_findings(read facts: [LintFact], read levels: [LintOverride]): List<LintFinding> {
-    var overrides: [LintLevel?; 6] = [none; 6]
-    var default_level = LintLevel.Warn
+    var overrides: [LintLevel?; 11] = [none; 11]
+    var default_level: LintLevel? = none
     for setting in levels {
         if let present(rule) = setting.rule { overrides[rule as usize] = present(setting.level) }
-        else { default_level = setting.level }
+        else { default_level = present(setting.level) }
     }
     var selected = with_capacity<(u32, u32, usize)>(facts.len())
     for i in 0usize..facts.len() {
@@ -177,7 +195,9 @@ pub fn lint_findings(read facts: [LintFact], read levels: [LintOverride]): List<
         let rule = fact.kind.rule()
         let level = if let present(configured) = fact.local_level { configured }
             else if let present(setting) = overrides[rule as usize] { setting }
-            else { default_level }
+            else if let present(global_level) = default_level { global_level }
+            else if let LintKind.Structural(_, true) = fact.kind { LintLevel.Deny }
+            else { LintLevel.Warn }
         if let LintLevel.Allow = level { continue }
         result.push(LintFinding(rule, fact.span, message(fact), level))
     }

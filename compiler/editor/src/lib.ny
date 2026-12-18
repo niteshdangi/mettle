@@ -11,3 +11,4 @@ pub import protocol.{ LSP_HEADER_BYTES, LSP_MESSAGE_BYTES, LspFrame, LspFrameErr
     lsp_formatting, lsp_frame_extent, read_lsp_frame, uri_from_path }
 pub import server.{ LspDiagnostic, LspSession, LspUpdate, fs_path_from_uri, lsp_diagnostics, lsp_session }
 pub import symbols.{ Symbol, SymbolKind, document_symbols }
+pub import structure.{ lint_structure }

@@ -5,7 +5,7 @@ import std.{ env, fs, io, path }
 import std.ffi.os_str_from_text
 import std.io.Writer
 import std.macros.format
-import nylon_editor.{ LintBinding, LintFact, LintFinding, LintKind, LintLevel, LintOverride, LintRule, LintStatement, LintUse, lint_attribute_level, lint_block, lint_findings, lint_rule, lint_unused_bindings }
+import nylon_editor.{ LintBinding, LintFact, LintFinding, LintKind, LintLevel, LintOverride, LintRule, LintStatement, LintUse, lint_attribute_level, lint_block, lint_findings, lint_rule, lint_structure, lint_unused_bindings }
 import nylon_foundation.Span
 import nylon_packages.ResolveOptions
 import nylon_pipeline.{ SourceModule, check_modules, source_file }
@@ -530,6 +530,15 @@ fn lint_source_module(read loaded: PackageSources, index: usize, mut facts: List
     let tree = read source.syntax
     let present(root_id) = tree.root else { return }
     let root = node_at(tree, root_id)
+    // Apply size limits to the author's source, not generated macro bodies.
+    let expansion = read loaded.paths[index].expansion
+    if expansion.origins.is_empty() {
+        lint_structure(bytes, tree, mut facts)
+    } else {
+        let original = expansion.bytes.as_slice()
+        let parsed = nylon_syntax.parse(original, index as u32)
+        lint_structure(original, parsed, mut facts)
+    }
     var imports = List<ImportCandidate>()
     var functions = List<NodeId>()
     var non_import_ranges = List<(u32, u32)>()
@@ -585,7 +594,7 @@ fn report_findings(read loaded: PackageSources, read findings: List<LintFinding>
                 failure(_) => mod_path.source.as_path()
             }
             let starts = line_starts(bytes)
-            if origins.is_empty() {
+            if origins.is_empty() || finding.rule.structural() {
                 let level_label = if is_deny { "error" } else { "warning" }
                 try super.write_source_issue(mut out_stderr, display, bytes, starts,
                     finding.span.begin as usize, rule_name, msg.as_text(), level_label)
