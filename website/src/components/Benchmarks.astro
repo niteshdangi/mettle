@@ -155,7 +155,7 @@ const Heading = detailed ? "h1" : "h3";
     }
     select.onchange = () => {
         display();
-        if (root.hasAttribute("data-detailed")) {
+        if (root.getAttribute("data-detailed") === "true") {
             const next = new URL(location.href);
             next.searchParams.set("workload", select.value);
             history.replaceState(null, "", next);
