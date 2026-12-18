@@ -253,7 +253,7 @@ copy enum Work {
     CallWithArrays(NodeId, bool), StackSlice(NodeId, NodeId), FormatRecipe(NodeId), ByteArrayView(u32, bool, ProductId?, Span),
     ByteSliceReborrow(u32, usize, bool, ProductId?, Span),
     PointerMethod(NodeId), PtrIntrinsic(NodeId), ListIndex(ProductId, NodeId, NodeId, bool, Span), ToVec(FunctionId, NodeId, Span), IntegerMethod(IntegerMethod, Span), IntegerBigEndianBytes(Span),
-    SelectIf(NodeId), SelectIfOptional(NodeId, usize?), SelectOptionalOr(NodeId, Span), SelectMatch(NodeId), EnterReadArm(usize, usize), TestPattern(NodeId), SelectShort(NodeId, bool), SelectChain(NodeId, u32),
+    SelectIf(NodeId), SelectIfOptional(NodeId, usize?), SelectOptionalOr(NodeId, Span), OptionalMember(nylon_types.ProductId, usize, Span), SelectMatch(NodeId), EnterReadArm(usize, usize), TestPattern(NodeId), SelectShort(NodeId, bool), SelectChain(NodeId, u32),
     IfClause(NodeId, NodeId, u32, u32, usize, usize?, usize), IfGuard(NodeId, NodeId, u32, u32, usize, usize?, usize),
     GuardBranch(NodeId, usize, usize?, usize, Span, usize, usize?, (nylon_types.EnumId, usize, usize, NodeId, u32)?),
     LoopBody(NodeId, NodeId?), LoopEnd(Span), Transfer(NodeId),
@@ -2115,6 +2115,31 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
             },
             Work.SelectIfOptional(id, binding_index) => {
                 try lower_if_optional(mut builder, source, parsed, expressions, checked, id, binding_index)
+            },
+            Work.OptionalMember(owner, member, at) => {
+                let input = try builder.pop_value(at)
+                let present(payload) = builder.types.optional_payload_of(input.value_type) else { throw LoweringError.Inconsistent(at) }
+                let field_dt = try field_data_type(mut builder.types, checked[owner.module_index].products[owner.index].fields[member].field_type, at)
+                let present(carried) = builder.types.copy_payload(field_dt) else { throw LoweringError.Inconsistent(at) }
+                let result_ty = builder.types.optional_data(carried)
+                let joined = builder.continuation(present(result_ty), at)
+                let matched = builder.continuation(present(builder.types.copy_value_type(payload)), at)
+                let missed = builder.continuation(none, at)
+                let taken = builder.edge(matched)
+                let skipped = builder.edge(missed)
+                builder.close(Terminator.SwitchOptional(payload, input.slot, take taken, take skipped))
+                builder.enter(matched)
+                let inner = try builder.pop_value(at)
+                builder.emit_value(Operation.LoadField(owner, member, inner.slot), field_dt, at)
+                let field = try builder.pop_value(at)
+                builder.emit_value(Operation.ConstructOptional(carried, present(field.slot)), result_ty, at)
+                let yes = builder.edge(joined)
+                builder.close(Terminator.Jump(take yes))
+                builder.enter(missed)
+                builder.emit_value(Operation.ConstructOptional(carried, none), result_ty, at)
+                let no = builder.edge(joined)
+                builder.close(Terminator.Jump(take no))
+                builder.enter(joined)
             },
             Work.SelectOptionalOr(default_id, at) => {
                 let input = try builder.pop_value(at)

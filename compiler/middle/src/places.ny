@@ -306,6 +306,10 @@ pub parent fn storage_place<region r>(mut builder: Builder<region r>, read sourc
                 break try builder.pop_value(item.span)
             },
             _ => {
+                // A call scheduled ahead of the store leaves the place it yields on the value stack.
+                if item.kind.is(NodeKind.Call) {
+                    break try builder.pop_value(item.span)
+                }
                 if item.kind.is(NodeKind.Index) {
                     let base_id = child(parsed, item, 0usize)
                     let idx_id = child(parsed, item, 1usize)

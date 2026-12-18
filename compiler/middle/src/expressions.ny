@@ -359,6 +359,11 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
         builder.work.push(Work.Evaluate(operand))
         return
     }
+    if let present(Binding.OptionalMember(operand, owner, member)) = fact.binding {
+        builder.work.push(Work.OptionalMember(owner, member, span))
+        builder.work.push(Work.Evaluate(operand))
+        return
+    }
     if let present(Binding.OptionalOr(operand, default_id)) = fact.binding {
         builder.work.push(Work.SelectOptionalOr(default_id, span))
         builder.work.push(Work.Evaluate(operand))
@@ -1623,6 +1628,16 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                 }
             }
             builder.work.push(Work.Evaluate(child(parsed, item, 1)))
+            // `call().field = value`: the call yields the place the store projects from, and runs first.
+            if let present(Binding.LoadField(_, _) | Binding.ProjectPlace(_, _) | Binding.Project(_, _)) = fact.binding {
+                var root = child(parsed, item, 0usize)
+                loop {
+                    let node = parsed.nodes[root.index as usize]
+                    if node.kind.is(NodeKind.Group) || node.kind.is(NodeKind.Field) { root = child(parsed, node, 0usize); continue }
+                    break
+                }
+                if parsed.nodes[root.index as usize].kind.is(NodeKind.Call) { builder.work.push(Work.Evaluate(root)) }
+            }
         },
         NodeKind.Return => {
             builder.work.push(Work.Return(span))

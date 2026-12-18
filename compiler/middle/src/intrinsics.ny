@@ -143,12 +143,12 @@ pub parent fn schedule_ptr_intrinsic<region r>(mut builder: Builder<region r>, r
         builder.work.push(Work.PtrIntrinsic(id))
         return true
     }
-    if k == 15u8 && (flags == 7u8 || flags == 8u8 || flags == 9u8) {
+    if k == 15u8 && (flags == 7u8 || flags == 8u8 || flags == 9u8 || flags == 10u8) {
         builder.work.push(Work.PtrIntrinsic(id))
         // The stored value is evaluated before the receiver, so a use of the cell inside the
         // value (`c.set(c.get() + 2)`) completes before the receiver is read.
         builder.work.push(Work.Evaluate(a))
-        if flags == 8u8 || flags == 9u8 { builder.work.push(Work.Evaluate(b)) }
+        if flags == 8u8 || flags == 9u8 || flags == 10u8 { builder.work.push(Work.Evaluate(b)) }
         return true
     }
     if k == 15u8 && flags == 6u8 {
@@ -175,8 +175,10 @@ pub parent fn schedule_ptr_intrinsic<region r>(mut builder: Builder<region r>, r
     }
     if k == 55u8 {
         builder.work.push(Work.PtrIntrinsic(id))
-        if flags == 0u8 {
+        if flags == 0u8 || flags == 16u8 {
             builder.work.push(Work.Evaluate(b))
+        } else if flags == 17u8 {
+            // `as_ptr()` reads only the atomic's address.
         } else if (flags >= 1u8 && flags <= 4u8) || flags >= 10u8 {
             builder.work.push(Work.Evaluate(c))
             builder.work.push(Work.Evaluate(b))
@@ -259,7 +261,7 @@ pub parent fn schedule_ptr_intrinsic<region r>(mut builder: Builder<region r>, r
         builder.work.push(Work.Evaluate(a))
     } else if k == 33u8 && flags == 2u8 {
         builder.work.push(Work.Evaluate(b))
-    } else if k == 4u8 || k == 6u8 || k == 8u8 || (k >= 9u8 && k <= 14u8) || k == 16u8 || k == 23u8 || k == 24u8 || k == 30u8 || k == 33u8 || k == 34u8 || k == 37u8 || k == 38u8 || k == 40u8 || (k == 44u8 && b.index != 0u32) {
+    } else if k == 4u8 || k == 56u8 || k == 6u8 || k == 8u8 || (k >= 9u8 && k <= 14u8) || k == 16u8 || k == 23u8 || k == 24u8 || k == 30u8 || k == 33u8 || k == 34u8 || k == 37u8 || k == 38u8 || k == 40u8 || (k == 44u8 && b.index != 0u32) {
         builder.work.push(Work.Evaluate(b))
         builder.work.push(Work.Evaluate(a))
     } else {
@@ -5121,6 +5123,12 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
         builder.emit_value(Operation.Ext(ExtOp.make(0u8, builder.types.thin_pointer(pointer), operand.slot)), builder.types.thin_pointer(pointer), span)
         return
     }
+    if k == 91u8 {
+        // `assert_unchecked(condition)` only promises the optimizer something.
+        let _ = try builder.pop_value(span)
+        builder.emit(Operation.Unit, Scalar.Unit, span)
+        return
+    }
     if k == 90u8 {
         let operand = try builder.pop_value(span)
         var enumeration = builder.types.enumeration_of(operand.value_type)
@@ -5228,6 +5236,40 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
         }
         return
     }
+    if k == 56u8 {
+        // Pointer distance: the address difference, divided by the element size for the element forms.
+        let origin = try builder.pop_value(span)
+        let base = try builder.pop_value(span)
+        let usize_ty = DataType.from_scalar(Scalar.Usize)
+        builder.emit(Operation.Ext(ExtOp.make(1u8, usize_ty, base.slot)), Scalar.Usize, span)
+        let end_address = try builder.pop_value(span)
+        builder.emit(Operation.Ext(ExtOp.make(1u8, usize_ty, origin.slot)), Scalar.Usize, span)
+        let start_address = try builder.pop_value(span)
+        builder.emit(Operation.WrappingSub(Scalar.Usize, end_address.slot, start_address.slot), Scalar.Usize, span)
+        var distance = try builder.pop_value(span)
+        let unsigned = (flags & 2u8) != 0u8
+        let result_scalar = if unsigned { Scalar.Usize } else { Scalar.Isize }
+        if !unsigned {
+            builder.emit(Operation.Cast(Scalar.Usize, Scalar.Isize, distance.slot), Scalar.Isize, span)
+            distance = try builder.pop_value(span)
+        }
+        if (flags & 1u8) == 0u8 {
+            let present(pointer) = builder.types.pointer_of(base.value_type) else { throw LoweringError.Inconsistent(span) }
+            let element = pointer.pointee
+            let element_ty = builder.types.pointee_value_type(element)
+            let present(layout) = nylon_types.store.layout.object_layout(builder.types, element_ty.id()) else {
+                throw LoweringError.Unsupported(span)
+            }
+            if layout.size > 1u64 {
+                builder.emit(Operation.Integer(result_scalar, layout.size as u128), result_scalar, span)
+                let size = try builder.pop_value(span)
+                builder.emit(Operation.Arithmetic(Arithmetic.Divide, result_scalar, distance.slot, size.slot), result_scalar, span)
+                distance = try builder.pop_value(span)
+            }
+        }
+        builder.values.push(distance)
+        return
+    }
     if k == 4u8 {
         let offset = try builder.pop_value(span)
         let base = try builder.pop_value(span)
@@ -5331,9 +5373,9 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
         return
     }
     if k == 15u8 {
-        if flags == 7u8 || flags == 8u8 || flags == 9u8 {
+        if flags == 7u8 || flags == 8u8 || flags == 9u8 || flags == 10u8 {
             let recv = try builder.pop_value(span)
-            let new_val = if flags == 8u8 || flags == 9u8 { present(try builder.pop_value(span)) } else { none }
+            let new_val = if flags == 8u8 || flags == 9u8 || flags == 10u8 { present(try builder.pop_value(span)) } else { none }
             var place = try builder.read_value(recv, span, flags != 7u8)
             let present(cell_prod) = builder.types.product_or_place(place.value_type) else {
                 throw LoweringError.Inconsistent(span)
@@ -5349,7 +5391,8 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
                 builder.emit_value(Operation.LoadField(cell_prod, 0usize, place.slot), val_ty, span)
             } else {
                 var old_val: Value? = none
-                if flags == 9u8 || owns_value(checked, builder.types, val_ty) {
+                // An uninitialized payload has no old value to read or drop.
+                if flags != 10u8 && (flags == 9u8 || owns_value(checked, builder.types, val_ty)) {
                     builder.emit_value(Operation.LoadField(cell_prod, 0usize, place.slot), val_ty, span)
                     if owns_value(checked, builder.types, val_ty) { try builder.protect(val_ty, span) }
                     old_val = present(try builder.pop_value(span))
@@ -5364,7 +5407,11 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
                     builder.emit(Operation.Ext(ExtOp(17u8, 0u8, 1u8, Scalar.Unit,
                         cell_prod.module_index, cell_prod.index, place.slot, raw_new.slot, 0usize)), Scalar.Unit, span)
                 }
-                if flags == 9u8 {
+                if flags == 10u8 {
+                    let _ = try builder.pop_value(span)
+                    let present(payload_place) = builder.types.as_place(val_ty) else { throw LoweringError.Inconsistent(span) }
+                    builder.emit_value(Operation.ProjectStorage(cell_prod, 0usize, place.slot), payload_place, span)
+                } else if flags == 9u8 {
                     let _ = try builder.pop_value(span)
                     builder.values.push(old_val.or_panic())
                 } else if let present(dead) = old_val {
@@ -6998,6 +7045,30 @@ pub parent fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read
             }
             let present(sc) = fact.scalar else { throw LoweringError.Inconsistent(span) }
             builder.emit(Operation.AtomicLoad(addr.slot, order.slot), sc, span)
+            return
+        }
+        // `fetch_not(order)` on a boolean atomic is `fetch_xor(true, order)`.
+        if flags == 16u8 {
+            let order = try builder.pop_value(span)
+            builder.emit(Operation.Boolean(true), Scalar.Bool, span)
+            let val = try builder.pop_value(span)
+            let addr = if a_is_place {
+                try storage_place(mut builder, source, parsed, checked, expressions, signature, a, false)
+            } else {
+                try builder.pop_value(span)
+            }
+            builder.emit(Operation.Ext(ExtOp.make(55u8, DataType.from_scalar(Scalar.Bool), addr.slot, val.slot, order.slot, 12u8)), Scalar.Bool, span)
+            return
+        }
+        // `as_ptr()`: the atomic's storage address as a raw pointer to its value.
+        if flags == 17u8 {
+            let addr = if a_is_place {
+                try storage_place(mut builder, source, parsed, checked, expressions, signature, a, false)
+            } else {
+                try builder.pop_value(span)
+            }
+            let present(res_ty) = value_type(mut builder.types, fact) else { throw LoweringError.Inconsistent(span) }
+            builder.emit_value(Operation.Ext(ExtOp.make(0u8, res_ty, addr.slot)), res_ty, span)
             return
         }
         if (flags >= 1u8 && flags <= 4u8) || flags >= 10u8 {

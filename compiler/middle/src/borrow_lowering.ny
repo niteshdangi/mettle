@@ -928,6 +928,8 @@ type Context {
     literal_static: usize
     // Maps synthetic core.cell.{RefCell, Ref, RefMut} product TypeIds to structural AggregateKind types.
     cell_remap: Map<u32, TypeId>
+    // Signatures of async poll bodies; a call to one passes the pinned future and the context.
+    polls: Set<usize>
 }
 
 fn fact_type(mut types: nylon_types.TypeStore, read facts: BodyFacts, id: NodeId): TypeId? {
@@ -1005,7 +1007,15 @@ fn lower_place(mut state: Lowering, read source: SourceFile, read facts: BodyFac
     if item.kind.is(NodeKind.Index) && arity(item) == 2usize {
         return try index_place(mut state, source, facts, context, mut types, id)
     }
-    if item.kind.is(NodeKind.Field) && arity(item) == 2usize {
+    // `Shape.Dot`, `Type.CONSTANT`: a member the facts bind to a value names no place of this body.
+    let value_member = if item.kind.is(NodeKind.Field) {
+        match binding_of(facts, id) {
+            present(Binding.ConstructVariant(_) | Binding.EnumVariant(_) | Binding.Constant(_) | Binding.ConstantText(_, _) |
+                Binding.AtomicOrder(_) | Binding.TypeIdentity(_) | Binding.TypeName(_) | Binding.FunctionAddress(_) | Binding.Function(_)) => true,
+            _ => false
+        }
+    } else { false }
+    if item.kind.is(NodeKind.Field) && arity(item) == 2usize && !value_member {
         var place = try lower_place(mut state, source, facts, context, mut types, child(source.syntax, item, 0usize))
         let present(base) = state.place_type(types, place) else { throw Unsupported(item.span, 369u32) }
         var owner = base
@@ -1158,7 +1168,11 @@ fn index_place(mut state: Lowering, read source: SourceFile, read facts: BodyFac
             let value = try expression(mut state, source, facts, context, mut types, child(source.syntax, index, bound))
             { let copied0 = value; operands.push(copied0) }
         }
-        let present(found) = fact_type(mut types, facts, id) else { throw Unsupported(item.span, 472u32) }
+        // A range of an array or slice whose fact names a raw byte view (`mut bytes[..]` for a byte parameter)
+        // is the slice of the base's elements.
+        let found = if let present(f) = fact_type(mut types, facts, id) { f }
+            else if !element.is_unknown() { types.slice_type(element) }
+            else { throw Unsupported(item.span, 472u32) }
         view = if types.is_view(found) {
             if exclusive && (if let ParameterMode.Mut = types.view(found).mode { false } else { true }) {
                 types.view_type(types.view(found).payload, ParameterMode.Mut, types.view(found).lifetime)
@@ -1255,6 +1269,20 @@ fn pointer_branch(mut state: Lowering, read place: Place, ty: TypeId, yes: usize
     state.terminate(BorrowExit.Branch, present(value), yes, no, span)
 }
 
+// The scalar a primitive type annotation spells.
+fn primitive_annotation(read spelling: [u8]): nylon_types.Scalar? {
+    let scalar = if read spelling == b"i8" { nylon_types.Scalar.I8 } else if read spelling == b"i16" { nylon_types.Scalar.I16 }
+        else if read spelling == b"i32" { nylon_types.Scalar.I32 } else if read spelling == b"i64" { nylon_types.Scalar.I64 }
+        else if read spelling == b"i128" { nylon_types.Scalar.I128 } else if read spelling == b"isize" { nylon_types.Scalar.Isize }
+        else if read spelling == b"u8" { nylon_types.Scalar.U8 } else if read spelling == b"u16" { nylon_types.Scalar.U16 }
+        else if read spelling == b"u32" { nylon_types.Scalar.U32 } else if read spelling == b"u64" { nylon_types.Scalar.U64 }
+        else if read spelling == b"u128" { nylon_types.Scalar.U128 } else if read spelling == b"usize" { nylon_types.Scalar.Usize }
+        else if read spelling == b"bool" { nylon_types.Scalar.Bool } else if read spelling == b"char" { nylon_types.Scalar.Char }
+        else if read spelling == b"f32" { nylon_types.Scalar.F32 } else if read spelling == b"f64" { nylon_types.Scalar.F64 }
+        else { return none }
+    present(scalar)
+}
+
 // The sub-patterns of a variant, tuple or product pattern and the places they match.
 fn operand_places(read source: SourceFile, read types: nylon_types.TypeStore, id: NodeId, ty: TypeId, read place: Place, mut parts: List<NodeId>, mut paths: List<Place>): Unit throws Unsupported {
     let item = node(source, id)
@@ -1336,7 +1364,22 @@ fn operand_places(read source: SourceFile, read types: nylon_types.TypeStore, id
         if !field.kind.is(NodeKind.PatternField) { continue }
         let name_id = child(source.syntax, field, 0usize)
         let name = text(source, node(source, name_id).span)
-        let present(position) = field_index(types, ty, name) else { throw Unsupported(field.span, 620u32) }
+        // `Shape.Heap { w, h }` on an enumeration: the fields belong to the named variant.
+        var position_found: usize? = field_index(types, ty, name)
+        if position_found.is_none() && types.is_product(ty) && !types.product(ty).variants.is_empty() {
+            let (variant_name, _) = pattern_parts(source, id)
+            if let present(variant) = variant_index(types, ty, variant_name) {
+                let vfields = read types.product(ty).variants[variant].fields
+                for vi in 0usize..vfields.len() {
+                    let fidx = vfields[vi] as usize
+                    if fidx < types.product(ty).fields.len() && types.product(ty).fields[fidx].name.as_slice() == name.as_slice() {
+                        position_found = present(fidx)
+                        break
+                    }
+                }
+            }
+        }
+        let present(position) = position_found else { throw Unsupported(field.span, 620u32) }
         var inner = place.duplicate()
         inner.project(Projection.field(position as u32))
         let target = if arity(field) > 1usize { child(source.syntax, field, 1usize) } else { name_id }
@@ -1721,6 +1764,10 @@ fn repeat(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, r
     state.enter(header)
     let _ = state.open_scope()
     let visible = state.names.len()
+    // The loop's targets are in place before its condition: a labeled `continue` or `break` may
+    // sit inside the condition block (`label l: while { ... continue label l ... } { }`).
+    let depth = state.scopes.len() - 1usize
+    state.loops.push(LoopTargets(header, done, depth, take name, List<BorrowValue>(), List<usize>()))
     if conditional {
         let failed = state.block()
         try condition_chain(mut state, source, facts, context, mut types, child(source.syntax, item, offset), body, failed)
@@ -1730,8 +1777,6 @@ fn repeat(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, r
         state.jump(done, item.span)
     } else { state.jump(body, item.span) }
     state.enter(body)
-    let depth = state.scopes.len() - 1usize
-    state.loops.push(LoopTargets(header, done, depth, take name, List<BorrowValue>(), List<usize>()))
     let _ = try expression(mut state, source, facts, context, mut types, child(source.syntax, item, offset + (if conditional { 1usize } else { 0usize })))
     state.close_scope(types, item.span)
     while state.names.len() > visible { let _ = state.names.pop() }
@@ -2452,6 +2497,13 @@ fn closure(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, 
                 let wanted = text(source, node(source, child(source.syntax, parameter, 0usize)).span)
                 typed = name_use_type(source, facts, mut types, body_id, wanted.as_slice(), 0u32)
             }
+            // A primitive annotation (`fn(read value: i32)`) names its type directly.
+            if typed.is_none() && arity(parameter) >= 2usize {
+                let annotation = node(source, child(source.syntax, parameter, arity(parameter) - 1usize))
+                if annotation.kind.is(NodeKind.TypeName), let present(scalar) = primitive_annotation(text(source, annotation.span).as_slice()) {
+                    typed = present(type_id(DataType.from_scalar(scalar)))
+                }
+            }
             if typed.is_none() && std.env.var_os(std.ffi.os_str_from_text("NYLON_LOWERING_NOTES")).is_present() {
                 let has_fact = facts.expression(parameter_id).is_present()
                 let closure_typed = fact_type(mut types, facts, id).is_present()
@@ -2838,6 +2890,11 @@ fn call(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, rea
             let value = try expression(mut state, source, facts, context, mut types, operand)
             return try unwrap_or(mut state, source, facts, context, mut types, value, fallback, item.span)
         },
+        Binding.OptionalMember(operand, _, _) => {
+            // The payload is a Copy product, so the member carries no view of the operand.
+            let _ = try expression(mut state, source, facts, context, mut types, operand)
+            return try literal(mut state, facts, mut types, id, item.span)
+        },
         Binding.OptionalCheck(operand, _) | Binding.OptionalClone(operand, _) | Binding.OutcomeCheck(operand, _) => {
             let place = try lower_place(mut state, source, facts, context, mut types, operand)
             if let present(pty) = state.place_type(types, place) {
@@ -2950,7 +3007,8 @@ fn call(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, rea
         // one argument fewer than the parameters still marks a method call.
         let receiver_by_count = context.signatures[index].has_receiver && !context.signatures[index].variadic &&
             arguments.len() + 1usize == context.signatures[index].parameters.len()
-        method = callee_node.kind.is(NodeKind.Field) && (is_value_receiver || (context.signatures[index].has_receiver && (base_is_value || receiver_by_count)))
+        let polled = context.polls.contains(index)
+        method = callee_node.kind.is(NodeKind.Field) && (polled || is_value_receiver || (context.signatures[index].has_receiver && (base_is_value || receiver_by_count)))
         if method {
             if !callee_node.kind.is(NodeKind.Field) || arity(callee_node) != 2usize { throw Unsupported(item.span, 1782u32) }
             var with_receiver = List<NodeId>()
@@ -2983,7 +3041,7 @@ fn call(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, rea
             }
         } else { next += 1usize }
         if slot >= expects {
-            if variadic {
+            if variadic || context.polls.contains(index) {
                 let value = try expression(mut state, source, facts, context, mut types, value_id)
                 { let copied0 = value; extra_operands.push(copied0) }
                 continue
@@ -3035,6 +3093,8 @@ fn call(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, rea
         !types.contains_views(found, true) {
         result = found
     }
+    // A call of an async poll yields the `Poll` the facts type, not the body's own result.
+    if context.polls.contains(index), let present(found) = fact_type(mut types, facts, id), !found.is_unknown() { result = found }
     let value = state.emit(BorrowOp.Call, result, ValueAccess.Owned, take operands, none, item.span)
     if state.live {
         let at = state.last()
@@ -3631,6 +3691,13 @@ fn dispatch(mut state: Lowering, read source: SourceFile, read facts: BodyFacts,
             if let present(ty) = fact_type(mut types, facts, id) {
                 return state.emit(BorrowOp.Constant, ty, ValueAccess.Owned, List<BorrowValue>(), none, item.span)
             }
+            // A generic function named with explicit arguments (`render<region r>`) is a constant too.
+            if arity(item) > 0usize {
+                let base_kind = node(source, child(source.syntax, item, 0usize)).kind
+                if base_kind.is(NodeKind.Name) || base_kind.is(NodeKind.Field) {
+                    return state.emit(BorrowOp.Constant, TypeId.unknown(), ValueAccess.Owned, List<BorrowValue>(), none, item.span)
+                }
+            }
             throw Unsupported(item.span, 2290u32)
         },
         NodeKind.Name => {
@@ -3922,7 +3989,7 @@ pub fn lower_borrow_program_with_reused(read sources: List<SourceModule>, read c
             }
         }
     }
-    var context = Context(List<Signature>(), List<usize>(), List<List<Signature>>(), literal_static, take cell_remap)
+    var context = Context(List<Signature>(), List<usize>(), List<List<Signature>>(), literal_static, take cell_remap, Set<usize>())
     if !checked.is_empty() {
         for shape in 0usize..checked[0usize].erased_shapes.len() {
             var methods = List<Signature>()
@@ -3952,8 +4019,10 @@ pub fn lower_borrow_program_with_reused(read sources: List<SourceModule>, read c
             let source = source_file(sources, module_index)
             let sig = if let present(kind) = checked[module_index].async_functions.get(function) {
                 match kind {
-                    AsyncKind.Poll(_, _, body_error, body_params, body_result) =>
-                        async_poll_signature(source, signature, body_params, body_result, body_error, context.cell_remap, mut types),
+                    AsyncKind.Poll(_, _, body_error, body_params, body_result) => {
+                        let _ = context.polls.insert(context.signatures.len())
+                        async_poll_signature(source, signature, body_params, body_result, body_error, context.cell_remap, mut types)
+                    },
                     _ =>
                         declared_signature(source, signature, context.cell_remap, mut types)
                 }
