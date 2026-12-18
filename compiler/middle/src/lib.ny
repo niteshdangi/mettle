@@ -22,6 +22,7 @@ module control_flow;
 module places;
 module values;
 module borrow_lowering;
+module unions;
 
 import initialization.verify_initialization;
 import coercions.{ callee_param_names, coerce_call_arg, coerce_value_to };
@@ -34,6 +35,7 @@ import nylon_ir.borrow_effects.FunctionEffects;
 import nylon_ir.borrow_loans.{ check_program, check_program_with_summaries };
 import nylon_ir.borrow_check.LoanViolation;
 import values.{ lower_aggregate_work, lower_assignment, lower_binary, lower_call, lower_value_work };
+import unions.{ is_union, union_backing };
 import places.lower_place_work;
 import places.storage_place;
 import coroutine.{ AsyncState, CoroutinePlan, init_async_entry, lower_async_constructor, lower_await, plan_coroutine_product };
@@ -604,7 +606,8 @@ extend<region r> Builder<region r> {
             let output = try self.take_value(value, span)
             let payload_slot = if let present(err_ty) = body_error {
                 let present(ok_payload) = self.types.effect_payload(body_result) else { throw LoweringError.Inconsistent(span) }
-                let present(err_payload) = self.types.effect_payload(err_ty) else { throw LoweringError.Inconsistent(span) }
+                let err_payload = if err_ty.is_scalar(Scalar.Never) { EffectPayload.Value(CopyPayload.Scalar(Scalar.Unit)) }
+                    else if let present(payload) = self.types.effect_payload(err_ty) { payload } else { throw LoweringError.Inconsistent(span) }
                 let outcome = OutcomeType(ok_payload, err_payload)
                 let outcome_ty = self.types.outcome_data(outcome)
                 self.emit_value(Operation.ConstructOutcome(outcome, raised, output.slot), outcome_ty, span)
@@ -748,6 +751,7 @@ extend<region r> Builder<region r> {
 
     mut fn invoke(target: nylon_ir.InvokeTarget, take arguments: List<usize>, result: DataType?, error: DataType,
         span: Span, first_default: usize? = none, owned_result: bool = false, owned_error: bool = false): Unit throws LoweringError {
+        let error = if error.is_scalar(Scalar.Never) { DataType.from_scalar(Scalar.Unit) } else { error }
         let failed_owner = if owned_error { present(self.new_root(error)) } else { none }
         let succeeded = if result.is_present() { present(self.continuation(result, span, owned_result)) } else { none }
         let success_root = if let present(block) = succeeded, let present(value) = self.blocks[block].result_root { value.root } else { none }
@@ -1208,6 +1212,16 @@ fn emit_zero_value<region r>(mut builder: Builder<region r>, read checked: List<
         }
         try builder.pop_value(span)
     } else if let present(id) = builder.types.product_of(ty) {
+        if is_union(builder.types, id) {
+            let present(backing) = try union_backing(mut builder.types, checked, id, span) else { throw LoweringError.Inconsistent(span) }
+            if backing.is_scalar(Scalar.Unit) {
+                builder.emit_value(Operation.Construct(id, List<usize>()), ty, span)
+            } else {
+                let zero = try emit_zero_value(mut builder, checked, backing, span)
+                builder.emit_value(Operation.Construct(id, alloc.vec.from_array([zero.slot])), ty, span)
+            }
+            return try builder.pop_value(span)
+        }
         let fields = read checked[id.module_index].products[id.index].fields
         var args = with_capacity<usize>(fields.len())
         for field in fields.as_slice() {
@@ -1658,6 +1672,18 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
         Map<usize, (usize, usize)>(), Set<usize>(), 0x4000_0000usize, false,
         List<usize>(), take cell_products, none, none, DataType.from_scalar(Scalar.Unit), mut store)
     let _ = builder.add_block(List<DataType>(), span)
+    if let present(cursor) = expressions.variadic_cursor {
+        let cursor_type = builder.types.va_list_data()
+        let initial = try emit_zero_value(mut builder, checked, cursor_type, span)
+        builder.values.push(initial)
+        try builder.protect(cursor_type, span)
+        let cursor_root = try builder.pop_value(span)
+        let present(root) = cursor_root.root else { throw LoweringError.Inconsistent(span) }
+        let place = try builder.read_value(cursor_root, span, true)
+        builder.emit(Operation.Ext(ExtOp.make(50u8, DataType.from_scalar(Scalar.Unit), place.slot)), Scalar.Unit, span)
+        let _ = try builder.pop_value(span)
+        try builder.bind_raw(cursor, cursor_root, span, true)
+    }
     match take async_setup {
         present((plan, coro_id, poll_enum, body_error, body_params, body_result)) => {
             try init_async_entry(mut builder, expressions, signature, take plan, coro_id, poll_enum,
@@ -2117,26 +2143,98 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
                 try lower_if_optional(mut builder, source, parsed, expressions, checked, id, binding_index)
             },
             Work.OptionalMember(owner, member, at) => {
-                let input = try builder.pop_value(at)
-                let present(payload) = builder.types.optional_payload_of(input.value_type) else { throw LoweringError.Inconsistent(at) }
+                var input = try builder.pop_value(at)
                 let field_dt = try field_data_type(mut builder.types, checked[owner.module_index].products[owner.index].fields[member].field_type, at)
                 let present(carried) = builder.types.copy_payload(field_dt) else { throw LoweringError.Inconsistent(at) }
                 let result_ty = builder.types.optional_data(carried)
-                let joined = builder.continuation(present(result_ty), at)
-                let matched = builder.continuation(present(builder.types.copy_value_type(payload)), at)
+                let field_owned = owns_value(checked, builder.types, field_dt)
+                let result_owned = owns_value(checked, builder.types, result_ty)
+                let joined = builder.continuation(present(result_ty), at, result_owned)
                 let missed = builder.continuation(none, at)
-                let taken = builder.edge(matched)
-                let skipped = builder.edge(missed)
-                builder.close(Terminator.SwitchOptional(payload, input.slot, take taken, take skipped))
-                builder.enter(matched)
-                let inner = try builder.pop_value(at)
-                builder.emit_value(Operation.LoadField(owner, member, inner.slot), field_dt, at)
-                let field = try builder.pop_value(at)
+                var borrowed = false
+                var moved = false
+                var destination: usize? = none
+                loop {
+                    let present(payload) = builder.types.optional_payload_of(input.value_type) else { throw LoweringError.Inconsistent(at) }
+                    let nested = if let CopyPayload.Store(tid) = payload { builder.types.optional_payload(tid).is_present() } else { false }
+                    if field_owned && input.root.is_none() && owns_value(checked, builder.types, input.value_type) {
+                        let ty = input.value_type
+                        builder.values.push(input)
+                        try builder.protect(ty, at)
+                        input = try builder.pop_value(at)
+                    }
+                    let ty = builder.types.copy_value_type(payload)
+                    borrowed = !field_owned && !nested && input.root.is_present() && (if let CopyPayload.Product(p) = payload {
+                        owns_value(checked, builder.types, builder.types.product_data(p))
+                    } else { false })
+                    moved = field_owned && !nested && input.root.is_present() && (if let CopyPayload.Product(_) = payload { true } else { false })
+                    destination = if field_owned && input.root.is_present() { builder.new_root(ty).root } else { none }
+                    let matched = if destination.is_present() {
+                        builder.continuation(none, at)
+                    } else if borrowed, let CopyPayload.Product(p) = payload {
+                        let place = builder.types.place(Pointee.Product(p), PointerAccess.Read)
+                        builder.continuation(none, at, false, alloc.vec.from_array([place]))
+                    } else { builder.continuation(present(ty), at) }
+                    let taken = builder.edge(matched)
+                    let skipped = builder.edge(missed)
+                    if borrowed {
+                        try builder.borrow_owned_optional(input, at)
+                        input = try builder.pop_value(at)
+                        builder.close(Terminator.BranchOptionalCell(owner, input.slot, take taken, take skipped))
+                    } else if let present(source) = input.root, let present(dest) = destination {
+                        builder.close(Terminator.SwitchOwnedOptional(payload, source, dest, take taken, take skipped))
+                    } else {
+                        if input.root.is_present() { input = try builder.read_value(input, at, false) }
+                        builder.close(Terminator.SwitchOptional(payload, input.slot, take taken, take skipped))
+                    }
+                    if borrowed { builder.enter(matched, 1usize) } else { builder.enter(matched) }
+                    if !nested {
+                        if moved { break }
+                        input = try builder.pop_value(at)
+                        break
+                    }
+                    if let present(dest) = destination { input = Value(0usize, ty, present(dest)) }
+                    else { input = try builder.pop_value(at) }
+                }
+                var field = if moved {
+                    let present(root) = destination else { throw LoweringError.Inconsistent(at) }
+                    let parts = try patterns.split_owned_product(mut builder, checked, owner, root, at)
+                    for fi in 0usize..parts.len() {
+                        if fi != member { builder.drop_value(parts[fi], at) }
+                    }
+                    parts[member]
+                } else {
+                    if builder.types.product_of(input.value_type).is_present() {
+                        try builder.address(input, at)
+                        input = try builder.pop_value(at)
+                    } else if !borrowed && owns_value(checked, builder.types, input.value_type) {
+                        let ty = input.value_type
+                        builder.values.push(input)
+                        try builder.protect(ty, at)
+                        input = try builder.pop_value(at)
+                        input = try builder.read_value(input, at, false)
+                    }
+                    builder.emit_value(Operation.LoadField(owner, member, input.slot), field_dt, at)
+                    try builder.pop_value(at)
+                }
+                if field_owned { field = try builder.take_value(field, at) }
                 builder.emit_value(Operation.ConstructOptional(carried, present(field.slot)), result_ty, at)
+                if result_owned {
+                    let raw = try builder.pop_value(at)
+                    let present(result) = builder.blocks[joined].result_root else { throw LoweringError.Inconsistent(at) }
+                    let present(root) = result.root else { throw LoweringError.Inconsistent(at) }
+                    builder.blocks[builder.current].instructions.push(Instruction(Operation.InitOwned(root, raw.slot), at))
+                }
                 let yes = builder.edge(joined)
                 builder.close(Terminator.Jump(take yes))
                 builder.enter(missed)
                 builder.emit_value(Operation.ConstructOptional(carried, none), result_ty, at)
+                if result_owned {
+                    let raw = try builder.pop_value(at)
+                    let present(result) = builder.blocks[joined].result_root else { throw LoweringError.Inconsistent(at) }
+                    let present(root) = result.root else { throw LoweringError.Inconsistent(at) }
+                    builder.blocks[builder.current].instructions.push(Instruction(Operation.InitOwned(root, raw.slot), at))
+                }
                 let no = builder.edge(joined)
                 builder.close(Terminator.Jump(take no))
                 builder.enter(joined)
@@ -2402,8 +2500,14 @@ fn lower_function(read sources: List<SourceModule>, owner: usize, read expressio
         if !has_finish { effective_result_source = present(0usize) }
     }
     let symbol = if let present(name) = signature.c_symbol.as_view() { present(name.duplicate()) } else { none }
+    let error = private_error(signature.error)
     Function(take parameters, signature.result, take blocks, declaration, signature.inline_hint, signature.track_caller, signature.unsafe_call, take symbol,
-        signature.error, effective_result_source, take builder.owned)
+        error, effective_result_source, take builder.owned)
+}
+
+fn private_error(error: DataType?): DataType? {
+    // The unreachable failure arm still needs a representable private payload.
+    if let present(value) = error, value.is_scalar(Scalar.Never) { present(DataType.from_scalar(Scalar.Unit)) } else { error }
 }
 
 fn static_array_ids(read checked: List<CheckedModule>): Map<usize, usize> {
@@ -2716,7 +2820,7 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
                                 for parameter in signature.parameters.as_slice() { parameters.push(parameter) }
                                 functions.push(Function(take parameters, signature.result, List<Block>(),
                                     decl_span, signature.inline_hint, signature.track_caller, signature.unsafe_call,
-                                    none, signature.error, signature.result_source, List<nylon_ir.OwnedRoot>()))
+                                    none, private_error(signature.error), signature.result_source, List<nylon_ir.OwnedRoot>()))
                             }
                         }
                     },
@@ -2729,7 +2833,7 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
                             for parameter in signature.parameters.as_slice() { parameters.push(parameter) }
                             functions.push(Function(take parameters, signature.result, List<Block>(),
                                 decl_span, signature.inline_hint, signature.track_caller, signature.unsafe_call,
-                                none, signature.error, signature.result_source, List<nylon_ir.OwnedRoot>()))
+                                none, private_error(signature.error), signature.result_source, List<nylon_ir.OwnedRoot>()))
                             continue
                         }
                         let present(plan) = take coro_plans.remove(coro_id.index) else {
@@ -2750,7 +2854,7 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
                 for parameter in signature.parameters.as_slice() { parameters.push(parameter) }
                 functions.push(Function(take parameters, signature.result, List<Block>(),
                     decl_span, signature.inline_hint, signature.track_caller, signature.unsafe_call,
-                    none, signature.error, signature.result_source, List<nylon_ir.OwnedRoot>()))
+                    none, private_error(signature.error), signature.result_source, List<nylon_ir.OwnedRoot>()))
                 continue
             }
             // Keep going after a failed function so one run reports every one.
@@ -2762,7 +2866,7 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
                     if first_error.is_none() { first_error = present(error) }
                     functions.push(Function(List<DataType>(), signature.result, List<Block>(),
                         Span(0, 0, 0), signature.inline_hint, signature.track_caller, signature.unsafe_call,
-                        none, signature.error, signature.result_source, List<nylon_ir.OwnedRoot>()))
+                        none, private_error(signature.error), signature.result_source, List<nylon_ir.OwnedRoot>()))
                 }
             }
         }
@@ -2779,6 +2883,11 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
             }
             if product.generic_template {
                 products.push(none)
+                continue
+            }
+            if let present(backing) = try union_backing(mut store, checked, ProductId(index, product_idx), span) {
+                let fields = if backing.is_scalar(Scalar.Unit) { List<DataType>() } else { alloc.vec.from_array([backing]) }
+                products.push(present(Product(take fields, span, false, none, product.copyable, none)))
                 continue
             }
             let has_bt = if product.layout.is_none() && product.fields.len() == 1usize {
@@ -3007,7 +3116,7 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
         for signature in checked[0usize].callables.as_slice() {
             var parameters = with_capacity<DataType>(signature.parameters.len())
             for parameter in signature.parameters.as_slice() { parameters.push(parameter) }
-            callables.push(nylon_types.CallableSignature(take parameters, signature.result, signature.error, signature.outcome, signature.unsafe_call, signature.c_abi))
+            callables.push(nylon_types.CallableSignature(take parameters, signature.result, signature.error, signature.outcome, signature.unsafe_call, signature.c_abi, signature.c_unwind))
         }
     }
     if let present(error) = first_error { throw error }

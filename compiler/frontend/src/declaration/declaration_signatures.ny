@@ -1675,6 +1675,20 @@ internal fn resolve_signatures(mut store: nylon_types.TypeStore, read sources: L
                         } else {
                             DataType.Store(store.view_type(slice_tid, nylon_types.store.records.ParameterMode.Read))
                         }
+                    },
+                    InherentOwner.Optional(payload) => {
+                        // A member of `extend<T> T?`: the receiver is the optional itself, or a view of it.
+                        var components = List<nylon_types.TypeId>()
+                        components.push(payload)
+                        let optional = store.structural(nylon_types.store.records.AggregateKind.Optional, take components)
+                        if taking { DataType.Store(optional) }
+                        else if writable { DataType.Store(store.view_type(optional, nylon_types.store.records.ParameterMode.Mut)) }
+                        else { DataType.Store(store.view_type(optional, nylon_types.store.records.ParameterMode.Read)) }
+                    },
+                    InherentOwner.Outcome(outcome) => {
+                        if taking { DataType.Store(outcome) }
+                        else if writable { DataType.Store(store.view_type(outcome, nylon_types.store.records.ParameterMode.Mut)) }
+                        else { DataType.Store(store.view_type(outcome, nylon_types.store.records.ParameterMode.Read)) }
                     }
                 }
                 parameters.push(receiver_type)
@@ -2213,7 +2227,8 @@ internal fn resolve_signatures(mut store: nylon_types.TypeStore, read sources: L
                 let effect = node(parsed, id)
                 let resolved = try signature_type(store, sources, declarations, layouts, module_mounts, libraries, module_index,
                     effect, true, true, false, true)
-                if store.effect_payload(resolved).is_none() || (if let present((SliceElement.Byte, SliceBacking.Anonymous)) = store.tracked_slice_of(resolved) { true } else { false }) {
+                if !resolved.is_scalar(Scalar.Never) && (store.effect_payload(resolved).is_none() ||
+                    (if let present((SliceElement.Byte, SliceBacking.Anonymous)) = store.tracked_slice_of(resolved) { true } else { false })) {
                     throw unsupported(effect.span)
                 }
                 present(resolved)
@@ -2222,7 +2237,8 @@ internal fn resolve_signatures(mut store: nylon_types.TypeStore, read sources: L
             if header.asynchronous {
                 let output_ty = if let present(err) = error {
                     let present(ok) = store.effect_payload(result) else { throw unsupported(annotation.span) }
-                    let present(err_payload) = store.effect_payload(err) else { throw unsupported(annotation.span) }
+                    let err_payload = if err.is_scalar(Scalar.Never) { EffectPayload.Value(nylon_types.CopyPayload.Scalar(Scalar.Unit)) }
+                        else if let present(payload) = store.effect_payload(err) { payload } else { throw unsupported(annotation.span) }
                     store.outcome_data(OutcomeType(ok, err_payload))
                 } else { result }
                 let output_owned = if let present(p) = store.product_of(output_ty) {

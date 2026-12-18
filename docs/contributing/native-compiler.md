@@ -167,8 +167,9 @@ frame and bind the arguments for each invocation. Capture-free scalar closures
 can also use a matching thin function pointer signature. Capturing closures
 cannot coerce to thin pointers. Local closures can also be wrapped with `alloc.boxed.new`,
 and `List`/`Deque` support `retain`, `retain_mut`, and `List.resize_with` with
-capturing closures. General escaping environments, closure-valued
-generic fields and iterator adapter callbacks remain unsupported.
+capturing closures. Escaping closures use concrete environments for captured
+values, including generic return environments and closure-valued generic fields.
+Iterator adapter callbacks remain unsupported.
 Native checking supports same-module static scalar interface methods and
 read receiver methods on scalars and eligible Copy products with scalar inputs
 and results. Concrete scalar read methods can also borrow scalar arguments,
@@ -349,8 +350,8 @@ Guard acquisition and `from static` results are not supported by this path.
 
 Fixed-signature and variadic `extern "C"` definitions with supported scalar,
 C-layout aggregate, and pointer types, including `VaList` (`arg`, `copy`, `end`)
-and cursor liveness checks.
-types go through ordinary body checking, lowering and IR verification. The
+and cursor liveness checks, go through ordinary body checking, lowering and IR
+verification. The
 backend exports the C symbol and applies ABI extension attributes to narrow
 integers on definitions and calls. Library builds can emit LLVM IR or an
 object without synthesizing `main`.
@@ -422,7 +423,9 @@ across control-flow edges when necessary, and consumes it at the outer call.
 It cannot be copied across an edge, reused after consumption, or returned
 from the caller. The LLVM representation adds no runtime provenance field.
 Region products cannot enter ordinary product storage, effect payloads, or
-nominal array operands. General region signatures and methods remain unsupported.
+nominal array operands. Mixed type/region function signatures support region
+arguments and Copy type parameters returned from readonly inputs; general
+region-dependent result carriers and methods remain unsupported.
 
 The native IR represents whole owned products and enums with typed frame roots. The
 verifier checks that consuming parameters and constructed values have exactly
@@ -488,7 +491,7 @@ matching and C signatures remain unsupported.
 Native `char` has distinct type identity and four-byte storage. Verified
 constants must be Unicode scalars; casts to `char` accept only `u8`, and
 comparisons and integer casts out of `char` use unsigned code points. Native
-C signatures do not yet admit `char`.
+C signatures pass `char` as a 32-bit unsigned value; unchecked foreign values must be Unicode scalars.
 Ordinary native functions may borrow initialized integers, booleans, characters
 and eligible Copy products through `mut` parameters. Mutable locals and parameters lend
 their storage, including nested scalar and product fields; computed arguments
@@ -525,7 +528,8 @@ dereference requirements. An immediate match can capture a throwing method
 with a readonly byte-slice result. The match borrows the stable receiver
 through the selected arm, and the success binding is a readonly slice.
 Hosted entry and C ABI cannot expose typed failure.
-`throws Never` remains unsupported.
+`throws Never` uses an empty private failure payload: callers can propagate or
+capture it, but it is not a stored `Never` payload.
 Native typed-generic functions check `throw` against the abstract error
 annotation before specialization. Direct instantiations with supported
 parameter and payload types carry the exact instantiated error type into
@@ -533,12 +537,19 @@ parameter and payload types carry the exact instantiated error type into
 identity and passing mode, including byte-tail views. Explicit `take` consumes
 a named Outcome even when both payloads are Copy; CFG initialization checking
 rejects later reads of that local or value parameter.
-Native `T?` uses the same eligible Copy payloads but a distinct optional type
-and presence tag. `present` and `none` use an expected optional type. The
+Native `T?` uses a distinct optional type and presence tag. `present` and
+`none` use an expected optional type. The
 present edge of a verified optional switch supplies its payload; the absent
 edge does not. A `while let present(name)` binding is visible only in later
-condition clauses and the current iteration body. Nested optionals, implicit
-injection, optional places and general optional patterns remain unsupported.
+condition clauses and the current iteration body. Implicit injection,
+optional places and general optional patterns remain unsupported.
+`a ?? b` short-circuits and checks `b` against the payload type, including
+owned and nested optional payloads; an owned payload is moved from a named
+optional. `a?.member` yields an optional field of an optional product or
+read-product payload. It borrows Copy fields (including nested Copy optionals)
+and moves owned fields from an owned optional; it cannot move a field from a
+readonly payload. Nested optional bases skip absent inner or outer values;
+nested optional fields retain their own presence tag.
 Owned optional matches no longer require an artificial `take`: a read match
 borrows an eligible product payload, while an explicit `take` transfers it.
 Byte strings refer to immutable static storage and carry a separate byte count.
@@ -644,8 +655,11 @@ The IR verifier requires the intrinsic's nominal result to contain a static
 read byte slice followed by two `u64` fields.
 Native checking supports signed and unsigned 8-, 16-, 32-, 64-, and 128-bit
 integers and hosted 64-bit `isize` and `usize`. Both 128-bit types use LLVM
-`i128` for native values and direct calls; by-value 128-bit C imports are not
-supported.
+`i128` for native values and direct calls. Hosted Linux x86-64 also admits
+by-value `i128` and `u128` C parameters and results for imports, definitions,
+and nonvariadic C function pointers. They use the target's unextended `i128`
+ABI, corresponding to C `__int128` and `unsigned __int128`; no other native
+target is currently supported.
 Unsuffixed literals resolve against their integer constraints before falling
 back to `i32`. Checked literals and required constants retain all 128 bits;
 arithmetic and explicit integer casts preserve logical scalar types in IR,
@@ -767,8 +781,12 @@ require a declared region source when stored in a product field. Region-qualifie
 scalar and enumeration views (`read T from r`, `mut T from r`), `Never`, and
 standalone `Text` resolve in signatures and pointee positions, and unknown type
 names report `unresolved or inaccessible type '<name>'`. Trait objects
-(`any Interface`), `heap`/`shared`/`weak` owners, opaque `some Interface`
-returns, and C-variadic definitions remain unsupported.
+(`any Interface`) support borrowed dispatch; `heap`/`shared`/`weak` owner
+construction and basic methods are supported. Generic functions can return a
+concrete erased owner such as `heap any Interface` and dispatch through it.
+Opaque `some Interface` results infer a hidden scalar,
+product or enumeration type from the body, and every interface bound of
+`some A + B` must hold for it; other hidden types are not checked.
 Borrowing an optional slice element checks the index before computing its
 address and retains the slice's borrow origin. A raw byte-slice
 pointer carries an address and length, not a language loan or the restricted
@@ -792,8 +810,10 @@ expressions through another generic call. A scalar array parameter or result
 can use a const parameter as its length, and array arguments infer that length
 subject to the declared integer range. Generic symbolic indexing retains its
 runtime bounds check after instantiation. Const product parameters, arrays of
-generic or owned elements, general dependent defaults and arbitrary symbolic
-array-length expressions remain unsupported.
+generic or owned elements and arbitrary symbolic array-length expressions
+remain unsupported. Nominal type defaults can depend on earlier parameters
+through nested products and optional payloads, including nested optionals;
+general region-dependent defaults are not supported.
 Explicit generic calls to inherent static product methods use the same
 specialization path, after nominal owner and method visibility resolution.
 Members declared inside a product are distinct from its stored fields and can
@@ -817,8 +837,12 @@ instance retains the declaration's unsafe contract. `core.intrinsics.type_id<T>(
 keeps the supported resolved type symbolic in required constants and in CFG.
 Constant evaluation compares identity tokens only for equality; native LLVM lowering takes the address of one
 non-mergeable symbol per identity in the linked program. Nominal identity does
-not depend on layout. Ordinary function calls and product-valued declarations
-are not yet supported in required constants.
+not depend on layout. Calls to `const fn` are evaluated in required constants; ordinary function
+calls are rejected by design. Required product-valued declarations support
+checked constructors and field projections, including named fields, forward
+references, imports and const-function results. Their evaluated values are
+memoized and can feed scalar constants and array lengths; runtime uses of
+aggregate values are materialized by a checked initializer helper.
 Transparent aliases resolve eagerly in their defining scope. Alias and
 product application identities are interned before their fields are expanded,
 so a pointer to a recursive application does not create an alias cycle while
@@ -859,9 +883,12 @@ Validated `@inline` hints travel on function definitions through IR to LLVM.
 The IR verifier checks
 operands, edge arguments, reachability, call signatures and returns before
 exposing an immutable verified program. Owned values are not admitted yet.
-Nonvariadic C function pointers with supported scalar results and C-compatible
-parameters retain their ABI and safety qualifiers in native checking and LLVM
-emission, including when passed to a foreign function as callbacks.
+Nonvariadic `C` and `C-unwind` function pointers with supported scalar results
+and C-compatible parameters retain their ABI and safety qualifiers in native
+checking and LLVM emission, including when passed to a foreign function as
+callbacks. The two ABIs are distinct: ordinary `C` definitions do not propagate
+unwind across the boundary, while compatible `C-unwind` definitions can
+propagate it after running owned cleanup.
 
 `nylon-selfhost build INPUT -o OUTPUT` compiles scalar standalone files and
 packages with executable entries for hosted Linux x86-64. It verifies emitted

@@ -9,6 +9,7 @@ import nylon_types.{ AssemblyRegister, DataType, FieldType, Pointee, PointerAcce
 import super.{ Builder, LocalEvent, LoweringError, Value, Work, address_value, child, eval_simple_index, owns_value, parameter_value, value_type }
 import super.lower_list_index
 import super.patterns.{ field_data_type, split_owned_product }
+import super.unions.{ is_union, union_load, union_place }
 
 pub parent fn split_bindings(read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts,
     local_count: usize): Set<usize> {
@@ -436,6 +437,10 @@ pub parent fn storage_place<region r>(mut builder: Builder<region r>, read sourc
         }
     }
     while let present((owner, member, value, at)) = steps.pop() {
+        if is_union(builder.types, owner) {
+            address = try union_place(mut builder, checked, owner, member, address, writable, at)
+            continue
+        }
         let field_ft = checked[owner.module_index].products[owner.index].fields[member].field_type
         var base_val = builder.types.stored_type(value).or(value)
         // A region product stored by value in a region-product owner is addressed as its stored data.
@@ -635,6 +640,12 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
             let present(result) = value_type(mut builder.types, fact) else { throw LoweringError.Inconsistent(span) }
             let input = try builder.pop_value(span)
             let field = checked[product.module_index].products[product.index].fields[member].field_type
+            if is_union(builder.types, product) {
+                let base = try builder.read_value(input, span)
+                if builder.types.stored_type(base.value_type).is_none() { try builder.address(base, span); let place = try builder.pop_value(span); let field = try union_load(mut builder, checked, product, member, place, span); builder.values.push(field) }
+                else { let field = try union_load(mut builder, checked, product, member, base, span); builder.values.push(field) }
+                return
+            }
             var owner_node = child(parsed, parsed.nodes[id.index as usize], 0usize)
             while parsed.nodes[owner_node.index as usize].kind.is(NodeKind.Group) {
                 owner_node = child(parsed, parsed.nodes[owner_node.index as usize], 0usize)
@@ -643,6 +654,16 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
                 let present(Binding.Local(_) | Binding.Parameter(_)) = owner.binding { true } else { false }
             if let present(root) = input.root, !named {
                 if builder.types.region_product_of(input.value_type).is_present() {} else {
+                    if checked[product.module_index].products[product.index].destructor.is_present() {
+                        let ty = try field_data_type(mut builder.types, field, span)
+                        if owns_value(checked, builder.types, ty) { throw LoweringError.Unsupported(span) }
+                        let base = try builder.read_value(input, span)
+                        builder.emit_value(Operation.LoadField(product, member, base.slot), result, span)
+                        let selected = try builder.pop_value(span)
+                        builder.drop_value(input, span)
+                        builder.values.push(selected)
+                        return
+                    }
                     let parts = try split_owned_product(mut builder, checked, product, root, span)
                     for index in 0usize..parts.len() {
                         if index != member { builder.drop_value(parts[index], span) }

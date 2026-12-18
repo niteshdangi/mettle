@@ -2258,6 +2258,61 @@ fn unwrap_or(mut state: Lowering, read source: SourceFile, read facts: BodyFacts
     merge(mut state, ty, take values, take blocks, span)
 }
 
+fn optional_member(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, read context: Context,
+    mut types: nylon_types.TypeStore, id: NodeId, operand: NodeId, owner: nylon_types.ProductId, member: usize): BorrowValue throws Unsupported {
+    let span = node(source, id).span
+    let present(result_ty) = fact_type(mut types, facts, id) else { throw Unsupported(span, 1210u32) }
+    let owner_ty = types.product_data(owner).id()
+    if member >= types.product(owner_ty).fields.len() { throw Unsupported(span, 1211u32) }
+    let field_ty = types.product(owner_ty).fields[member].ty
+    let moving = !types.is_copy(field_ty)
+    let place = if moving {
+        let value = try expression(mut state, source, facts, context, mut types, operand)
+        let held = state.declare(b"<optional>".to_vec(), value.ty, true, span)
+        state.store(Place.of_local(held), value, span)
+        Place.of_local(held)
+    } else {
+        try lower_place(mut state, source, facts, context, mut types, operand)
+    }
+    var optional_ty = if let present(ty) = state.place_type(types, place) { ty } else { throw Unsupported(span, 1212u32) }
+    var field = place.duplicate()
+    var empty_blocks = List<usize>()
+    let done = state.block()
+    loop {
+        let present(payload_ty) = types.optional_payload(optional_ty) else { throw Unsupported(span, 1213u32) }
+        let some = state.block()
+        let empty = state.block()
+        variant_branch(mut state, field, 1usize, some, empty, span)
+        empty_blocks.push(empty)
+        state.enter(some)
+        field.project(Projection.field(1u32))
+        if types.is_view(payload_ty) { field.project(Projection.dereference()) }
+        if types.is_optional(payload_ty) { optional_ty = payload_ty } else { break }
+    }
+    field.project(Projection.field(member as u32))
+    let value = state.emit(if moving { BorrowOp.Move } else { BorrowOp.Load }, field_ty, ValueAccess.Owned,
+        List<BorrowValue>(), present(take field), span)
+    var operands = List<BorrowValue>()
+    operands.push(value)
+    let present_value = construct_variant(mut state, result_ty, 1usize, take operands, span)
+    var values = List<BorrowValue>()
+    var blocks = List<usize>()
+    values.push(present_value)
+    { let copied = state.current; blocks.push(copied) }
+    state.jump(done, span)
+    let empty = state.block()
+    for target in empty_blocks.as_slice() {
+        state.enter(target)
+        state.jump(empty, span)
+    }
+    state.enter(empty)
+    values.push(construct_variant(mut state, result_ty, 0usize, List<BorrowValue>(), span))
+    { let copied = state.current; blocks.push(copied) }
+    state.jump(done, span)
+    state.enter(done)
+    merge(mut state, result_ty, take values, take blocks, span)
+}
+
 // Names a single pattern introduces into the enclosing scope.
 fn pattern_names(read source: SourceFile, id: NodeId, mut out: List<List<u8>>): Unit {
     let item = node(source, id)
@@ -2890,10 +2945,8 @@ fn call(mut state: Lowering, read source: SourceFile, read facts: BodyFacts, rea
             let value = try expression(mut state, source, facts, context, mut types, operand)
             return try unwrap_or(mut state, source, facts, context, mut types, value, fallback, item.span)
         },
-        Binding.OptionalMember(operand, _, _) => {
-            // The payload is a Copy product, so the member carries no view of the operand.
-            let _ = try expression(mut state, source, facts, context, mut types, operand)
-            return try literal(mut state, facts, mut types, id, item.span)
+        Binding.OptionalMember(operand, owner, member) => {
+            return try optional_member(mut state, source, facts, context, mut types, id, operand, owner, member)
         },
         Binding.OptionalCheck(operand, _) | Binding.OptionalClone(operand, _) | Binding.OutcomeCheck(operand, _) => {
             let place = try lower_place(mut state, source, facts, context, mut types, operand)
@@ -3561,6 +3614,11 @@ fn dispatch(mut state: Lowering, read source: SourceFile, read facts: BodyFacts,
             let value = try expression(mut state, source, facts, context, mut types, child(source.syntax, item, 0usize))
             return try unwrap_or(mut state, source, facts, context, mut types, value, child(source.syntax, item, 1usize), item.span)
         },
+        NodeKind.OptionalField => {
+            if arity(item) != 2usize { throw Unsupported(item.span, 2171u32) }
+            let present(Binding.OptionalMember(operand, owner, member)) = binding_of(facts, id) else { throw Unsupported(item.span, 2172u32) }
+            return try optional_member(mut state, source, facts, context, mut types, id, operand, owner, member)
+        },
         NodeKind.Capture => {
             if arity(item) != 1usize { throw Unsupported(item.span, 2175u32) }
             let value = try expression(mut state, source, facts, context, mut types, child(source.syntax, item, 0usize))
@@ -3827,6 +3885,17 @@ fn lower_body(read source: SourceFile, read facts: BodyFacts, read context: Cont
         context.signatures[index].parameters.len() as u32, 0usize, false, context.signatures[index].error,
         List<BorrowFunction>(), context.signatures.len() + extra.len(), List<u32>(), List<usize>(), List<Signature>(), none)
     let _ = state.block()
+    if facts.variadic_cursor.is_present() {
+        for part in 0usize..arity(declaration) {
+            let parameters = node(source, child(source.syntax, declaration, part))
+            if !parameters.kind.is(NodeKind.Parameters) || arity(parameters) == 0usize { continue }
+            let last = node(source, child(source.syntax, parameters, arity(parameters) - 1usize))
+            if arity(last) < 2usize || !node(source, child(source.syntax, last, 1usize)).kind.is(NodeKind.TypeVariadic) { continue }
+            let identifier = node(source, child(source.syntax, last, 0usize))
+            let _ = state.declare(text(source, identifier.span), type_id(types.va_list_data()), true, identifier.span)
+            break
+        }
+    }
     // A constructor fills `self` and returns it (wrapped in Outcome when it throws).
     var constructed: usize? = none
     var constructed_ty = TypeId.unknown()

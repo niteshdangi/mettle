@@ -1416,6 +1416,10 @@ fn append_function_result_type(mut out: String, read program: Program, read func
     else { append_result_type(mut out, program, function.result, function.error) }
 }
 
+fn foreign_boundary(read function: Function): bool {
+    if let present(symbol) = function.c_symbol.as_view() { !symbol.unwind } else { false }
+}
+
 fn append_result_slot(mut out: String, id: ProductId): Unit {
     out.push_str("ptr sret(")
     append_product_type(mut out, id)
@@ -1439,6 +1443,11 @@ fn append_native_parameters(mut out: String, read program: Program, read functio
         append_format(mut out, f" %p{index}")
         // Array values are addresses inside a body; the by-value argument is spilled at entry.
         if !foreign && program.types.array_of(parameter).is_present() { out.push_str(".val") }
+    }
+    if foreign, let present(symbol) = function.c_symbol.as_view(), symbol.variadic {
+        if !first { out.push_str(", ") }
+        out.push_str("...")
+        first = false
     }
     if function.track_caller {
         if !first { out.push_str(", ") }
@@ -1806,7 +1815,7 @@ fn append_function<region r>(mut out: String, read program: Program, id: Functio
             }
         }
     }
-    let owned = !function.owned.is_empty()
+    let owned = !function.owned.is_empty() || foreign_boundary(function)
     if owned { append_owned_wrapper(mut out, program, id, function) }
     let first = append_definition(mut out, program, id, function, owned)
     if owned {
@@ -2390,7 +2399,7 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
                 }
                 continue
             }
-            has_frame = has_frame || !function.owned.is_empty()
+            has_frame = has_frame || !function.owned.is_empty() || foreign_boundary(function)
             // Keep going after a failed function so one run reports every one.
             let (panics, overflow_ops, aborts) = match take capture append_function(mut out, program, FunctionId(module_index, index),
                 function, checks, mut callers, mut cttz_widths, mut rotate_widths, mut float_casts, mut identities, mut repeat_types, mut array_copy,
@@ -2469,6 +2478,7 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
         out.push_str("declare i32 @__gxx_personality_v0(...)\n")
         out.push_str("declare void @nylon_rt_unwind_begin() nounwind\n")
         out.push_str("declare void @nylon_rt_unwind_end() nounwind\n")
+        out.push_str("declare void @nylon_rt_unwind_failed() noreturn nounwind\n")
     }
     if atomic_load {
         can_panic = true

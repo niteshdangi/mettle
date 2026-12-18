@@ -337,7 +337,8 @@ internal fn generic_signature(mut store: nylon_types.TypeStore, read bytes: [u8]
         } else if annotation.kind.is(NodeKind.TypeName) || annotation.kind.is(NodeKind.TypePointer) ||
             annotation.kind.is(NodeKind.TypeApply) || annotation.kind.is(NodeKind.TypeOptional) ||
             annotation.kind.is(NodeKind.TypeTuple) || annotation.kind.is(NodeKind.TypeSources) ||
-            annotation.kind.is(NodeKind.TypeErased) || annotation.kind.is(NodeKind.TypePinned) ||
+            annotation.kind.is(NodeKind.TypeErased) || annotation.kind.is(NodeKind.TypeOwner) ||
+            annotation.kind.is(NodeKind.TypePinned) ||
             annotation.kind.is(NodeKind.TypeSlice) || annotation.kind.is(NodeKind.TypeArray) ||
             annotation.kind.is(NodeKind.TypeGroup) || annotation.kind.is(NodeKind.TypeBorrow) ||
             annotation.kind.is(NodeKind.TypeProjection) {
@@ -367,7 +368,8 @@ internal fn generic_signature(mut store: nylon_types.TypeStore, read bytes: [u8]
             }
             else if access == b"mut" && (annotation.kind.is(NodeKind.TypeName) || annotation.kind.is(NodeKind.TypeApply) ||
                 annotation.kind.is(NodeKind.TypeSources) || annotation.kind.is(NodeKind.TypeErased) ||
-                annotation.kind.is(NodeKind.TypePinned) || annotation.kind.is(NodeKind.TypeSlice) || annotation.kind.is(NodeKind.TypeArray)) {
+                annotation.kind.is(NodeKind.TypeOwner) || annotation.kind.is(NodeKind.TypePinned) ||
+                annotation.kind.is(NodeKind.TypeSlice) || annotation.kind.is(NodeKind.TypeArray)) {
                 ty = match ty {
                     GenericType.ConstArray(element, slot, _) => GenericType.ConstArray(element, slot, 2u8),
                     GenericType.Store(tid) => {
@@ -421,7 +423,8 @@ internal fn generic_signature(mut store: nylon_types.TypeStore, read bytes: [u8]
     } else if annotation.kind.is(NodeKind.TypeName) || annotation.kind.is(NodeKind.TypePointer) ||
         annotation.kind.is(NodeKind.TypeApply) || annotation.kind.is(NodeKind.TypeOptional) ||
         annotation.kind.is(NodeKind.TypeOutcome) || annotation.kind.is(NodeKind.TypeSources) ||
-        annotation.kind.is(NodeKind.TypeErased) || annotation.kind.is(NodeKind.TypePinned) ||
+        annotation.kind.is(NodeKind.TypeErased) || annotation.kind.is(NodeKind.TypeOwner) ||
+        annotation.kind.is(NodeKind.TypePinned) ||
         annotation.kind.is(NodeKind.TypeArray) || annotation.kind.is(NodeKind.TypeGroup) ||
         annotation.kind.is(NodeKind.TypeBorrow) || annotation.kind.is(NodeKind.TypeProjection) ||
         (try single_read_payload(bytes, parsed, annotation)).is_present() {
@@ -3395,6 +3398,15 @@ fn check_generic_name<region r>(read context: Context<region r>, read signature:
     if (if let GenericType.ReadInterface(_) = value_type { true } else if let GenericType.Store(vtid) = value_type { context.types.store.mut_generic_param_slot(vtid).is_present() } else { false }) ||
         gt_mut_product(context.types.store, value_type).is_present() {
         throw unsupported(item.span)
+    }
+    if tail && !taking, let GenericType.Store(tid) = value_type,
+        let present(parameter) = context.types.store.read_generic_param_slot(tid),
+        signature.bounds[parameter].copyable,
+        let GenericType.Store(result) = signature.result,
+        let present(result_parameter) = context.types.store.generic_param_slot(result),
+        parameter == result_parameter {
+        let _ = try use_generic_binding(context.types.store, mut moved.slots, slot, value_type, false, false, true, item.span)
+        return signature.result
     }
     let param_slot = if let GenericType.Store(vtid) = value_type { context.types.store.generic_param_slot(vtid) } else { none }
     let returned = if tail && param_slot.is_present() { same_generic_type(value_type, signature.result) }

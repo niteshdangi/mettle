@@ -735,12 +735,12 @@ unsafe extern "C-unwind" fn packed_drop_callback(context: ptr<mut Unit>) {
     let value = PackedDrop(1u8,PanicDrop(Leaf(counter,1),Leaf(counter,10)))
 }
 unsafe extern "C" fn release_flag(context: ptr<mut Unit>, value: u32) {
-    core.intrinsics.atomic_store(context.cast<u32>(),value,
-                                    core.sync.atomic.Ordering.Release)
+    let flag = unsafe { read *context.cast<core.sync.atomic.AtomicU32>() }
+    flag.store(value,core.sync.atomic.Ordering.Release)
 }
 unsafe extern "C" fn acquire_flag(context: ptr<mut Unit>): u32 {
-    core.intrinsics.atomic_load(context.cast<u32>(),
-                                  core.sync.atomic.Ordering.Acquire)
+    let flag = unsafe { read *context.cast<core.sync.atomic.AtomicU32>() }
+    flag.load(core.sync.atomic.Ordering.Acquire)
 }
 """
 
@@ -1448,6 +1448,32 @@ extern "C" {
 }
 fn main() {
     if unsafe { nylon_c_variadic_definition_scalars(sum) } == 42 { 0 } else { 1 }
+}
+""",
+    "c-variadic-definition-native-calls": """
+unsafe extern "C" fn first(count: i32,args: ...): i32 {
+    if count == 0 { return 0 }
+    args.arg<i32>()
+}
+unsafe extern "C" fn pair(count: i32,args: ...): i32 {
+    if count == 0 { return 0 }
+    let first = args.arg<i32>()
+    let copied = args.copy()
+    let second = copied.arg<i32>()
+    first + second
+}
+unsafe extern "C" fn finished(count: i32,args: ...): i32 {
+    if count == 0 { return 0 }
+    let value = args.arg<i32>()
+    args.end()
+    value
+}
+fn main(): i32 {
+    if unsafe { first(0) } != 0 || unsafe { pair(0) } != 0 ||
+        unsafe { finished(0) } != 0 { return 1 }
+    if unsafe { first(1,21) + pair(2,10,11) } != 42 { return 2 }
+    if unsafe { finished(1,8) } != 8 { return 3 }
+    0
 }
 """,
     "c-variadic-definition-register-pressure-and-aggregates": PRELUDE + """
@@ -2216,6 +2242,9 @@ def main(argv=None):
 
     def run(command, expected=0, environment=None):
         begin = time.perf_counter()
+        if len(command) > 1 and command[0] == args.compiler and command[1] in ("build", "check") \
+                and "--library-dir" not in command:
+            command = [*command, "--library-dir", Path(__file__).resolve().parents[3] / "library"]
         result = processes.run(list(map(str, command)), text=True, capture_output=True,
                                 env=None if environment is None else {**os.environ, **environment})
         evidence["commands"].append({"command": list(map(str, command)),

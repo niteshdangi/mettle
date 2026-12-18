@@ -13,7 +13,7 @@ import super.super.generics.materialization.{ has_generic_enum_extension_member,
 import super.patterns.coerce_placeholder_value
 import super.places.{ field_value_base, place_is_borrowed, safe_view_operand }
 import super.arguments.{ call_argument_value, place_argument }
-import super.super.generics.specialization.{ check_generic_apply_param, resolve_generic_unit_result, substitute_value }
+import super.super.generics.specialization.{ check_generic_apply_param, field_closure_identity, resolve_generic_unit_result, substitute_value }
 import super.erasure.{ erased_effect, erased_method, erased_method_in, store_erased_shape }
 import super.receiver_calls.{ ReceiverCall, check_receiver_call, check_sort_call }
 import super.store_support.{ copy_payload_to_store_id, generic_arg_erased, generic_arg_is_slice, generic_arg_is_text, generic_arg_optional_payload, generic_arg_pointee, generic_arg_product, generic_arg_scalar, generic_arg_slice_element, identity_to_generic_arg, identity_to_value_type, mode_is_mut, mode_is_read, require_value_type, slice_element_to_pointee, store_deref_info, store_enum_id, store_generic_arg, store_index_info, store_is_text, store_product_id, store_scalar, store_to_data_type, store_tuple_components, store_unify, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar, value_type_to_store_id }
@@ -347,6 +347,9 @@ internal fn call_expression<region r>(read context: Context<region r>, mut body:
             for field in context.layouts[owner.module_index][owner.index].fields.as_slice() {
                 if field.name.as_slice() == member.as_slice() {
                     holds_callable = context.types.store.is_callable(field.field_type.id())
+                    if !holds_callable, let present(product) = context.types.store.product_of(DataType.Store(field.field_type.id())) {
+                        holds_callable = context.declarations[product.module_index].closure_product_fns.get(product.index).is_present()
+                    }
                 }
             }
             holds_callable
@@ -1140,7 +1143,6 @@ fn delegated_witness<region r>(read context: Context<region r>, contract: interf
         interfaces.Target.Product(p) => present(Pointee.Product(p)),
         interfaces.Target.Enumeration(e) => present(Pointee.Enumeration(e)),
         interfaces.Target.Scalar(s) => present(Pointee.Scalar(s)),
-        _ => none
     }
     let present(argument_pointee) = argument else { return none }
     var arguments = List<Pointee>()
@@ -1770,7 +1772,12 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                         let field_type = read source.bytes.as_slice()[annotation.span.begin as usize..annotation.span.end as usize]
                         if field_type == header.parameters[0usize].name.as_slice() {
                             let argument = child(parsed, arguments, 0u32)
-                            first_value = try expression(context, mut body, argument, reachable, false, false, none)
+                            if let present(identity) = try field_closure_identity(context, mut body, target, 0usize, argument, List<TypeIdentity?>()),
+                                let present(product) = store_product_id(context, identity.id()) {
+                                first_value = present(ValueType.Product(product))
+                            } else {
+                                first_value = try expression(context, mut body, argument, reachable, false, false, none)
+                            }
                             let present(value) = first_value else { throw unsupported(annotation.span) }
                             let identity = if let ValueType.Integer(_) = value {
                                 GenericArgument.Store(DataType.from_scalar(body.integers.known(value).or(Scalar.I32)).id())
@@ -1881,7 +1888,15 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                         }
                     }
                     if let present(slot) = matched_slot, inferred[slot].is_none(), let present(arg_id) = field_argument {
-                        let av = try expression(context, mut body, arg_id, reachable, false, false, none, false, false, true)
+                        let closure_identity = if match_kind == 1u8 {
+                            try field_closure_identity(context, mut body, target, slot, arg_id, inferred)
+                        } else { none }
+                        let av = if let present(identity) = closure_identity,
+                            let present(product) = store_product_id(context, identity.id()) {
+                            present(ValueType.Product(product))
+                        } else {
+                            try expression(context, mut body, arg_id, reachable, false, false, none, false, false, true)
+                        }
                         if let present(actual) = av {
                             let store = read context.types.store
                             let ti: TypeIdentity? = if match_kind == 2u8 {
@@ -1986,14 +2001,20 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
             let state = read context.layouts[product.module_index][product.index]
             let fields = read state.fields
             var backing = SliceBacking.Static
-            if arguments.children.end - arguments.children.begin != fields.len() as u32 {
+            let header = read context.declarations[product.module_index].products[product.index]
+            let union_type = node(source_file(context.sources, product.module_index).syntax, header.declaration).kind.is(NodeKind.Union)
+            let supplied_count = (arguments.children.end - arguments.children.begin) as usize
+            if union_type && supplied_count != 1usize {
+                throw CheckError(CheckPhase.Type, item.span, "union constructor requires exactly one named field")
+            }
+            if !union_type && supplied_count != fields.len() {
                 throw CheckError(CheckPhase.Type, item.span, "constructor argument count does not match its fields")
             }
             // Arguments are checked in source order; a named argument selects its field.
             var field_order = List<usize>()
             var supplied = List<bool>()
             supplied.resize(fields.len(), false)
-            for position in 0usize..fields.len() {
+            for position in 0usize..supplied_count {
                 let raw = node(parsed, child(parsed, arguments, position as u32))
                 var selected = position
                 if raw.kind.is(NodeKind.NamedArgument) && raw.children.end - raw.children.begin == 2u32 {
@@ -2003,13 +2024,15 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                         if fields[candidate].name.as_slice() == spelled.as_slice() { selected = candidate; break }
                     }
                     if selected == fields.len() { throw CheckError(CheckPhase.Name, raw.span, "unknown field") }
+                } else if union_type {
+                    throw CheckError(CheckPhase.Type, raw.span, "union constructor requires exactly one named field")
                 }
                 if supplied[selected] { throw CheckError(CheckPhase.Name, raw.span, "duplicate constructor field argument") }
                 supplied[selected] = true
                 field_order.push(selected)
             }
             var completes = true
-            for position in 0usize..fields.len() {
+            for position in 0usize..supplied_count {
                 let field_index = field_order[position]
                 let field = read fields[field_index]
                 if !(try super.places.product_field_visible(context, product, field_index, context.owner.module_index)) {
@@ -2130,6 +2153,9 @@ fn resolve_direct_target<region r>(read context: Context<region r>, mut body: Bo
                 let has_owner_fn = !body.required_constant && context.owner.index < owner.functions.len()
                 let actual = if position == 0usize && field_index == 0usize && first_value.is_present() {
                     first_value
+                } else if let present(fact) = checked_fact(body, argument),
+                    let present(Binding.ClosureConstruct(_)) = fact.binding {
+                    fact.scalar
                 } else if has_owner_fn && owner.interface_defaults.contains_key(context.owner.index) &&
                     owner.functions[context.owner.index].result.is(context.types.store.product_data(product)),
                     node(parsed, argument).kind.is(NodeKind.Name),
@@ -3008,6 +3034,7 @@ fn infer_generic_call<region r>(read context: Context<region r>, mut body: Body,
                 else if result_never { EffectPayload.Value(nylon_types.CopyPayload.Scalar(Scalar.Never)) }
                 else { throw unsupported(span) }
             let err = if let present(p) = context.types.store.effect_payload(resolved) { p }
+                else if resolved.is_scalar(Scalar.Never) { EffectPayload.Value(nylon_types.CopyPayload.Scalar(Scalar.Unit)) }
                 else if let present((ep, _)) = context.types.store.region_product_of(resolved) {
                     EffectPayload.Value(nylon_types.CopyPayload.Product(ep))
                 }
@@ -3422,13 +3449,31 @@ fn generic_application_call<region r>(read context: Context<region r>, mut body:
         }
         let state = read context.layouts[product.module_index][product.index]
         let supplied = (arguments.children.end - arguments.children.begin) as usize
-        if supplied != state.fields.len() {
+        let header = read context.declarations[product.module_index].products[product.index]
+        let union_type = node(source_file(context.sources, product.module_index).syntax, header.declaration).kind.is(NodeKind.Union)
+        if union_type && supplied != 1usize {
+            throw CheckError(CheckPhase.Type, item.span, "union constructor requires exactly one named field")
+        }
+        if !union_type && supplied != state.fields.len() {
             throw CheckError(CheckPhase.Type, item.span, "product constructor argument count does not match its fields")
         }
         var completes = true
         for pos in 0usize..supplied {
-            let arg = child(parsed, arguments, pos as u32)
-            let expected = try value_field_type(context.types.store, state.fields[pos].field_type, node(parsed, arg).span)
+            let raw = child(parsed, arguments, pos as u32)
+            var field = pos
+            var arg = raw
+            if node(parsed, raw).kind.is(NodeKind.NamedArgument) && node(parsed, raw).children.end - node(parsed, raw).children.begin == 2u32 {
+                let spelling = try name(bytes, parsed, node(parsed, child(parsed, node(parsed, raw), 0u32)))
+                field = state.fields.len()
+                for candidate in 0usize..state.fields.len() {
+                    if state.fields[candidate].name.as_slice() == spelling.as_slice() { field = candidate; break }
+                }
+                if field == state.fields.len() { throw CheckError(CheckPhase.Name, node(parsed, raw).span, "unknown field") }
+                arg = child(parsed, node(parsed, raw), 1u32)
+            } else if union_type {
+                throw CheckError(CheckPhase.Type, node(parsed, raw).span, "union constructor requires exactly one named field")
+            }
+            let expected = try value_field_type(context.types.store, state.fields[field].field_type, node(parsed, arg).span)
             let actual = try expression(context, mut body, arg, reachable && completes, expected.is_byte_view(), false, present(expected))
             if !coerce_placeholder_value(context, mut body, arg, actual, expected) {
                 try require_value_type(context, mut body, actual, expected, node(parsed, arg).span)
@@ -4191,6 +4236,7 @@ fn check_direct_arguments<region r>(read context: Context<region r>, mut body: B
                 else if signature.result.is_scalar(Scalar.Never) { EffectPayload.Value(nylon_types.CopyPayload.Scalar(Scalar.Never)) }
                 else { throw unsupported(span) }
             let err = if let present(p) = context.types.store.effect_payload(error) { p }
+                else if error.is_scalar(Scalar.Never) { EffectPayload.Value(nylon_types.CopyPayload.Scalar(Scalar.Unit)) }
                 else if let present((ep, _)) = context.types.store.region_product_of(error) {
                     EffectPayload.Value(nylon_types.CopyPayload.Product(ep))
                 }
@@ -4568,7 +4614,7 @@ fn peek_static_arg_value<region r>(read context: Context<region r>, mut body: Bo
             method.as_slice() == b"as_mut_ptr" || method.as_slice() == b"as_ptr" {
             let owner_node = node(parsed, ungroup(parsed, child(parsed, sub_callee, 0u32)))
             if owner_node.kind.is(NodeKind.Name), let success(owner_name) = capture name(bytes, parsed, owner_node),
-                let present(local) = context.resolve(body, owner_name), let present(owner_value) = local.scalar {
+                let present(bound_local) = context.resolve(body, owner_name), let present(owner_value) = bound_local.scalar {
                 let element: Pointee? = match owner_value {
                     ValueType.Array(array) => present(Pointee.Scalar(array.element)),
                     ValueType.TrackedSlice(slice_element, _) => slice_element_to_pointee(slice_element),

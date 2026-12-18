@@ -8,7 +8,7 @@ import core.iter.Iterator;
 import nylon_foundation.Span;
 import nylon_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode };
 import nylon_types.{ DataType, EnumId, FieldType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, TypeIdentity };
-import nylon_types.store.records.{ AggregateKind, CallableParameter, CallableType, ErasedType, ParameterMode, TypeBinding,
+import nylon_types.store.records.{ AggregateKind, CallableParameter, CallableType, ErasedType, LayoutKind, ParameterMode, TypeBinding,
     TypeField, TypeId, VariantType };
 import nylon_types.store.regions.RegionId;
 import nylon_types.store.store.TypeStore;
@@ -154,6 +154,12 @@ pub fn declare_nominals(read sources: List<SourceModule>, read declarations: Lis
             if let present(fields) = header.tuple_fields.as_view(),
                 !fields.is_empty() || header.name.is_empty() || header.name[0usize] == 40u8 { continue }
             let ty = registry.store.declare_product(canonical_name(sources, owner, header.name.as_slice()), header.copyable)
+            if header.c_layout || node(source_file(sources, owner).syntax, header.declaration).kind.is(NodeKind.Union) {
+                var layout = nylon_types.store.records.ProductLayout.new()
+                if header.c_layout { layout.kind = LayoutKind.C }
+                if node(source_file(sources, owner).syntax, header.declaration).kind.is(NodeKind.Union) { layout.union_type = true }
+                registry.store.set_product_layout(ty, take layout)
+            }
             { let copied0 = ty; let _ = registry.products.insert((owner, index), copied0) }
             registry.store.register_native_product(ProductId(owner, index), ty, !header.regions.is_empty())
             var parameters = List<TypeId>()
@@ -917,16 +923,11 @@ pub fn resolve_type(read sources: List<SourceModule>, read declarations: List<De
             return registry.store.slice_type(element)
         },
         NodeKind.TypeOptional => {
-            var payload = try resolve_type(sources, declarations, mounts, libraries, mut registry, owner, scope, node(parsed, child(parsed, item, 0u32)))
+            // The parser emits one node per '?' even when both share the '??' token.
+            let payload = try resolve_type(sources, declarations, mounts, libraries, mut registry, owner, scope, node(parsed, child(parsed, item, 0u32)))
             var components = List<TypeId>()
             { let copied0 = payload; components.push(copied0) }
-            payload = registry.store.structural(AggregateKind.Optional, take components)
-            if operator_word(bytes, parsed, item) == b"??" {
-                var outer = List<TypeId>()
-                { let copied0 = payload; outer.push(copied0) }
-                payload = registry.store.structural(AggregateKind.Optional, take outer)
-            }
-            return payload
+            return registry.store.structural(AggregateKind.Optional, take components)
         },
         NodeKind.TypeTuple => {
             var components = List<TypeId>()

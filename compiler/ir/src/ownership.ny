@@ -629,7 +629,8 @@ pub parent fn verify_owned_flow(read program: Program, read function: Function):
             Terminator.SwitchOptional(payload, operand, yes, no) => {
                 try consume_owned_value(mut values, mut consumed, operand, span)
                 var fields = List<(usize, OwnedAlias)>()
-                if is_borrowed_view(program, program.types.copy_value_type(payload)), !aliases[operand].is_empty() {
+                if (is_borrowed_view(program, program.types.copy_value_type(payload)) ||
+                    is_owned(program, program.types.copy_value_type(payload))), !aliases[operand].is_empty() {
                     try verify_owned_alias(aliases, state, generations, operand, span)
                     for loan_idx in 0usize..aliases[operand].len() {
                         let loan = aliases[operand][loan_idx]

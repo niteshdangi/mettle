@@ -1479,11 +1479,12 @@ internal fn signature_type(read store: nylon_types.TypeStore, read sources: List
     match target {
         Pointee.Scalar(scalar) => DataType.from_scalar(scalar),
         Pointee.Product(id) => {
+            let c_layout = declarations[id.module_index].products[id.index].c_layout
             if has_byte_tail(store, layouts[id.module_index][id.index]) {
                 if implicit_read { return store.read_byte_product(id) }
                 throw CheckError(CheckPhase.Type, annotation.span, "unsized product requires a readonly view")
             }
-            if !permits_aggregate || (!layouts[id.module_index][id.index].value_eligible &&
+            if (!permits_aggregate && !c_layout) || (!c_layout && !layouts[id.module_index][id.index].value_eligible &&
                 !layouts[id.module_index][id.index].read_eligible &&
                 !(allow_owned && (owned_product_value(store, declarations, layouts, id) || layouts[id.module_index][id.index].layout.is_present()))) {
                 throw unsupported(annotation.span)

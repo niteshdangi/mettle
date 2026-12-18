@@ -528,8 +528,18 @@ internal fn check_binding<region r>(read context: Context<region r>, mut body: B
             let annotation = node(parsed, child(parsed, item, 1u32))
             let initializer = node(parsed, child(parsed, item, 2u32))
             let begin = annotation.span.begin as usize
-            let native = (annotation.span.end as usize) < begin + 6usize ||
+            var native = (annotation.span.end as usize) < begin + 6usize ||
                 read bytes[begin..begin + 6usize] != b"extern"
+            if annotation.kind.is(NodeKind.TypeCallable) {
+                for position in annotation.children.begin..annotation.children.end {
+                    let part = node(parsed, parsed.children[position as usize])
+                    if !part.kind.is(NodeKind.TypeModifier) && !part.kind.is(NodeKind.Modifier) { break }
+                    if let present(operation) = part.operation {
+                        let token = parsed.tokens[operation as usize].span
+                        if read bytes[token.begin as usize..token.end as usize] == b"extern" { native = false; break }
+                    }
+                }
+            }
             if annotation.kind.is(NodeKind.TypeCallable) && initializer.kind.is(NodeKind.Name) && native {
                 let identifier = try name(bytes, parsed, initializer)
                 let module_index = context.owner.module_index

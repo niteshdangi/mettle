@@ -660,11 +660,14 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
             }
             let present(payload) = payload_found else { throw unsupported(item.span) }
             let value = ValueType.from_data(context.types.store, context.types.store.copy_value_type(payload))
+            if value_is_owned(context, present(value)) {
+                let _ = try take_owned_place(context, mut body, left_id, left_id, reachable, true)
+            }
             let fallback = try expression(context, mut body, right_id, reachable, false, false, present(value))
             if fallback.is_present() {
                 try require_value_type(context, mut body, fallback, value, node(parsed, right_id).span)
             }
-            body.record(id, Fact(present(value), present(Binding.OptionalOr(left_id, right_id)), none))
+            binding = present(Binding.OptionalOr(left_id, right_id))
             present(value)
         },
         // `a?.member`: the member of the payload of `a`, or `none` when `a` is `none`.
@@ -676,19 +679,38 @@ internal fn value_expression<region r>(read context: Context<region r>, mut body
                 present(ValueType.Store(tid)) => context.types.store.optional_payload_of(DataType.Store(tid)),
                 _ => none
             }
-            let present(nylon_types.CopyPayload.Product(owner) | nylon_types.CopyPayload.ReadProduct(owner)) = left_payload else {
-                throw unsupported(item.span)
+            var payload = left_payload
+            var owner: nylon_types.ProductId? = none
+            var readonly = false
+            while let present(current) = payload {
+                match current {
+                    nylon_types.CopyPayload.Product(p) => { owner = present(p); break },
+                    nylon_types.CopyPayload.ReadProduct(p) => { owner = present(p); readonly = true; break },
+                    nylon_types.CopyPayload.Store(tid) => {
+                        if let present(inner) = context.types.store.optional_payload(tid) {
+                            payload = present(context.types.store.copy_payload_from_type(inner))
+                        } else { break }
+                    },
+                    _ => { break }
+                }
             }
+            let present(owner) = owner else { throw unsupported(item.span) }
             let (member, field_value) = try product_field(context, owner, item)
-            let field_payload: nylon_types.CopyPayload? = match field_value {
-                ValueType.Concrete(sc) => present(nylon_types.CopyPayload.Scalar(sc)),
-                ValueType.Product(q) => present(nylon_types.CopyPayload.Product(q)),
-                ValueType.Enumeration(e) => present(nylon_types.CopyPayload.Enumeration(e)),
-                _ => none
-            }
+            let field_dt = DataType.Store(context.layouts[owner.module_index][owner.index].fields[member].field_type.id())
+            let field_payload = if let present(cp) = context.types.store.copy_payload(field_dt) {
+                present(cp)
+            } else if context.types.store.optional_payload_of(field_dt).is_present() {
+                present(nylon_types.CopyPayload.Store(field_dt.id()))
+            } else { none }
             let present(carried) = field_payload else { throw unsupported(item.span) }
+            if value_is_owned(context, present(field_value)) {
+                if readonly {
+                    throw CheckError(CheckPhase.Ownership, item.span, "cannot move out of a viewed place")
+                }
+                let _ = try take_owned_place(context, mut body, base_id, base_id, reachable, true)
+            }
             let value = ValueType.Optional(carried)
-            body.record(id, Fact(present(value), present(Binding.OptionalMember(base_id, owner, member)), none))
+            binding = present(Binding.OptionalMember(base_id, owner, member))
             present(value)
         },
         _ => { throw unsupported(item.span) }
@@ -1732,6 +1754,9 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                 return result
             }
             if let present(found) = try checked_place(context, mut body, id) {
+                if !projecting, let Binding.Project(owner, _) | Binding.ProjectPlace(owner, _) | Binding.LoadField(owner, _) = found.target.binding {
+                    try super.places.require_union_read(context, body, owner, item.span)
+                }
                 if found.borrowed_field && !projecting && value_is_owned(context, found.target.scalar) {
                     throw CheckError(CheckPhase.Ownership, item.span, "cannot move out of a viewed place")
                 }
@@ -1789,6 +1814,7 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                         match thin.pointee {
                             Pointee.Product(product) => {
                                 let (field_index, fval) = try product_field(context, product, item)
+                                if !projecting { try super.places.require_union_read(context, body, product, item.span) }
                                 try require_borrow_field(fval, item.span)
                                 let result = present(fval)
                                 body.record(id, Fact(result, present(Binding.Project(product, field_index)), none))
@@ -1797,6 +1823,7 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                             Pointee.Store(ptid) => {
                                 if let present(product) = store_product_id(context, ptid) {
                                     let (field_index, fval) = try product_field(context, product, item)
+                                    if !projecting { try super.places.require_union_read(context, body, product, item.span) }
                                     try require_borrow_field(fval, item.span)
                                     let result = present(fval)
                                     body.record(id, Fact(result, present(Binding.Project(product, field_index)), none))
@@ -1817,6 +1844,7 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                     let (inner, was_view, _) = store_unwrap_view(context, tid)
                     if let present(product) = store_product_id(context, inner) {
                         let (field_index, fval) = try product_field(context, product, item)
+                        if !projecting { try super.places.require_union_read(context, body, product, item.span) }
                         if was_view { try require_borrow_field(fval, item.span) }
                         let result = present(fval)
                         body.record(id, Fact(result, present(Binding.Project(product, field_index)), none))
@@ -1846,6 +1874,7 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                     _ => throw unsupported(item.span)
                 }
                 let (field_index, value) = try product_field(context, product, item)
+                if !projecting { try super.places.require_union_read(context, body, product, item.span) }
                 if borrowed { try require_borrow_field(value, item.span) }
                 let field_type = context.layouts[product.module_index][product.index].fields[field_index].field_type
                 let ftid = field_type.id()
@@ -2165,6 +2194,9 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
             if expected.c_abi != signature.c_symbol.is_present() {
                 throw CheckError(CheckPhase.Type, item.span, "function item does not match the callable contract")
             }
+            if let present(symbol) = signature.c_symbol.as_view(), expected.c_unwind != symbol.unwind {
+                throw CheckError(CheckPhase.Type, item.span, "function item does not match the callable contract")
+            }
             if let present(symbol) = signature.c_symbol.as_view(), symbol.variadic { throw unsupported(item.span) }
             let fsrc = source_file(context.sources, declaration.module_index)
             let fdecl = node(fsrc.syntax, context.declarations[declaration.module_index].function_headers[declaration.index].declaration)
@@ -2240,6 +2272,27 @@ fn closure_expression<region r>(read context: Context<region r>, mut body: Body,
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
     let owner = context.owner.module_index
+    if let present(env) = context.declarations[owner].closure_envs.get((context.owner.index, id.index)),
+        let present(captures) = context.declarations[owner].closure_fn_captures.get(env.1.index) {
+        for ci in 0usize..captures.1.len() {
+            let captured = read captures.1[ci]
+            let present(found) = context.resolve(body, captured.name) else { continue }
+            let (parameter, source) = match found.binding {
+                Binding.Parameter(index) => (true, index),
+                Binding.Local(index) => (false, index),
+                _ => { continue }
+            }
+            let owned = context.owns_value(found.scalar)
+            let taking = if item.children.end > item.children.begin {
+                let modifier = node(parsed, child(parsed, item, 0u32))
+                modifier.kind.is(NodeKind.Modifier) &&
+                    read bytes[modifier.span.begin as usize..modifier.span.end as usize] == b"take"
+            } else { false }
+            if taking && owned { let _ = body.taken_places.insert((parameter, source)) }
+            body.captures.push(super.super.ClosureCapture(id, parameter, source, ci, taking && owned))
+        }
+        return finish_expression(mut body, id, present(ValueType.Product(env.0)), present(Binding.ClosureConstruct(env.0)), false)
+    }
     let count = item.children.end - item.children.begin
     if count < 2u32 { throw unsupported(item.span) }
     var is_async = false

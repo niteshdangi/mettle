@@ -1032,6 +1032,18 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                 } else {
                     true
                 }
+                let union_node = node(source_file(sources, id.module_index).syntax,
+                    declarations[id.module_index].products[id.index].declaration)
+                if union_node.kind.is(NodeKind.Union) && !declarations[id.module_index].products[id.index].copyable &&
+                    !store_type_copyable_resolved(declarations, store, ft_tid) {
+                    let manual = if let present(target) = store.product_of(ft_dt),
+                        let present(app) = declarations[target.module_index].products[target.index].application.as_view() {
+                        declarations[app.origin.module_index].products[app.origin.index].name.as_slice() == b"ManuallyDrop"
+                    } else { false }
+                    if !manual {
+                        throw CheckError(CheckPhase.Type, span, "union fields requiring destruction must use ManuallyDrop storage")
+                    }
+                }
                 if !store.field_slice_of(field_type).is_present() && !store.field_region_product_of(field_type).is_present() &&
                     !store.field_erased_mut_write_of(field_type).is_present() && !store.field_erased_pointer_of(field_type).is_present() &&
                     !store.is_byte_tail_field(field_type) && !store.is_mutable_region_bytes_field(field_type) &&
@@ -1073,8 +1085,21 @@ internal fn finish_product_layouts(read sources: List<SourceModule>, mut declara
                 let layout = if let present(p) = pack_align, p < raw_layout.alignment {
                     ObjectLayout(raw_layout.size, p)
                 } else { raw_layout }
-                let present(offset) = frame.layout.append(layout) else {
-                    throw CheckError(CheckPhase.Type, span, "product size exceeds target address space")
+                let union_type = decl_node.kind.is(NodeKind.Union)
+                var offset = 0u64
+                if union_type {
+                    let prior = frame.layout.finish()
+                    let size = if prior.size > layout.size { prior.size } else { layout.size }
+                    let alignment = if prior.alignment > layout.alignment { prior.alignment } else { layout.alignment }
+                    frame.layout = ProductLayout.new()
+                    let present(_) = frame.layout.append(ObjectLayout(size, alignment)) else {
+                        throw CheckError(CheckPhase.Type, span, "product size exceeds target address space")
+                    }
+                } else {
+                    let present(found) = frame.layout.append(layout) else {
+                        throw CheckError(CheckPhase.Type, span, "product size exceeds target address space")
+                    }
+                    offset = found
                 }
                 if !eligible { states[id.module_index][id.index].value_eligible = false }
                 let readable = if let present((_, SliceBacking.Parameter(p))) = store.field_slice_of(field_type), p == 0usize || p == 1usize {

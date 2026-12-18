@@ -4,7 +4,7 @@ import alloc.vec.List
 import nylon_foundation.Span
 import nylon_ir.{ Function, FunctionId, Program, enumeration, product }
 import nylon_types.{ DataType, EnumId, Pointee, PointerAccess, ProductId, Scalar }
-import super.{ EmitError, append_data_type, append_definition, append_variant_type, append_format, append_function_result_type, append_native_parameters, append_product_type, append_store_type, is_never_type, is_unit_type, lookup_function }
+import super.{ EmitError, append_data_type, append_definition, append_variant_type, append_format, append_function_result_type, append_native_parameters, append_product_type, append_store_type, foreign_boundary, is_never_type, is_unit_type, lookup_function }
 
 fn append_frame_type(mut out: String, id: FunctionId): Unit {
     let owner = id.module_index
@@ -147,6 +147,21 @@ pub parent fn append_cell_replace(mut out: String, read program: Program, id: Pr
     out.push_str("  %live = load ptr, ptr %flag\n  store i1 false, ptr %live\n  ret void\n}\n\n")
 }
 
+pub parent fn variadic_cursor_root(read function: Function): usize? {
+    if function.owned.is_empty() || function.blocks.is_empty() { return none }
+    let present(symbol) = function.c_symbol.as_view() else { return none }
+    if !symbol.variadic { return none }
+    let entry = read function.blocks[0usize]
+    for instruction in entry.instructions.as_slice() {
+        if let nylon_ir.Operation.Ext(ext) = instruction.operation, ext.kind == 50u8,
+            ext.a >= entry.parameters.len(), ext.a - entry.parameters.len() < entry.instructions.len(),
+            let nylon_ir.Operation.BorrowOwned(root, _) = entry.instructions[ext.a - entry.parameters.len()].operation {
+            return present(root)
+        }
+    }
+    none
+}
+
 pub parent fn append_owned_wrapper(mut out: String, read program: Program, id: FunctionId, read function: Function): Unit {
     let owner = id.module_index
     let index = id.index
@@ -181,6 +196,9 @@ pub parent fn append_owned_wrapper(mut out: String, read program: Program, id: F
             append_format(mut out, f", ptr %root{root}\n  store i1 true, ptr %live{root}\n")
         } else { append_format(mut out, f"  store i1 false, ptr %live{root}\n") }
     }
+    if let present(root) = variadic_cursor_root(function) {
+        append_format(mut out, f"  call void @llvm.va_start.p0(ptr %root{root})\n  store i1 true, ptr %live{root}\n")
+    }
     let never = is_never_type(function.result) && function.error.is_none()
     let returns_value = ((!is_unit_type(function.result) && !never) || function.error.is_present()) &&
         function.constructed_result(program.types).is_none()
@@ -200,7 +218,9 @@ pub parent fn append_owned_wrapper(mut out: String, read program: Program, id: F
         root -= 1usize
         append_root_drop(mut out, program, id, function.owned[root].value_type, root, true)
     }
-    out.push_str("  call void @nylon_rt_unwind_end()\n  resume { ptr, i32 } %exception\n}\n\n")
+    out.push_str("  call void @nylon_rt_unwind_end()\n")
+    if foreign_boundary(function) { out.push_str("  call void @nylon_rt_unwind_failed()\n  unreachable\n}\n\n") }
+    else { out.push_str("  resume { ptr, i32 } %exception\n}\n\n") }
 }
 
 fn append_guarded_drop(mut out: String, read program: Program, ty: DataType): Unit {

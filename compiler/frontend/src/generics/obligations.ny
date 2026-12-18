@@ -27,6 +27,14 @@ internal fn require_product_argument_bounds<region r>(read context: Context<regi
     let identity = if argument.key.0 == 1usize { context.types.store.find_identity_named(Pointee.Product(ProductId(argument.key.1, argument.key.2))).or(TypeIdentity.unknown()) }
         else if argument.key.0 == 2usize { context.types.store.find_identity_named(Pointee.Enumeration(EnumId(argument.key.1, argument.key.2))).or(TypeIdentity.unknown()) }
         else { TypeIdentity.unknown() }
+    if argument.key.0 == 0usize {
+        let parsed = read source_file(context.sources, scope).syntax
+        for pos in bounds.children.begin..bounds.children.end {
+            if node(parsed, parsed.children[pos as usize]).kind.is(NodeKind.TypeCallable) {
+                throw CheckError(CheckPhase.Type, span, "generic argument does not satisfy its callable bound")
+            }
+        }
+    }
     try require_nominal_argument_bounds(context.types.store, context.sources, context.declarations, context.package_mounts, context.libraries,
         scope, bounds, identity, span)
 }
@@ -40,6 +48,12 @@ internal fn require_nominal_argument_bounds(read store: nylon_types.TypeStore, r
     for position in bounds.children.begin..bounds.children.end {
         let bound = node(parsed, parsed.children[position as usize])
         if bound.kind.is(NodeKind.TypeApply) { continue }
+        if bound.kind.is(NodeKind.TypeCallable) {
+            if let present(Pointee.Product(product)) = store.identity_pointee(argument),
+                declarations[product.module_index].closure_product_fns.get(product.index).is_present() { continue }
+            if store.is_callable(argument.id()) || argument.is_unknown() { continue }
+            throw CheckError(CheckPhase.Type, span, "generic argument does not satisfy its callable bound")
+        }
         let word = read definition.bytes[bound.span.begin as usize..bound.span.end as usize]
         if word == b"unsized" || word == b"Sized" || word == b"Static" ||
             word == b"Transferable" || word == b"Shareable" ||

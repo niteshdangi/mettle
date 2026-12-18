@@ -55,10 +55,10 @@ pub copy type AssemblyOptions {
 }
 pub copy enum InlineHint { Default, Hint, Always, Never }
 
-pub type CSymbol { pub name: List<u8>; pub variadic: bool }
+pub type CSymbol { pub name: List<u8>; pub variadic: bool; pub unwind: bool }
 
 extend CSymbol {
-    pub fn duplicate(): CSymbol { CSymbol(self.name.as_slice().to_vec(), self.variadic) }
+    pub fn duplicate(): CSymbol { CSymbol(self.name.as_slice().to_vec(), self.variadic, self.unwind) }
 }
 
 pub fn hosted_c_symbol(read name: [u8]): bool {
@@ -206,6 +206,7 @@ pub type CallableSignature {
     pub outcome: OutcomeType?
     pub unsafe_call: bool
     pub c_abi: bool
+    pub c_unwind: bool
 }
 
 pub copy enum SliceElement { Byte, Product(ProductId), Scalar(Scalar), Enumeration(EnumId), Optional(CopyPayload), Text, Store(TypeId) }
@@ -475,8 +476,7 @@ extend DataType {
     }
 
     pub fn is_c_value(): bool {
-        if let present(scalar) = self.scalar() { return !scalar.is(Scalar.Char) && scalar.integer_width() != 128u32 }
-        false
+        self.scalar().is_present()
     }
 
     pub fn is_c_vararg(): bool {

@@ -385,7 +385,7 @@ fn eval_equal(read sources: List<SourceModule>, read left: EvalValue, read right
     }
 }
 
-fn find_const_fn(read sources: List<SourceModule>, scope: usize, read fn_name: [u8]): (usize, SyntaxNode)? throws CheckError {
+fn find_const_fn_in_scope(read sources: List<SourceModule>, scope: usize, read fn_name: [u8]): (usize, SyntaxNode)? throws CheckError {
     let source = source_file(sources, scope)
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
@@ -416,7 +416,15 @@ fn find_const_fn(read sources: List<SourceModule>, scope: usize, read fn_name: [
     none
 }
 
-fn find_const_in_scope(read sources: List<SourceModule>, read declarations: List<Constant>, scope: usize, read spelling: [u8]): usize? throws CheckError {
+fn find_const_fn(read sources: List<SourceModule>, scope: usize, read fn_name: [u8]): (usize, SyntaxNode)? throws CheckError {
+    if let present(found) = try find_const_fn_in_scope(sources, scope, fn_name) { return present(found) }
+    if let present((target, spelling)) = try find_imported_name(sources, scope, fn_name, NodeKind.Function, 0usize) {
+        return try find_const_fn_in_scope(sources, target, spelling.as_slice())
+    }
+    none
+}
+
+fn find_local_const(read sources: List<SourceModule>, read declarations: List<Constant>, scope: usize, read spelling: [u8]): usize? throws CheckError {
     let source = source_file(sources, scope)
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
@@ -443,7 +451,15 @@ fn find_const_in_scope(read sources: List<SourceModule>, read declarations: List
     none
 }
 
-fn find_non_const_fn(read sources: List<SourceModule>, scope: usize, read fn_name: [u8]): bool throws CheckError {
+fn find_const_in_scope(read sources: List<SourceModule>, read declarations: List<Constant>, scope: usize, read spelling: [u8]): usize? throws CheckError {
+    if let present(found) = try find_local_const(sources, declarations, scope, spelling) { return present(found) }
+    if let present((target, actual)) = try find_imported_name(sources, scope, spelling, NodeKind.Constant, 0usize) {
+        return try find_local_const(sources, declarations, target, actual.as_slice())
+    }
+    none
+}
+
+fn find_non_const_fn_in_scope(read sources: List<SourceModule>, scope: usize, read fn_name: [u8]): bool throws CheckError {
     let source = source_file(sources, scope)
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
@@ -474,7 +490,15 @@ fn find_non_const_fn(read sources: List<SourceModule>, scope: usize, read fn_nam
     false
 }
 
-fn find_product_field_names(read sources: List<SourceModule>, scope: usize, read prod_name: [u8]): (List<List<u8>>, (usize, NodeId)?)? throws CheckError {
+fn find_non_const_fn(read sources: List<SourceModule>, scope: usize, read fn_name: [u8]): bool throws CheckError {
+    if try find_non_const_fn_in_scope(sources, scope, fn_name) { return true }
+    if let present((target, spelling)) = try find_imported_name(sources, scope, fn_name, NodeKind.Function, 0usize) {
+        return try find_non_const_fn_in_scope(sources, target, spelling.as_slice())
+    }
+    false
+}
+
+fn local_product_field_names(read sources: List<SourceModule>, scope: usize, read prod_name: [u8]): (List<List<u8>>, (usize, NodeId)?)? throws CheckError {
     let source = source_file(sources, scope)
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
@@ -504,7 +528,11 @@ fn find_product_field_names(read sources: List<SourceModule>, scope: usize, read
                         if fn_node.kind.is(NodeKind.FieldDeclaration) {
                             var f_off = 0u32
                             let f_cnt = fn_node.children.end - fn_node.children.begin
-                            while f_off < f_cnt && node(parsed, child(parsed, fn_node, f_off)).kind.is(NodeKind.Visibility) { f_off += 1u32 }
+                            while f_off < f_cnt {
+                                let field_part = node(parsed, child(parsed, fn_node, f_off))
+                                if !field_part.kind.is(NodeKind.Visibility) && !field_part.kind.is(NodeKind.Attribute) { break }
+                                f_off += 1u32
+                            }
                             if f_off < f_cnt {
                                 fields.push(try name(bytes, parsed, node(parsed, child(parsed, fn_node, f_off))))
                             }
@@ -516,6 +544,119 @@ fn find_product_field_names(read sources: List<SourceModule>, scope: usize, read
                 }
             }
             return present((take fields, drop_info))
+        }
+    }
+    none
+}
+
+fn find_product_field_names(read sources: List<SourceModule>, scope: usize, read prod_name: [u8]): (List<List<u8>>, (usize, NodeId)?)? throws CheckError {
+    match take try local_product_field_names(sources, scope, prod_name) {
+        present(found) => { return present(take found) },
+        none => {}
+    }
+    if let present((target, spelling)) = try find_imported_name(sources, scope, prod_name, NodeKind.Product, 0usize) {
+        return try local_product_field_names(sources, target, spelling.as_slice())
+    }
+    none
+}
+
+fn local_declaration_name(read sources: List<SourceModule>, scope: usize, read spelling: [u8], kind: NodeKind): bool throws CheckError {
+    let source = source_file(sources, scope)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    for declaration in sources[scope].items.as_slice() {
+        let item = node(parsed, declaration.id)
+        if !item.kind.is(kind) { continue }
+        var offset = declaration.offset
+        let count = item.children.end - item.children.begin
+        while offset < count {
+            let part = node(parsed, child(parsed, item, offset))
+            if !part.kind.is(NodeKind.Visibility) && !part.kind.is(NodeKind.Modifier) &&
+                !part.kind.is(NodeKind.Attribute) { break }
+            offset += 1u32
+        }
+        if offset < count && (try name(bytes, parsed, node(parsed, child(parsed, item, offset)))).as_slice() == spelling { return true }
+    }
+    false
+}
+
+fn import_path_scope(read sources: List<SourceModule>, scope: usize, read parsed: Parsed, read bytes: [u8],
+    path: SyntaxNode, end: u32): usize? throws CheckError {
+    var current = scope
+    for position in path.children.begin..end {
+        let segment = node(parsed, parsed.children[position as usize])
+        let spelling = try name(bytes, parsed, segment)
+        if position == path.children.begin && spelling.as_slice() == b"main" {
+            while let present(parent) = sources[current].parent { current = parent }
+            continue
+        }
+        let present(next) = resolve_module_step(sources, current, spelling.as_slice()) else { return none }
+        current = next
+    }
+    present(current)
+}
+
+fn imported_selector(read sources: List<SourceModule>, scope: usize, read spelling: [u8], kind: NodeKind,
+    depth: usize): (usize, List<u8>)? throws CheckError {
+    if try local_declaration_name(sources, scope, spelling, kind) { return present((scope, spelling.to_vec())) }
+    if depth < 16usize { return try find_imported_name(sources, scope, spelling, kind, depth + 1usize) }
+    none
+}
+
+// Const fn bodies are interpreted from syntax, without the checked bindings of a declaration initializer.
+fn find_imported_name(read sources: List<SourceModule>, scope: usize, read spelling: [u8], kind: NodeKind,
+    depth: usize): (usize, List<u8>)? throws CheckError {
+    if depth >= 16usize { return none }
+    let source = source_file(sources, scope)
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    for declaration in sources[scope].items.as_slice() {
+        let item = node(parsed, declaration.id)
+        if !item.kind.is(NodeKind.Import) { continue }
+        let first = node(parsed, child(parsed, item, declaration.offset))
+        let offset = declaration.offset + (first.kind.is(NodeKind.Visibility) as u32)
+        let path = node(parsed, child(parsed, item, offset))
+        let count = item.children.end - item.children.begin
+        let selection = if count > offset + 1u32 {
+            present(node(parsed, child(parsed, item, offset + 1u32)))
+        } else { none }
+        if let present(group) = selection, group.kind.is(NodeKind.ImportGroup) {
+            let present(target) = try import_path_scope(sources, scope, parsed, bytes, path, path.children.end) else { continue }
+            for position in group.children.begin..group.children.end {
+                let entry = node(parsed, parsed.children[position as usize])
+                let original = try name(bytes, parsed, node(parsed, child(parsed, entry, 0u32)))
+                let import_alias = if entry.children.end - entry.children.begin == 2u32 {
+                    try name(bytes, parsed, node(parsed, child(parsed, node(parsed, child(parsed, entry, 1u32)), 0u32)))
+                } else { original.as_slice().to_vec() }
+                if import_alias.as_slice() == spelling {
+                    match take try imported_selector(sources, target, original.as_slice(), kind, depth) {
+                        present(found) => { return present(take found) },
+                        none => {}
+                    }
+                }
+            }
+            continue
+        }
+        if let present(glob) = selection, glob.kind.is(NodeKind.ImportGlob) {
+            let present(target) = try import_path_scope(sources, scope, parsed, bytes, path, path.children.end) else { continue }
+            match take try imported_selector(sources, target, spelling, kind, depth) {
+                present(found) => { return present(take found) },
+                none => {}
+            }
+            continue
+        }
+        if path.children.begin == path.children.end { continue }
+        let end = path.children.end - 1u32
+        let present(target) = try import_path_scope(sources, scope, parsed, bytes, path, end) else { continue }
+        let original = try name(bytes, parsed, node(parsed, parsed.children[end as usize]))
+        let import_alias = if let present(renamed) = selection {
+            try name(bytes, parsed, node(parsed, child(parsed, renamed, 0u32)))
+        } else { original.as_slice().to_vec() }
+        if import_alias.as_slice() == spelling {
+            match take try imported_selector(sources, target, original.as_slice(), kind, depth) {
+                present(found) => { return present(take found) },
+                none => {}
+            }
         }
     }
     none
@@ -944,10 +1085,8 @@ fn eval_constant(read sources: List<SourceModule>, read declarations: List<Const
     } else {
         var env = List<(List<u8>, EvalValue)>()
         var returning = List<EvalValue>()
-        let is_deferred = if let ConstantType.Deferred(_) = declaration.ty { true } else { false }
-        let const_idx = if is_deferred { none } else { present(index) }
         try eval_node(sources, declarations, bodies, mut state,
-            const_idx, declaration.module_index, declaration.initializer, mut env, mut returning, depth)
+            present(index), declaration.module_index, declaration.initializer, mut env, mut returning, depth)
     }
     state.visiting[index] = false
     if depth == 0usize {
@@ -1059,14 +1198,17 @@ fn eval_field(read sources: List<SourceModule>, read declarations: List<Constant
                 return clone_eval(read fields[idx as usize])
             },
             EvalValue.Product(fnames, fields, _) => {
-                let mname = try name(bytes, parsed, member_node)
-                for fi in 0usize..fnames.len() {
-                    if fnames[fi].as_slice() == mname.as_slice() {
-                        return clone_eval(read fields[fi])
-                    }
+                if let success((_, idx)) = capture integer(member_raw, member_node.span) {
+                    if (idx as usize) < fields.len() { return clone_eval(read fields[idx as usize]) }
+                    throw CheckError(CheckPhase.Type, member_node.span, "constant product field index out of bounds")
                 }
-                if let success((_, idx)) = capture integer(member_raw, member_node.span), (idx as usize) < fields.len() {
-                    return clone_eval(read fields[idx as usize])
+                if member_node.kind.is(NodeKind.Name) {
+                    let mname = try name(bytes, parsed, member_node)
+                    for fi in 0usize..fnames.len() {
+                        if fnames[fi].as_slice() == mname.as_slice() {
+                            return clone_eval(read fields[fi])
+                        }
+                    }
                 }
                 throw CheckError(CheckPhase.Name, member_node.span, "unknown constant product field")
             },
@@ -2743,7 +2885,8 @@ internal fn scalar_expression<region r>(read context: super.super.Context<region
     let facts = match take checked_res {
         success(checked) => {
             let super.super.CheckedDefinition.Body(f, _, _) = take checked else {
-                throw unsupported(node(context.source.syntax, root).span)
+                throw CheckError(CheckPhase.Feature, node(context.source.syntax, root).span,
+                    "required constant expression did not produce a checked value")
             }
             take f
         },
@@ -2751,7 +2894,7 @@ internal fn scalar_expression<region r>(read context: super.super.Context<region
             if let CheckPhase.Feature = err.phase {
                 BodyFacts(List<super.super.ClosureCapture>(), 0usize, List<super.super.Expression?>(),
                     alloc.hash_map.Map<u32, super.super.MutArgument>(), alloc.hash_map.Map<u32, super.super.ErasedArgument>(),
-                    Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, nylon_types.ScalarArray)>(), List<(usize, ValueType)>())
+                    Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, nylon_types.ScalarArray)>(), List<(usize, ValueType)>(), none)
             } else { throw err }
         }
     }
@@ -2762,7 +2905,7 @@ internal fn scalar_expression<region r>(read context: super.super.Context<region
     visiting.resize(context.constants.len(), false)
     for _ in 0usize..context.constants.len() {
         bodies.push(BodyFacts(List<super.super.ClosureCapture>(), 0usize, List<super.super.Expression?>(), alloc.hash_map.Map<u32, super.super.MutArgument>(), alloc.hash_map.Map<u32, super.super.ErasedArgument>(),
-            Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, nylon_types.ScalarArray)>(), List<(usize, ValueType)>()))
+            Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, nylon_types.ScalarArray)>(), List<(usize, ValueType)>(), none))
         values.push(none)
         cache.push(none)
     }
@@ -2780,20 +2923,30 @@ internal fn scalar_expression<region r>(read context: super.super.Context<region
         }
         for target in dependencies.as_slice() {
             let declaration = context.constants[target]
-            let expected = match declaration.ty {
-                ConstantType.Scalar(value) | ConstantType.StaticScalar(value, _) => value,
-                _ => { throw unsupported(node(context.source.syntax, root).span) }
-            }
             let empty = List<super.super.GenericArgument>()
             let owner = declaration.module_index
             let definition = super.super.Context(source_file(context.sources, owner), context.sources,
                 super.super.FunctionId(owner, 0usize), context.declarations, context.layouts, context.constants,
                 read context.package_mounts[context.sources[owner].package_index], context.package_mounts,
                 context.libraries, empty.as_slice(), context.tuples, context.types)
+            let expected = match declaration.ty {
+                ConstantType.Scalar(value) | ConstantType.StaticScalar(value, _) => ValueType.Concrete(value),
+                ConstantType.StaticText(_) => ValueType.Text(nylon_types.SliceBacking.Static),
+                ConstantType.Deferred(annotation) | ConstantType.StaticProduct(annotation, _) => {
+                    let ann = node(definition.source.syntax, annotation)
+                    let dt = try super.super.types.nominal_types.signature_type(context.types.store, context.sources,
+                        context.declarations, context.layouts, read context.package_mounts[context.sources[owner].package_index],
+                        context.libraries, owner, ann, true, true, false, true)
+                    ValueType.from_data(context.types.store, dt)
+                },
+                _ => { throw CheckError(CheckPhase.Feature, node(context.source.syntax, root).span,
+                    "required constant expression cannot use this static storage") }
+            }
             let dependency = take try super.super.checking.body_checking.check_body(definition, declaration.initializer,
-                ValueType.Concrete(expected), true, false)
+                expected, true, false)
             let super.super.CheckedDefinition.Body(checked_facts, _, _) = take dependency else {
-                throw unsupported(node(definition.source.syntax, declaration.initializer).span)
+                throw CheckError(CheckPhase.Feature, node(definition.source.syntax, declaration.initializer).span,
+                    "required constant initializer did not produce a checked value")
             }
             bodies[target] = take checked_facts
             pending.push(target)

@@ -33,6 +33,23 @@ fn foreign_callable_contract_checks_abi_and_safety(): Unit {
         """
     let _ = (capture check_test_source(c_source.as_bytes())).or_panic()
 
+    let unwind_source = """
+        extern "C-unwind" { unsafe fn accept(callback: unsafe extern "C-unwind" fn(i8): i8): Unit; }
+        unsafe extern "C-unwind" fn increment(value: i8): i8 { value + 1i8 }
+        fn run(): Unit {
+            let callback: unsafe extern "C-unwind" fn(i8): i8 = increment
+            let _ = unsafe { callback(41i8) }
+            unsafe { accept(callback) }
+        }
+        """
+    let _ = (capture check_test_source(unwind_source.as_bytes())).or_panic()
+
+    let failure(unwind_abi) = take capture check_test_source("""
+        extern "C" fn ordinary(value: i8): i8 { value }
+        fn run(): Unit { let callback: unsafe extern "C-unwind" fn(i8): i8 = ordinary }
+        """.as_bytes()) else { panic("converted an ordinary C callback to C-unwind") }
+    let CheckPhase.Type = unwind_abi.phase else { panic("expected a distinct unwind ABI error") }
+
     let failure(abi) = take capture check_test_source("""
         extern "C" { unsafe fn accept(callback: extern "C" fn(i8): i8): Unit; }
         fn increment(value: i8): i8 { value + 1i8 }
@@ -54,6 +71,16 @@ fn foreign_callable_contract_checks_abi_and_safety(): Unit {
         fn run(callback: unsafe extern "C" fn(i8): i8): i8 { callback(1i8) }
         """.as_bytes()) else { panic("accepted a call through an unsafe C callback outside unsafe") }
     let CheckPhase.Unsafe = safety.phase else { panic("expected an unsafe call error") }
+}
+
+@test
+fn never_failure_propagates_and_captures(): Unit {
+    let source = """
+        fn value(): i32 throws Never { 42 }
+        fn forward(): i32 throws Never { try value() }
+        fn run(): i32 { match capture forward() { success(result) => result } }
+        """
+    let _ = (capture check_test_source(source.as_bytes())).or_panic()
 }
 
 @test
@@ -983,26 +1010,56 @@ fn generic_region_text_identity(): Unit {
 }
 
 fn check_text_bound_modules(read entry: [u8]): Unit throws CheckError {
+    try check_text_modules(entry, b"pub type Text { bytes: [u8] }")
+}
+
+fn check_text_modules(read entry: [u8], read text_source: [u8]): Unit throws CheckError {
     var libraries = Map<List<u8>, usize>()
     let _ = libraries.insert(b"core".to_vec(), 1usize)
     var mounts = List<Map<List<u8>, usize>>()
     mounts.push(Map<List<u8>, usize>())
     var sources = List<SourceModule>()
-    let core_source: read [u8] = b"pub module text"
-    let text_source: read [u8] = b"pub type Text { bytes: [u8] }"
-    for index in 0usize..3usize {
-        let bytes = if index == 0usize { read entry } else if index == 1usize { core_source } else { text_source }
-        let parent = if index == 2usize { present(1usize) } else { none }
+    let core_source: read [u8] = b"pub module text\npub module iter"
+    let iter_source: read [u8] = b"pub interface Iterator { type Item; mut fn next(): Self.Item?; }"
+    for index in 0usize..4usize {
+        let bytes = if index == 0usize { read entry } else if index == 1usize { core_source }
+            else if index == 2usize { read text_source } else { iter_source }
+        let parent = if index >= 2usize { present(1usize) } else { none }
         let parsed = nylon_syntax.parse(bytes, index as u32)
         let items = try active_items(bytes, parsed, List<String>())
         var modules = Map<List<u8>, ModuleLink>()
         if index == 1usize {
             let _ = modules.insert(b"text".to_vec(), ModuleLink(2usize, ModuleVisibility.Public))
+            let _ = modules.insert(b"iter".to_vec(), ModuleLink(3usize, ModuleVisibility.Public))
         }
         sources.push(SourceModule(present(SourceFile(bytes.to_vec(), take parsed, List<(u32, usize)>())),
             index, take modules, 0usize, parent, take items))
     }
     let _ = try check_modules(sources, mounts, false, libraries)
+}
+
+@test
+fn native_text_patterns_accept_borrowed_text_and_char(): Unit {
+    let text = b"pub type Text { bytes: [u8] }\npub interface Pattern {}\ninterface DoubleEndedPattern: Pattern {}\nextend Text { pub fn starts_with<P: Pattern>(take pattern: P): bool { true } pub fn strip_prefix<P: Pattern>(take pattern: P): (read Text from self)? { none } pub fn find<P: Pattern>(take pattern: P): usize? { none } pub fn trim_matches<P: DoubleEndedPattern>(take pattern: P): read Text from self { self } }"
+    let source = b"import core.text.Text\nfn patterns(read text: Text, read prefix: Text): bool { let found = text.strip_prefix(read prefix); let bare = text.strip_prefix(prefix); let at = text.find(\"x\"); let trimmed = text.trim_matches(' '); text.starts_with(\"dep:\") && found.is_present() && bare.is_present() && at.is_present() && trimmed.is_empty() }"
+    if let failure(error) = take capture check_text_modules(source, text) {
+        core.panic.panic_fmt(f"{error.message} at source {error.span.source}, byte {error.span.begin}")
+    }
+}
+
+@test
+fn tuple_interface_methods_do_not_shadow_inherent_methods(): Unit {
+    let source = """
+        interface Other<Rhs: unsized = Self> { fn eq(read other: Rhs): bool; }
+        extend<A: unsized, A2: unsized> (A,) implements Other<(A2,)> {
+            fn eq(read other: (A2,)): bool { false }
+        }
+        extend<A: unsized> (A,) {
+            fn eq(read other: (A,)): bool { true }
+        }
+        fn run(): bool { (1i32,).eq((1i32,)) }
+        """
+    let _ = (capture check_test_source(source.as_bytes())).or_panic()
 }
 
 @test

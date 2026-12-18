@@ -474,8 +474,9 @@ pub parent fn verify_call(read program: Program, read block: Block, read values:
 pub parent fn verify_callable(read program: Program, contract: usize, span: Span): Unit throws InvalidIr {
     if contract >= program.callables.len() { throw InvalidIr(Violation.CallTarget, span) }
     let signature = read program.callables[contract]
+    if signature.c_unwind && !signature.c_abi { throw InvalidIr(Violation.CallTarget, span) }
     if signature.c_abi && (signature.error.is_present() || signature.outcome.is_present() ||
-        !signature.result.is_c_value()) { throw InvalidIr(Violation.CallTarget, span) }
+        !program.types.is_c_value(signature.result)) { throw InvalidIr(Violation.CallTarget, span) }
     if let present(error) = signature.error { try verify_payload(program, error, span) }
     for parameter in signature.parameters.as_slice() {
         if signature.c_abi && (!program.types.is_c_value(parameter) || parameter.is_scalar(Scalar.Never)) {
@@ -2168,6 +2169,9 @@ fn verify_block(read program: Program, read layouts: List<List<LayoutFacts?>>, i
                 try verify_callable(program, contract, span)
                 let signature = read program.callables[contract]
                 if signature.c_abi != callee.c_symbol.is_present() { throw InvalidIr(Violation.CallTarget, span) }
+                if let present(symbol) = callee.c_symbol.as_view(), signature.c_unwind != symbol.unwind {
+                    throw InvalidIr(Violation.CallTarget, span)
+                }
                 if let present(symbol) = callee.c_symbol.as_view(), symbol.variadic { throw InvalidIr(Violation.CallTarget, span) }
                 if callee.unsafe_call && !signature.unsafe_call {
                     throw InvalidIr(Violation.CallTarget, span)
@@ -3036,6 +3040,7 @@ pub parent fn check_program(read program: Program, mut issues: List<InvalidIr>):
                 if (function.blocks.is_empty() && !function.owned.is_empty()) || !nylon_types.hosted_c_symbol(name) ||
                     (symbol.variadic && function.parameters.is_empty()) ||
                     name == b"nylon_rt_cleanup" || name == b"nylon_rt_unwind_begin" || name == b"nylon_rt_unwind_end" ||
+                    name == b"nylon_rt_run_c" || name == b"nylon_rt_unwind_failed" ||
                     name == b"__gxx_personality_v0" ||
 
                     !program.types.is_c_value(function.result) || function.track_caller || function.error.is_present() || function.result_source.is_present() {
@@ -3049,6 +3054,7 @@ pub parent fn check_program(read program: Program, mut issues: List<InvalidIr>):
                 if let present(previous) = symbols.get(symbol.name) {
                     let earlier = lookup(program, *previous).or_panic()
                     if earlier.c_symbol.as_view().or_panic().variadic != symbol.variadic ||
+                        earlier.c_symbol.as_view().or_panic().unwind != symbol.unwind ||
                         !nylon_types.same_c_signature(earlier.result, earlier.parameters.as_slice(), function.result, function.parameters.as_slice()) {
                         throw InvalidIr(Violation.CImport, function.span)
                     }

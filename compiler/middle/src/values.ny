@@ -10,6 +10,7 @@ import super.places.{ lower_read_slice_element, storage_place }
 import super.intrinsics.{ lower_mixed_sequence_eq, lower_structural_order }
 import super.match_arms.optional_cell_pointer;
 import super.patterns.{ field_data_type }
+import super.unions.{ is_union, union_construct, union_field_type, union_load, union_store }
 
 pub parent fn lower_value_work<region r>(mut builder: Builder<region r>, task: Work, read sources: List<SourceModule>,
     read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts,
@@ -401,6 +402,21 @@ pub parent fn lower_assignment<region r>(mut builder: Builder<region r>, read so
             }
         }
         let base = try storage_place(mut builder, source, parsed, checked, expressions, signature, child(parsed, parsed.nodes[target.index as usize], 0usize), true)
+        if is_union(builder.types, owner) {
+            if let present(parent_fact) = expressions.expression(parent_id), let present(Binding.Local(root)) = parent_fact.binding {
+                if spelling != b"=" { builder.emit_field_event_read(root, member, parsed.nodes[target.index as usize].span) }
+                builder.emit_field_event_assign(root, member, at)
+            }
+            if spelling != b"=" {
+                let current = try union_load(mut builder, checked, owner, member, base, at)
+                let operation = try binary(builder.types, read spelling[0usize..spelling.len() - 1usize], current, right, at)
+                builder.emit(take operation, try current.scalar(at), at)
+                let updated = try builder.pop_value(at)
+                try union_store(mut builder, checked, owner, member, base, updated, at)
+            } else { try union_store(mut builder, checked, owner, member, base, right, at) }
+            builder.emit(Operation.Unit, Scalar.Unit, at)
+            return
+        }
         if let present(parent_fact) = expressions.expression(parent_id), let present(Binding.Local(root)) = parent_fact.binding {
             if spelling != b"=" { builder.emit_field_event_read(root, member, parsed.nodes[target.index as usize].span) }
             builder.emit_field_event_assign(root, member, at)
@@ -442,6 +458,19 @@ pub parent fn lower_assignment<region r>(mut builder: Builder<region r>, read so
             target = child(parsed, parsed.nodes[target.index as usize], 0usize)
         }
         let base = try storage_place(mut builder, source, parsed, checked, expressions, signature, child(parsed, parsed.nodes[target.index as usize], 0usize), true)
+        if is_union(builder.types, owner) {
+            var p_id = child(parsed, parsed.nodes[target.index as usize], 0usize)
+            while parsed.nodes[p_id.index as usize].kind.is(NodeKind.Group) {
+                p_id = child(parsed, parsed.nodes[p_id.index as usize], 0usize)
+            }
+            if let present(pf) = expressions.expression(p_id), let present(Binding.Local(root)) = pf.binding {
+                builder.emit_field_event_assign(root, member, at)
+            }
+            let raw = try builder.take_value(right, at)
+            try union_store(mut builder, checked, owner, member, base, raw, at)
+            builder.emit(Operation.Unit, Scalar.Unit, at)
+            return
+        }
         var p_id = child(parsed, parsed.nodes[target.index as usize], 0usize)
         while parsed.nodes[p_id.index as usize].kind.is(NodeKind.Group) {
             p_id = child(parsed, parsed.nodes[p_id.index as usize], 0usize)
@@ -2098,7 +2127,7 @@ pub parent fn lower_call<region r>(mut builder: Builder<region r>, read sources:
         let args_node = parsed.nodes[child(parsed, item, 1usize).index as usize]
         let supplied_n = (args_node.children.end - args_node.children.begin) as usize
         let pfields = read checked[prod.module_index].products[prod.index].fields
-        if supplied_n == count && supplied_n == pfields.len() {
+        if supplied_n == count && (supplied_n == pfields.len() || is_union(builder.types, prod)) {
             for ai in 0usize..supplied_n {
                 let raw_arg = parsed.children[args_node.children.begin as usize + ai]
                 if parsed.nodes[raw_arg.index as usize].kind.is(NodeKind.NamedArgument) {
@@ -2375,7 +2404,11 @@ pub parent fn lower_call<region r>(mut builder: Builder<region r>, read sources:
                 DataType.from_scalar(Scalar.Unit), item.span)
         },
         present(Binding.ErasedCall(receiver_shape, owner, slot)) => {
-            var target_slot = if parsed.nodes[child(parsed, item, 0usize).index as usize].kind.is(NodeKind.Projection) {
+            let callee = parsed.nodes[child(parsed, item, 0usize).index as usize]
+            let projected = if callee.kind.is(NodeKind.Field),
+                let present(member_fact) = expressions.expression(child(parsed, callee, 1usize)),
+                let present(Binding.Function(_)) = member_fact.binding { true } else { false }
+            var target_slot = if callee.kind.is(NodeKind.Projection) || projected {
                 if arguments.is_empty() { throw LoweringError.Inconsistent(item.span) }
                 let first = arguments[0usize]
                 var rest = with_capacity<usize>(arguments.len() - 1usize)
@@ -2589,6 +2622,16 @@ pub parent fn lower_call<region r>(mut builder: Builder<region r>, read sources:
         present(Binding.Construct(product)) => {
             let present(raw_result) = value_type(mut builder.types, fact) else { throw LoweringError.Inconsistent(item.span) }
             let result = if builder.types.region_product_of(raw_result).is_present() { raw_result } else { builder.types.product_data(product) }
+            if is_union(builder.types, product) {
+                if arguments.len() != 1usize || !any_named { throw LoweringError.Inconsistent(item.span) }
+                let member = param_map[0usize]
+                let field = try union_field_type(mut builder.types, checked, product, member, item.span)
+                let value = Value(arguments[0usize], field, none)
+                let constructed = try union_construct(mut builder, checked, product, member, value, item.span)
+                builder.values.push(constructed)
+                if owns_value(checked, builder.types, result) { try builder.protect(result, item.span) }
+                return
+            }
             if any_named {
                 var reordered = with_capacity<usize>(arguments.len())
                 reordered.resize(arguments.len(), 0usize)

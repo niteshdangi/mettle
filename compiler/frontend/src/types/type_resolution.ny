@@ -94,7 +94,7 @@ internal fn effect_payload_read_eligible(payload: EffectPayload, read states: Li
 internal copy enum TypeWork {
     EnterAlias(AliasId, usize), LeaveAlias(AliasId), LeaveAliasBorrow(AliasId, PointerAccess),
     Target(usize, SyntaxNode, TypeBindings, usize, bool), Tuple(usize, SyntaxNode),
-    PushTuplePointee, PushTupleOptional(Span), PushTuplePointer(PointerAccess), PushTupleText, PushTupleBorrowedText, FinishTupleOutcome(Span, bool, bool),
+    PushOptional(Span), PushTuplePointee, PushTupleOptional(Span), PushTuplePointer(PointerAccess), PushTupleText, PushTupleBorrowedText, FinishTupleOutcome(Span, bool, bool),
     Argument(ApplicationFrame), Bind(ApplicationFrame, TypeIdentity?), BindOptional(ApplicationFrame), BindPointer(ApplicationFrame, PointerAccess), RefCell(usize)
 }
 
@@ -329,6 +329,13 @@ internal fn copy_payload_from_pointee(value: Pointee, span: Span): nylon_types.C
     }
 }
 
+fn optional_payload_from_pointee(mut store: nylon_types.TypeStore, value: Pointee, span: Span): nylon_types.CopyPayload throws CheckError {
+    if let present(inner) = value.optional_payload() {
+        return nylon_types.CopyPayload.Store(store.optional_data(inner).id())
+    }
+    try copy_payload_from_pointee(value, span)
+}
+
 fn effect_payload_from_pointee(value: Pointee, optional: bool, span: Span): EffectPayload throws CheckError {
     if let present(inner) = value.optional_payload() {
         if optional { throw unsupported(span) }
@@ -541,6 +548,10 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                             "unknown region or view source")
                     }
                     work.push(TypeWork.Target(scope, node(parsed, child(parsed, annotation, 0u32)), bindings, depth, true))
+                } else if annotation.kind.is(NodeKind.TypeOptional) && annotation.children.end - annotation.children.begin == 1u32 {
+                    let inner = node(parsed, child(parsed, annotation, 0u32))
+                    work.push(TypeWork.PushOptional(annotation.span))
+                    work.push(TypeWork.Target(scope, inner, bindings, depth, alias_rhs))
                 } else if annotation.kind.is(NodeKind.TypeTuple) {
                     work.push(TypeWork.Tuple(scope, annotation))
                     var position = annotation.children.end
@@ -859,13 +870,18 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                     values.push(try product_pointee(sources, declarations, package_mounts, libraries, scope, none, annotation))
                 }
             },
+            TypeWork.PushOptional(span) => {
+                let value = values.pop().or_panic()
+                values.push(Pointee.Optional(try optional_payload_from_pointee(mut registry.store, value, span)))
+            },
             TypeWork.PushTuplePointee => {
                 let value = values.pop().or_panic()
                 tuple_components.push(try pointee_to_tuple_id(mut registry.store, value, Span(0u32, 0u32, 0u32)))
             },
             TypeWork.PushTupleOptional(span) => {
                 let value = values.pop().or_panic()
-                tuple_components.push(registry.store.optional_data(try copy_payload_from_pointee(value, span)).id())
+                let payload = try optional_payload_from_pointee(mut registry.store, value, span)
+                tuple_components.push(registry.store.optional_data(payload).id())
             },
             TypeWork.PushTuplePointer(access) => {
                 let value = values.pop().or_panic()
@@ -1036,9 +1052,8 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                             }
                             work.push(TypeWork.Bind(frame, present(registry.store.identity_text())))
                         } else if actual.kind.is(NodeKind.TypeOptional) {
-                            let inner = node(parsed, child(parsed, actual, 0u32))
                             work.push(TypeWork.BindOptional(frame))
-                            work.push(TypeWork.Target(frame.scope, inner, frame.bindings, frame.depth + 1usize, frame.alias_rhs))
+                            work.push(TypeWork.Target(frame.scope, actual, frame.bindings, frame.depth + 1usize, frame.alias_rhs))
                         } else if actual.kind.is(NodeKind.TypePointer) {
                             let access = try thin_pointer_access(source.bytes.as_slice(), parsed, actual)
                             let pointee = node(parsed, child(parsed, actual, 0u32))
@@ -1085,8 +1100,7 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                 work.push(TypeWork.Argument(next))
             },
             TypeWork.BindOptional(frame) => {
-                let payload = try copy_payload_from_pointee(values.pop().or_panic(), frame.actuals.span)
-                let argument = registry.store.identity_optional(payload)
+                let argument = registry.store.identity_named(values.pop().or_panic())
                 let stored = argument
                 let parameter = if frame.is_enum {
                     read declarations[frame.origin.module_index].enumerations[frame.origin.index].parameters[frame.index]
@@ -1164,6 +1178,7 @@ fn callable_signature(read store: nylon_types.TypeStore, read sources: List<Sour
     var off = 0u32
     var is_unsafe = false
     var c_abi = false
+    var c_unwind = false
     while off < count {
         let part = node(parsed, child(parsed, item, off))
         if !part.kind.is(NodeKind.TypeModifier) && !part.kind.is(NodeKind.Modifier) { break }
@@ -1174,8 +1189,10 @@ fn callable_signature(read store: nylon_types.TypeStore, read sources: List<Sour
             is_unsafe = true
         } else if word == b"extern" && part.children.end - part.children.begin == 1u32 {
             let abi = node(parsed, child(parsed, part, 0u32)).span
-            if read bytes[abi.begin as usize..abi.end as usize] != b"\"C\"" { return none }
+            let spelling = read bytes[abi.begin as usize..abi.end as usize]
+            if spelling != b"\"C\"" && spelling != b"\"C-unwind\"" { return none }
             c_abi = true
+            c_unwind = spelling == b"\"C-unwind\""
         } else { return none }
         off += 1u32
     }
@@ -1278,12 +1295,12 @@ fn callable_signature(read store: nylon_types.TypeStore, read sources: List<Sour
     if result.scalar().is_none() && error.is_present() { return none }
     if c_abi {
         if error.is_present() || outcome.is_present() || result.is_scalar(Scalar.Never) ||
-            !result.is_c_value() { return none }
+            !store.is_c_value(result) { return none }
         for parameter in parameters.as_slice() {
             if !store.is_c_value(parameter) || parameter.is_scalar(Scalar.Never) { return none }
         }
     }
-    present(CallableSignature(take parameters, result, error, outcome, is_unsafe, c_abi))
+    present(CallableSignature(take parameters, result, error, outcome, is_unsafe, c_abi, c_unwind))
 }
 
 fn append_callable_key(read store: nylon_types.TypeStore, mut key: List<usize>, value: DataType): Unit {
@@ -1412,6 +1429,7 @@ internal fn collect_callable_types(mut store: nylon_types.TypeStore, read source
             key.push(signature.result.id().index as usize)
             key.push(signature.unsafe_call as usize)
             key.push(signature.c_abi as usize)
+            key.push(signature.c_unwind as usize)
             if let present(o) = signature.outcome {
                 key.push(7usize)
                 append_callable_key(store, mut key, store.effect_value_type(o.ok))

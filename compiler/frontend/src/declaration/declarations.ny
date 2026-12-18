@@ -250,7 +250,7 @@ internal fn collect(mut store: nylon_types.TypeStore, read sources: List<SourceM
             aliases.push(TypeAlias(declaration.id, child(parsed, item, alias_children - 1u32), visibility, AliasState.Unseen))
             continue
         }
-        if item.kind.is(NodeKind.Product) {
+        if item.kind.is(NodeKind.Product) || item.kind.is(NodeKind.Union) {
             let header = try product_header(bytes, parsed, declaration, has_parent)
             if header.visibility.exported() && header.name.as_slice() == b"Text",
                 let present(core) = libraries.get(b"core".to_vec()),
@@ -583,6 +583,7 @@ internal fn collect(mut store: nylon_types.TypeStore, read sources: List<SourceM
         Map<usize, (FunctionId, EnumId, DataType)>(), Map<usize, AsyncKind>(),
         Map<usize, Map<List<u8>, TypeIdentity>>(), take foreign_statics, Map<usize, List<u8>>(), Map<u32, TypeId>(), Map<u32, usize>(), List<nylon_types.ErasedShape>(), List<(usize, usize)>(),
         Map<(usize, u32), (ProductId, FunctionId)>(), Map<usize, FunctionId>(), Map<usize, (ProductId, List<super.super.ClosureCaptureSpec>)>(), Map<usize, ProductId>(),
+        Map<(usize, List<(usize, usize, usize)>), (NodeId, ProductId, FunctionId)>(),
         Map<usize, Map<List<u8>, TypeIdentity>>())
 }
 
@@ -689,6 +690,7 @@ internal fn check_foreign_symbols(read sources: List<SourceModule>, read declara
             if let present(previous) = symbols.get(symbol.name) {
                 let earlier = read declarations[previous.module_index].functions[previous.index]
                 if earlier.c_symbol.as_view().or_panic().variadic != symbol.variadic ||
+                    earlier.c_symbol.as_view().or_panic().unwind != symbol.unwind ||
                     !nylon_types.same_c_signature(earlier.result, earlier.parameters.as_slice(), function.result, function.parameters.as_slice()) {
                     throw CheckError(CheckPhase.Type, span, "conflicting declarations for the same external C symbol")
                 }

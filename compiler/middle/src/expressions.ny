@@ -11,6 +11,7 @@ import super.intrinsics.{ schedule_ptr_intrinsic }
 import super.coercions.{ callee_param_names }
 import super.match_arms.optional_cell_address;
 import super.patterns.{ field_data_type, split_owned_product }
+import super.unions.{ is_union, union_load, union_place }
 
 pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: List<SourceModule>, read source: SourceFile,
     read expressions: BodyFacts, read signature: frontend.Function,
@@ -1353,7 +1354,10 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                 builder.work.push(Work.Evaluate(child(parsed, item, 0usize)))
             }
             if let present(Binding.ErasedCall(_, _, _)) = fact.binding, !callee.kind.is(NodeKind.Projection) {
-                builder.work.push(Work.Evaluate(child(parsed, callee, 0usize)))
+                let projected = if callee.kind.is(NodeKind.Field),
+                    let present(member_fact) = expressions.expression(child(parsed, callee, 1usize)),
+                    let present(Binding.Function(_)) = member_fact.binding { true } else { false }
+                if !projected { builder.work.push(Work.Evaluate(child(parsed, callee, 0usize))) }
             }
             if let present(borrowed) = method_receiver {
                 let base = child(parsed, callee, 0usize)
@@ -1748,10 +1752,27 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
             if let present(Binding.LoadField(product, member)) = fact.binding {
                 let present(result) = value_type(mut builder.types, fact) else { throw LoweringError.Inconsistent(span) }
                 let place = try storage_place(mut builder, source, parsed, checked, expressions, signature, base_id)
+                if is_union(builder.types, product) {
+                    let field = try union_load(mut builder, checked, product, member, place, span)
+                    builder.values.push(field)
+                    return
+                }
                 builder.emit_value(Operation.LoadField(product, member, place.slot), result, span)
                 return
             }
             if let present(Binding.ProjectPlace(product, member)) = fact.binding {
+                if is_union(builder.types, product) {
+                    let place = try storage_place(mut builder, source, parsed, checked, expressions, signature, base_id)
+                    if let present(view) = fact.view, builder.types.is_place(view) {
+                        let writable = !builder.types.is_read_place(view)
+                        let field = try union_place(mut builder, checked, product, member, place, writable, span)
+                        builder.values.push(field)
+                        return
+                    }
+                    let field = try union_load(mut builder, checked, product, member, place, span)
+                    builder.values.push(field)
+                    return
+                }
                 if let present(base_fact) = expressions.expression(base_node) {
                     let root_slot = match base_fact.binding {
                         present(Binding.Local(slot)) => present(slot),

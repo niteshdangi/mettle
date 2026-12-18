@@ -5160,13 +5160,75 @@ fn main(): i32 {
             ("constant", "const WIDE: u128 = 170141183460469231731687303715884105728u128 * 2",
              "170141",
              "error[constant]: required integer constant overflows"),
-            ("foreign-parameter", 'extern "C" { fn wide(n: u128): i32 }', "u128", "error[feature]"),
-            ("foreign-result", 'extern "C" { fn wide(): u128 }', "u128", "error[feature]"),
         ):
             path = source("u128-" + case, text + "\nfn main(): i32 { 0 }\n")
             rejected = run([native, "check", str(path)], 1)
             assert f"{path}:1:{text.index(at) + 1}: {diagnostic}" in rejected.stderr, rejected.stderr
         evidence["cases"].append({"name": "build-native-u128"})
+    if selected("build-native-c-128"):
+        imports = """\
+extern "C" {
+    unsafe fn nylon_c_wide_signed(a: i128, b: i128, c: i128): i128
+    unsafe fn nylon_c_wide_unsigned(a: u128, b: u128, c: u128): u128
+    unsafe fn nylon_c_wide_callback(callback: extern "C" fn(i128, u128): i128): i128
+}
+"""
+        definitions = """\
+extern "C" fn nylon_wide_signed(a: i128, b: i128, c: i128): i128 { a + b + c }
+extern "C" fn nylon_wide_unsigned(a: u128, b: u128, c: u128): u128 { a + b + c }
+extern "C" fn nylon_wide_callback(a: i128, b: u128): i128 { a + b as i128 }
+"""
+        main = """\
+fn main(): i32 {
+    let signed = -0x123456789abcdef0123456789abcdef0i128
+    let unsigned = 0xfedcba9876543210fedcba9876543210u128
+    if unsafe { nylon_c_wide_signed(signed, -0x10000000000000000i128, 1i128) } != signed - 0xffffffffffffffffi128 { return 1 }
+    if unsafe { nylon_c_wide_unsigned(unsigned, 0x10000000000000000u128, 1u128) } != unsigned + 0x10000000000000001u128 { return 2 }
+    if unsafe { nylon_c_wide_callback(nylon_wide_callback) } != 0x20000000000000000i128 { return 3 }
+    if nylon_wide_signed(signed, -0x10000000000000000i128, 1i128) != signed - 0xffffffffffffffffi128 { return 4 }
+    if nylon_wide_unsigned(unsigned, 0x10000000000000000u128, 1u128) != unsigned + 0x10000000000000001u128 { return 5 }
+    42
+}
+"""
+        path = source("build-native-c-128", imports + definitions + main)
+        c_source = directory / "native-c-128.c"
+        c_source.write_text("""\
+typedef __int128 i128;
+typedef unsigned __int128 u128;
+extern i128 nylon_wide_signed(i128, i128, i128);
+extern u128 nylon_wide_unsigned(u128, u128, u128);
+i128 nylon_c_wide_signed(i128 a, i128 b, i128 c) {
+    return a == -((i128)0x123456789abcdef0u << 64 | 0x123456789abcdef0u) &&
+           b == -((i128)1 << 64) && c == 1 &&
+           nylon_wide_signed(a, b, c) == a + b + c ? a + b + c : 0;
+}
+u128 nylon_c_wide_unsigned(u128 a, u128 b, u128 c) {
+    return a == ((u128)0xfedcba9876543210u << 64 | 0xfedcba9876543210u) &&
+           b == ((u128)1 << 64) && c == 1 &&
+           nylon_wide_unsigned(a, b, c) == a + b + c ? a + b + c : 0;
+}
+i128 nylon_c_wide_callback(i128 (*callback)(i128, u128)) {
+    return callback((i128)1 << 64, (u128)1 << 64);
+}
+""")
+        c_object = directory / "native-c-128-c.o"
+        obj = directory / "native-c-128.o"
+        ir = directory / "native-c-128.ll"
+        output = directory / "native-c-128"
+        run([str(llvm / "clang"), "-c", str(c_source), "-o", str(c_object)], env=llvm_env)
+        run([native, "build", str(path), "--emit", "llvm", "-o", str(ir)], env=llvm_env)
+        text = ir.read_text()
+        for name in ("nylon_c_wide_signed", "nylon_c_wide_unsigned"):
+            assert f"declare i128 @{name}(i128, i128, i128)" in text, text
+        for name in ("nylon_wide_signed", "nylon_wide_unsigned"):
+            assert f"define i128 @{name}(i128 %p0, i128 %p1, i128 %p2)" in text, text
+        assert "define i128 @nylon_wide_callback(i128 %p0, i128 %p1)" in text, text
+        assert "i128 @nylon_c_wide_callback(ptr" in text, text
+        run([native, "build", str(path), "--emit", "object", "-o", str(obj)], env=llvm_env)
+        run([str(llvm / "clang++"), f"--ld-path={llvm / 'ld.lld'}",
+             str(obj), str(c_object), runtime, "-pthread", "-o", str(output)], env=llvm_env)
+        run([str(output)], 42)
+        evidence["cases"].append({"name": "build-native-c-128"})
     if selected("build-native-i128"):
         extremes = ("const MINIMUM: i128 = -170141183460469231731687303715884105728i128\n"
                     "const MAXIMUM: i128 = 170141183460469231731687303715884105727i128\n")

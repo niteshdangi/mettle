@@ -67,7 +67,7 @@ import checking.arguments.{ call_argument, check_slice_range, format_argument, p
 import checking.body_checking.{ check_body, check_body_reporting, check_body_with_detail, infer_body_result, expression, finish_expression, tagged_expression };
 pub import checking.body_checking.{ literal_condition, loop_label };
 import declaration.declarations.{ check_foreign_symbols, collect, resolve_defaults };
-import generics.materialization.{ append_usize_decimal, encode_hash_type, has_generic_extension_member, materialize_binary_product,
+import generics.materialization.{ append_usize_decimal, encode_hash_type, has_generic_extension_member, materialize_binary_product, materialize_escaping_closure,
     materialize_generic_apply_product, materialize_generic_enum_member, materialize_generic_member, materialize_generic_slice_member, materialize_generic_scalar_member, materialize_generic_optional_member, materialize_generic_outcome_member, materialize_ref_cell, materialize_tuple, materialize_tuple_expr,
     materialize_multi_generic, materialize_multi_generic_enum, materialize_unary_default, materialize_unary_enum_default,
     prematerialize_specialized_body_types };
@@ -612,7 +612,8 @@ enum ProductDemand {
     DefaultProduct(usize, ProductId, Span), GenericApplyProduct(usize, NodeId, Span), UnaryDefault(ProductId, GenericArgument, Span),
     MultiGeneric(usize, ProductId, List<TypeIdentity>, Span),
     MultiGenericEnum(usize, EnumId, List<TypeIdentity>, Span),
-    UnaryEnumDefault(EnumId, GenericArgument, Span)
+    UnaryEnumDefault(EnumId, GenericArgument, Span),
+    EscapingClosure(FunctionDeclaration, NodeId, List<GenericArgument>, List<ClosureCaptureSpec>, List<List<u8>>, List<DataType>, DataType, bool, Span)
 }
 type ClosureCaptureSpec {
     name: List<u8>
@@ -730,12 +731,13 @@ pub type BodyFacts {
     taken_places: Set<(bool, usize)>
     pub pending_arrays: List<(usize, nylon_types.ScalarArray)>
     pub pending_slices: List<(usize, ValueType)>
+    pub variadic_cursor: usize?
 }
 
 extend BodyFacts {
     pub static fn empty(): BodyFacts {
         BodyFacts(List<ClosureCapture>(), 0usize, List<Expression?>(), Map<u32, MutArgument>(), Map<u32, ErasedArgument>(),
-            Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, nylon_types.ScalarArray)>(), List<(usize, ValueType)>())
+            Set<usize>(), Set<usize>(), Set<(bool, usize)>(), List<(usize, nylon_types.ScalarArray)>(), List<(usize, ValueType)>(), none)
     }
 
     pub fn expression(id: NodeId): Expression? {
@@ -1142,6 +1144,7 @@ type Declarations {
     closure_product_fns: Map<usize, FunctionId>
     closure_fn_captures: Map<usize, (ProductId, List<ClosureCaptureSpec>)>
     closure_fn_envs: Map<usize, ProductId>
+    escaping_closures: Map<(usize, List<(usize, usize, usize)>), (NodeId, ProductId, FunctionId)>
     // Header index of a generic member materialized from a generic extension (`extend<T> T?`) ->
     // the extension's parameters as the receiver fixes them; each instance's body inherits them.
     header_substitutions: Map<usize, Map<List<u8>, TypeIdentity>>
@@ -1364,6 +1367,11 @@ fn place_key(binding: Binding): PlaceRoot? {
 
 extend Body {
     mut fn add_effect(error: DataType, span: Span): Unit throws CheckError {
+        if error.is_scalar(Scalar.Never) {
+            if self.effect.is_none() { self.effect = present(error) }
+            return
+        }
+        if let present(previous) = self.effect, previous.is_scalar(Scalar.Never) { self.effect = none }
         if let present(previous) = self.effect, !previous.is(error) {
             throw CheckError(CheckPhase.Effects, span, "expression combines incompatible typed failure types")
         }
@@ -2428,16 +2436,37 @@ fn infer_results(read sources: List<SourceModule>, mut declarations: List<Declar
                     }
                 }
             }
-            if materialized < materialize_limit,
-                let present(ProductDemand.TupleExpr(t_owner, tuple_id, components, span)) = demands.pop() {
-                match capture materialize_tuple_expr(sources, mut declarations, mut product_states, mounts, libraries,
-                    mut registry, mut applications, t_owner, tuple_id, components.as_slice(), span) {
-                    success(_) => {
-                        link_all(sources, declarations, libraries, mut registry)
-                        materialized += 1usize
-                        retry = true
+            if materialized < materialize_limit {
+                let demand = demands.pop()
+                match take demand {
+                    present(request) => {
+                        match take request {
+                            ProductDemand.TupleExpr(t_owner, tuple_id, components, span) => {
+                                match capture materialize_tuple_expr(sources, mut declarations, mut product_states, mounts, libraries,
+                                    mut registry, mut applications, t_owner, tuple_id, components.as_slice(), span) {
+                                    success(_) => {
+                                        link_all(sources, declarations, libraries, mut registry)
+                                        materialized += 1usize
+                                        retry = true
+                                    },
+                                    failure(_) => {}
+                                }
+                            },
+                            ProductDemand.EscapingClosure(declaration, literal, arguments, captures, names, types, result, taking, span) => {
+                                match capture materialize_escaping_closure(sources, mut declarations, mut product_states, mounts, libraries,
+                                    mut registry, declaration, literal, arguments, captures, names, types, result, taking, span) {
+                                    success(_) => {
+                                        link_all(sources, declarations, libraries, mut registry)
+                                        materialized += 1usize
+                                        retry = true
+                                    },
+                                    failure(_) => {}
+                                }
+                            },
+                            _ => {}
+                        }
                     },
-                    failure(_) => {}
+                    none => {}
                 }
             }
             let inferred_data = inferred_result_data(mut registry, inferred)
@@ -3166,6 +3195,8 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                                         ProductDemand.UnaryEnumDefault(origin, argument, span) =>
                                             capture materialize_unary_enum_default(sources, mut declarations, mut product_states, mounts, libraries,
                                                 mut registry, mut applications, origin, argument, span),
+                                        ProductDemand.EscapingClosure(_, _, _, _, _, _, _, _, span) =>
+                                            throw CheckError(CheckPhase.Constant, span, "closure is not allowed in deferred constant initializer"),
                                         ProductDemand.GenericMethod(_, _, span) | ProductDemand.GenericEnumMethod(_, _, span) | ProductDemand.GenericSliceMethod(_, _, span) | ProductDemand.GenericScalarMethod(_, _, span) | ProductDemand.GenericOptionalMethod(_, _, span) | ProductDemand.GenericOutcomeMethod(_, _, span) | ProductDemand.GenericConstructor(_, span) | ProductDemand.RegionalWitness(_, _, span) | ProductDemand.ArrayType(_, span) | ProductDemand.StoredArray(_, _, span) | ProductDemand.OutcomeType(_, span) =>
                                             throw CheckError(CheckPhase.Constant, span, "unresolved demand in deferred constant initializer")
                                     }
@@ -3612,6 +3643,13 @@ fn check_modules_impl(read sources: List<SourceModule>, read mounts: List<Map<Li
                 let mat = match take request {
                     ProductDemand.Binary(request) =>
                         capture materialize_binary_product(sources, mut declarations, mut product_states, mounts, libraries, mut registry, mut applications, request),
+                    ProductDemand.EscapingClosure(declaration, literal, arguments, captures, names, types, result, taking, span) => capture {
+                        let target = try materialize_escaping_closure(sources, mut declarations, mut product_states, mounts, libraries,
+                            mut registry, declaration, literal, arguments, captures, names, types, result, taking, span)
+                        if enqueued.insert((target.module_index, target.index)) {
+                            pending.push_back(DefinitionWork(target, List<GenericArgument>()))
+                        }
+                    },
                     ProductDemand.RefCell(core, payload, span) =>
                         capture materialize_ref_cell(sources, mut declarations, mut product_states, mounts, libraries, mut registry, core, payload, span),
                     ProductDemand.Tuple(owner, annotation, components) =>
@@ -4333,9 +4371,6 @@ fn check_opaque_results(read store: nylon_types.TypeStore, read sources: List<So
             let header = read declarations[owner].function_headers[header_index]
             let annotation = node(syntax, header.result)
             if !annotation.kind.is(NodeKind.TypeOpaque) || annotation.children.end == annotation.children.begin { continue }
-            let bound = node(syntax, child(syntax, annotation, 0u32))
-            let present(NominalType.Interface(contract)) = try annotation_nominal(sources, declarations,
-                mounts[sources[owner].package_index], libraries, owner, bound) else { continue }
             let target = if let present(scalar) = declarations[owner].functions[index].result.scalar() {
                 if scalar.is(Scalar.Unit) { continue }
                 interfaces.Target.Scalar(scalar)
@@ -4346,7 +4381,17 @@ fn check_opaque_results(read store: nylon_types.TypeStore, read sources: List<So
             } else if let present(id) = store.enumeration_of(declarations[owner].functions[index].result) {
                 interfaces.Target.Enumeration(id)
             } else { continue }
-            try declarations[contract.module_index].interfaces.require_instance(contract.index, target, Map<usize, Pointee>(), annotation.span)
+            let bytes = source_file(sources, owner).bytes.as_slice()
+            // Every interface bound of `some A + B` must hold; marker bounds carry no witness.
+            for position in annotation.children.begin..annotation.children.end {
+                let bound = node(syntax, syntax.children[position as usize])
+                let spelling = read bytes[bound.span.begin as usize..bound.span.end as usize]
+                if spelling == b"Copy" || spelling == b"Unpin" || spelling == b"Sized" ||
+                    spelling == b"Transferable" || spelling == b"Shareable" { continue }
+                let present(NominalType.Interface(contract)) = try annotation_nominal(sources, declarations,
+                    mounts[sources[owner].package_index], libraries, owner, bound) else { continue }
+                try declarations[contract.module_index].interfaces.require_instance(contract.index, target, Map<usize, Pointee>(), bound.span)
+            }
         }
     }
 }

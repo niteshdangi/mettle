@@ -67,7 +67,7 @@ fn straight_line(take parameters: List<Scalar>, result: Scalar,
 fn foreign_callback(checks: OverflowChecks): i32 {
     let span = Span(1, 0, 1)
     let narrow = DataType.from_scalar(Scalar.I8)
-    let contract = nylon_types.CallableSignature(from_array([narrow]), DataType.from_scalar(Scalar.I8), none, none, false, true)
+    let contract = nylon_types.CallableSignature(from_array([narrow]), DataType.from_scalar(Scalar.I8), none, none, false, true, false)
     var store = nylon_types.TypeStore.new()
     let _ = store.define_native_callable(0usize, contract)
     let callback = store.callable_data(0usize)
@@ -76,7 +76,7 @@ fn foreign_callback(checks: OverflowChecks): i32 {
         Instruction(Operation.Integer(Scalar.I8, 1u128), span),
         Instruction(Operation.Arithmetic(Arithmetic.Add, Scalar.I8, 0usize, 1usize), span)
     ]), Terminator.Return(2usize), span)]), span, InlineHint.Never, false, false,
-        present(nylon_types.CSymbol(b"step".to_vec(), false)), none, none, List<nylon_ir.OwnedRoot>())
+        present(nylon_types.CSymbol(b"step".to_vec(), false, false)), none, none, List<nylon_ir.OwnedRoot>())
     let apply = Function(from_array([callback, narrow]), narrow, from_array([Block(List<DataType>(), from_array([
         Instruction(Operation.Parameter(0usize), span),
         Instruction(Operation.Parameter(1usize), span),

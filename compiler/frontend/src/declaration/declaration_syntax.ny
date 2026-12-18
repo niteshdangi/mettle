@@ -783,9 +783,12 @@ internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration
     if let present(attribute) = naked_attribute(bytes, parsed, item, declaration.offset) {
         try check_naked(bytes, parsed, attribute, abi, members, unsafe_block)
     }
-    if !abi.kind.is(NodeKind.Text) || read bytes[abi.span.begin as usize..abi.span.end as usize] != b"\"C\"" {
+    if !abi.kind.is(NodeKind.Text) { throw unsupported(item.span) }
+    let abi_text = read bytes[abi.span.begin as usize..abi.span.end as usize]
+    if abi_text != b"\"C\"" && abi_text != b"\"C-unwind\"" {
         throw unsupported(item.span)
     }
+    let unwind = abi_text == b"\"C-unwind\""
     if members.kind.is(NodeKind.Function) {
         let id = child(parsed, item, offset + 1u32)
         let (hint, tracking) = try function_attributes(bytes, parsed, item, declaration.offset)
@@ -842,7 +845,7 @@ internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration
             throw CheckError(CheckPhase.Name, name_span, "duplicate function")
         }
         headers.push(FunctionHeader(declaration.id, body, result, take ids, visibility, hint, unsafe_block || unsafe_call,
-            false, present(CSymbol(take symbol, variadic)), none, none, none, region_binder, none, false, take variadic_cursor))
+            false, present(CSymbol(take symbol, variadic, unwind)), none, none, none, region_binder, none, false, take variadic_cursor))
         parameters.push(take locals)
         return
     }
@@ -932,7 +935,7 @@ internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration
             throw CheckError(CheckPhase.Name, name_span, "duplicate function")
         }
         headers.push(FunctionHeader(id, id, result, take ids, visibility, InlineHint.Default, unsafe_block || unsafe_call,
-            false, present(CSymbol(take symbol, variadic)), none, none, none, none, none, false, none))
+            false, present(CSymbol(take symbol, variadic, unwind)), none, none, none, none, none, false, none))
         parameters.push(take locals)
     }
 }

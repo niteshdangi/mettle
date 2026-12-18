@@ -9,7 +9,7 @@ import super.super.resolution.intrinsics.{ pointer_pointee, require_pointer_valu
 import super.patterns.{ coerce_placeholder_value, enum_owner }
 import super.loans.LoanMode
 import super.places.{ indexed_loan_base, safe_view_operand }
-import super.erasure.{ erased_call, erased_local, store_erased_shape }
+import super.erasure.{ erased_call, erased_local, erased_method, erased_owner, store_erased_shape }
 import super.store_support.{ copy_payload_to_store_id, identity_to_generic_arg, identity_to_value_type, is_mutable_slice_value, require_value_type, slice_element_to_pointee, store_deref_info, store_enum_id, store_generic_arg, store_index_info, store_is_bytes, store_is_text, store_product_id, store_scalar, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar }
 import super.super.interface_solving.interfaces
 import super.super.types.nominal_types.{ product_pointee, read_product_type, signature_type }
@@ -680,6 +680,7 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
             value_receiver = true
             instance = present(target)
         } else if !body.required_constant && !view_measure && !integer_bytes && integer_method.is_none(), text_input,
+            (callee.kind.is(NodeKind.GenericApply) || !native_text_pattern(context, body, arguments, spelling)),
             let present(declaration) = try inherent_method_declaration(context, InherentOwner.Text, member, true),
             context.declarations[declaration.module_index].definition_ids[declaration.index].is_none(),
             let present(signature) = context.declarations[declaration.module_index].function_headers[declaration.index].generics.as_view() {
@@ -698,10 +699,10 @@ internal fn check_receiver_call<region r>(read context: Context<region r>, mut b
             let present(declaration) = try inherent_method_declaration(context, InherentOwner.Scalar(scalar), member, true),
             context.declarations[declaration.module_index].definition_ids[declaration.index].is_none(),
             let present(signature) = context.declarations[declaration.module_index].function_headers[declaration.index].generics.as_view(),
-            let present(receiver) = context.declarations[declaration.module_index].function_headers[declaration.index].method_receiver {
+            let present(recv) = context.declarations[declaration.module_index].function_headers[declaration.index].method_receiver {
             // A primitive member with its own generic parameters (`bool.then_present<T>`, `bool.then<T, F>`):
             // the scalar is the instance's receiver, and the call specializes like a generic function call.
-            if let interfaces.Receiver.Mut = receiver.access {
+            if let interfaces.Receiver.Mut = recv.access {
                 let present(place) = placed.as_view() else {
                     throw CheckError(CheckPhase.Ownership, receiver_node.span, "mut view requires a mutable place")
                 }
@@ -779,6 +780,42 @@ fn structural_receiver_owner<region r>(read context: Context<region r>, input: V
     }
 }
 
+// Text views and chars have native pattern lowering; do not infer the unsized Text identity
+// as a by-value generic argument when the native operation already checks these patterns.
+fn native_text_pattern<region r>(read context: Context<region r>, read body: Body, arguments: SyntaxNode, read spelling: [u8]): bool {
+    if arguments.children.end - arguments.children.begin != 1u32 { return false }
+    let search = read spelling == b"starts_with" || read spelling == b"ends_with" || read spelling == b"contains" ||
+        read spelling == b"find" || read spelling == b"rfind" || read spelling == b"strip_prefix" ||
+        read spelling == b"split"
+    let trim = read spelling == b"trim_matches"
+    if !search && !trim { return false }
+    let parsed = read context.source.syntax
+    var argument = ungroup(parsed, child(parsed, arguments, 0u32))
+    while node(parsed, argument).kind.is(NodeKind.Unary) {
+        let item = node(parsed, argument)
+        let present(operation) = item.operation else { break }
+        let span = parsed.tokens[operation as usize].span
+        if read context.source.bytes[span.begin as usize..span.end as usize] != b"read" { break }
+        argument = ungroup(parsed, child(parsed, item, 0u32))
+    }
+    let item = node(parsed, argument)
+    let value = if item.kind.is(NodeKind.Text) {
+        present(ValueType.Text(SliceBacking.Static))
+    } else if item.kind.is(NodeKind.Character) {
+        present(ValueType.Concrete(Scalar.Char))
+    } else if item.kind.is(NodeKind.Name),
+        let success(identifier) = capture name(context.source.bytes.as_slice(), parsed, item),
+        let present(found) = context.resolve(body, identifier) {
+        found.scalar
+    } else if let present(fact) = checked_fact(body, argument) { fact.scalar } else { none }
+    if let present(ValueType.Concrete(Scalar.Char)) = value { return true }
+    if search, let present(actual) = value {
+        if actual.is_text() { return true }
+        if let ValueType.Store(tid) = actual { return store_is_text(context, tid) }
+    }
+    false
+}
+
 // A call of a member of `extend<T> T?` or `extend<T, E> (Outcome<T, E>)` (`value.map(f)`,
 // `value.is_present_and(test)`): the receiver
 // is moved, copied or lent as the member's receiver asks, and a member with its own generic
@@ -810,9 +847,9 @@ fn structural_extension_call<region r>(read context: Context<region r>, mut body
         return none
     }
     let header = read context.declarations[declaration.module_index].function_headers[declaration.index]
-    let present(receiver) = header.method_receiver else { return none }
+    let present(recv) = header.method_receiver else { return none }
     var value_receiver = false
-    match receiver.access {
+    match recv.access {
         interfaces.Receiver.Take => {
             if explicit.is_present() {
                 throw CheckError(CheckPhase.Ownership, receiver_node.span, "consuming method requires an owned receiver")
@@ -872,7 +909,11 @@ fn blanket_into_call<region r>(read context: Context<region r>, mut body: Body, 
     }
     let present(core_root) = context.libraries.get(b"core".to_vec()) else { return none }
     let present(convert) = declared_module(context.sources, *core_root, b"convert".to_vec()) else { return none }
-    let present(NominalType.Interface(contract)) = context.declarations[convert.index].type_names.get(b"From".to_vec()) else { return none }
+    let present(from_name) = context.declarations[convert.index].type_names.get(b"From".to_vec()) else { return none }
+    let NominalType.Interface(contract) = *from_name else { return none }
+    // Read before `supplied.push(source)`: the push moves the source for later ownership checks.
+    let source_product = if let Pointee.Product(product) = source { present(product) } else { none }
+    let source_enumeration = if let Pointee.Enumeration(enumeration) = source { present(enumeration) } else { none }
     var supplied = List<Pointee>()
     supplied.push(source)
     let table = read context.declarations[contract.module_index].interfaces
@@ -883,11 +924,11 @@ fn blanket_into_call<region r>(read context: Context<region r>, mut body: Body, 
             // The inherent `from` must take this source; another `From` implementation is not this conversion.
             let parameters = read context.declarations[found.module_index].functions[found.index].parameters
             if parameters.len() != 1usize { return none }
-            let takes_source = match source {
-                Pointee.Product(product) => if let present(p) = context.types.store.product_of(parameters[0usize]) { p.is(product) } else { false },
-                Pointee.Enumeration(enumeration) => if let present(e) = context.types.store.enumeration_of(parameters[0usize]) { e.is(enumeration) } else { false },
-                _ => false
-            }
+            let takes_source = if let present(product) = source_product {
+                if let present(p) = context.types.store.product_of(parameters[0usize]) { p.is(product) } else { false }
+            } else if let present(enumeration) = source_enumeration {
+                if let present(e) = context.types.store.enumeration_of(parameters[0usize]) { e.is(enumeration) } else { false }
+            } else { false }
             if !takes_source { return none }
             found
         }
@@ -912,8 +953,8 @@ fn pointer_distance_call<region r>(read context: Context<region r>, mut body: Bo
     let unsigned = spelling.len() > 9usize && read spelling[spelling.len() - 9usize..spelling.len()] == b"_unsigned"
     let origin_id = child(parsed, arguments, 0u32)
     let origin = try expression(context, mut body, origin_id, reachable, false, false, input)
-    if !bytes_form, let present(receiver) = input {
-        try require_value_type(context, mut body, origin, receiver, node(parsed, origin_id).span)
+    if !bytes_form, let present(recv) = input {
+        try require_value_type(context, mut body, origin, recv, node(parsed, origin_id).span)
     }
     let result = if origin.is_present() && input.is_present() {
         present(ValueType.Concrete(if unsigned { Scalar.Usize } else { Scalar.Isize }))
@@ -1726,9 +1767,6 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
     let bytes = context.source.bytes.as_slice()
     let parsed = read context.source.syntax
     let spelling = read bytes[member.span.begin as usize..member.span.end as usize]
-    if spelling == b"drop" && arguments.children.begin == arguments.children.end {
-        throw CheckError(CheckPhase.Ownership, callee.span, "cannot invoke a destructor directly")
-    }
     if spelling == b"partition_point",
         let present(application) = context.declarations[product.module_index].products[product.index].application.as_view(),
         !application.arguments.is_empty(), let present(pointee) = context.types.store.identity_pointee(application.arguments[0usize]),
@@ -2521,6 +2559,24 @@ fn check_nominal_receiver<region r>(read context: Context<region r>, mut body: B
         if let present(decl) = try inherent_method_declaration(context, InherentOwner.Product(product), member, false),
             context.declarations[decl.module_index].function_headers[decl.index].method_receiver.is_none() {
             throw CheckError(CheckPhase.Type, callee.span, "static associated function requires a type-qualified call")
+        }
+        if !body.required_constant && !returned_view && erased_owner(context, product),
+            let present(application) = context.declarations[product.module_index].products[product.index].application.as_view(),
+            let present(shape) = context.types.store.identity_erased_shape(application.arguments[0usize]),
+            let present((owner, slot, _)) = erased_method(context, shape, try name(bytes, parsed, member)) {
+            let mutable = context.declarations[0usize].erased_shapes[owner].methods[slot].mutable
+            let method_name = if mutable { b"deref_mut".to_vec() } else { b"deref".to_vec() }
+            let present(projector) = try deref_projector(context, mut body, product, method_name, member.span) else {
+                if mutable { throw CheckError(CheckPhase.Ownership, callee.span, "selected mutable receiver requires matching DerefMut") }
+                throw unsupported(callee.span)
+            }
+            if context.declarations[projector.module_index].functions[projector.index].parameters.is_empty() { throw unsupported(callee.span) }
+            let projector_self = context.declarations[projector.module_index].functions[projector.index].parameters[0usize]
+            let _ = try bind_method_receiver(context, mut body, base, receiver_node, receiver_id, operand, placed, input, sized,
+                explicit, reachable, projector_self)
+            let projected = ValueType.from_result(context.types.store, context.declarations[projector.module_index].functions[projector.index].result)
+            body.record(child(parsed, callee, 1u32), Fact(present(projected), present(Binding.Function(projector)), none))
+            return ReceiverCall.Checked(try erased_call(context, mut body, id, base, member, arguments, reachable, shape, true))
         }
         if !returned_view,
             let present(projected) = try deref_receiver_target(context, mut body, callee, member, base, receiver_node,
@@ -3918,8 +3974,8 @@ fn check_non_nominal_receiver<region r>(read context: Context<region r>, mut bod
         let present(signature) = context.declarations[declaration.module_index].function_headers[declaration.index].generics.as_view() {
         // A slice method with its own generic parameters (`binary_search_by<F>`, `chunk_by<F>`): the
         // slice view is the instance's receiver, and the call specializes like a generic function call.
-        let writes = if let present(receiver) = context.declarations[declaration.module_index].function_headers[declaration.index].method_receiver,
-            let interfaces.Receiver.Mut = receiver.access { true } else { false }
+        let writes = if let present(recv) = context.declarations[declaration.module_index].function_headers[declaration.index].method_receiver,
+            let interfaces.Receiver.Mut = recv.access { true } else { false }
         let writable_array = writes && (if let ValueType.Array(_) = value { true } else { false }) &&
             (if let present(place) = placed.as_view() { place.target.writable } else { false })
         if writes && !writable_array && !is_mutable_slice_value(context, body, receiver_id, value) {

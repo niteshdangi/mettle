@@ -29,6 +29,14 @@ internal fn require_borrow_field(value: ValueType, span: Span): Unit throws Chec
     }
 }
 
+internal fn require_union_read<region r>(read context: Context<region r>, read body: Body, product: ProductId,
+    span: Span): Unit throws CheckError {
+    let declaration = context.declarations[product.module_index].products[product.index].declaration
+    if node(source_file(context.sources, product.module_index).syntax, declaration).kind.is(NodeKind.Union) && !body.unsafe_context {
+        throw CheckError(CheckPhase.Unsafe, span, "reading a union field requires unsafe")
+    }
+}
+
 internal fn product_field_visible<region r>(read context: Context<region r>, product: ProductId,
     index: usize, scope: usize): bool throws CheckError {
     let fields = read context.layouts[product.module_index][product.index].fields
@@ -711,6 +719,7 @@ internal fn owned_product_field_place<region r>(read context: Context<region r>,
     }
     let present(ValueType.Product(product) | ValueType.RegionProduct(product, _)) = entry.scalar else { return none }
     let header = read context.declarations[product.module_index].products[product.index]
+    if node(source_file(context.sources, product.module_index).syntax, header.declaration).kind.is(NodeKind.Union) { return none }
     if header.copyable { return none }
     if header.destructor.is_present() {
         if value_is_owned(context, place.target.scalar) {

@@ -58,7 +58,7 @@ fn reject_forged_callable_targets(): Unit {
                 false, variant == 0usize, none, effect, none, List<OwnedRoot>()))
         }
         let module_ir = Module(take functions, List<Product?>(), List<Enumeration?>())
-        let contracts = alloc.vec.from_array([nylon_types.CallableSignature(alloc.vec.from_array([scalar]), DataType.from_scalar(Scalar.I32), none, none, false, false)])
+        let contracts = alloc.vec.from_array([nylon_types.CallableSignature(alloc.vec.from_array([scalar]), DataType.from_scalar(Scalar.I32), none, none, false, false, false)])
         let failure(error) = capture verify(Program(alloc.vec.from_array([take module_ir]), none, take contracts, List<StaticArray>(), List<StaticStorage>(), List<nylon_types.ErasedShape>(), take store)) else {
             core.panic.panic("verifier admitted a forged callable target")
         }
@@ -92,9 +92,9 @@ fn reject_forged_indirect_arguments_and_effects(): Unit {
         let functions = alloc.vec.from_array([Function(take parameters, DataType.from_scalar(Scalar.I32), take blocks,
             span, InlineHint.Default, false, false, none, none, none, List<OwnedRoot>())])
         let contracts = alloc.vec.from_array([
-            CallableSignature(alloc.vec.from_array([DataType.from_scalar(Scalar.I32)]), DataType.from_scalar(Scalar.I32), none, none, false, false),
+            CallableSignature(alloc.vec.from_array([DataType.from_scalar(Scalar.I32)]), DataType.from_scalar(Scalar.I32), none, none, false, false, false),
             CallableSignature(alloc.vec.from_array([DataType.from_scalar(Scalar.I32)]), DataType.from_scalar(Scalar.I32),
-                present(CopyPayload.Scalar(Scalar.I32)), none, false, false)
+                present(CopyPayload.Scalar(Scalar.I32)), none, false, false, false)
         ])
         let modules = alloc.vec.from_array([Module(take functions, List<Product?>(), List<Enumeration?>())])
         let failure(error) = capture verify(Program(take modules, none, take contracts, List<StaticArray>(), List<StaticStorage>(), List<nylon_types.ErasedShape>(), take store)) else {
@@ -145,7 +145,7 @@ fn reject_forged_stored_callable_operands(): Unit {
         ])
         let modules = alloc.vec.from_array([Module(take functions, take products, List<Enumeration?>())])
         let contracts = alloc.vec.from_array([CallableSignature(
-            alloc.vec.from_array([mut_byte, holder_place]), DataType.from_scalar(Scalar.I32), none, none, false, false)])
+            alloc.vec.from_array([mut_byte, holder_place]), DataType.from_scalar(Scalar.I32), none, none, false, false, false)])
         let failure(error) = capture verify(Program(take modules, none, take contracts, List<StaticArray>(), List<StaticStorage>(), List<nylon_types.ErasedShape>(), take store)) else {
             core.panic.panic("verifier admitted a forged stored callback operand")
         }

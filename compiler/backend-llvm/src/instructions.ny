@@ -4,7 +4,7 @@ import nylon_ir.{ Arithmetic, Bitwise, Block, Comparison, ExtOp, Function, Funct
 import nylon_types.{ DataType, EnumId, Pointee, PointerAccess, ProductId, Scalar, ScalarArray }
 import super.{ CallerArguments, EmitError, OverflowChecks, Value, append_arithmetic, append_array_copy, append_assembly, append_assembly_type, append_compare, append_data_type, append_enum_type, append_format, append_guard, append_hex_u64, append_variant_type, append_identity_symbol, append_operands, append_product_to_fat_ptr, append_product_type, append_result_type, append_shift, append_value, array_byte_size, atomic_scalar_bits, check_product_to_fat_ptr, data_scalar, is_bool_type, is_llvm_fat_ptr_slot, is_llvm_fat_ptr_type, is_llvm_ptr_slot, is_llvm_ptr_type, is_unit_type, llvm_float_name, llvm_type, lookup_function, needs_place_deref, needs_place_spill, product_field_type, require_product_field_type, returns_construction, slot_data_type, slot_is_i32, storage_type, store_array_count, store_scalar, underlying_place_value, value_at }
 import super.calls.{ append_array_stores, append_call, append_erased_call, append_indirect_call }
-import super.cleanup.{ append_drop_address, append_root_drop }
+import super.cleanup.{ append_drop_address, append_root_drop, variadic_cursor_root }
 
 fn append_ext_op(mut out: String, read program: Program, read function: Function, read block: Block, block_id: usize,
     base: usize, index: usize, op: ExtOp, span: Span): Unit throws EmitError {
@@ -43,6 +43,7 @@ fn append_ext_op(mut out: String, read program: Program, read function: Function
         return
     }
     if k == 50u8 {
+        if !function.owned.is_empty(), let present(symbol) = function.c_symbol.as_view(), symbol.variadic { return }
         out.push_str("  call void @llvm.va_start.p0(ptr ")
         append_value(mut out, value_at(program, block, block_id, base, op.a))
         out.push_str(")\n")
@@ -1120,6 +1121,8 @@ pub parent fn append_instructions<region r>(mut out: String, mut allocas: String
             },
             Operation.InitOwned(root, operand) => {
                 if root >= signature.owned.len() { throw EmitError.InvalidIr(instruction.span) }
+                // The C wrapper initialized this root with va_start; the body must not overwrite it.
+                if block_id == 0usize, let present(cursor) = variadic_cursor_root(signature), cursor == root { continue }
                 let root_ty = signature.owned[root].value_type
                 let deref = needs_place_deref(program, signature, block, root_ty, operand)
                 let cap_target: FunctionId? = if operand >= block.parameters.len() && operand - block.parameters.len() < block.instructions.len() {

@@ -132,6 +132,9 @@ internal fn tagged_expression<region r>(read context: Context<region r>, mut bod
                     ValueType.Integer(_) => present(nylon_types.CopyPayload.Scalar(body.integers.known(val).or(Scalar.I32))),
                     ValueType.Product(p) | ValueType.ReadProduct(p) | ValueType.ReadByteProduct(p) => present(nylon_types.CopyPayload.Product(p)),
                     ValueType.Enumeration(e) => present(nylon_types.CopyPayload.Enumeration(e)),
+                    ValueType.Optional(inner) => if let present(dt) = context.types.store.find_optional_data(inner) {
+                        present(nylon_types.CopyPayload.Store(dt.id()))
+                    } else { none },
                     ValueType.Callable(id) => present(nylon_types.CopyPayload.Callable(id)),
                     ValueType.Erased(shape) => present(nylon_types.CopyPayload.Erased(shape)),
                     ValueType.Store(tid) => present(nylon_types.CopyPayload.Store(tid)),
@@ -545,7 +548,14 @@ fn check_for<region r>(read context: Context<region r>, mut body: Body, item: Sy
                         throw CheckError(CheckPhase.Type, source.span, "iterator result does not match its associated Item type")
                     }
                     iterator = present(next)
-                    present(ValueType.from_data(context.types.store, context.types.store.copy_value_type(payload)))
+                    let header = read context.declarations[product.module_index].products[product.index]
+                    if header.name.as_slice() == b"TextParts" || header.name.as_slice() == b"Split" ||
+                        header.name.as_slice() == b"SplitAsciiWhitespace" || header.name.as_slice() == b"Lines" ||
+                        store_is_text(context, context.types.store.copy_value_type(payload).id()) {
+                        present(ValueType.Text(SliceBacking.Anonymous))
+                    } else {
+                        present(ValueType.from_data(context.types.store, context.types.store.copy_value_type(payload)))
+                    }
                 },
                 present(ValueType.Product(product) | ValueType.ReadProduct(product)) => {
                     let direct_iter = if let present(ValueType.Product(_)) = seq {
@@ -1467,6 +1477,13 @@ internal fn infer_body_result<region r>(read context: Context<region r>, root: N
     }
     var yielded = checked
     if yielded.is_none() { yielded = body.inferred_return }
+    if let present(ValueType.Closure(literal)) = yielded, !asynchronous {
+        let demand = try super.super.generics.specialization.escaping_local_closure(context, mut body, literal)
+        match take demand {
+            present(found) => { demands.push(take found); return none },
+            none => {}
+        }
+    }
     let present(value) = yielded else {
         // A body that never yields its value (`loop {}`) has the result Never, unless an early
         // `return` decides the result instead.
@@ -1580,9 +1597,11 @@ fn check_body_impl<region r>(read context: Context<region r>, root: NodeId, expe
         alloc.string.from_text(""), none, recovering, List<super.super.ReportedError>(), none)
     body.expressions.reserve_exact(count)
     for _ in 0usize..count { body.expressions.push(none) }
+    var cursor_slot: usize? = none
     if !required_constant, let present(cursor_name) = context.declarations[context.owner.module_index].variadic_cursors.get(context.owner.index) {
         let slot = body.local_count
         body.local_count += 1usize
+        cursor_slot = present(slot)
         let _ = body.addressed_locals.insert(slot + 0usize)
         body.bind_local(cursor_name.as_slice().to_vec(), Local(present(ValueType.VaList), Binding.Local(slot), true))
     }
@@ -1882,7 +1901,7 @@ fn check_body_impl<region r>(read context: Context<region r>, root: NodeId, expe
         expressions[index] = present(Expression(present(scalar), fact.binding, present(bits), none, none, none, none, none, none, none))
     }
     CheckedDefinition.Body(BodyFacts(take body.captures, begin, take expressions, take body.mutable_arguments, take body.erasures, take body.addressed_locals, take body.addressed_parameters,
-        take body.taken_places, take pending_arrays, take pending_slices),
+        take body.taken_places, take pending_arrays, take pending_slices, cursor_slot),
         locals, take body.specializations)
 }
 

@@ -118,6 +118,70 @@ internal fn materialize_closure_env(read sources: List<SourceModule>, mut declar
     (id, copyable)
 }
 
+internal fn materialize_escaping_closure(read sources: List<SourceModule>, mut declarations: List<Declarations>,
+    mut layouts: List<List<ProductState>>, read mounts: List<Map<List<u8>, usize>>,
+    read libraries: Map<List<u8>, usize>, mut registry: TypeRegistry, declaration: FunctionDeclaration, literal: NodeId,
+    read arguments: List<GenericArgument>, read captures: List<super.super.ClosureCaptureSpec>, read names: List<List<u8>>,
+    read types: List<DataType>, result: DataType, taking: bool, span: Span): FunctionId throws CheckError {
+    let owner = declaration.module_index
+    let source = source_file(sources, owner)
+    let literal_node = node(source.syntax, literal)
+    let root = child(source.syntax, literal_node, literal_node.children.end - literal_node.children.begin - 1u32)
+    var field_types = List<DataType>()
+    for ci in 0usize..captures.len() { field_types.push(captures[ci].ty) }
+    let (env, copyable) = take try materialize_closure_env(sources, mut declarations, mut layouts, mounts, libraries,
+        mut registry, owner, literal, field_types.as_slice(), span)
+    let key = super.specialization.escaping_closure_key(declaration.index, arguments.as_slice())
+    let index = declarations[owner].functions.len() + 0usize
+    let parameter_owner = declarations[owner].parameters.len()
+    declarations[owner].parameter_owners.push(parameter_owner)
+    var bindings = Map<List<u8>, usize>()
+    var inputs = List<DataType>()
+    inputs.push(if taking || copyable { registry.store.product_data(ProductId(owner, env.index + 0usize)) }
+        else { registry.store.place(Pointee.Product(ProductId(owner, env.index + 0usize)), PointerAccess.Mut) })
+    var pi = 0usize
+    for ty in types.as_slice() {
+        if pi < names.len() { let _ = bindings.insert(names[pi].as_slice().to_vec(), pi + 1usize) }
+        inputs.push(ty)
+        pi += 1usize
+    }
+    declarations[owner].parameters.push(take bindings)
+    declarations[owner].functions.push(Function(literal, root, result, take inputs, false, 0usize, InlineHint.Default,
+        false, false, none, none, none, none, List<usize>()))
+    let target = FunctionId(owner, index + 0usize)
+    let _ = declarations[owner].closure_product_fns.insert(env.index + 0usize, FunctionId(owner, index + 0usize))
+    let _ = declarations[owner].closure_fn_envs.insert(index + 0usize, ProductId(owner, env.index + 0usize))
+    var saved = List<super.super.ClosureCaptureSpec>()
+    for ci in 0usize..captures.len() {
+        let captured = read captures[ci]
+        saved.push(super.super.ClosureCaptureSpec(captured.name.as_slice().to_vec(), captured.ty, captured.writable))
+    }
+    let _ = declarations[owner].closure_fn_captures.insert(index + 0usize, (ProductId(owner, env.index + 0usize), take saved))
+    let (ordinary, generic_names) = {
+        let header = read declarations[owner].function_headers[declaration.index]
+        let ordinary = if header.generics.is_none() { declarations[owner].definition_ids[declaration.index] } else { none }
+        var names = List<List<u8>>()
+        if let present(generic) = header.generics.as_view() {
+            for name in generic.names.as_slice() { names.push(name.as_slice().to_vec()) }
+        }
+        (ordinary, take names)
+    }
+    if let present(function) = ordinary {
+        let _ = declarations[owner].closure_envs.insert((function, literal.index), (ProductId(owner, env.index + 0usize), FunctionId(owner, index + 0usize)))
+    }
+    if !generic_names.is_empty() {
+        let _ = declarations[owner].escaping_closures.insert(take key, (literal, ProductId(owner, env.index + 0usize), FunctionId(owner, index + 0usize)))
+        var substitutions = Map<List<u8>, TypeIdentity>()
+        for ai in 0usize..arguments.len() {
+            if ai < generic_names.len(), let present(identity) = arguments[ai].find_identity(registry.store) {
+                let _ = substitutions.insert(generic_names[ai].as_slice().to_vec(), identity)
+            }
+        }
+        let _ = declarations[owner].member_substitutions.insert(index + 0usize, take substitutions)
+    }
+    target
+}
+
 fn meets_copy_bounds(read store: nylon_types.TypeStore, read sources: List<SourceModule>, read declarations: List<Declarations>,
     owner: usize, binder: SyntaxNode, read substitutions: Map<List<u8>, TypeIdentity>): bool {
     let source = source_file(sources, owner)
@@ -269,6 +333,9 @@ fn find_tuple_extension_member(read store: nylon_types.TypeStore, read sources: 
             if total < offset + 2u32 { continue }
             let target = node(parsed, child(parsed, item, offset))
             if !target.kind.is(NodeKind.TypeTuple) { continue }
+            // Contract parameters need not occur in the target and cannot be inferred from it.
+            let next = node(parsed, child(parsed, item, offset + 1u32))
+            if !next.kind.is(NodeKind.Members) && !next.kind.is(NodeKind.Constraints) { continue }
             if (target.children.end - target.children.begin) as usize != shape.components.len() { continue }
             let members = node(parsed, child(parsed, item, total - 1u32))
             if !members.kind.is(NodeKind.Members) { continue }
@@ -1365,11 +1432,12 @@ internal fn materialize_generic_optional_member(read sources: List<SourceModule>
         sources, declarations, payload, member_name) else {
         throw CheckError(CheckPhase.Name, span, "unresolved or inaccessible function")
     }
+    let owner = InherentOwner.Optional(payload)
     var components = List<TypeId>()
     components.push(payload)
     let optional = registry.store.structural(AggregateKind.Optional, take components)
     try materialize_generic_structural_member(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
-        mut applications, mut pending, take found, InherentOwner.Optional(payload), optional, member_name, span)
+        mut applications, mut pending, take found, owner, optional, member_name, span)
 }
 
 // The member `member_name` of an `extend<T, E> (Outcome<T, E>)` block, with the binder's two
@@ -1877,10 +1945,9 @@ internal fn materialize_generic_apply_product(read sources: List<SourceModule>, 
         if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
         let actual = try generic_type_argument(parsed, parsed.children[pos as usize])
         let identity = if actual.kind.is(NodeKind.TypeOptional) {
-            let inner = node(parsed, child(parsed, actual, 0u32))
             let pt = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
-                mut applications, outer_env, TypeWork.Target(scope, inner, mode, 0usize, false))
-            registry.store.identity_optional(try copy_payload_from_pointee(pt, inner.span))
+                mut applications, outer_env, TypeWork.Target(scope, actual, mode, 0usize, false))
+            registry.store.identity_named(pt)
         } else if actual.kind.is(NodeKind.TypePointer) {
             let acc = try thin_pointer_access(bytes, parsed, actual)
             let pt = node(parsed, child(parsed, actual, 0u32))
@@ -2731,7 +2798,7 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
                 }
                 let idx = if let present(index) = contract { index } else {
                     let next_idx = declarations[0usize].callables.len()
-                    declarations[0usize].callables.push(nylon_types.CallableSignature(take cb_params, DataType.from_scalar(result), none, none, false, false))
+                    declarations[0usize].callables.push(nylon_types.CallableSignature(take cb_params, DataType.from_scalar(result), none, none, false, false, false))
                     // A contract first seen here gets its native type, as collect_callable_types gives the others.
                     let _ = registry.store.define_native_callable(next_idx, read declarations[0usize].callables[next_idx])
                     next_idx

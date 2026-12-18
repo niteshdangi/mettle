@@ -335,7 +335,7 @@ extend TypeStore {
         desc.abi_result = res_tid
         desc.error = err_tid
         desc.unsafe_call = sig.unsafe_call
-        if sig.c_abi { desc.abi = b"C".to_vec() }
+        if sig.c_abi { desc.abi = if sig.c_unwind { b"C-unwind".to_vec() } else { b"C".to_vec() } }
         let entry_idx = self.entry_index(tid)
         self.callables[entry_idx] = take desc
         tid
@@ -1403,10 +1403,11 @@ extend TypeStore {
         if let present(id) = self.callable_of(value) { return present(CopyPayload.Callable(id)) }
         if let present(shape) = self.erased_of(value) { return present(CopyPayload.Erased(shape)) }
         if self.text_backing_of(value).is_present() { return present(CopyPayload.Text) }
+        if self.optional_payload_of(value).is_present() { return present(CopyPayload.Store(value.id())) }
         if self.is_place(value) || self.is_thin_pointer(value) || self.is_ordering(value) ||
             self.read_atomic_of(value).is_present() || self.byte_slice_pointer_of(value).is_present() ||
             self.optional_cell_of(value).is_present() || self.is_raw_byte_pointer(value) ||
-            self.array_of(value).is_present() || self.optional_payload_of(value).is_present() ||
+            self.array_of(value).is_present() ||
             self.outcome_of(value).is_present() || self.mutable_bytes_of(value).is_present() ||
             self.tracked_slice_of(value).is_present() || self.region_product_of(value).is_present() ||
             self.exclusive_byte_descriptor_of(value).is_present() { return none }
@@ -1498,7 +1499,11 @@ extend TypeStore {
 
     pub fn is_c_value(value: DataType): bool {
         if let present(pointer) = self.pointer_of(value) { return !pointer.is_scalar_pointee(Scalar.Char) }
-        if self.callable_of(value).is_present() { return self.callable(value.id()).abi.as_slice() == b"C" }
+        if self.callable_of(value).is_present() {
+            let abi = self.callable(value.id()).abi.as_slice()
+            return abi == b"C" || abi == b"C-unwind"
+        }
+        if self.product_of(value).is_present() { return super.store.layout.c_compatible(self, value.id()) }
         value.is_c_value()
     }
 

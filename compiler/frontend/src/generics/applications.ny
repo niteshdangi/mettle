@@ -1091,6 +1091,15 @@ fn has_type_parameters(read bytes: [u8], read parsed: Parsed, member: SyntaxNode
     false
 }
 
+fn owner_annotation(read parsed: Parsed, annotation: SyntaxNode): bool {
+    if annotation.kind.is(NodeKind.TypeOwner) { return true }
+    if (annotation.kind.is(NodeKind.TypePinned) || annotation.kind.is(NodeKind.TypeSources) ||
+        annotation.kind.is(NodeKind.TypeGroup)) && annotation.children.end > annotation.children.begin {
+        return owner_annotation(parsed, node(parsed, child(parsed, annotation, 0u32)))
+    }
+    false
+}
+
 internal fn collect_constant_root(read parsed: Parsed, member: SyntaxNode, mut roots: List<SyntaxNode>): Unit {
     var c_offset = 0u32
     let c_children = member.children.end - member.children.begin
@@ -1326,6 +1335,20 @@ internal fn collect_product_applications(read sources: List<SourceModule>, mut d
         for header in scope.function_headers.as_slice() {
             let result = node(parsed, header.result)
             if let present(generic) = header.generics.as_view() {
+                if owner_annotation(parsed, result) &&
+                    !(try contains_generic_parameter(source.bytes.as_slice(), parsed, result, generic.names)) {
+                    let root = result
+                    roots.push(root)
+                }
+                for id in header.parameters.as_slice() {
+                    let parameter = node(parsed, id)
+                    let annotation = node(parsed, child(parsed, parameter, parameter_annotation(parsed, parameter)))
+                    if owner_annotation(parsed, annotation) &&
+                        !(try contains_generic_parameter(source.bytes.as_slice(), parsed, annotation, generic.names)) {
+                        let root = annotation
+                        roots.push(root)
+                    }
+                }
                 if let GenericType.TupleResult(_) = generic.result {
                     for position in result.children.begin..result.children.end {
                         let component = node(parsed, parsed.children[position as usize])

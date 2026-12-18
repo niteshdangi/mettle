@@ -870,7 +870,7 @@ fn match_branch<region r>(read context: Context<region r>, mut body: Body, branc
 fn check_tagged_match<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode,
     positive: DataType, negative: DataType?, reachable: bool, byte_view: bool, expected: ValueType?,
     source: usize? = none, returning: bool = false, scrutinee: ValueType? = none,
-    read_payload: bool = false, writable: bool = false): ValueType? throws CheckError {
+    read_payload: bool = false, writable: bool = false, never_failure: bool = false): ValueType? throws CheckError {
     let parsed = read context.source.syntax
     let bytes = context.source.bytes.as_slice()
     let (has_source, source_index) = match source {
@@ -878,7 +878,7 @@ fn check_tagged_match<region r>(read context: Context<region r>, mut body: Body,
         none => (false, 0usize)
     }
     var succeeded = false
-    var failed = false
+    var failed = never_failure
     var nested_ok = 0usize
     var nested_err = 0usize
     var covered_errors = Set<usize>()
@@ -2645,8 +2645,13 @@ internal fn check_match<region r>(read context: Context<region r>, mut body: Bod
             op.end - op.begin >= 4u32 && read bytes[op.begin as usize..(op.begin as usize + 4usize)] == b"read"
         }
         let owned = value_is_owned(context, input) && !source.kind.is(NodeKind.Capture) && !is_read_unary
+        let never_failure = if source.kind.is(NodeKind.Capture) {
+            let operand = ungroup(parsed, child(parsed, source, 0u32))
+            if let present(fact) = checked_fact(body, operand), let present(Binding.CaptureCall(target, _, _)) = fact.binding,
+                let present(error) = context.declarations[target.module_index].functions[target.index].error { error.is_scalar(Scalar.Never) } else { false }
+        } else { false }
         let res = try check_tagged_match(context, mut body, item, context.types.store.effect_value_type(outcome.ok), present(context.types.store.effect_value_type(outcome.err)),
-            reachable, byte_view, expected, none, false, input, !taking && !mutating && owned, mutating)
+            reachable, byte_view, expected, none, false, input, !taking && !mutating && owned, mutating, never_failure)
         if let EffectPayload.BorrowedBytes = outcome.ok, let present(value) = res, value.slice().is_present() {
             throw CheckError(CheckPhase.Region, item.span, "captured receiver slice cannot escape its match")
         }

@@ -308,7 +308,7 @@ fn bool_macro_edit(span: Span, value: bool, mut detail: String): Edit throws Che
     if wrapped {
         for candidate in inv_parsed.nodes.as_slice() {
             if candidate.kind.is(NodeKind.MacroInvocation) && candidate.span.begin == span.begin {
-                inv = *candidate
+                inv = candidate
                 break
             }
         }

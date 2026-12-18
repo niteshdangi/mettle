@@ -32,6 +32,47 @@ fn lower_mounted_test(read app: [u8], read library: [u8]): VerifiedProgram throw
 }
 
 @test
+fn lower_union_storage_overlaps_fields(): Unit throws LoweringError {
+    let verified = try lower_mounted_test(
+        b"union Bits { integer: u32; real: f32 }\nunion Wide { small: u8; large: u64 }\nfn main(): i32 { 0 }", b"")
+    let program = verified.program()
+    let bits = nylon_ir.product(program, ProductId(0usize, 0usize)).or_panic()
+    let wide = nylon_ir.product(program, ProductId(0usize, 1usize)).or_panic()
+    assert(bits.fields.len() == 1usize && bits.fields[0usize].is_scalar(Scalar.U32),
+        "equal-width union fields must share one physical slot")
+    assert(wide.fields.len() == 1usize && wide.fields[0usize].is_scalar(Scalar.U64),
+        "the widest union field must size the physical slot")
+    assert(program.types.product(program.types.product_data(ProductId(0usize, 0usize)).id()).layout.union_type,
+        "union overlap must remain visible to borrow and layout queries")
+}
+
+@test
+fn lower_union_named_constructor_and_field_access(): Unit throws LoweringError {
+    let verified = try lower_mounted_test(
+        b"copy union Slot { unused: u8; value: u32 }\nfn main(): i32 { var slot = Slot(value: 41u32); slot.value = 42u32; if unsafe { slot.value } == 42u32 { 0 } else { 1 } }", b"")
+    let program = verified.program()
+    let function = read program.modules[0usize].functions[0usize]
+    var constructed = false
+    var stored = false
+    var loaded = false
+    for block in function.blocks.as_slice() {
+        for instruction in block.instructions.as_slice() {
+            if let Operation.Construct(id, _) = instruction.operation, id.is(ProductId(0usize, 0usize)) {
+                constructed = true
+            }
+            if let Operation.Ext(op) = instruction.operation {
+                if op.kind == 6u8 { stored = true }
+                if op.kind == 5u8 { loaded = true }
+            }
+            if let Operation.StoreStorage(_, _) = instruction.operation { stored = true }
+        }
+    }
+    assert(constructed, "a named union field must construct")
+    assert(stored, "a named union field must write through storage")
+    assert(loaded, "a named union field must read through storage")
+}
+
+@test
 fn lower_dependent_copy_pointer_product(): Unit throws LoweringError {
     let app = b"copy type Handle<T: unsized> { pointer: ptr<mut T> }\nfn wrap<T: unsized>(p: ptr<mut T>): Handle<T> { Handle(p) }\nfn forward<T: unsized>(p: Handle<T>): Handle<T> { p }\nfn thin(p: Handle<u8>): Handle<u8> { forward<u8>(p) }\nfn wide(mut bytes: [u8]): i32 { let wrapped: Handle<[u8]> = wrap<[u8]>((mut bytes) as ptr<mut [u8]>); let returned = forward<[u8]>(wrapped); let view = unsafe { read *returned.pointer }; if view.len() == 2usize && view[1usize] == 22u8 { 0 } else { 1 } }\nfn main(): i32 { var bytes = [20u8, 22u8]; wide(mut bytes) }"
     let verified = try lower_mounted_test(app, b"")
@@ -618,7 +659,8 @@ fn readonly_enum_field_match_keeps_owned_payloads_borrowed(): Unit throws Loweri
         }
         fn main(): i32 { 0 }
         """.as_bytes(), b"")
-    let function = read verified.program().modules[0usize].functions[1usize]
+    let program = verified.program()
+    let function = read program.modules[0usize].functions[1usize]
     for block in function.blocks.as_slice() {
         if let Terminator.BranchReadVariant(_, 2usize, _, yes, _) = block.terminator {
             let present(_) = program.types.read_product_place(function.blocks[yes.block].parameters[0usize]) else {

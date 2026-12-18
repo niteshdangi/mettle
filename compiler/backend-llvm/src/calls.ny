@@ -9,6 +9,7 @@ fn c_extension(scalar: Scalar): read Text from static {
     let width = scalar.integer_width()
     if scalar.is(Scalar.Bool) || ((width == 8u32 || width == 16u32) && !scalar.is_signed()) { "zeroext" }
     else if width == 8u32 || width == 16u32 { "signext" }
+    // SysV x86-64 passes both 128-bit C integers as an unextended LLVM i128.
     else { "" }
 }
 
@@ -76,6 +77,7 @@ pub parent fn append_c_declaration(mut out: String, read program: Program, read 
     out.push_str(" ")
     append_c_symbol(mut out, symbol.name)
     append_c_formals(mut out, program, function, symbol.variadic, true)
+    if !symbol.unwind { out.push_str(" nounwind") }
     if is_never_type(function.result) { out.push_str(" noreturn") }
     out.push_str("\n")
 }
