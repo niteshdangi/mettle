@@ -4,20 +4,19 @@ A room label might start as a literal, then grow as you add a building name. Bor
 
 ```nylon
 import std.io
-
 import alloc.string
 import core.text.Text
 
-fn byte_count(read label: Text): usize {
-    label.len()
+fn byte_count(read room_name: Text): usize {
+    room_name.len()
 }
 
 fn main(): i32 {
-    var label = string.from_text("Café")
-    let before = byte_count(label.as_text())
-    label.push_str(" B")
-    let after = byte_count(label.as_text())
-    let name = label.as_text()
+    var room_name = string.from_text("Café")
+    let before = byte_count(room_name.as_text())
+    room_name.push_str(" B")
+    let after = byte_count(room_name.as_text())
+    let name = room_name.as_text()
     io.print(f"{name} grew from {before} to {after} bytes.\n")
     0
 }

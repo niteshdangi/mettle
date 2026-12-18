@@ -1,9 +1,13 @@
 # Native compiler
 
-The self-hosted compiler uses independently compiled nylon packages in
-`compiler/`. Modules control source organization and visibility; packages control
-dependency/API boundaries; declaration queries and code-generation batches
-control rebuild work. A package is not an indivisible recompilation unit.
+This document maps the [native compiler packages](../../compiler) and describes their
+compilation contracts. A package’s assigned responsibilities can extend beyond
+the features available in a given build. For a behavior claim, identify the
+[compiler stage](../internals/stages.md) and the case that exercises it.
+
+Modules control source organization and visibility. Packages define API and
+dependency boundaries. The incremental compilation design tracks declaration
+queries and code-generation batches within those boundaries.
 
 ## Packages and responsibilities
 

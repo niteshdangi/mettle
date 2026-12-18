@@ -13,7 +13,25 @@ An identifier begins with an underscore or a Unicode XID_Start character. Subseq
 | `///` | Documentation for the following item |
 | `//!` | Documentation for the enclosing module |
 
-An underscore alone is a wildcard. A block comment containing a newline can separate statements. Removing comments cannot merge adjacent identifiers into one name.
+A block comment containing a newline can separate statements. Removing comments cannot merge adjacent identifiers into one name.
+
+## Reserved words
+
+These spellings cannot be used as ordinary unquoted identifiers. A longer identifier such as `local_count` or `room_label` is valid.
+
+```text
+alias as async await break capture const continue
+copy drop else enum extern failure false fn
+for heap if implements import in init interface
+internal label let local loop macro match module
+mut none pinned present pub read receiver region
+return shared static success take throw throws true
+try type union unsafe var weak where while
+```
+
+The single underscore `_` is reserved for wildcard and discard positions. Case matters. For example, `copy` is reserved and `Copy` names a capability. The word `parent` is contextual in [visibility modifiers](modules.md#visibility) and can still name a field.
+
+See the [seed token table](../../bootstrap/syntax/token.cpp) and the [native identifier predicate](../../compiler/syntax/src/parser.ny).
 
 ## Numeric tokens
 

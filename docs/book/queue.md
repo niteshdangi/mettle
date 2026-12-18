@@ -26,8 +26,8 @@ fn main(): i32 {
         if command == "/done" {
             match take pending.pop() {
                 present(job) => {
-                    let label = job.as_text().trim()
-                    io.print(f"Completed: {label}\n")
+                    let description = job.as_text().trim()
+                    io.print(f"Completed: {description}\n")
                 },
                 none => io.print("Nothing left to do.\n")
             }
@@ -46,7 +46,7 @@ fn main(): i32 {
 
 `command` borrows the input string. Its last use is the empty-line check. By the time `push` takes ownership of `line`, the program has finished reading through that view. Try printing `command` after the push. That would keep the borrow alive across the move.
 
-A successful `pop` transfers the string back to the caller. The label stays valid while `job` owns the string. When that match arm ends, the completed job’s storage can be released.
+A successful `pop` transfers the string back to the caller. The `description` view stays valid while `job` owns the string. When that match arm ends, the completed job’s storage can be released.
 
 ## Replay a closing shift
 

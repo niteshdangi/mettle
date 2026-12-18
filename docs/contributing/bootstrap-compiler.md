@@ -1,7 +1,9 @@
 # Bootstrap compiler
 
-The C++ seed and reference implementation lives in `bootstrap/`. Shared phase
-contracts are defined in [compiler architecture](compiler-architecture.md).
+This component map describes the [C++ seed](../../bootstrap). The seed builds
+[Stage 1](../internals/stages.md). Later stages run the [native compiler](native-compiler.md),
+whose package boundaries and feature coverage can differ. Both implementations
+share the [phase contracts](compiler-architecture.md).
 
 ## Components and implementation boundaries
 

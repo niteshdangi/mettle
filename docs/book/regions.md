@@ -33,8 +33,6 @@ If a caller only wants the number, returning an `i32` by value avoids this restr
 A region parameter gives a name to the lifetime shared by related views. In this declaration, `r` ties the parser’s input to the text it reads.
 
 ```nylon
-import std.io
-
 import core.text.Text
 
 type Parser<region r> {
@@ -59,8 +57,6 @@ A view returned by `choose` can be used inside the overlap. Carrying it past the
 If you only need the selected integer afterwards, dereference the view while both values are still available. With `choose` defined above, replace `main` with this version.
 
 ```nylon
-import std.io
-
 fn main(): i32 {
     let first = 40
     let selected = {
@@ -79,16 +75,14 @@ Removing the star would make the block try to return the view itself. Moving a d
 A desk has a long-lived room label and a short-lived estimate of the queue length. It wants to return the label only while people are waiting.
 
 ```nylon
-import std.io
-
 import core.text.Text
 
-fn sign(read label: Text, waiting: i32): (read Text from label)? {
-    if waiting > 0 { present(read label) } else { none }
+fn sign(read room_name: Text, waiting: i32): (read Text from room_name)? {
+    if waiting > 0 { present(read room_name) } else { none }
 }
 ```
 
-The count influences *which* result the function returns. The label supplies the storage for the text inside `present`. Once the function returns, the caller can forget the count, but it must keep the label available while it uses the returned view.
+The count influences *which* result the function returns. The parameter `room_name` supplies the storage for the text inside `present`. Once the function returns, the caller can forget the count, but it must keep the label available while it uses the returned view.
 
 This distinction also explains why the [booking desk](desk.md) can discard each input line. Its parser returns an integer by value. There’s no reference to a character in the original line, even though the line determines the answer.
 

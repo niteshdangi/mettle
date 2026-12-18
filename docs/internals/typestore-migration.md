@@ -1,14 +1,16 @@
 # Native TypeStore migration plan
 
-Goal: the native compiler types programs with TypeStore `TypeId`s, ported from the seed
-(bootstrap/types, bootstrap/semantics, bootstrap/lowering, bootstrap/instances), replacing the
-closed `DataType`/`ValueType`/`TypeIdentity` enums and their lossy fallbacks
-(e.g. `identity_to_data` mapping `any I` to a byte-slice pointer, unknown pointees to `ptr<u8>`).
+This planning document records the migration from closed `DataType`, `ValueType`
+and `TypeIdentity` enums to TypeStore `TypeId`s. The old conversions could lose
+information, for example by mapping `any I` to a byte-slice pointer or unknown
+pointees to `ptr<u8>`. See the [current type store](../../compiler/types/src/store)
+for the representation used in this checkout.
 
-Constraint: the compiler must build itself (stage1 -> stage3 fixed point) after every step,
-so the migration is incremental, not a parallel rewrite.
+Each migration step targets a [Stage 2 and Stage 3 fixed point](stages.md).
+The [milestone log](#milestone-log) records progress at particular revisions.
+A completed milestone alone cannot establish that a later revision self-hosts.
 
-## Strategy: strangler variant
+## Migration strategy
 
 1. `DataType.Store(TypeId)`: a type the closed enum cannot express is carried as a store id.
    `Program` carries the `TypeStore`; layout comes from `store/layout.ny`, identity from
@@ -43,7 +45,7 @@ so the migration is incremental, not a parallel rewrite.
   projects the fields, builds the fat pointer from the thin one plus the table (like `EraseView`),
   constructs the target and forgets the source.
 
-## Status
+## Milestone log
 
 - Done: TypeStore core, registry, erased views, opaque results, dispatchability (e1cec509).
 - Done: alloc mounted for owner keywords (a8351f2e); scalar view results `read/mut S from self`,

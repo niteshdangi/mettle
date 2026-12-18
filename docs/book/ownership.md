@@ -48,9 +48,11 @@ Move `let observed = inspect(counter)` above `increment(mut counter)`. The first
 
 ## Moving a value into a binding
 
-You can transfer ownership without calling a function. Save this short example separately and run `nylon check` on it. The last expression deliberately reads from the old owner.
+You can transfer ownership without calling a function. Save this short example separately and run `nylon check` on it. The call to `io.print` deliberately reads from the old owner.
 
 ```nylon,compile_fail
+import std.io
+
 type Counter {
     value: i32
 }
@@ -58,11 +60,12 @@ type Counter {
 fn main(): i32 {
     let first = Counter(42)
     let second = first
-    first.value
+    io.print(f"Count: {first.value}\n")
+    0
 }
 ```
 
-The ownership check fails at `first.value`. The previous line moved the counter from `first` into `second`. Read `second.value` instead to return 42.
+The ownership check fails at `first.value`. The previous line moved the counter from `first` into `second`. Print `second.value` instead. The corrected program prints `Count: 42`.
 
 If you need to keep using `first`, copy just the count with `let second = first.value`. The new binding holds an `i32`, and `first` still owns the counter.
 

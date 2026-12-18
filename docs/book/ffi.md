@@ -29,8 +29,6 @@ There’s also a restriction on the argument. The absolute value of −42 fits i
 Add this function below the foreign declaration. It checks the one exceptional input before making the call.
 
 ```nylon
-import std.io
-
 fn magnitude(value: i32): i32? {
     if value == -2147483647 - 1 { return none }
     present(unsafe { abs(value) })
@@ -51,8 +49,6 @@ Replace `let distance = unsafe { abs(-42) }` and the print call in `main` with t
 Append these tests and run `nylon test magnitude.ny` if you saved the file as `magnitude.ny`.
 
 ```nylon
-import std.io
-
 @test
 fn ordinary_negative(): Unit {
     let result = magnitude(-42)

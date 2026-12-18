@@ -36,7 +36,7 @@ nylon test . --doc
 
 The doctest command skips standalone Markdown files. Check book examples separately. For a program that should fail, verify that the compiler rejects the intended line. Then apply the suggested fix and check the result.
 
-For example, in [Who owns the counter?](../book/ownership.md), the ownership check should fail at `first.value`. Replacing it with `second.value` should give an exit status of 42.
+For example, in [Who owns the counter?](../book/ownership.md), the ownership check should fail at `first.value`. Replacing it with `second.value` should print `Count: 42` and exit successfully.
 
 ## Check a Markdown change
 

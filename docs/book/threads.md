@@ -4,16 +4,15 @@ After closing, two desks can prepare independent totals and let one thread combi
 
 ```nylon
 import std.io
-
 import std.thread
 
 fn main(): i32 {
     let worker = thread.spawn(take fn(): i32 { 7 })
-    let local = 5
+    let desk_total = 5
     let result = capture worker.join()
     match take result {
         success(count) => {
-            let total = local + count
+            let total = desk_total + count
             io.print(f"Combined sales: {total}\n")
         },
         failure(_) => { io.eprint("Could not collect the other total.\n"); return 1 }
@@ -22,7 +21,7 @@ fn main(): i32 {
 }
 ```
 
-`spawn` takes the closure and returns a handle. The worker can finish before the caller reaches `join`, or the caller may have to wait. Either way, a successful join yields seven. Adding the local five gives twelve. A worker that panics needs a different path from a worker that counted zero.
+`spawn` takes the closure and returns a handle. The worker can finish before the caller reaches `join`, or the caller may have to wait. Either way, a successful join yields seven. The other desk counted five, so the program prints `Combined sales: 12`. A worker that panics needs a different path from a worker that counted zero.
 
 ## When both desks sell the last seat
 
@@ -32,11 +31,9 @@ Start two workers before joining either of them. Each has one customer, and ther
 
 ```nylon
 import std.io
-
 import std.thread
 import std.sync.mutex
 import alloc.arc
-import std.io
 
 fn main(): i32 {
     let seats = arc.new(mutex.new(1))

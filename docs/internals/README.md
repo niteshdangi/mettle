@@ -2,6 +2,14 @@
 
 The repository has two compiler implementations. The [bootstrap compiler](../contributing/bootstrap-compiler.md) is the C++ seed in [bootstrap/](../../bootstrap). The [native compiler](../contributing/native-compiler.md) is written in nylon under [compiler/](../../compiler). The [architecture contract](../contributing/compiler-architecture.md) describes the responsibilities shared by both.
 
+## Which document answers the question?
+
+| Question | Evidence |
+| --- | --- |
+| What must a compiler phase preserve? | The [architecture contract](../contributing/compiler-architecture.md) defines required behavior, including work planned for later stages. |
+| What does this checkout implement? | Use the [seed component map](../contributing/bootstrap-compiler.md) or [native package map](../contributing/native-compiler.md#packages-and-responsibilities) to find the source. Check the relevant [regression case](../contributing/regressions.md) with the exact compiler stage in question. |
+| Why do two type representations coexist? | The [TypeStore migration plan](typestore-migration.md) records the transition and its milestones. The [store modules](../../compiler/types/src/store) show the representation in this checkout. |
+
 ## Investigations
 
 - [Which compiler built this binary?](stages.md) distinguishes a stage build failure from a failure in the executable it produced.
@@ -39,7 +47,5 @@ Compare the [repaired example](../book/borrowing.md#when-two-arguments-overlap).
 A successful call can still expose a cleanup bug. The [explicit drop example](../../tests/source/run/ownership/mem-drop-drops-value-immediately.ny) distinguishes immediate destruction from cleanup at the end of a scope. Compare the initialized places before and after the call. An explicit drop consumes its input. A later cleanup edge must skip that place.
 
 See [typed control flow and verification](../contributing/compiler-architecture.md#3-typed-cfg-and-verification), [source spans and debug information](../contributing/compiler-architecture.md#source-spans-and-debug-information) and [runtime responsibilities](../contributing/compiler-architecture.md#8-runtime-libraries-and-tools).
-
-For work on type representation, consult the [TypeStore migration plan](typestore-migration.md) alongside the [current store modules](../../compiler/types/src/store). The plan describes the transition. Check the current representation before relying on a particular migration step.
 
 [Contributing](../contributing/README.md) · [nylon documentation](../README.md)

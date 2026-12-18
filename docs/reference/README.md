@@ -6,6 +6,7 @@ The nylon reference describes how source is parsed, checked and evaluated. For a
 
 | Question | Relevant rules |
 | --- | --- |
+| Can I use this spelling as a name? | [Identifiers](syntax.md#identifiers-and-comments) and [reserved words](syntax.md#reserved-words) |
 | Why did a trailing semicolon change the result? | [Statement boundaries](syntax.md#statement-boundaries) and [block values](expressions.md) |
 | Does a function copy or borrow an argument? | [Parameter modes](ownership.md#parameter-modes) and [generic constraints](generics.md) |
 | How long can a returned view be used? | [Result sources](regions.md#result-sources) and [temporary scopes](cleanup.md#temporary-scopes) |

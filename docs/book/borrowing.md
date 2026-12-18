@@ -30,13 +30,13 @@ The second call sees the seat count left by the first. Its early return leaves t
 
 ## Why exclusive access matters
 
-Suppose you want to reserve every remaining seat. Passing `mut studio` and reading `studio.free` in the same call makes the timing of the read matter. Take a snapshot first.
+Suppose you want to reserve every remaining seat. Passing `mut studio` and reading `studio.free` in the same call makes the timing of the read matter. Insert these lines before the final `0` in `main`. They save the remaining count before the next mutable borrow.
 
 ```nylon
-import std.io
-
     let remaining = studio.free
-    let filled = reserve(mut studio, remaining)
+    if reserve(mut studio, remaining) {
+        io.print(f"Reserved: {remaining}\n")
+    }
 ```
 
 The snapshot is an independent integer. Even after `studio.free` reaches zero, `remaining` tells you how many seats the last call took.
@@ -61,11 +61,9 @@ fn main(): i32 {
 
 The result of `view` refers to the field inside `count`. The call to `add` would read through that view while changing the same object. Evaluating `view()` first doesn’t solve the problem because its result still points inside the receiver.
 
-Copy the number out before borrowing the counter exclusively.
+Replace `count.add(count.view())` with these two lines. They copy the number before borrowing the counter exclusively.
 
 ```nylon
-import std.io
-
     let previous = count.value
     count.add(previous)
 ```

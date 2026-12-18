@@ -15,7 +15,11 @@ fn receipt(): i32 throws Error {
     let saved = try std.fs.read_to_string(file)
     let receipt_text = saved.as_text()
     io.print(f"Read back: {receipt_text}")
-    if receipt_text == "Studio 4\n" { 0 } else { 1 }
+    if receipt_text != "Studio 4\n" {
+        io.eprint("The saved receipt differs from the original.\n")
+        return 1
+    }
+    0
 }
 
 fn main(): i32 {
@@ -32,7 +36,7 @@ The relative path starts at the process’s working directory. The write takes a
 
 Change just the comparison to `"Studio 5\n"`. The program can still open and read the file. It returns 1 because the contents differ. If the write or read itself fails, `try` propagates the error and `main` returns 2.
 
-The example discards the error details to keep the three exit statuses visible. In a command used by other people, report the path, operation and underlying error so they know which step failed.
+A mismatch means the read completed. An I/O error means the comparison could never run. Here both I/O operations share one diagnostic. If callers need to retry only the failed operation, capture the write and read separately.
 
 [File operations](../../library/std/fs.ny)
 

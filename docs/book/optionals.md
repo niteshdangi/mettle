@@ -24,7 +24,7 @@ The question mark adds one possibility to `i32`. A caller receives either `prese
 
 ## Two kinds of absence
 
-Suppose a directory lists rooms before their capacities are known. Now even a successful lookup might have no count.
+Suppose a directory lists rooms before their capacities are known. Save this example separately. A successful lookup can now return a room with no recorded capacity.
 
 ```nylon
 import std.io
@@ -32,14 +32,15 @@ import std.io
 fn main(): i32 {
     let value: (i32?)? = present(none)
     match take value {
-        none => 1,
-        present(none) => 0,
-        present(present(_)) => 2
+        none => io.print("Unknown room.\n"),
+        present(none) => io.print("Capacity pending.\n"),
+        present(present(n)) => io.print(f"Capacity: {n}\n")
     }
+    0
 }
 ```
 
-[Source](../../tests/conformance/language/nested-optionals.ny)
+The program prints `Capacity pending.` Change `present(none)` in the initializer to `present(present(0))` and it prints `Capacity: 0`. See the [nested optional conformance case](../../tests/conformance/language/nested-optionals.ny).
 
 Read the type from the inside out. The inner `i32?` describes the count. The outer question mark describes the lookup. The middle pattern represents a room that exists but has no recorded count. If you need names for more states, an enum will often be easier to read than another question mark.
 

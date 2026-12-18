@@ -1,7 +1,8 @@
 # Compiler, runtime and library architecture
 
-Normative component and phase contracts for the full language. Future components
-are responsibilities, not delivered features.
+This document defines the required behavior of each compiler phase. It includes
+planned capabilities. For implementation details, use the [component maps](../internals/README.md)
+and identify [which compiler stage](../internals/stages.md) produced the result.
 
 ## 1. Repository and component boundaries
 
