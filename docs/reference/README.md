@@ -1,5 +1,20 @@
 # Language reference
 
+The nylon reference describes how source is parsed, checked and evaluated. For a guided introduction, start with [the book](../book/README.md). For the complete production rules, see the [language grammar](../../spec/language-grammar.md).
+
+## Find a rule
+
+| Question | Relevant rules |
+| --- | --- |
+| Why did a trailing semicolon change the result? | [Statement boundaries](syntax.md#statement-boundaries) and [block values](expressions.md) |
+| Does a function copy or borrow an argument? | [Parameter modes](ownership.md#parameter-modes) and [generic constraints](generics.md) |
+| How long can a returned view be used? | [Result sources](regions.md#result-sources) and [temporary scopes](cleanup.md#temporary-scopes) |
+| What happens on failure? | [Typed failure](errors.md#typed-failure), [unwinding](cleanup.md#replacement-and-failure) and [cancellation](async.md#borrowed-scopes-and-cancellation) |
+| When does overflow panic? | [Integer arithmetic](expressions.md#primitive-integer-arithmetic) and [constant evaluation](constants.md) |
+| Can a value cross a thread or foreign boundary? | [Thread transfer](threads.md), [layout](memory.md#representation) and [foreign calls](ffi.md) |
+
+Examples show either complete declarations or fragments in their enclosing context. A block marked `compile_fail` illustrates a rejected program. The [platform profiles](platforms.md) describe target contracts. Availability depends on the installed compiler and toolchain.
+
 ## Syntax and names
 
 - [Tokens, literals and grammar](syntax.md)

@@ -56,3 +56,11 @@ Support `nylon run --help` and `nylon build --help` in both drivers. Show accept
 A server waiting for a missing client needs a way to stop waiting. The book joins short timers and checks each task handle. This adds latency even when all four clients succeed immediately.
 
 Consider a `std.task.timeout` helper that races a future against a timer and returns as soon as either finishes. Distinguish expiry from the operation’s own error. Specify when the losing future is dropped, how pending socket registrations are removed and what happens if both futures are ready on the same poll.
+
+## 005 · Keep package entry defaults in one specification
+
+**Open** · Specification · [Packages](../docs/reference/packages.md)
+
+[Language grammar §2](language-grammar.md) assigns `src/main.ny` to both kinds of package. The [package contract](tooling-and-packages.md) and [manifest reader](../bootstrap/packages/manifest.cpp) use `src/lib.ny` for libraries and `src/main.ny` for executables.
+
+Let the package contract define the defaults. The grammar only needs to say that the selected entry supplies the root module. This keeps module lookup independent of entry selection.
