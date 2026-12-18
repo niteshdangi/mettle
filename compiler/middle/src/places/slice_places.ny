@@ -7,17 +7,6 @@ import super.super.{ Builder, LoweringError, Value, owns_value, value_type }
 import super.super.patterns.{ field_data_type }
 import super.{ lower_read_slice_element, writable_slice_element }
 
-pub parent fn place_work_slice_length<region r>(mut builder: Builder<region r>, span: Span, empty: bool): Unit throws LoweringError {
-    let operand = try builder.pop_value(span)
-    builder.emit(Operation.SliceLength(operand.slot), Scalar.Usize, span)
-    if empty {
-        let length = try builder.pop_value(span)
-        builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
-        let zero = try builder.pop_value(span)
-        builder.emit(Operation.Compare(Comparison.Equal, Scalar.Usize, length.slot, zero.slot), Scalar.Bool, span)
-    }
-}
-
 pub parent fn place_work_slice_index<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, span: Span, writable: bool): Unit throws LoweringError {
     let index = try builder.pop_value(span)
     let base = try builder.pop_value(span)

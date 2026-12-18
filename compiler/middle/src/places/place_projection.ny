@@ -6,7 +6,7 @@ import nylon_frontend as frontend
 import nylon_ir.{ ExtOp, Operation }
 import nylon_syntax.{ NodeId, NodeKind, Parsed }
 import nylon_types.{ DataType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement }
-import super.super.{ Builder, LoweringError, child, owns_value, value_type }
+import super.super.{ Builder, LoweringError, UnsupportedReason, child, owns_value, value_type }
 import super.super.lower_list_index
 import super.super.patterns.{ field_data_type, split_owned_product }
 import super.super.unions.{ is_union, union_load }
@@ -37,7 +37,7 @@ pub parent fn place_work_project<region r>(mut builder: Builder<region r>, read 
         if builder.types.region_product_of(input.value_type).is_present() {} else {
             if checked[product.module_index].products[product.index].destructor.is_present() {
                 let ty = try field_data_type(mut builder.types, field, span)
-                if owns_value(checked, builder.types, ty) { throw LoweringError.Unsupported(span) }
+                if owns_value(checked, builder.types, ty) { throw LoweringError.Unsupported(span, UnsupportedReason.OwnedFieldOfDestructor) }
                 let base = try builder.read_value(input, span)
                 builder.emit_value(Operation.LoadField(product, member, base.slot), result, span)
                 let selected = try builder.pop_value(span)
@@ -124,65 +124,4 @@ pub parent fn place_work_project<region r>(mut builder: Builder<region r>, read 
         // (a return) coerces it to the region product.
         builder.emit_value(Operation.Project(product, member, base.slot), builder.types.product_data(nested), span)
     } else { builder.emit_value(Operation.Project(product, member, base.slot), result, span) }
-}
-
-pub parent fn place_work_static_array_index<region r>(mut builder: Builder<region r>, read parsed: Parsed, read expressions: BodyFacts, read arrays: Map<usize, usize>, id: NodeId, target: usize): Unit throws LoweringError {
-    let at = parsed.nodes[id.index as usize].span
-    let index = try builder.pop_value(at)
-    let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(at) }
-    let present(element) = fact.scalar else { throw LoweringError.Inconsistent(at) }
-    let present(array) = arrays.get(target) else { throw LoweringError.Inconsistent(at) }
-    builder.emit(Operation.StaticArrayIndex(*array, index.slot, try index.scalar(at)), element, at)
-}
-
-pub parent fn place_work_static_array_view<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, read arrays: Map<usize, usize>, target: usize, span: Span): Unit throws LoweringError {
-    let present(array) = arrays.get(target) else { throw LoweringError.Inconsistent(span) }
-    let el = checked[0usize].constant_arrays[*array].element
-    let view_ty = if el.is(Scalar.U8) { builder.types.tracked_slice(SliceElement.Byte, SliceBacking.Static) }
-        else { builder.types.tracked_slice(SliceElement.Scalar(el), SliceBacking.Static) }
-    builder.emit_value(Operation.StaticArrayView(*array), view_ty, span)
-}
-
-pub parent fn place_work_array_index<region r>(mut builder: Builder<region r>, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts, read checked: List<CheckedModule>, read signature: frontend.Function, id: NodeId, load: bool): Unit throws LoweringError {
-    let item = parsed.nodes[id.index as usize]
-    let at = item.span
-    let subscript = try builder.pop_value(at)
-    let operand = child(parsed, item, 0usize)
-    let base = if load { try builder.pop_value(at) }
-        else { try storage_place(mut builder, source, parsed, checked, expressions, signature, operand, true) }
-    if let present(st_arr) = builder.types.stored_type(base.value_type),
-        let present(array) = builder.types.array_of(st_arr) {
-        let place = if builder.types.is_read_place(base.value_type) { builder.types.place(Pointee.Scalar(array.element), PointerAccess.Read) }
-            else { builder.types.place(Pointee.Scalar(array.element), PointerAccess.Mut) }
-        builder.emit_value(Operation.IndexArray(array, base.slot, subscript.slot, try subscript.scalar(at)), place, at)
-        if load {
-            let address = try builder.pop_value(at)
-            let value = try builder.load(address, at)
-            builder.values.push(value)
-        }
-        return
-    }
-    let slice_base = if builder.types.slice_element_of(base.value_type).is_present() { base }
-        else { try builder.load(base, at) }
-    let present(elem_ty) = builder.types.slice_element_of(slice_base.value_type) else { throw LoweringError.Inconsistent(at) }
-    if load {
-        if owns_value(checked, builder.types, elem_ty),
-            (builder.types.product_of(elem_ty).is_none() && builder.types.enumeration_of(elem_ty).is_none()) {
-            try lower_read_slice_element(mut builder, checked, slice_base, subscript, elem_ty, at)
-            return
-        }
-        let result = if owns_value(checked, builder.types, elem_ty) { builder.types.borrowed_field(elem_ty) } else { elem_ty }
-        builder.emit_value(Operation.SliceIndex(slice_base.slot, subscript.slot, try subscript.scalar(at), result, false), result, at)
-    } else if let present(checked_place) = try writable_slice_element(mut builder, checked, slice_base, subscript, elem_ty, at) {
-        builder.values.push(checked_place)
-    } else {
-        let ptr_ty = builder.types.thin_pointer(nylon_types.ThinPointer(nylon_types.PointerAccess.Mut, Pointee.Scalar(Scalar.U8)))
-        builder.emit_value(Operation.Ext(ExtOp.make(25u8, ptr_ty, slice_base.slot)), ptr_ty, at)
-        let base_ptr = try builder.pop_value(at)
-        builder.emit_value(Operation.Ext(ExtOp.make(4u8, elem_ty, base_ptr.slot, subscript.slot)), ptr_ty, at)
-    }
-}
-
-pub parent fn place_work_list_index<region r>(mut builder: Builder<region r>, read source: SourceFile, read parsed: Parsed, read expressions: BodyFacts, read checked: List<CheckedModule>, read signature: frontend.Function, product: ProductId, id: NodeId, base_id: NodeId, is_place: bool, span: Span): Unit throws LoweringError {
-    try lower_list_index(mut builder, source, parsed, checked, expressions, signature, product, id, base_id, is_place, span)
 }

@@ -7,7 +7,7 @@ import nylon_frontend as frontend
 import nylon_ir.{ Block, Comparison, Edge, ExtOp, Function, FunctionId, Instruction, Operation, OwnedRoot, Terminator }
 import nylon_syntax.{ NodeId, NodeKind, Parsed }
 import nylon_types.{ CopyPayload, DataType, EnumId, FieldType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement }
-import super.{ Builder, LocalEvent, LocalValue, LoopFrame, LoweringError, PendingBlock, Value, Work, emit_zero_value, owns_value, value_type }
+import super.{ Builder, LocalEvent, LocalValue, LoopFrame, LoweringError, UnsupportedReason, PendingBlock, Value, Work, emit_zero_value, owns_value, value_type }
 
 pub parent type CoroutinePlan {
     pub parent fields: List<DataType>
@@ -199,13 +199,13 @@ fn append_coro_field_types(read parsed: Parsed, read expressions: BodyFacts, rea
 }
 
 pub parent fn plan_coroutine_product(read parsed: Parsed, read expressions: BodyFacts, read checked: List<CheckedModule>,
-    mut types: nylon_types.TypeStore, read body_params: List<DataType>): CoroutinePlan throws LoweringError {
+    mut types: nylon_types.TypeStore, read body_params: List<DataType>, at: Span): CoroutinePlan throws LoweringError {
     var owned_params = with_capacity<bool>(body_params.len())
     var param_types = with_capacity<DataType>(body_params.len())
     for ty in body_params.as_slice() {
         owned_params.push(owns_value(checked, types, ty))
         let present(stored) = coro_optional_type(checked, mut types, ty) else {
-            throw LoweringError.Unsupported(Span(0, 0, 0))
+            throw LoweringError.Unsupported(at, UnsupportedReason.CoroutineStoredType)
         }
         param_types.push(stored)
     }
@@ -538,7 +538,7 @@ fn restore_owned_from_coro<region r>(mut builder: Builder<region r>, coro_id: Pr
             return if carry_ty.is_present() { 0usize } else { carry_slot }
         }
     }
-    throw LoweringError.Unsupported(at)
+    throw LoweringError.Unsupported(at, UnsupportedReason.CoroutineCarryRestore)
 }
 
 fn build_cfg_predecessors<region r>(read builder: Builder<region r>): List<List<usize>> {
@@ -706,7 +706,7 @@ pub parent fn lower_await<region r>(mut builder: Builder<region r>, read parsed:
                     break
                 }
             }
-            let present(field) = matched_field else { throw LoweringError.Unsupported(at) }
+            let present(field) = matched_field else { throw LoweringError.Unsupported(at, UnsupportedReason.CoroutineAwaitField) }
             let field_ty = plan_fields[field]
             if let present(sv_root) = pv.root {
                 try save_owned_to_coro(mut builder, coro_id, field, field_ty, stack_self.slot, sv_root, pv.value_type, at)

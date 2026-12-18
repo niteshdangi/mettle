@@ -126,27 +126,3 @@ pub parent fn lower_partition_partition_point<region r>(mut builder: Builder<reg
     builder.work.push(Work.PartitionStep(base, locals, header, done, span))
     builder.work.push(Work.Evaluate(predicate))
 }
-
-pub parent fn lower_partition_partition_step<region r>(mut builder: Builder<region r>, base: usize, locals: usize, header: usize, done: usize, span: Span): Unit throws LoweringError {
-    let before = try builder.pop_value(span)
-    builder.leave_scope(locals, span, true)
-    let high = builder.values[base + 2usize]
-    let mid = try builder.pop_value(span)
-    let mid_slot = mid.slot
-    let _ = try builder.pop_value(span)
-    builder.values.push(mid)
-    let shrink = builder.continuation(none, span)
-    let left = builder.edge(shrink)
-    let _ = try builder.pop_value(span)
-    let _ = try builder.pop_value(span)
-    builder.emit(Operation.Integer(Scalar.Usize, 1u128), Scalar.Usize, span)
-    let one = try builder.pop_value(span)
-    builder.emit(Operation.Arithmetic(Arithmetic.Add, Scalar.Usize, mid_slot, one.slot), Scalar.Usize, span)
-    builder.values.push(high)
-    let right = builder.edge(header)
-    builder.close(Terminator.Branch(before.slot, take right, take left))
-    builder.enter(shrink)
-    let resume = builder.edge(header)
-    builder.close(Terminator.Jump(take resume))
-    builder.enter(done)
-}

@@ -29,6 +29,22 @@ pub fn several_errors(span: Span): CheckError {
     CheckError(CheckPhase.Feature, span, "several errors were reported")
 }
 
+// Errors that make a required-constant evaluation give up without failing the whole check: the
+// constant is then evaluated again by a later, more capable pass. Producer and matcher live here so
+// the message wording cannot drift apart from the recovery test.
+pub fn unsupported_constant_expression(span: Span): CheckError {
+    CheckError(CheckPhase.Feature, span, "unsupported expression in native required constant")
+}
+
+pub fn non_const_call_in_constant(span: Span): CheckError {
+    CheckError(CheckPhase.Constant, span, "non-const function cannot be called in a constant expression")
+}
+
+pub fn is_constant_fallback(error: CheckError): bool {
+    (if let CheckPhase.Feature = error.phase { error.message == "unsupported expression in native required constant" } else { false }) ||
+        (if let CheckPhase.Constant = error.phase { error.message == "non-const function cannot be called in a constant expression" } else { false })
+}
+
 pub fn is_several_errors(error: CheckError): bool {
     if let CheckPhase.Feature = error.phase { error.message == "several errors were reported" } else { false }
 }

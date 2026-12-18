@@ -12,6 +12,7 @@ import super.eval_expressions.{ eval_assign, eval_binary, eval_block, eval_cast,
 import super.eval_patterns.{ bind_eval_pattern }
 import super.eval_values.{ clone_eval, eval_bits }
 import super.lookup.{ find_const_in_scope, resolve_env }
+import super.super.super.error_reporting.{ unsupported_constant_expression }
 
 fn eval_literal_node(read sources: List<SourceModule>, module_index: usize, item: SyntaxNode,
     has_fact: bool): EvalValue throws CheckError {
@@ -233,7 +234,7 @@ fn eval_other_node(read sources: List<SourceModule>, read declarations: List<Con
         NodeKind.Loop => try eval_loop(sources, declarations, bodies, mut state, const_index, module_index, id, mut env, mut returning, depth),
         NodeKind.For => try eval_for(sources, declarations, bodies, mut state, const_index, module_index, id, mut env, mut returning, depth),
         NodeKind.Match => try eval_match(sources, declarations, bodies, mut state, const_index, module_index, id, mut env, mut returning, depth),
-        _ => throw CheckError(CheckPhase.Feature, item.span, "unsupported expression in native required constant")
+        _ => throw unsupported_constant_expression(item.span)
     }
 }
 

@@ -307,37 +307,6 @@ pub parent fn evaluate_for<region r>(mut builder: Builder<region r>, read source
     }
 }
 
-pub parent fn evaluate_binary<region r>(mut builder: Builder<region r>, read source: SourceFile, read expressions: BodyFacts, read signature: frontend.Function, id: NodeId): Unit throws LoweringError {
-    let parsed = read source.syntax
-    let item = parsed.nodes[id.index as usize]
-    let spelling = try operator(source, item)
-    let left = child(parsed, item, 0)
-    let right = child(parsed, item, 1)
-    if spelling == b"&&" || spelling == b"||" {
-        builder.work.push(Work.SelectShort(id, spelling == b"&&"))
-        builder.work.push(Work.Evaluate(left))
-    } else {
-        let is_cmp = spelling == b"==" || spelling == b"!=" || spelling == b"<" || spelling == b"<=" || spelling == b">" || spelling == b">="
-        builder.work.push(Work.Binary(id))
-        if is_cmp, parsed.nodes[right.index as usize].kind.is(NodeKind.Name),
-            let present(rf) = expressions.expression(right),
-            let present(Binding.TakeOwned(r_param, r_idx)) = rf.binding {
-            let r_slot = if r_param { signature.local_count + r_idx } else { r_idx }
-            builder.work.push(Work.Borrow(if r_param { MutArgument.Parameter(r_idx) } else { MutArgument.Local(r_slot, parsed.nodes[right.index as usize].span) }, parsed.nodes[right.index as usize].span, false))
-        } else {
-            builder.work.push(Work.Evaluate(right))
-        }
-        if is_cmp, parsed.nodes[left.index as usize].kind.is(NodeKind.Name),
-            let present(lf) = expressions.expression(left),
-            let present(Binding.TakeOwned(l_param, l_idx)) = lf.binding {
-            let l_slot = if l_param { signature.local_count + l_idx } else { l_idx }
-            builder.work.push(Work.Borrow(if l_param { MutArgument.Parameter(l_idx) } else { MutArgument.Local(l_slot, parsed.nodes[left.index as usize].span) }, parsed.nodes[left.index as usize].span, false))
-        } else {
-            builder.work.push(Work.Evaluate(left))
-        }
-    }
-}
-
 pub parent fn evaluate_call<region r>(mut builder: Builder<region r>, read sources: List<SourceModule>, read source: SourceFile, read expressions: BodyFacts, read signature: frontend.Function, read checked: List<CheckedModule>, id: NodeId): Unit throws LoweringError {
     let parsed = read source.syntax
     let item = parsed.nodes[id.index as usize]

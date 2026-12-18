@@ -3,7 +3,7 @@ import nylon_foundation.{ Span }
 import nylon_frontend.{ CheckedModule }
 import nylon_ir.{ Arithmetic, Bitwise, Comparison, ExtOp, Operation, Terminator }
 import nylon_types.{ CopyPayload, DataType, EnumId, Pointee, PointerAccess, Scalar, ScalarArray, SliceBacking, SliceElement, TypeId }
-import super.super.{ Builder, LoweringError, Value, owns_value, spill_store_value, store_builtin_scalar, unwrap_byte_list_chain, value_type }
+import super.super.{ Builder, LoweringError, UnsupportedReason, Value, owns_value, spill_store_value, store_builtin_scalar, unwrap_byte_list_chain, value_type }
 import super.super.patterns.{ field_data_type }
 import super.super.values.equality.{ lower_value_eq }
 
@@ -410,7 +410,7 @@ internal fn lower_structural_order<region r>(mut builder: Builder<region r>, rea
         }
         if found.is_present() { break }
     }
-    let present(ord_id) = found else { throw LoweringError.Unsupported(span) }
+    let present(ord_id) = found else { throw LoweringError.Unsupported(span, UnsupportedReason.OrderingEnumMissing) }
     try lower_value_cmp(mut builder, checked, left, right, ord_id, less_bits, eq_bits, gt_bits, span)
     let order = try builder.pop_value(span)
     // `<` and `>` test for their variant; `<=` and `>=` exclude the opposite one.
@@ -545,7 +545,7 @@ pub parent fn lower_value_cmp<region r>(mut builder: Builder<region r>, read che
             try lower_bytes_cmp(mut builder, lp, rp, ord_id, less_bits, eq_bits, gt_bits, span)
             return
         }
-        if prod.module_index >= checked.len() || prod.index >= checked[prod.module_index].products.len() { throw LoweringError.Unsupported(span) }
+        if prod.module_index >= checked.len() || prod.index >= checked[prod.module_index].products.len() { throw LoweringError.Unsupported(span, UnsupportedReason.ProductMissing) }
         let fields = read checked[prod.module_index].products[prod.index].fields
         if fields.is_empty() {
             builder.emit_value(Operation.EnumVariant(ord_id, eq_bits), ord_ty, span)
@@ -667,7 +667,7 @@ pub parent fn lower_value_cmp<region r>(mut builder: Builder<region r>, read che
             try lower_value_cmp(mut builder, checked, la, ra, ord_id, less_bits, eq_bits, gt_bits, span)
             return
         }
-        let present(lay) = nylon_types.store.layout.object_layout(builder.types, id) else { throw LoweringError.Unsupported(span) }
+        let present(lay) = nylon_types.store.layout.object_layout(builder.types, id) else { throw LoweringError.Unsupported(span, UnsupportedReason.LayoutUnavailable) }
         if lay.size == 0u64 {
             builder.emit_value(Operation.EnumVariant(ord_id, eq_bits), ord_ty, span)
             return
@@ -744,5 +744,5 @@ pub parent fn lower_value_cmp<region r>(mut builder: Builder<region r>, read che
         try lower_bytes_cmp(mut builder, l_bs, r_bs, ord_id, less_bits, eq_bits, gt_bits, span)
         return
     }
-    throw LoweringError.Unsupported(span)
+    throw LoweringError.Unsupported(span, UnsupportedReason.ComparisonOperand)
 }

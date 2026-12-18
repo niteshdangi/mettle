@@ -5,7 +5,7 @@ import nylon_frontend as frontend
 import nylon_ir.{ Comparison, Edge, ExtOp, Instruction, Operation, StaticId, Terminator }
 import nylon_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode }
 import nylon_types.{ CopyPayload, DataType, EnumId, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement }
-import super.{ Builder, LocalValue, LoweringError, Value, Work, child, owns_value, value_type }
+import super.{ Builder, LocalValue, LoweringError, UnsupportedReason, Value, Work, child, owns_value, value_type }
 import super.places.{ storage_place }
 import super.patterns.{ collect_pattern_bindings, dispatch_pattern, field_data_type, lower_nested_pattern, lower_tuple_pattern, nested_miss_edge, pattern_alternative, pattern_count }
 
@@ -274,7 +274,7 @@ fn lower_tagged_match<region r>(mut builder: Builder<region r>, read source: Sou
                             if active {
                                 let payload = parsed.nodes[child(parsed, inner_node, 1usize).index as usize]
                                 if !payload.kind.is(NodeKind.Name) && !payload.kind.is(NodeKind.PatternWildcard) {
-                                    throw LoweringError.Unsupported(payload.span)
+                                    throw LoweringError.Unsupported(payload.span, UnsupportedReason.NestedOptionalPattern)
                                 }
                             }
                             builder.emit(Operation.OwnedOptionalPresent(root), Scalar.Bool, inner_node.span)

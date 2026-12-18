@@ -299,20 +299,3 @@ pub parent fn lower_partition_resize_with<region r>(mut builder: Builder<region 
     builder.work.push(Work.ResizeGrowStep(prod, push_fn, base, locals, grow_hdr, span))
     builder.work.push(Work.Evaluate(body_expr))
 }
-
-pub parent fn lower_partition_resize_grow_step<region r>(mut builder: Builder<region r>, push_fn: FunctionId, base: usize, locals: usize, grow_hdr: usize, span: Span): Unit throws LoweringError {
-    let elem_val = try builder.pop_value(span)
-    builder.leave_scope(locals, span, true)
-    let raw_elem = if elem_val.root.is_present() { try builder.take_value(elem_val, span) } else { elem_val }
-    let pl_g = builder.values[base]
-    builder.emit(Operation.Call(push_fn, alloc.vec.from_array([pl_g.slot, raw_elem.slot])), Scalar.Unit, span)
-    let _ = try builder.pop_value(span)
-    let g_idx = builder.values[base + 3usize]
-    builder.emit(Operation.Integer(Scalar.Usize, 1u128), Scalar.Usize, span)
-    let one_g = try builder.pop_value(span)
-    builder.emit(Operation.Arithmetic(Arithmetic.Add, Scalar.Usize, g_idx.slot, one_g.slot), Scalar.Usize, span)
-    builder.values[base + 3usize] = try builder.pop_value(span)
-    builder.values.truncate(base + 4usize)
-    let back_grow = builder.edge(grow_hdr)
-    builder.close(Terminator.Jump(take back_grow))
-}

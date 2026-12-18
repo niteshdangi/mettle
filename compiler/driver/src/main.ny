@@ -393,8 +393,8 @@ fn check_loaded(read loaded: PackageSources, executable: bool): i32 throws io.Er
 fn write_compile_error(mut out: List<u8>, read loaded: PackageSources, error: CompileError, read detail: Text = ""): Unit throws io.Error {
     match error {
         CompileError.Check(error) => try write_module_error(mut out, loaded, error.span.source as usize, error, detail),
-        CompileError.Lower(LoweringError.Unsupported(span)) => try write_module_error(mut out, loaded, span.source as usize,
-            CheckError(CheckPhase.Feature, span, "native lowering does not support this construct yet")),
+        CompileError.Lower(LoweringError.Unsupported(span, reason)) => try write_module_error(mut out, loaded, span.source as usize,
+            CheckError(CheckPhase.Feature, span, reason.message())),
         CompileError.Lower(LoweringError.Invalid(error)) => {
             try write_module_error(mut out, loaded, error.span.source as usize, CheckError(CheckPhase.Feature, error.span, "internal compiler error: invalid IR"))
             let source = error.span.source

@@ -23,11 +23,25 @@ fn absolute_path(read path: Path): PathBuf throws io.Error {
     cwd.join(path)
 }
 
+// The one target the native backend emits code for. Emission and linking read it from here, so the
+// target is named once and a second target is added by extending this, not by editing call sites.
+pub fn target_triple(): read Text from static {
+    "x86_64-unknown-linux-gnu"
+}
+
+// The compiler also runs the produced tools and executables, so the host must match the target for
+// now. This is a host check, separate from the target the code is generated for.
+fn require_target_host(): Unit throws LinkError {
+    if env.consts.OS != "linux" || env.consts.ARCH != "x86_64" {
+        throw LinkError.UnsupportedHost
+    }
+}
+
 fn clang_command(read clang_path: Path, opt: OptLevel): std.process.Command {
     var child = command(clang_path.as_os_str())
     child.arg_text("--no-default-config")
     child.arg_text("--driver-mode=g++")
-    child.arg_text("--target=x86_64-unknown-linux-gnu")
+    child.arg_text(format(f"--target={target_triple()}").as_text())
     child.arg_text("-Wno-override-module")
     match opt {
         OptLevel.Release => { child.arg_text("-O2") },
@@ -111,9 +125,7 @@ fn invoke_clang_inputs<region r>(read clang: Path, read inputs: List<PathBuf>, i
 copy enum ToolMode<region r> { Object, PicObject, Shared(read Path from r), Executable(read Path from r) }
 
 fn run_clang<region r>(read clang: Path, read input: Path, read output: Path, mode: ToolMode<region r>, opt: OptLevel): Unit throws LinkError {
-    if env.consts.OS != "linux" || env.consts.ARCH != "x86_64" {
-        throw LinkError.UnsupportedHost
-    }
+    try require_target_host()
     let linking = match mode {
         ToolMode.Shared(_) => true,
         ToolMode.Executable(_) => true,
@@ -202,9 +214,7 @@ pub fn compile_object(read clang: Path, read input: Path, read output: Path, opt
 }
 
 pub fn compile_static_library(read clang: Path, read input: Path, read output: Path, opt: OptLevel = OptLevel.Debug): Unit throws LinkError {
-    if env.consts.OS != "linux" || env.consts.ARCH != "x86_64" {
-        throw LinkError.UnsupportedHost
-    }
+    try require_target_host()
     let output_path = match take capture absolute_path(output) {
         success(p) => take p,
         failure(error) => throw LinkError.Io(take error)

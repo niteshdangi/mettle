@@ -3,7 +3,7 @@ import nylon_foundation.Span
 import nylon_frontend.CheckedModule
 import nylon_ir.{ ExtOp, Operation }
 import nylon_types.{ DataType, PointerAccess, Pointee, ProductId, Scalar, TypeStore }
-import super.{ Builder, LoweringError, Value, emit_zero_value, store_backing_array }
+import super.{ Builder, LoweringError, UnsupportedReason, Value, emit_zero_value, store_backing_array }
 import super.patterns.{ field_data_type }
 
 pub parent fn is_union(read types: TypeStore, id: ProductId): bool {
@@ -25,12 +25,12 @@ fn layout(read types: TypeStore, ty: DataType): (u64, u64)? {
 pub parent fn union_backing(mut types: TypeStore, read checked: List<CheckedModule>, id: ProductId, span: Span): DataType? throws LoweringError {
     if !is_union(types, id) { return none }
     let fields = read checked[id.module_index].products[id.index].fields
-    if fields.is_empty() { throw LoweringError.Unsupported(span) }
+    if fields.is_empty() { throw LoweringError.Unsupported(span, UnsupportedReason.EmptyUnion) }
     var size = 0u64
     var alignment = 1u64
     for field in fields.as_slice() {
         let ty = try field_data_type(mut types, field.field_type, span)
-        let present(storage) = layout(types, ty) else { throw LoweringError.Unsupported(span) }
+        let present(storage) = layout(types, ty) else { throw LoweringError.Unsupported(span, UnsupportedReason.LayoutUnavailable) }
         if storage.0 > size { size = storage.0 }
         if storage.1 > alignment { alignment = storage.1 }
     }
@@ -63,7 +63,7 @@ fn field_place(mut types: TypeStore, ty: DataType, writable: bool, span: Span): 
         return types.ensure_place(Pointee.Store(ty.id()), access)
     }
     if types.is_place(ty) { return ty }
-    throw LoweringError.Unsupported(span)
+    throw LoweringError.Unsupported(span, UnsupportedReason.UnionFieldPlace)
 }
 
 pub parent fn union_place<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, id: ProductId, member: usize,

@@ -3,7 +3,7 @@ import nylon_frontend.{ BodyFacts, SourceFile }
 import nylon_frontend as frontend
 import nylon_ir.{ Arithmetic, Bitwise, Comparison, Function, Operation, Shift }
 import nylon_syntax.{ SyntaxNode }
-import super.{ Builder, LocalEvent, LoweringError, Value }
+import super.{ Builder, LocalEvent, LoweringError, UnsupportedReason, Value }
 
 internal fn binary(read types: nylon_types.TypeStore, read spelling: [u8], left: Value, right: Value, span: Span): Operation throws LoweringError {
     let a = left.slot
@@ -22,11 +22,11 @@ internal fn binary(read types: nylon_types.TypeStore, read spelling: [u8], left:
         let comparison = match spelling[0usize] {
             b'=' => Comparison.Equal, b'!' => Comparison.NotEqual,
             b'<' => Comparison.LessEqual, b'>' => Comparison.GreaterEqual,
-            _ => { throw LoweringError.Unsupported(span) }
+            _ => { throw LoweringError.Unsupported(span, UnsupportedReason.OperatorSpelling) }
         }
         return Operation.Compare(comparison, scalar, a, b)
     }
-    if spelling.len() != 1usize { throw LoweringError.Unsupported(span) }
+    if spelling.len() != 1usize { throw LoweringError.Unsupported(span, UnsupportedReason.OperatorSpelling) }
     if spelling[0usize] == b'<' { return Operation.Compare(Comparison.Less, scalar, a, b) }
     if spelling[0usize] == b'>' { return Operation.Compare(Comparison.Greater, scalar, a, b) }
     if spelling[0usize] == b'&' { return Operation.Bitwise(Bitwise.And, scalar, a, b) }
@@ -35,7 +35,7 @@ internal fn binary(read types: nylon_types.TypeStore, read spelling: [u8], left:
     let operation = match spelling[0usize] {
         b'+' => Arithmetic.Add, b'-' => Arithmetic.Subtract, b'*' => Arithmetic.Multiply,
         b'/' => Arithmetic.Divide, b'%' => Arithmetic.Remainder,
-        _ => { throw LoweringError.Unsupported(span) }
+        _ => { throw LoweringError.Unsupported(span, UnsupportedReason.OperatorSpelling) }
     }
     Operation.Arithmetic(operation, scalar, a, b)
 }

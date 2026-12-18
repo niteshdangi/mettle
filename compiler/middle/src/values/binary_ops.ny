@@ -4,7 +4,7 @@ import nylon_frontend.{ Binding, BodyFacts, CheckedModule, SourceFile }
 import nylon_ir.{ Arithmetic, Bitwise, Comparison, ExtOp, FunctionId, Operation, Terminator }
 import nylon_syntax.{ NodeId, Parsed }
 import nylon_types.{ DataType, FieldType, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, SliceElement }
-import super.super.{ Builder, LoweringError, Value, binary, lower_bytes_eq, operator, owns_value, value_type }
+import super.super.{ Builder, LoweringError, UnsupportedReason, Value, binary, lower_bytes_eq, operator, owns_value, value_type }
 import super.super.intrinsics.comparisons.{ lower_mixed_sequence_eq, lower_structural_order }
 import super.super.patterns.{ field_data_type }
 import super.equality.{ comparison_bytes, finish_byte_comparison, lower_value_eq }
@@ -98,8 +98,8 @@ internal fn lower_binary<region r>(mut builder: Builder<region r>, read source: 
     let present(scalar) = fact.scalar else { throw LoweringError.Inconsistent(at) }
     if (op == b"==" || op == b"!=") &&
         (builder.types.is_byte_view_data(left.value_type) || builder.types.is_text_data(left.value_type) || builder.types.is_byte_view_data(right.value_type) || builder.types.is_text_data(right.value_type)) {
-        let present(lhs) = try comparison_bytes(mut builder, checked, left, at) else { throw LoweringError.Unsupported(at) }
-        let present(rhs) = try comparison_bytes(mut builder, checked, right, at) else { throw LoweringError.Unsupported(at) }
+        let present(lhs) = try comparison_bytes(mut builder, checked, left, at) else { throw LoweringError.Unsupported(at, UnsupportedReason.ComparisonOperand) }
+        let present(rhs) = try comparison_bytes(mut builder, checked, right, at) else { throw LoweringError.Unsupported(at, UnsupportedReason.ComparisonOperand) }
         try lower_bytes_eq(mut builder, lhs, rhs, op == b"==", at)
         try finish_byte_comparison(mut builder, left, right, at)
         return
@@ -390,7 +390,7 @@ internal fn lower_binary<region r>(mut builder: Builder<region r>, read source: 
         let want_eq = op == b"=="
         let fields = read checked[p.module_index].products[p.index].fields
         if let present(lbytes) = try comparison_bytes(mut builder, checked, left, at) {
-            let present(rbytes) = try comparison_bytes(mut builder, checked, right, at) else { throw LoweringError.Unsupported(at) }
+            let present(rbytes) = try comparison_bytes(mut builder, checked, right, at) else { throw LoweringError.Unsupported(at, UnsupportedReason.ComparisonOperand) }
             try lower_bytes_eq(mut builder, lbytes, rbytes, want_eq, at)
             try finish_byte_comparison(mut builder, left, right, at)
             return

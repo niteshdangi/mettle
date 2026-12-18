@@ -4,6 +4,7 @@ import core.text.Text
 import nylon_foundation.{ Span }
 import nylon_frontend.{ CheckedModule, SourceModule, source_file }
 import nylon_types.{ DataType, Scalar }
+import nylon_types.store.records.{ TypeField, TypeId }
 import super.borrow_lowering.program.{ enrich_async_coro_fields, lower_borrow_program_with_reused, restore_async_coro_fields }
 import nylon_ir.borrow_effects.FunctionEffects
 import nylon_ir.borrow_loans.{ check_program_with_summaries }
@@ -98,6 +99,15 @@ internal fn report_borrows(read sources: List<SourceModule>, mut checked: List<C
     let _ = try report_borrows_with_queries(sources, mut checked, empty_reused, empty_specs, empty_cache, false)
 }
 
+// Hands the type store back to the first module after borrow analysis. Every exit of the analysis
+// goes through here, so an early `throw` cannot forget to restore the async coroutine fields or to
+// put the store back.
+fn return_store(mut checked: List<CheckedModule>, take saved: List<(TypeId, List<TypeField>)>, take store: nylon_types.TypeStore): Unit {
+    var owned = take store
+    restore_async_coro_fields(take saved, mut owned)
+    checked[0usize].types = take owned
+}
+
 internal fn report_borrows_with_queries(read sources: List<SourceModule>, mut checked: List<CheckedModule>,
     read reused_fns: Set<(usize, usize)>,
     read spec_keys_by_fn: Map<(usize, usize), (usize, bool, usize, List<(usize, usize, usize)>)>,
@@ -137,8 +147,7 @@ internal fn report_borrows_with_queries(read sources: List<SourceModule>, mut ch
         }
     }
     if remap_failed {
-        restore_async_coro_fields(take coro_saved, mut store)
-        checked[0usize].types = take store
+        return_store(mut checked, take coro_saved, take store)
         throw LoweringError.BorrowGap(Span(0, 0, 0))
     }
     var out_summaries = List<FunctionEffects>()
@@ -147,8 +156,7 @@ internal fn report_borrows_with_queries(read sources: List<SourceModule>, mut ch
         report_lowering_issue(sources, "borrow checker cannot translate this yet", 0u32, gaps[index])
     }
     if !errors.is_empty() {
-        restore_async_coro_fields(take coro_saved, mut store)
-        checked[0usize].types = take store
+        return_store(mut checked, take coro_saved, take store)
         // With NYLON_LOWERING_NOTES set, list every rejection, not only the first, so one run
         // shows all of them; the first is still the error thrown.
         if std.env.var_os(std.ffi.os_str_from_text("NYLON_LOWERING_NOTES")).is_present() {
@@ -159,8 +167,7 @@ internal fn report_borrows_with_queries(read sources: List<SourceModule>, mut ch
         throw LoweringError.Borrow(errors[0usize].span, errors[0usize].violation)
     }
     if !gaps.is_empty() {
-        restore_async_coro_fields(take coro_saved, mut store)
-        checked[0usize].types = take store
+        return_store(mut checked, take coro_saved, take store)
         throw LoweringError.BorrowGap(gaps[0usize])
     }
     var next_cache = BorrowSummaryCache.new()
@@ -179,8 +186,7 @@ internal fn report_borrows_with_queries(read sources: List<SourceModule>, mut ch
             }
         }
     } else {
-        restore_async_coro_fields(take coro_saved, mut store)
-        checked[0usize].types = take store
+        return_store(mut checked, take coro_saved, take store)
     }
     take next_cache
 }
@@ -214,7 +220,7 @@ internal fn print_issue(read sources: List<SourceModule>, read kind: Text, code:
 internal fn report_lowering_error(read sources: List<SourceModule>, error: LoweringError): Unit {
     match error {
         LoweringError.Inconsistent(span) => report_lowering_issue(sources, "inconsistent lowering facts", 0u32, span),
-        LoweringError.Unsupported(span) => report_lowering_issue(sources, "unsupported construct", 0u32, span),
+        LoweringError.Unsupported(span, reason) => report_lowering_issue(sources, reason.message(), 0u32, span),
         LoweringError.Invalid(issue) => report_lowering_issue(sources, "invalid IR", issue.violation as u32, issue.span),
         LoweringError.Borrow(span, violation) => report_lowering_issue(sources, borrow_message(violation), 0u32, span),
         LoweringError.BorrowGap(span) => report_lowering_issue(sources, "borrow checker gap", 0u32, span),

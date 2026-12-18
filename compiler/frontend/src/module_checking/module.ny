@@ -23,7 +23,7 @@ import super.checking.places.{ cell_payload }
 import super.checking.body_checking.{ expression }
 import super.declaration.declarations.{ check_foreign_symbols, resolve_defaults }
 import super.{ AliasId, AsyncKind, Binding, BodyFacts, CheckError, CheckPhase, CheckedConstantArray, CheckedModule, ConstantType, Context, DefinitionWork, Function, FunctionBodyState, FunctionId, FunctionQueryEntry, GenericArgument, InstanceQueryEntry, NominalType, Product, QueryCache, QuerySnapshot, QueryStats, ReportedError, SourceModule, source_file }
-import super.error_reporting.{ is_several_errors, move_reported, record_error, several_errors }
+import super.error_reporting.{ is_constant_fallback, is_several_errors, move_reported, record_error, several_errors }
 import super.opaque_results.{ check_opaque_results }
 import super.query_hashing.{ clone_fn_entry, clone_inst_entry, clone_spec_key }
 import super.result_inference.{ infer_async_results, infer_results, phase_time }
@@ -440,9 +440,7 @@ internal fn check_modules_impl(read sources: List<SourceModule>, read mounts: Li
                         (initializer.kind.is(NodeKind.Boolean) || initializer.kind.is(NodeKind.Integer) ||
                          initializer.kind.is(NodeKind.Floating) || initializer.kind.is(NodeKind.Character) ||
                          initializer.kind.is(NodeKind.Byte) || initializer.kind.is(NodeKind.Text))
-                    if (if let CheckPhase.Feature = error.phase { error.message == "unsupported expression in native required constant" } else { false }) ||
-                        (if let CheckPhase.Constant = error.phase { error.message == "non-const function cannot be called in a constant expression" } else { false }) ||
-                        mistyped_literal {
+                    if is_constant_fallback(error) || mistyped_literal {
                         detail = alloc.string.from_text("")
                         if !recover {
                             if constant.is_static {

@@ -32,6 +32,7 @@ import super.super.resolution.name_lookup.declared_module;
 import super.super.resolution.intrinsics.operator_span;
 import super.places.{ cell_result_match, checked_fact, checked_place, consuming_operand, loan_place,
     require_cell_result_source, ungroup };
+import super.super.error_reporting.{ unsupported_constant_expression }
 
 pub fn loop_label(read parsed: Parsed, item: SyntaxNode): NodeId? {
     if item.children.begin == item.children.end { return none }
@@ -312,7 +313,7 @@ internal fn expression<region r>(read context: Context<region r>, mut body: Body
     let parsed = read context.source.syntax
     let item = node(parsed, id)
     if body.required_constant && !constants.arithmetic.supports(item.kind) && !item.kind.is(NodeKind.Call) {
-        throw CheckError(CheckPhase.Feature, item.span, "unsupported expression in native required constant")
+        throw unsupported_constant_expression(item.span)
     }
     if body.default_argument && (item.kind.is(NodeKind.Unsafe) || item.kind.is(NodeKind.Throw) ||
         item.kind.is(NodeKind.Try) || item.kind.is(NodeKind.Capture)) { throw unsupported(item.span) }

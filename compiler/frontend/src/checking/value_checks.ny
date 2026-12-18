@@ -14,6 +14,7 @@ import super.super.types.nominal_types.static_read_pointee
 import super.super.types.type_resolution.copy_payload_from_pointee
 import super.super.interface_solving.interfaces
 import super.store_support.{ identity_to_value_type, is_mutable_slice_value, require_value_type, scalar_to_store, store_cast_allowed, store_deref_info, store_enum_id, store_field_info, store_index_info, store_is_bytes, store_is_text, store_product_id, store_scalar, store_unify, store_unwrap_view, store_value_type, value_is_non_scalar, value_is_owned, value_scalar, value_type_to_store_id }
+import super.super.error_reporting.{ unsupported_constant_expression }
 
 internal fn is_immutable_static_decl<region r>(read context: Context<region r>, constant: Constant): bool {
     if constant.module_index >= context.sources.len() { return false }
@@ -2242,7 +2243,7 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
             binding = present(Binding.FunctionAddress(target))
             expected_value
         } else if body.required_constant && context.declarations[scope].names.contains_key(identifier) {
-            throw CheckError(CheckPhase.Feature, item.span, "unsupported expression in native required constant")
+            throw unsupported_constant_expression(item.span)
         } else if context.declarations[scope].names.contains_key(identifier) {
             if let success(declaration) = capture function_target(context, scope, identifier, item.span),
                 let present(index) = context.declarations[declaration.module_index].definition_ids[declaration.index],

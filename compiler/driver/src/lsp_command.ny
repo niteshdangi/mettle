@@ -315,8 +315,8 @@ fn lsp_document_diagnostics(read canonical_path: path.Path, read bytes: [u8], re
                 if round >= 16usize { break }
                 if !stub_failing_function(loaded, error.span, mut local_overrides) { break }
             },
-            failure(CompileError.Lower(LoweringError.Unsupported(span))) => {
-                push_loaded_lsp_issue(mut diagnostics, mut extra, loaded, bytes, span, "feature", "native lowering does not support this construct yet")
+            failure(CompileError.Lower(LoweringError.Unsupported(span, reason))) => {
+                push_loaded_lsp_issue(mut diagnostics, mut extra, loaded, bytes, span, "feature", reason.message())
                 break
             },
             failure(CompileError.Lower(LoweringError.Uninitialized(span))) => {

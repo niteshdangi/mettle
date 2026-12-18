@@ -3,7 +3,7 @@ import nylon_frontend.{ Binding, BodyFacts, CheckedModule, SourceFile }
 import nylon_frontend as frontend
 import nylon_ir.{ Instruction, Operation, Terminator }
 import nylon_syntax.{ NodeId, NodeKind, Parsed }
-import super.super.{ Builder, LoweringError, Value, Work, child, value_type }
+import super.super.{ Builder, LoweringError, UnsupportedReason, Value, Work, child, value_type }
 import super.super.patterns.{ lower_nested_pattern, lower_tuple_pattern }
 
 internal fn lower_loop_body<region r>(mut builder: Builder<region r>, read source: SourceFile, read parsed: Parsed,
@@ -201,7 +201,7 @@ internal fn lower_transfer<region r>(mut builder: Builder<region r>, read parsed
                 builder.close(Terminator.Jump(take edge))
                 return
             }
-            throw LoweringError.Unsupported(at)
+            throw LoweringError.Unsupported(at, UnsupportedReason.LoopExitFallthrough)
         }
         builder.drop_roots(frame.first_root, at)
         let edge = try builder.loop_edge(exit, frame, frame.pending,

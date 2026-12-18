@@ -7,30 +7,6 @@ import super.super.super.{ Builder, LoweringError, SortTargets, Work, value_type
 import super.{ emit_ucmp, emit_usize, sort_cache_load, sort_cache_ptr, sort_elem_arg }
 import nylon_syntax.{ NodeId }
 
-pub parent fn lower_partition_sort_stable_cached<region r>(mut builder: Builder<region r>, base: usize, scalar: Scalar, locals: usize, targets: SortTargets, span: Span): Unit throws LoweringError {
-    let pointer = try sort_cache_ptr(mut builder, base, span)
-    let lhs = builder.values[base + 14usize]
-    let rhs = builder.values[base + 15usize]
-    let key_l = try sort_cache_load(mut builder, pointer, lhs.slot, scalar, span)
-    let key_r = try sort_cache_load(mut builder, pointer, rhs.slot, scalar, span)
-    builder.values.push(key_l)
-    builder.values.push(key_r)
-    builder.work.push(Work.SortStableFinish(true, base, locals, targets, span))
-}
-
-pub parent fn lower_partition_sort_stable_key_first<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, body_expr: NodeId, slot_a: usize, elem_pt: Pointee, base: usize, locals: usize, targets: SortTargets, span: Span): Unit throws LoweringError {
-    let key_l = try builder.pop_value(span)
-    builder.leave_scope(locals, span, true)
-    builder.values.push(key_l)
-    let dp_s = builder.values[base]
-    let rhs_s = builder.values[base + 15usize]
-    let arg_r = try sort_elem_arg(mut builder, checked, dp_s, rhs_s.slot, elem_pt, span)
-    let locals2 = builder.locals.len()
-    try builder.bind_raw(slot_a, arg_r, span, false)
-    builder.work.push(Work.SortStableFinish(true, base, locals2, targets, span))
-    builder.work.push(Work.Evaluate(body_expr))
-}
-
 pub parent fn lower_partition_sort_stable_finish<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, by_key: bool, base: usize, locals: usize, targets: SortTargets, span: Span): Unit throws LoweringError {
     let is_less = if by_key {
         let key_r = try builder.pop_value(span)

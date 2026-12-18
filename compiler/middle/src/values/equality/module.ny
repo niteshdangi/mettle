@@ -3,7 +3,7 @@ import nylon_foundation.{ Span }
 import nylon_frontend.{ CheckedModule }
 import nylon_ir.{ ExtOp, Operation }
 import nylon_types.{ Pointee, PointerAccess, Scalar, SliceBacking, SliceElement }
-import super.super.{ Builder, LoweringError, Value, unwrap_byte_list_chain, value_type }
+import super.super.{ Builder, LoweringError, UnsupportedReason, Value, unwrap_byte_list_chain, value_type }
 import super.super.patterns.{ field_data_type }
 import alloc.vec.{ with_capacity }
 import nylon_ir.{ Arithmetic, Bitwise, Comparison, Terminator }
@@ -907,7 +907,7 @@ internal fn lower_value_eq<region r>(mut builder: Builder<region r>, read checke
             try lower_value_eq(mut builder, checked, ls, rs, want_eq, at)
             return
         }
-        let present(lay) = nylon_types.store.layout.object_layout(builder.types, id) else { throw LoweringError.Unsupported(at) }
+        let present(lay) = nylon_types.store.layout.object_layout(builder.types, id) else { throw LoweringError.Unsupported(at, UnsupportedReason.LayoutUnavailable) }
         if lay.size == 0u64 {
             builder.emit(Operation.Boolean(want_eq), Scalar.Bool, at)
             return
@@ -984,5 +984,5 @@ internal fn lower_value_eq<region r>(mut builder: Builder<region r>, read checke
         try lower_bytes_eq(mut builder, l_bs, r_bs, want_eq, at)
         return
     }
-    throw LoweringError.Unsupported(at)
+    throw LoweringError.Unsupported(at, UnsupportedReason.ComparisonOperand)
 }

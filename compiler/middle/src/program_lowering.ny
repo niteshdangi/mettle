@@ -7,7 +7,7 @@ import nylon_types.{ CopyPayload, DataType, EnumRepresentation, InlineHint, Poin
 import super.unions.{ union_backing }
 import super.coroutine.{ CoroutinePlan, lower_async_constructor, plan_coroutine_product }
 import super.patterns.{ field_data_type }
-import super.{ Builder, LoweringError, Value }
+import super.{ Builder, LoweringError, UnsupportedReason, Value }
 import super.function_lowering.{ lower_function }
 import super.initialization_checks.{ private_error, report_borrows, report_lowering_error, report_lowering_issue, static_array_ids }
 import super.value_helpers.{ owns_value }
@@ -40,7 +40,9 @@ pub fn lower(read sources: List<SourceModule>, mut checked: List<CheckedModule>)
             if let present(kind) = facts.async_functions.get(function) {
                 match kind {
                     AsyncKind.Poll(coro_id, _, _, body_params, _) => {
-                        let plan = try plan_coroutine_product(source.syntax, facts.bodies[function], checked, mut store, body_params)
+                        let plan_node = facts.functions[function].declaration.index as usize
+                        let plan_span = if plan_node < source.syntax.nodes.len() { source.syntax.nodes[plan_node].span } else { Span(0, 0, 0) }
+                        let plan = try plan_coroutine_product(source.syntax, facts.bodies[function], checked, mut store, body_params, plan_span)
                         var copied_fields = with_capacity<DataType>(plan.fields.len())
                         for f in plan.fields.as_slice() { copied_fields.push(f) }
                         let cidx = coro_id.index
@@ -430,7 +432,7 @@ internal fn unsize_owner<region r>(mut builder: Builder<region r>, read checked:
     var operands = with_capacity<usize>(fields.len())
     for index in 0usize..fields.len() {
         let field_type = try field_data_type(mut builder.types, fields[index].field_type, at)
-        if index != 0usize && owns_value(checked, builder.types, field_type) { throw LoweringError.Unsupported(at) }
+        if index != 0usize && owns_value(checked, builder.types, field_type) { throw LoweringError.Unsupported(at, UnsupportedReason.UnsizeOwnedField) }
         builder.emit_value(Operation.LoadField(source, index, place.slot), field_type, at)
         let loaded = try builder.pop_value(at)
         if index != 0usize { operands.push(loaded.slot); continue }
@@ -440,7 +442,7 @@ internal fn unsize_owner<region r>(mut builder: Builder<region r>, read checked:
             Pointee.Scalar(scalar) => builder.types.place(Pointee.Scalar(scalar), PointerAccess.Mut),
             Pointee.Enumeration(id) => builder.types.place(Pointee.Enumeration(id), PointerAccess.Read),
             Pointee.Store(_) | Pointee.Optional(CopyPayload.Store(_)) => builder.types.place(Pointee.Scalar(Scalar.U8), PointerAccess.Mut),
-            _ => { throw LoweringError.Unsupported(at) }
+            _ => { throw LoweringError.Unsupported(at, UnsupportedReason.UnsizePointee) }
         }
         builder.emit_value(Operation.Ext(ExtOp.make(3u8, payload_place, loaded.slot)), payload_place, at)
         let payload = try builder.pop_value(at)

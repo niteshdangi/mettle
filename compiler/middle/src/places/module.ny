@@ -6,12 +6,15 @@ import nylon_frontend as frontend
 import nylon_ir.{ Assembly, ExtOp, Operation, StaticId }
 import nylon_syntax.{ NodeId, NodeKind, Parsed }
 import nylon_types.{ DataType, Pointee, PointerAccess, ProductId, Scalar }
-import super.{ Builder, LocalEvent, LoweringError, Value, Work, address_value, child, eval_simple_index, owns_value, parameter_value, value_type }
+import super.{ Builder, LocalEvent, LoweringError, UnsupportedReason, Value, Work, address_value, child, eval_simple_index, owns_value, parameter_value, value_type }
 import super.patterns.{ field_data_type }
 import super.unions.{ is_union, union_place }
-import place_projection.{ place_work_array_index, place_work_list_index, place_work_project, place_work_static_array_index, place_work_static_array_view }
+import place_projection.{ place_work_project }
 import raw_places.{ place_work_assembly, place_work_byte_pointer }
-import slice_places.{ place_work_slice_index, place_work_slice_length, place_work_slice_range }
+import slice_places.{ place_work_slice_index, place_work_slice_range }
+import nylon_ir.{ Comparison }
+import nylon_types.{ SliceBacking, SliceElement }
+import super.{ lower_list_index }
 
 internal module place_projection;
 internal module slice_places;
@@ -147,7 +150,7 @@ pub parent fn storage_place<region r>(mut builder: Builder<region r>, read sourc
             present(Binding.TakeOwned(parameter, index)) => {
                 let slot_id = if parameter { signature.local_count + index } else { index }
                 if let present(base) = builder.split_local(slot_id) {
-                    let present((_, member, _, _)) = steps.pop() else { throw LoweringError.Unsupported(item.span) }
+                    let present((_, member, _, _)) = steps.pop() else { throw LoweringError.Unsupported(item.span, UnsupportedReason.StoragePlaceSteps) }
                     let virtual_slot = base + member
                     let position = try builder.local_position(virtual_slot, item.span)
                     let value = builder.locals[position].value
@@ -164,7 +167,7 @@ pub parent fn storage_place<region r>(mut builder: Builder<region r>, read sourc
             },
             present(Binding.Local(slot)) => {
                 if let present(base) = builder.split_local(slot) {
-                    let present((_, member, _, _)) = steps.pop() else { throw LoweringError.Unsupported(item.span) }
+                    let present((_, member, _, _)) = steps.pop() else { throw LoweringError.Unsupported(item.span, UnsupportedReason.StoragePlaceSteps) }
                     let virtual_slot = base + member
                     let position = try builder.local_position(virtual_slot, item.span)
                     let value = builder.locals[position].value
@@ -181,7 +184,7 @@ pub parent fn storage_place<region r>(mut builder: Builder<region r>, read sourc
             present(Binding.Parameter(index)) => {
                 let id = signature.local_count + index
                 if let present(base) = builder.split_local(id) {
-                    let present((_, member, _, _)) = steps.pop() else { throw LoweringError.Unsupported(item.span) }
+                    let present((_, member, _, _)) = steps.pop() else { throw LoweringError.Unsupported(item.span, UnsupportedReason.StoragePlaceSteps) }
                     let virtual_slot = base + member
                     let position = try builder.local_position(virtual_slot, item.span)
                     let value = builder.locals[position].value
@@ -637,12 +640,74 @@ pub parent fn lower_place_work<region r>(mut builder: Builder<region r>, task: W
     read signature: frontend.Function, read arrays: Map<usize, usize>): Unit throws LoweringError {
     match task {
         Work.Project(id) => { try place_work_project(mut builder, parsed, expressions, checked, id) },
-        Work.SliceLength(span, empty) => { try place_work_slice_length(mut builder, span, empty) },
+        Work.SliceLength(span, empty) => {
+            let operand = try builder.pop_value(span)
+            builder.emit(Operation.SliceLength(operand.slot), Scalar.Usize, span)
+            if empty {
+                let length = try builder.pop_value(span)
+                builder.emit(Operation.Integer(Scalar.Usize, 0u128), Scalar.Usize, span)
+                let zero = try builder.pop_value(span)
+                builder.emit(Operation.Compare(Comparison.Equal, Scalar.Usize, length.slot, zero.slot), Scalar.Bool, span)
+            }
+        },
         Work.SliceIndex(span, writable) => { try place_work_slice_index(mut builder, checked, span, writable) },
-        Work.StaticArrayIndex(id, target) => { try place_work_static_array_index(mut builder, parsed, expressions, arrays, id, target) },
-        Work.StaticArrayView(target, span) => { try place_work_static_array_view(mut builder, checked, arrays, target, span) },
-        Work.ArrayIndex(id, load) => { try place_work_array_index(mut builder, source, parsed, expressions, checked, signature, id, load) },
-        Work.ListIndex(product, id, base_id, is_place, span) => { try place_work_list_index(mut builder, source, parsed, expressions, checked, signature, product, id, base_id, is_place, span) },
+        Work.StaticArrayIndex(id, target) => {
+            let at = parsed.nodes[id.index as usize].span
+            let index = try builder.pop_value(at)
+            let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(at) }
+            let present(element) = fact.scalar else { throw LoweringError.Inconsistent(at) }
+            let present(array) = arrays.get(target) else { throw LoweringError.Inconsistent(at) }
+            builder.emit(Operation.StaticArrayIndex(*array, index.slot, try index.scalar(at)), element, at)
+        },
+        Work.StaticArrayView(target, span) => {
+            let present(array) = arrays.get(target) else { throw LoweringError.Inconsistent(span) }
+            let el = checked[0usize].constant_arrays[*array].element
+            let view_ty = if el.is(Scalar.U8) { builder.types.tracked_slice(SliceElement.Byte, SliceBacking.Static) }
+                else { builder.types.tracked_slice(SliceElement.Scalar(el), SliceBacking.Static) }
+            builder.emit_value(Operation.StaticArrayView(*array), view_ty, span)
+        },
+        Work.ArrayIndex(id, load) => {
+            let item = parsed.nodes[id.index as usize]
+            let at = item.span
+            let subscript = try builder.pop_value(at)
+            let operand = child(parsed, item, 0usize)
+            let base = if load { try builder.pop_value(at) }
+                else { try storage_place(mut builder, source, parsed, checked, expressions, signature, operand, true) }
+            if let present(st_arr) = builder.types.stored_type(base.value_type),
+                let present(array) = builder.types.array_of(st_arr) {
+                let place = if builder.types.is_read_place(base.value_type) { builder.types.place(Pointee.Scalar(array.element), PointerAccess.Read) }
+                    else { builder.types.place(Pointee.Scalar(array.element), PointerAccess.Mut) }
+                builder.emit_value(Operation.IndexArray(array, base.slot, subscript.slot, try subscript.scalar(at)), place, at)
+                if load {
+                    let address = try builder.pop_value(at)
+                    let value = try builder.load(address, at)
+                    builder.values.push(value)
+                }
+                return
+            }
+            let slice_base = if builder.types.slice_element_of(base.value_type).is_present() { base }
+                else { try builder.load(base, at) }
+            let present(elem_ty) = builder.types.slice_element_of(slice_base.value_type) else { throw LoweringError.Inconsistent(at) }
+            if load {
+                if owns_value(checked, builder.types, elem_ty),
+                    (builder.types.product_of(elem_ty).is_none() && builder.types.enumeration_of(elem_ty).is_none()) {
+                    try lower_read_slice_element(mut builder, checked, slice_base, subscript, elem_ty, at)
+                    return
+                }
+                let result = if owns_value(checked, builder.types, elem_ty) { builder.types.borrowed_field(elem_ty) } else { elem_ty }
+                builder.emit_value(Operation.SliceIndex(slice_base.slot, subscript.slot, try subscript.scalar(at), result, false), result, at)
+            } else if let present(checked_place) = try writable_slice_element(mut builder, checked, slice_base, subscript, elem_ty, at) {
+                builder.values.push(checked_place)
+            } else {
+                let ptr_ty = builder.types.thin_pointer(nylon_types.ThinPointer(nylon_types.PointerAccess.Mut, Pointee.Scalar(Scalar.U8)))
+                builder.emit_value(Operation.Ext(ExtOp.make(25u8, ptr_ty, slice_base.slot)), ptr_ty, at)
+                let base_ptr = try builder.pop_value(at)
+                builder.emit_value(Operation.Ext(ExtOp.make(4u8, elem_ty, base_ptr.slot, subscript.slot)), ptr_ty, at)
+            }
+        },
+        Work.ListIndex(product, id, base_id, is_place, span) => {
+            try lower_list_index(mut builder, source, parsed, checked, expressions, signature, product, id, base_id, is_place, span)
+        },
         Work.Assembly(id) => { try place_work_assembly(mut builder, source, parsed, expressions, checked, id) },
         Work.BytePointer(id) => { try place_work_byte_pointer(mut builder, source, parsed, expressions, checked, signature, id) },
         Work.SliceRange(has_lower, has_upper, inclusive, base_last, span) => { try place_work_slice_range(mut builder, checked, has_lower, has_upper, inclusive, base_last, span) },

@@ -12,6 +12,7 @@ import super.super.super.interface_solving.interfaces
 import super.{ DirectCallTarget }
 import super.direct_calls.{ is_const_function }
 import super.target_resolution.{ resolve_direct_target }
+import super.super.super.error_reporting.{ unsupported_constant_expression }
 
 fn layout_operand_type<region r>(read context: Context<region r>, annotation: SyntaxNode): ValueType? throws CheckError {
     let parsed = read context.source.syntax
@@ -458,7 +459,7 @@ pub parent fn generic_application_call<region r>(read context: Context<region r>
             try function_target(context, module_index, spelling, path.span)
         }
         if body.required_constant && !is_const_function(context, declaration) {
-            throw CheckError(CheckPhase.Feature, callee.span, "unsupported expression in native required constant")
+            throw unsupported_constant_expression(callee.span)
         }
         let header = read context.declarations[declaration.module_index].function_headers[declaration.index]
         let present(generic) = header.generics.as_view() else {

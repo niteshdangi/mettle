@@ -19,6 +19,7 @@ import super.super.direct_calls.{ bind_field_application, constructor_inference_
 import super.super.generic_application.{ require_callable_type_member }
 import super.super.generic_inference.{ generic_arg_from_value, infer_generic_call }
 import super.super.static_methods.{ array_view_witness_call }
+import super.super.super.super.error_reporting.{ non_const_call_in_constant }
 
 pub parent fn resolve_target_projection<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode, id: NodeId, callee: SyntaxNode, arguments: SyntaxNode, reachable: bool, expected_value: ValueType?, capturing: bool, projecting: bool): DirectCallTarget throws CheckError {
     let bytes = context.source.bytes.as_slice()
@@ -1160,7 +1161,7 @@ pub parent fn resolve_target_default<region r>(read context: Context<region r>, 
         throw CheckError(CheckPhase.Type, cl_node.span, "stable_sort_by requires a slice and a closure comparator")
     }
     if custom.is_none() && body.required_constant && !is_const_function(context, declaration) {
-        throw CheckError(CheckPhase.Constant, item.span, "non-const function cannot be called in a constant expression")
+        throw non_const_call_in_constant(item.span)
     }
     let present(index) = context.declarations[declaration.module_index].definition_ids[declaration.index] else {
         let header = read context.declarations[declaration.module_index].function_headers[declaration.index]

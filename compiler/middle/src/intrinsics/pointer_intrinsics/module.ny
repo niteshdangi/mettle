@@ -4,7 +4,7 @@ import nylon_ir.{ ExtOp, FunctionId, Instruction, Operation, Terminator }
 import nylon_syntax.{ NodeId, NodeKind, Parsed }
 import nylon_types.{ CopyPayload, DataType, PointerAccess, Scalar }
 import nylon_frontend as frontend
-import super.super.{ Builder, LoweringError, owns_value, value_type }
+import super.super.{ Builder, LoweringError, UnsupportedReason, owns_value, value_type }
 import super.super.places.{ storage_place }
 import super.super.coercions.{ coerce_call_arg, coerce_value_to }
 import super.hashing.{ lower_hash_write }
@@ -234,7 +234,7 @@ internal fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read s
         } else if let present(vt) = value_type(mut builder.types, fact),
             let present(access) = builder.types.byte_slice_pointer_of(vt),
             let present(id) = builder.types.product_or_place(operand.value_type) {
-            if id.module_index >= checked.len() || id.index >= checked[id.module_index].products.len() { throw LoweringError.Unsupported(span) }
+            if id.module_index >= checked.len() || id.index >= checked[id.module_index].products.len() { throw LoweringError.Unsupported(span, UnsupportedReason.ProductMissing) }
             let fields = read checked[id.module_index].products[id.index].fields
             let is_ptr_len = if builder.types.product_of(operand.value_type).is_present(), fields.len() == 2usize {
                 if let present(fpt) = builder.types.field_pointer_of(fields[0usize].field_type),
@@ -246,7 +246,7 @@ internal fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read s
             let target = builder.types.byte_slice_pointer(access)
             if let present(source_access) = is_ptr_len {
                 let (address, count) = if let present(root) = operand.root {
-                    if checked[id.module_index].products[id.index].destructor.is_present() { throw LoweringError.Unsupported(span) }
+                    if checked[id.module_index].products[id.index].destructor.is_present() { throw LoweringError.Unsupported(span, UnsupportedReason.DestructorProduct) }
                     let parts = try split_owned_product(mut builder, checked, id, root, span)
                     (parts[0usize], parts[1usize])
                 } else {
@@ -260,14 +260,14 @@ internal fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read s
                 builder.emit_value(Operation.Ext(ExtOp.make(8u8, target, address.slot, count.slot, flags: 1u8)), target, span)
             } else {
                 let present(lay) = checked[id.module_index].products[id.index].layout else {
-                    throw LoweringError.Unsupported(span)
+                    throw LoweringError.Unsupported(span, UnsupportedReason.LayoutUnavailable)
                 }
-                if lay.size != 16u64 { throw LoweringError.Unsupported(span) }
+                if lay.size != 16u64 { throw LoweringError.Unsupported(span, UnsupportedReason.ViewLayoutSize) }
                 if builder.types.stored_type(operand.value_type).is_present() {
                     builder.emit_value(Operation.Ext(ExtOp.make(5u8, target, operand.slot)), target, span)
                 } else if let present(root) = operand.root {
                     if checked[id.module_index].products[id.index].destructor.is_present() {
-                        throw LoweringError.Unsupported(span)
+                        throw LoweringError.Unsupported(span, UnsupportedReason.DestructorProduct)
                     }
                     builder.emit_value(Operation.BorrowOwned(root, false), builder.types.place(Pointee.Product(id), PointerAccess.Read), span)
                     let place = try builder.pop_value(span)
@@ -334,7 +334,7 @@ internal fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read s
             let element = pointer.pointee
             let element_ty = builder.types.pointee_value_type(element)
             let present(layout) = nylon_types.store.layout.object_layout(builder.types, element_ty.id()) else {
-                throw LoweringError.Unsupported(span)
+                throw LoweringError.Unsupported(span, UnsupportedReason.LayoutUnavailable)
             }
             if layout.size > 1u64 {
                 builder.emit(Operation.Integer(result_scalar, layout.size as u128), result_scalar, span)
@@ -1124,7 +1124,7 @@ internal fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read s
         let left_raw = try builder.pop_value(span)
         builder.emit_value(Operation.SliceRange(range_base.slot, range_mid.slot, none, false, elem_dt), range_ty, span)
         let right_raw = try builder.pop_value(span)
-        if tuple_id.module_index >= checked.len() || tuple_id.index >= checked[tuple_id.module_index].products.len() { throw LoweringError.Unsupported(span) }
+        if tuple_id.module_index >= checked.len() || tuple_id.index >= checked[tuple_id.module_index].products.len() { throw LoweringError.Unsupported(span, UnsupportedReason.ProductMissing) }
         let tfields = read checked[tuple_id.module_index].products[tuple_id.index].fields
         let left_ty = try field_type_at(mut builder.types, tfields, 0usize, span)
         let right_ty = try field_type_at(mut builder.types, tfields, 1usize, span)
@@ -1304,9 +1304,9 @@ internal fn lower_ptr_intrinsic<region r>(mut builder: Builder<region r>, read s
         let next_borrow_slot = next_borrow.slot
         try builder.store(ok_bptr, next_borrow, span)
         let ok_val = if let present(gp) = builder.types.product_of(ok_ty) {
-            if gp.module_index >= checked.len() || gp.index >= checked[gp.module_index].products.len() { throw LoweringError.Unsupported(span) }
+            if gp.module_index >= checked.len() || gp.index >= checked[gp.module_index].products.len() { throw LoweringError.Unsupported(span, UnsupportedReason.ProductMissing) }
             let gfields = read checked[gp.module_index].products[gp.index].fields
-            if cell_prod.module_index >= checked.len() || cell_prod.index >= checked[cell_prod.module_index].products.len() { throw LoweringError.Unsupported(span) }
+            if cell_prod.module_index >= checked.len() || cell_prod.index >= checked[cell_prod.module_index].products.len() { throw LoweringError.Unsupported(span, UnsupportedReason.ProductMissing) }
             let cell_fields = read checked[cell_prod.module_index].products[cell_prod.index].fields
             let val_f_dt = if cell_fields.len() >= 2usize {
                 present(try field_data_type(mut builder.types, cell_fields[1usize].field_type, span))

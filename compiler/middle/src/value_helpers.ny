@@ -6,7 +6,7 @@ import nylon_ir.{ Block, ExtOp, Operation, Product }
 import nylon_syntax.{ NodeId, NodeKind, Parsed, SyntaxNode }
 import nylon_types.{ CopyPayload, DataType, Pointee, PointerAccess, Scalar, ScalarArray, TypeId }
 import nylon_ir.borrow_check.LoanViolation
-import super.{ Builder, LoweringError, Value }
+import super.{ Builder, LoweringError, UnsupportedReason, Value }
 
 pub fn borrow_message(violation: LoanViolation): read Text from static {
     match violation {
@@ -97,7 +97,7 @@ internal fn emit_zero_array_place<region r>(mut builder: Builder<region r>, arr:
 internal fn spill_store_value<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, value: Value, span: Span): (Value, u64) throws LoweringError {
     let DataType.Store(id) = value.value_type else { throw LoweringError.Inconsistent(span) }
     if checked.is_empty() || !builder.types.contains(id) { throw LoweringError.Inconsistent(span) }
-    let present(lay) = nylon_types.store.layout.object_layout(builder.types, id) else { throw LoweringError.Unsupported(span) }
+    let present(lay) = nylon_types.store.layout.object_layout(builder.types, id) else { throw LoweringError.Unsupported(span, UnsupportedReason.LayoutUnavailable) }
     let arr = store_backing_array(lay.size, lay.alignment)
     let place = try emit_zero_array_place(mut builder, arr, span)
     if lay.size > 0u64 {

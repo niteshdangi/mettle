@@ -5,8 +5,8 @@ import nylon_ir.{ Operation }
 import nylon_syntax.{ NodeId, NodeKind }
 import nylon_types.{ Scalar }
 import nylon_frontend as frontend
-import super.{ Builder, LoweringError, Work, child, emit_literal_view, parameter_value, value_type }
-import evaluate_arms.{ evaluate_assign, evaluate_binary, evaluate_binding, evaluate_call, evaluate_field, evaluate_for, evaluate_if, evaluate_index, evaluate_integer, evaluate_name, evaluate_none, evaluate_while }
+import super.{ Builder, LoweringError, UnsupportedReason, Work, child, emit_literal_view, parameter_value, value_type }
+import evaluate_arms.{ evaluate_assign, evaluate_binding, evaluate_call, evaluate_field, evaluate_for, evaluate_if, evaluate_index, evaluate_integer, evaluate_name, evaluate_none, evaluate_while }
 import alloc.vec.{ with_capacity }
 import nylon_foundation.{ Diagnostics }
 import nylon_frontend.{ MutArgument, source_file }
@@ -609,7 +609,34 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
             builder.work.push(Work.SelectOptionalOr(child(parsed, item, 1), item.span))
             builder.work.push(Work.Evaluate(child(parsed, item, 0)))
         },
-        NodeKind.Binary => { try evaluate_binary(mut builder, source, expressions, signature, id) },
+        NodeKind.Binary => {
+            let spelling = try operator(source, item)
+            let left = child(parsed, item, 0)
+            let right = child(parsed, item, 1)
+            if spelling == b"&&" || spelling == b"||" {
+                builder.work.push(Work.SelectShort(id, spelling == b"&&"))
+                builder.work.push(Work.Evaluate(left))
+            } else {
+                let is_cmp = spelling == b"==" || spelling == b"!=" || spelling == b"<" || spelling == b"<=" || spelling == b">" || spelling == b">="
+                builder.work.push(Work.Binary(id))
+                if is_cmp, parsed.nodes[right.index as usize].kind.is(NodeKind.Name),
+                    let present(rf) = expressions.expression(right),
+                    let present(Binding.TakeOwned(r_param, r_idx)) = rf.binding {
+                    let r_slot = if r_param { signature.local_count + r_idx } else { r_idx }
+                    builder.work.push(Work.Borrow(if r_param { MutArgument.Parameter(r_idx) } else { MutArgument.Local(r_slot, parsed.nodes[right.index as usize].span) }, parsed.nodes[right.index as usize].span, false))
+                } else {
+                    builder.work.push(Work.Evaluate(right))
+                }
+                if is_cmp, parsed.nodes[left.index as usize].kind.is(NodeKind.Name),
+                    let present(lf) = expressions.expression(left),
+                    let present(Binding.TakeOwned(l_param, l_idx)) = lf.binding {
+                    let l_slot = if l_param { signature.local_count + l_idx } else { l_idx }
+                    builder.work.push(Work.Borrow(if l_param { MutArgument.Parameter(l_idx) } else { MutArgument.Local(l_slot, parsed.nodes[left.index as usize].span) }, parsed.nodes[left.index as usize].span, false))
+                } else {
+                    builder.work.push(Work.Evaluate(left))
+                }
+            }
+        },
         NodeKind.Tuple => {
             var position = item.children.end
             builder.work.push(Work.Call(id, (position - item.children.begin) as usize))
@@ -679,7 +706,7 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
         NodeKind.GenericApply => {
             throw LoweringError.Inconsistent(span)
         },
-        _ => { throw LoweringError.Unsupported(span) }
+        _ => { throw LoweringError.Unsupported(span, UnsupportedReason.ExpressionKind) }
     }
 }
 

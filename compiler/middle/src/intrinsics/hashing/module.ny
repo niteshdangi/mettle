@@ -3,7 +3,7 @@ import nylon_foundation.{ Span }
 import nylon_frontend.{ CheckedModule }
 import nylon_ir.{ Arithmetic, Comparison, ExtOp, FunctionId, Operation, Terminator }
 import nylon_types.{ DataType, FieldType, Pointee, ProductId, Scalar, ScalarArray, SliceBacking, SliceElement }
-import super.super.{ Builder, LoweringError, Value, owns_value, value_type }
+import super.super.{ Builder, LoweringError, UnsupportedReason, Value, owns_value, value_type }
 import super.super.patterns.{ field_data_type }
 import alloc.vec.{ with_capacity }
 import nylon_types.{ CopyPayload, PointerAccess }
@@ -45,7 +45,7 @@ fn emit_hash_scalar<region r>(mut builder: Builder<region r>, wf: FunctionId, wf
     if !builder.types.is_byte_view_data(wf_param) {
         // A scalar writer of another width: the frontend only pairs these with
         // scalar receivers, so this is a last resort that converts the value.
-        let present(wf_sc) = wf_param.scalar() else { throw LoweringError.Unsupported(span) }
+        let present(wf_sc) = wf_param.scalar() else { throw LoweringError.Unsupported(span, UnsupportedReason.HashWriterScalar) }
         builder.emit(Operation.Cast(sc, wf_sc, v.slot), wf_sc, span)
         let arg = try builder.pop_value(span)
         builder.emit_value(Operation.Call(wf, alloc.vec.from_array([state_place.slot, arg.slot])), DataType.from_scalar(Scalar.Unit), span)
@@ -58,7 +58,7 @@ fn emit_hash_scalar<region r>(mut builder: Builder<region r>, wf: FunctionId, wf
         sc = Scalar.U64
     }
     let width = sc.integer_width()
-    if width == 0u32 { throw LoweringError.Unsupported(span) }
+    if width == 0u32 { throw LoweringError.Unsupported(span, UnsupportedReason.HashZeroWidth) }
     // Byte-swapped big-endian bytes are the little-endian bytes.
     let ordered = if width == 8u32 { v } else {
         builder.emit(Operation.Ext(ExtOp.make(15u8, DataType.from_scalar(sc), v.slot, 0usize, 0usize, 2u8)), sc, span)
@@ -198,7 +198,7 @@ fn hash_opaque_product(read checked: List<CheckedModule>, read types: nylon_type
 // A borrowed slice over a List place's live elements (BorrowedBytes for List<u8>).
 fn hash_list_view<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, list: ProductId, place: Value, span: Span): Value throws LoweringError {
     let present(pointee) = hash_list_element(checked, builder.types, list) else { throw LoweringError.Inconsistent(span) }
-    let present(element) = SliceElement.from_pointee(pointee) else { throw LoweringError.Unsupported(span) }
+    let present(element) = SliceElement.from_pointee(pointee) else { throw LoweringError.Unsupported(span, UnsupportedReason.HashListElement) }
     let ptr_dt = try field_data_type(mut builder.types, checked[list.module_index].products[list.index].fields[0usize].field_type, span)
     builder.emit_value(Operation.LoadField(list, 0usize, place.slot), ptr_dt, span)
     let data = try builder.pop_value(span)
@@ -376,7 +376,7 @@ pub parent fn lower_hash_write<region r>(mut builder: Builder<region r>, read ch
         return
     }
     if let present(prod) = builder.types.product_or_place(val.value_type) {
-        if prod.module_index >= checked.len() || prod.index >= checked[prod.module_index].products.len() { throw LoweringError.Unsupported(span) }
+        if prod.module_index >= checked.len() || prod.index >= checked[prod.module_index].products.len() { throw LoweringError.Unsupported(span, UnsupportedReason.ProductMissing) }
         var p_val = if val.root.is_present() { try builder.read_value(val, span, false) } else { val }
         if builder.types.stored_type(p_val.value_type).is_none() && !checked[prod.module_index].products[prod.index].copyable {
             try builder.address(p_val, span)
@@ -730,7 +730,7 @@ pub parent fn lower_hash_write<region r>(mut builder: Builder<region r>, read ch
             try lower_hash_write(mut builder, checked, wf, wf_param, state_place, sv, span)
             return
         }
-        let present(lay) = nylon_types.store.layout.object_layout(builder.types, id) else { throw LoweringError.Unsupported(span) }
+        let present(lay) = nylon_types.store.layout.object_layout(builder.types, id) else { throw LoweringError.Unsupported(span, UnsupportedReason.LayoutUnavailable) }
         if lay.size == 0u64 { return }
         let (place, sz) = try spill_store_value(mut builder, checked, val, span)
         if builder.types.is_array(id), let present((elem_id, count)) = builder.types.array_parts(id) {
@@ -779,5 +779,5 @@ pub parent fn lower_hash_write<region r>(mut builder: Builder<region r>, read ch
         try emit_hash_byte_slice(mut builder, wf, wf_param, cur_st, bs, span)
         return
     }
-    throw LoweringError.Unsupported(span)
+    throw LoweringError.Unsupported(span, UnsupportedReason.HashOperand)
 }

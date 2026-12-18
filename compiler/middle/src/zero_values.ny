@@ -5,7 +5,7 @@ import nylon_ir.{ ExtOp, Operation }
 import nylon_types.{ DataType, Pointee, PointerAccess, Scalar, SliceBacking, SliceElement }
 import super.unions.{ is_union, union_backing }
 import super.patterns.{ field_data_type }
-import super.{ Builder, LoweringError, Value }
+import super.{ Builder, LoweringError, UnsupportedReason, Value }
 import super.value_helpers.{ emit_zero_array_place, store_backing_array, store_builtin_scalar }
 
 internal fn emit_zero_value<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, ty: DataType, span: Span): Value throws LoweringError {
@@ -63,10 +63,8 @@ internal fn emit_zero_value<region r>(mut builder: Builder<region r>, read check
         let np = try builder.pop_value(span)
         builder.emit_value(Operation.Ext(ExtOp.make(3u8, ty, np.slot)), ty, span)
         try builder.pop_value(span)
-    } else if builder.types.read_atomic_of(ty).is_present() || builder.types.is_ordering(ty) ||
-        builder.types.erased_of(ty).is_present() || builder.types.read_byte_product_of(ty).is_present() ||
-        builder.types.optional_cell_of(ty).is_present() || builder.types.is_raw_byte_pointer(ty) {
-        throw LoweringError.Unsupported(span)
+    } else if is_opaque_without_zero(mut builder.types, ty) {
+        throw LoweringError.Unsupported(span, UnsupportedReason.ZeroValueType)
     } else if let present(payload) = builder.types.optional_payload_of(ty) {
         builder.emit_value(Operation.ConstructOptional(payload, none), ty, span)
         try builder.pop_value(span)
@@ -105,10 +103,10 @@ internal fn emit_zero_value<region r>(mut builder: Builder<region r>, read check
                 builder.emit_value(Operation.StaticView(List<u8>(), true), static_text, span)
                 try builder.pop_value(span)
             },
-            _ => { throw LoweringError.Unsupported(span) },
+            _ => { throw LoweringError.Unsupported(span, UnsupportedReason.ZeroValueType) },
         }
-    } else if builder.types.mutable_bytes_of(ty).is_present() || builder.types.exclusive_byte_descriptor_of(ty).is_present() {
-        throw LoweringError.Unsupported(span)
+    } else if is_mutable_view_without_zero(mut builder.types, ty) {
+        throw LoweringError.Unsupported(span, UnsupportedReason.ZeroValueType)
     } else if let present((id, _)) = builder.types.region_product_of(ty) {
         let fields = read checked[id.module_index].products[id.index].fields
         var args = with_capacity<usize>(fields.len())
@@ -145,7 +143,7 @@ internal fn emit_zero_value<region r>(mut builder: Builder<region r>, read check
                 builder.emit_value(Operation.Ext(ExtOp.make(8u8, ty, p.slot, z.slot)), ty, span)
                 return try builder.pop_value(span)
             }
-            let present(lay) = nylon_types.store.layout.object_layout(builder.types, id) else { throw LoweringError.Unsupported(span) }
+            let present(lay) = nylon_types.store.layout.object_layout(builder.types, id) else { throw LoweringError.Unsupported(span, UnsupportedReason.LayoutUnavailable) }
             if lay.size == 0u64 {
                 builder.emit(Operation.Unit, Scalar.Unit, span)
                 let u = try builder.pop_value(span)
@@ -158,4 +156,24 @@ internal fn emit_zero_value<region r>(mut builder: Builder<region r>, read check
             try builder.pop_value(span)
         }
     } }
+}
+
+// Types that have no zero value because their representation is opaque to the compiler.
+pub parent fn is_opaque_without_zero(mut types: nylon_types.TypeStore, ty: DataType): bool {
+    types.read_atomic_of(ty).is_present() || types.is_ordering(ty) || types.erased_of(ty).is_present() ||
+        types.read_byte_product_of(ty).is_present() || types.optional_cell_of(ty).is_present() || types.is_raw_byte_pointer(ty)
+}
+
+// Mutable byte views cannot be zero-filled: a zero view would alias nothing writable.
+pub parent fn is_mutable_view_without_zero(mut types: nylon_types.TypeStore, ty: DataType): bool {
+    types.mutable_bytes_of(ty).is_present() || types.exclusive_byte_descriptor_of(ty).is_present()
+}
+
+// Owned values whose place cannot be borrowed by `BorrowOwned`: products, enums, callables,
+// erased values and the byte-view descriptors all need their own projection instead.
+pub parent fn is_unborrowable_owner(mut types: nylon_types.TypeStore, ty: DataType): bool {
+    types.product_of(ty).is_present() || types.enumeration_of(ty).is_present() || types.callable_of(ty).is_present() ||
+        types.erased_of(ty).is_present() || types.read_byte_product_of(ty).is_present() || types.optional_cell_of(ty).is_present() ||
+        types.is_raw_byte_pointer(ty) || types.text_backing_of(ty).is_present() || types.mutable_bytes_of(ty).is_present() ||
+        types.tracked_slice_of(ty).is_present() || types.exclusive_byte_descriptor_of(ty).is_present()
 }

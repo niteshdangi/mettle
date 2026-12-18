@@ -20,6 +20,7 @@ import super.argument_checks.{ check_direct_arguments }
 import super.constructors.{ builtin_cell_constructor, ref_cell_constructor }
 import super.generic_application.{ generic_application_call }
 import super.target_resolution.{ resolve_direct_target }
+import super.super.super.error_reporting.{ unsupported_constant_expression }
 
 internal fn call_expression<region r>(read context: Context<region r>, mut body: Body, item: SyntaxNode,
     id: NodeId, reachable: bool, byte_view: bool, expected_value: ValueType?, capturing: bool,
@@ -335,7 +336,7 @@ internal fn call_expression<region r>(read context: Context<region r>, mut body:
     }
     if try intrinsic_path(context, body, path, b"black_box", intrinsic_scope, b"hint") {
         if body.required_constant {
-            throw CheckError(CheckPhase.Feature, item.span, "unsupported expression in native required constant")
+            throw unsupported_constant_expression(item.span)
         }
         if arguments.children.end - arguments.children.begin != 1u32 {
             throw CheckError(CheckPhase.Type, arguments.span, "primitive operation requires exactly one operand")
@@ -362,7 +363,7 @@ internal fn call_expression<region r>(read context: Context<region r>, mut body:
     }
     if try intrinsic_path(context, body, path, b"pin", intrinsic_scope, b"pin") {
         if body.required_constant {
-            throw CheckError(CheckPhase.Feature, item.span, "unsupported expression in native required constant")
+            throw unsupported_constant_expression(item.span)
         }
         if arguments.children.end - arguments.children.begin != 1u32 {
             throw CheckError(CheckPhase.Type, arguments.span, "primitive operation requires exactly one operand")

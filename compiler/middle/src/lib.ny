@@ -43,11 +43,12 @@ internal module function_lowering;
 internal module initialization_checks;
 internal module program_lowering;
 pub import value_helpers.{ borrow_message }
+pub import unsupported_reason.{ UnsupportedReason }
 import value_helpers.{ address_value, branch_view, child, emit_zero_array_place, owns_value, spill_store_value, store_backing_array, store_builtin_scalar, value_type }
 import operand_helpers.{ binary, operator, parameter_value }
 import indexing.{ eval_simple_index, schedule_array_index, schedule_slice_bounds, type_name_bytes }
 import local_search.{ emit_literal_view, find_iterator_next, find_local_slot_in_subtree, find_local_type_in_subtree, find_product_by_name }
-import zero_values.{ emit_zero_value }
+import zero_values.{ emit_zero_value, is_unborrowable_owner }
 import collections.{ emit_collection_index, lower_list_index, lower_to_vec, lower_unwrap_outcome, unwrap_byte_list_chain, usize_index }
 import function_lowering.{ lower_function }
 pub import initialization_checks.{ check_initialization, check_initialization_with_queries }
@@ -79,7 +80,9 @@ module borrow_lowering;
 
 module unions;
 
-pub copy enum LoweringError { Inconsistent(Span), Unsupported(Span), Invalid(InvalidIr), Uninitialized(Span), DelayedBinding(Span, bool), Borrow(Span, LoanViolation), BorrowGap(Span) }
+module unsupported_reason;
+
+pub copy enum LoweringError { Inconsistent(Span), Unsupported(Span, UnsupportedReason), Invalid(InvalidIr), Uninitialized(Span), DelayedBinding(Span, bool), Borrow(Span, LoanViolation), BorrowGap(Span) }
 
 copy type Value { slot: usize; value_type: DataType; root: usize? }
 
@@ -531,13 +534,8 @@ extend<region r> Builder<region r> {
                 present(if writable { self.types.place(Pointee.Product(product), PointerAccess.Mut) } else { self.types.place(Pointee.Product(product), PointerAccess.Read) })
             } else if writable { self.types.as_place(value.value_type) } else { self.types.as_read_place(value.value_type) }
             let place = if let present(p) = projected { p }
-                else if self.types.product_of(value.value_type).is_present() || self.types.enumeration_of(value.value_type).is_present() ||
-                    self.types.callable_of(value.value_type).is_present() || self.types.erased_of(value.value_type).is_present() ||
-                    self.types.read_byte_product_of(value.value_type).is_present() || self.types.optional_cell_of(value.value_type).is_present() ||
-                    self.types.is_raw_byte_pointer(value.value_type) || self.types.text_backing_of(value.value_type).is_present() ||
-                    self.types.mutable_bytes_of(value.value_type).is_present() || self.types.tracked_slice_of(value.value_type).is_present() ||
-                    self.types.exclusive_byte_descriptor_of(value.value_type).is_present() {
-                    throw LoweringError.Unsupported(span)
+                else if is_unborrowable_owner(mut self.types, value.value_type) {
+                    throw LoweringError.Unsupported(span, UnsupportedReason.OwnedPlaceBorrow)
                 } else { value.value_type }
             self.emit_value(Operation.BorrowOwned(root, writable), place, span)
             try self.pop_value(span)

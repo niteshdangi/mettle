@@ -7,19 +7,6 @@ import super.super.super.{ Builder, LoweringError, Work, value_type }
 import super.{ emit_uadd, emit_usize, sort_cache_element, sort_cache_ptr, sort_elem_arg, sort_elem_ptr }
 import nylon_syntax.{ NodeId }
 
-pub parent fn lower_partition_sort_key_first<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, body_expr: NodeId, slot_a: usize, elem_pt: Pointee, base: usize, locals: usize, inner_hdr: usize, next_outer: usize, span: Span): Unit throws LoweringError {
-    let key_cur = try builder.pop_value(span)
-    builder.leave_scope(locals, span, true)
-    builder.values.push(key_cur)
-    let dp_s = builder.values[base]
-    let prev_s = builder.values[base + 5usize]
-    let arg_prev = try sort_elem_arg(mut builder, checked, dp_s, prev_s.slot, elem_pt, span)
-    let locals2 = builder.locals.len()
-    try builder.bind_raw(slot_a, arg_prev, span, false)
-    builder.work.push(Work.SortFinishCompare(elem_pt, true, base, locals2, inner_hdr, next_outer, span))
-    builder.work.push(Work.Evaluate(body_expr))
-}
-
 pub parent fn lower_partition_sort_finish_compare<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, elem_pt: Pointee, by_key: bool, base: usize, locals: usize, inner_hdr: usize, next_outer: usize, span: Span): Unit throws LoweringError {
     let is_less = if by_key {
         let key_prev = try builder.pop_value(span)
@@ -62,28 +49,4 @@ pub parent fn lower_partition_sort_finish_compare<region r>(mut builder: Builder
     builder.values.truncate(base + 5usize)
     let back_inner = builder.edge(inner_hdr)
     builder.close(Terminator.Jump(take back_inner))
-}
-
-pub parent fn lower_partition_sort_cache_start<region r>(mut builder: Builder<region r>, read checked: List<CheckedModule>, body_expr: NodeId, slot_a: usize, elem_pt: Pointee, scalar: Scalar, base: usize, header: usize, span: Span): Unit throws LoweringError {
-    let data = builder.values[base]
-    let index = builder.values[base + 3usize]
-    let argument = try sort_elem_arg(mut builder, checked, data, index.slot, elem_pt, span)
-    let locals = builder.locals.len()
-    try builder.bind_raw(slot_a, argument, span, false)
-    builder.work.push(Work.SortCacheKey(scalar, base, locals, header, span))
-    builder.work.push(Work.Evaluate(body_expr))
-}
-
-pub parent fn lower_partition_sort_cache_key<region r>(mut builder: Builder<region r>, scalar: Scalar, base: usize, locals: usize, header: usize, span: Span): Unit throws LoweringError {
-    let key = try builder.pop_value(span)
-    builder.leave_scope(locals, span, true)
-    let pointer = try sort_cache_ptr(mut builder, base, span)
-    let index = builder.values[base + 3usize]
-    let address = try sort_cache_element(mut builder, pointer, index.slot, scalar, span)
-    builder.emit(Operation.Ext(ExtOp.make(6u8, DataType.from_scalar(scalar), address.slot, key.slot)), Scalar.Unit, span)
-    let _ = try builder.pop_value(span)
-    let one = try emit_usize(mut builder, 1u128, span)
-    builder.values[base + 3usize] = try emit_uadd(mut builder, index.slot, one.slot, span)
-    let next = builder.edge(header)
-    builder.close(Terminator.Jump(take next))
 }

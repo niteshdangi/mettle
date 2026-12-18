@@ -25,7 +25,13 @@ import super.initialization_checks.{ private_error }
 import super.operand_helpers.{ parameter_value }
 import super.value_helpers.{ child, owns_value, value_type }
 import super.zero_values.{ emit_zero_value }
-import work_handlers.{ work_borrow, work_borrow_temporary, work_complement, work_construct_present, work_copy_optional, work_erase, work_guard_branch, work_if_clause, work_jump, work_optional_member, work_select_if, work_select_optional_or }
+import work_handlers.{ work_guard_branch, work_jump, work_optional_member }
+import nylon_frontend.{ Binding, MutArgument }
+import nylon_ir.{ Bitwise, Comparison, StaticId, Terminator }
+import nylon_types.{ CopyPayload, Pointee, PointerAccess }
+import super.places.{ storage_place }
+import super.program_lowering.{ unsize_owner }
+import super.value_helpers.{ branch_view }
 
 internal module work_handlers;
 
@@ -176,9 +182,75 @@ internal fn lower_function(read sources: List<SourceModule>, owner: usize, read 
                     builder.emit_value(Operation.Ext(ExtOp.make(5u8, elem_dt, value.slot)), elem_dt, at)
                 } else { builder.values.push(value) }
             },
-            Work.Erase(argument, at) => { try work_erase(mut builder, expressions, checked, argument, at) },
-            Work.Borrow(argument, at, writable) => { try work_borrow(mut builder, expressions, signature, checked, source, parsed, argument, at, writable) },
-            Work.BorrowTemporary(at) => { try work_borrow_temporary(mut builder, at) },
+            Work.Erase(argument, at) => {
+                let value = try builder.pop_value(at)
+                let present(erasure) = expressions.erasure(argument) else { throw LoweringError.Inconsistent(at) }
+                let owner_pair: (ProductId, ProductId)? = erasure.owner
+                if let present(pair) = owner_pair, let present(table) = erasure.table.as_view() {
+                    try unsize_owner(mut builder, checked, value, pair.0, pair.1, table, at)
+                } else if let present(table) = erasure.table.as_view() {
+                    let shape = table.shape
+                    builder.emit_value(Operation.EraseView(table.duplicate(), value.slot), builder.types.erased_data(shape), at)
+                } else {
+                    let path = read erasure.path
+                        var current = value
+                        for parent in path.as_slice() {
+                            let present(shape) = builder.types.erased_of(current.value_type) else { throw LoweringError.Inconsistent(at) }
+                            let next = checked[0usize].erased_shapes[shape].parents[parent]
+                            builder.emit_value(Operation.ErasedUpcast(current.slot, parent), builder.types.erased_data(next), at)
+                            current = try builder.pop_value(at)
+                        }
+                        builder.values.push(current)
+                }
+            },
+            Work.Borrow(argument, at, writable) => {
+                match argument {
+                    MutArgument.Local(id, operand) => {
+                        let position = try builder.local_position(id, at)
+                        let place = builder.locals[position].value
+                        if expressions.local_is_taken(id) || place.root.is_present() {
+                            builder.blocks[builder.current].locals.push(LocalEvent.Read(id, operand))
+                        }
+                        let address = try builder.read_value(place, at, writable || expressions.local_is_addressed(id))
+                        if address.root.is_none() && builder.types.stored_type(address.value_type).is_none() && builder.types.as_place(address.value_type).is_present() {
+                            try builder.address(address, at)
+                        } else {
+                            builder.values.push(address)
+                        }
+                    },
+                    MutArgument.Parameter(index) => {
+                        let place = try parameter_value(mut builder, expressions, signature, index, at)
+                        let address = try builder.read_value(place, at, writable)
+                        builder.values.push(address)
+                    },
+                    MutArgument.StaticScalar(index, scalar) =>
+                        builder.emit_value(Operation.StaticAddress(StaticId(index)), builder.types.place(Pointee.Scalar(scalar), PointerAccess.Read), at),
+                    MutArgument.AtomicPlace(node) => builder.work.push(Work.Evaluate(node)),
+                    MutArgument.Projected(id) => {
+                        let place = try storage_place(mut builder, source, parsed, checked, expressions, signature, id, writable)
+                        builder.values.push(place)
+                    },
+                    MutArgument.Temporary(id) => {
+                        builder.work.push(Work.BorrowTemporary(at))
+                        builder.work.push(Work.EvaluateDirect(id))
+                    }
+                }
+            },
+            Work.BorrowTemporary(at) => {
+                let value = try builder.pop_value(at)
+                if value.root.is_present() {
+                    let addr = try builder.read_value(value, at)
+                    builder.values.push(addr)
+                } else if builder.types.stored_type(value.value_type).is_present() {
+                    builder.values.push(value)
+                } else if builder.types.pointer_of(value.value_type).is_present() {
+                    builder.values.push(value)
+                } else if builder.types.read_byte_product_of(value.value_type).is_present() || builder.types.region_product_of(value.value_type).is_present() {
+                    builder.values.push(value)
+                } else if builder.types.is_text_data(value.value_type) || builder.types.is_byte_view_data(value.value_type) {
+                    builder.values.push(value)
+                } else { try builder.address(value, at) }
+            },
             Work.ByteArrayView(site, writable, descriptor, at) => {
                 let address = try builder.pop_value(at)
                 let present(addr_stored) = builder.types.stored_type(address.value_type) else {
@@ -253,7 +325,35 @@ internal fn lower_function(read sources: List<SourceModule>, owner: usize, read 
                 builder.emit_value(Operation.BlackBox(ty, operand.slot), ty, at)
                 if owns_value(checked, builder.types, ty) { try builder.protect(ty, at) }
             },
-            Work.ConstructPresent(payload, at) => { try work_construct_present(mut builder, checked, payload, at) },
+            Work.ConstructPresent(payload, at) => {
+                var operand = try builder.pop_value(at)
+                if let CopyPayload.ReadProduct(p) = payload {
+                    if operand.root.is_present() {
+                        operand = try builder.read_value(operand, at, false)
+                    } else if operand.value_type.is(builder.types.product_data(p)) {
+                        try builder.address(operand, at)
+                        operand = try builder.pop_value(at)
+                    }
+                } else if let CopyPayload.ReadEnumeration(e) = payload {
+                    if operand.root.is_present() {
+                        operand = try builder.read_value(operand, at, false)
+                    } else if operand.value_type.is(builder.types.enumeration_data(e)) {
+                        try builder.address(operand, at)
+                        operand = try builder.pop_value(at)
+                    }
+                } else if let present(st) = builder.types.stored_type(operand.value_type), st.is(builder.types.copy_value_type(payload)) {
+                    let cp_ty = builder.types.copy_value_type(payload)
+                    builder.emit_value(Operation.Ext(ExtOp.make(5u8, cp_ty, operand.slot)), cp_ty, at)
+                    operand = try builder.pop_value(at)
+                } else if operand.root.is_none() && !operand.value_type.is(builder.types.copy_value_type(payload)) {
+                    let cp_ty = builder.types.copy_value_type(payload)
+                    operand = try coerce_value_to(mut builder, checked, operand, cp_ty, at)
+                }
+                let operand = try builder.take_value(operand, at)
+                let ty = builder.types.optional_data(payload)
+                builder.emit_value(Operation.ConstructOptional(payload, present(operand.slot)), ty, at)
+                if owns_value(checked, builder.types, ty) { try builder.protect(ty, at) }
+            },
             Work.BindPayload(_, _) | Work.StageArmPayloads(_) | Work.LoadStagedPayload(_) =>
                 try lower_pattern_work(mut builder, task, source, parsed, expressions, checked, signature),
             Work.BindOwnedPayload(_, _, _) =>
@@ -275,7 +375,21 @@ internal fn lower_function(read sources: List<SourceModule>, owner: usize, read 
             Work.Negate(_) => try lower_value_work(mut builder, task, sources, source, parsed, expressions, checked),
             Work.UnaryOperator(_, _) => try lower_value_work(mut builder, task, sources, source, parsed, expressions, checked),
             Work.CompoundOperator(_, _) => try lower_value_work(mut builder, task, sources, source, parsed, expressions, checked),
-            Work.Complement(span) => { try work_complement(mut builder, span) },
+            Work.Complement(span) => {
+                let operand = try builder.pop_value(span)
+                let scalar = try operand.scalar(span)
+                if scalar.is(Scalar.Bool) {
+                    builder.emit(Operation.Boolean(false), scalar, span)
+                    let zero = try builder.pop_value(span)
+                    builder.emit(Operation.Compare(Comparison.Equal, scalar, operand.slot, zero.slot), scalar, span)
+                } else {
+                    let width = scalar.integer_width()
+                    if width == 0u32 { throw LoweringError.Inconsistent(span) }
+                    builder.emit(Operation.Integer(scalar, scalar.integer_mask()), scalar, span)
+                    let mask = try builder.pop_value(span)
+                    builder.emit(Operation.Bitwise(Bitwise.Xor, scalar, operand.slot, mask.slot), scalar, span)
+                }
+            },
             Work.Cast(_) => try lower_value_work(mut builder, task, sources, source, parsed, expressions, checked),
             Work.Call(_, _) => try lower_value_work(mut builder, task, sources, source, parsed, expressions, checked),
             Work.StackSlice(_, _) =>
@@ -331,13 +445,104 @@ internal fn lower_function(read sources: List<SourceModule>, owner: usize, read 
                 }
                 builder.work.push(Work.Evaluate(parsed.children[position as usize]))
             },
-            Work.SelectIf(id) => { try work_select_if(mut builder, expressions, checked, source, parsed, id) },
+            Work.SelectIf(id) => {
+                let item = parsed.nodes[id.index as usize]
+                let present(fact) = expressions.expression(id) else { throw LoweringError.Inconsistent(item.span) }
+                let yes = Work.Evaluate(child(parsed, item, 1))
+                let no = if item.children.end - item.children.begin == 3u32 {
+                    Work.Evaluate(child(parsed, item, 2))
+                } else { Work.Unit(item.span) }
+                if let present(literal) = frontend.literal_condition(source, child(parsed, item, 0)) {
+                    let _ = try builder.pop_value(item.span)
+                    builder.work.push(if literal { yes } else { no })
+                } else {
+                    var result = value_type(mut builder.types, fact)
+                    // An if choosing between borrowed products joins the borrow, not an owned copy.
+                    if let present(res_ty) = result, let present(pid) = builder.types.product_of(res_ty), item.children.end - item.children.begin == 3u32,
+                        let present(yes_view) = branch_view(builder.types, parsed, expressions, child(parsed, item, 1)), let present(yes_id) = builder.types.read_product_place(yes_view),
+                        let present(no_view) = branch_view(builder.types, parsed, expressions, child(parsed, item, 2)), let present(no_id) = builder.types.read_product_place(no_view),
+                        yes_id.is(pid) && no_id.is(pid) {
+                        result = present(builder.types.place(Pointee.Product(pid), PointerAccess.Read))
+                    }
+                    let owned = if let present(ty) = result { owns_value(checked, builder.types, ty) } else { false }
+                    try builder.select(yes, no, result, item.span, owned)
+                }
+            },
             Work.SelectIfOptional(id, binding_index) => {
                 try lower_if_optional(mut builder, source, parsed, expressions, checked, id, binding_index)
             },
             Work.OptionalMember(owner, member, at) => { try work_optional_member(mut builder, checked, source, owner, member, at) },
-            Work.SelectOptionalOr(default_id, at) => { try work_select_optional_or(mut builder, owner, checked, default_id, at) },
-            Work.IfClause(id, cond_id, position, end, alternative, joined, mark) => { try work_if_clause(mut builder, expressions, signature, parsed, id, cond_id, position, end, alternative, joined, mark) },
+            Work.SelectOptionalOr(default_id, at) => {
+                let input = try builder.pop_value(at)
+                let present(payload) = builder.types.optional_payload_of(input.value_type) else { throw LoweringError.Inconsistent(at) }
+                let ty = builder.types.copy_value_type(payload)
+                let owned = owns_value(checked, builder.types, ty)
+                let joined = builder.continuation(present(ty), at, owned)
+                if let present(src_root) = input.root {
+                    let present(owner) = builder.blocks[joined].result_root else { throw LoweringError.Inconsistent(at) }
+                    let present(dest_root) = owner.root else { throw LoweringError.Inconsistent(at) }
+                    let matched = builder.continuation(none, at)
+                    let missed = builder.continuation(none, at)
+                    let taken = builder.edge(matched)
+                    let skipped = builder.edge(missed)
+                    builder.close(Terminator.SwitchOwnedOptional(payload, src_root, dest_root, take taken, take skipped))
+                    builder.enter(matched)
+                    let yes = builder.edge(joined)
+                    builder.close(Terminator.Jump(take yes))
+                    builder.work.push(Work.Enter(joined))
+                    builder.work.push(Work.Jump(joined))
+                    builder.work.push(Work.Evaluate(default_id))
+                    builder.enter(missed)
+                    continue
+                }
+                let matched = builder.continuation(present(ty), at)
+                let missed = builder.continuation(none, at)
+                let taken = builder.edge(matched)
+                let skipped = builder.edge(missed)
+                builder.close(Terminator.SwitchOptional(payload, input.slot, take taken, take skipped))
+                builder.enter(matched)
+                let yes = builder.edge(joined)
+                builder.close(Terminator.Jump(take yes))
+                builder.work.push(Work.Enter(joined))
+                builder.work.push(Work.Jump(joined))
+                builder.work.push(Work.Evaluate(default_id))
+                builder.enter(missed)
+            },
+            Work.IfClause(id, cond_id, position, end, alternative, joined, mark) => {
+                let item = parsed.nodes[id.index as usize]
+                if position == end {
+                    if let present(block) = joined { builder.work.push(Work.Jump(block)) }
+                    builder.work.push(Work.LeaveScope(mark, item.span))
+                    builder.work.push(Work.Evaluate(child(parsed, item, 1)))
+                } else {
+                    let clause = parsed.children[position as usize]
+                    let cnode = parsed.nodes[clause.index as usize]
+                    builder.work.push(Work.IfGuard(id, cond_id, position, end, alternative, joined, mark))
+                    if cnode.kind.is(NodeKind.Binding) {
+                        builder.work.push(Work.Evaluate(clause))
+                    } else if cnode.kind.is(NodeKind.Condition) {
+                        let rhs = child(parsed, cnode, 1usize)
+                        let rnode = parsed.nodes[rhs.index as usize]
+                        if rnode.kind.is(NodeKind.Tuple) && expressions.expression(rhs).is_none() {
+                            var pos = rnode.children.end
+                            while pos > rnode.children.begin {
+                                pos -= 1u32
+                                builder.work.push(Work.Evaluate(parsed.children[pos as usize]))
+                            }
+                        } else if rnode.kind.is(NodeKind.Name),
+                            let present(rf) = expressions.expression(rhs),
+                            let present(slot_id) = match rf.binding {
+                                present(Binding.TakeOwned(r_param, r_idx)) => present(if r_param { signature.local_count + r_idx } else { r_idx }),
+                                present(Binding.TakeLocal(r_idx)) => present(r_idx),
+                                _ => none
+                            } {
+                            builder.work.push(Work.CopyOptional(slot_id, rnode.span, false))
+                        } else {
+                            builder.work.push(Work.Evaluate(rhs))
+                        }
+                    } else { builder.work.push(Work.Evaluate(clause)) }
+                }
+            },
             Work.IfGuard(id, cond_id, position, end, alternative, joined, mark) => { try lower_if_guard(mut builder, source, parsed, expressions, checked, id, cond_id, position, end, alternative, joined, mark) },
             Work.GuardBranch(branch, missed, joined, mark, at, pop_count, guard_drop, consume_enum) => { try work_guard_branch(mut builder, owner, expressions, checked, parsed, branch, missed, joined, mark, at, pop_count, guard_drop, consume_enum) },
             Work.SelectMatch(id) =>
@@ -351,7 +556,28 @@ internal fn lower_function(read sources: List<SourceModule>, owner: usize, read 
             Work.Transfer(id) => {
                 try lower_transfer(mut builder, parsed, expressions, id)
             },
-            Work.CopyOptional(slot_id, at, load_value) => { try work_copy_optional(mut builder, owner, checked, slot_id, at, load_value) },
+            Work.CopyOptional(slot_id, at, load_value) => {
+                let pos = try builder.local_position(slot_id, at)
+                let owner = builder.locals[pos].value
+                builder.blocks[builder.current].locals.push(LocalEvent.Read(slot_id, at))
+                if let present(r) = owner.root {
+                    if load_value {
+                        builder.emit_value(Operation.BorrowOwned(r, false), owner.value_type, at)
+                        let bv = try builder.pop_value(at)
+                        builder.emit_value(Operation.Ext(ExtOp.make(5u8, owner.value_type, bv.slot)), owner.value_type, at)
+                    } else if owns_value(checked, builder.types, owner.value_type), let present(CopyPayload.Product(_)) = builder.types.optional_payload_of(owner.value_type) {
+                        try builder.borrow_owned_optional(owner, at)
+                    } else if builder.types.optional_payload_of(owner.value_type).is_present() || builder.types.outcome_of(owner.value_type).is_present() {
+                        builder.emit_value(Operation.BorrowOwned(r, false), owner.value_type, at)
+                    } else if let present(rp) = builder.types.as_read_place(owner.value_type) {
+                        builder.emit_value(Operation.BorrowOwned(r, false), rp, at)
+                    } else {
+                        builder.emit_value(Operation.BorrowOwned(r, false), owner.value_type, at)
+                    }
+                } else {
+                    builder.values.push(owner)
+                }
+            },
             Work.ListEnd(_, _) =>
                 try lower_aggregate_work(mut builder, task, source, parsed, expressions, checked),
             Work.ForArray(id, range_id) => { try lower_for_array(mut builder, source, parsed, expressions, checked, id, range_id) },

@@ -4,7 +4,7 @@ import nylon_frontend as frontend
 import nylon_ir.{ ExtOp, Instruction, Operation, StaticId }
 import nylon_syntax.{ NodeId, NodeKind, Parsed }
 import nylon_types.{ Pointee, PointerAccess, Scalar }
-import super.super.{ Builder, LocalEvent, LoweringError, Value, binary, child, operator, owns_value, value_type }
+import super.super.{ Builder, LocalEvent, LoweringError, UnsupportedReason, Value, binary, child, operator, owns_value, value_type }
 import super.super.places.{ storage_place }
 import super.super.match_arms.optional_cell_pointer
 import super.super.patterns.{ field_data_type }
@@ -122,7 +122,7 @@ internal fn lower_assignment<region r>(mut builder: Builder<region r>, read sour
         return
     }
     if let present(Binding.InitializeResultField(product, member)) = fact.binding {
-        if builder.types.is_read_place(right.value_type) { throw LoweringError.Unsupported(at) }
+        if builder.types.is_read_place(right.value_type) { throw LoweringError.Unsupported(at, UnsupportedReason.ReadPlaceInitialization) }
         var raw = try builder.take_value(right, at)
         if let present(rp) = builder.types.mut_product_place(raw.value_type) {
             let fty = try field_data_type(mut builder.types, checked[product.module_index].products[product.index].fields[member].field_type, at)

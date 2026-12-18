@@ -5,7 +5,7 @@ import nylon_frontend as frontend
 import nylon_ir.{ Arithmetic, Bitwise, Comparison, Edge, ExtOp, Instruction, Operation, Terminator }
 import nylon_syntax.{ NodeId, NodeKind, Parsed }
 import nylon_types.{ DataType, FieldType, Pointee, PointerAccess, Scalar, SliceBacking, SliceElement }
-import super.super.{ Builder, LoopFrame, LoweringError, Value, Work, child, find_local_slot_in_subtree, find_local_type_in_subtree, lower, operator, owns_value, value_type }
+import super.super.{ Builder, LoopFrame, LoweringError, UnsupportedReason, Value, Work, child, find_local_slot_in_subtree, find_local_type_in_subtree, lower, operator, owns_value, value_type }
 import super.super.patterns.{ field_data_type, lower_tuple_pattern }
 import nylon_frontend.{ source_file }
 import nylon_ir.{ FunctionId, Shift }
@@ -1325,7 +1325,7 @@ internal fn lower_for_array<region r>(mut builder: Builder<region r>, read sourc
     for index in 0usize..elems.len() {
         let value = elems[index]
         if value.root.is_none() { continue }
-        let present(payload) = builder.types.copy_payload(value.value_type) else { throw LoweringError.Unsupported(at) }
+        let present(payload) = builder.types.copy_payload(value.value_type) else { throw LoweringError.Unsupported(at, UnsupportedReason.ArrayElementPayload) }
         let raw = try builder.take_value(value, at)
         let optional = builder.types.optional_data(payload)
         builder.emit_value(Operation.ConstructOptional(payload, present(raw.slot)), optional, at)

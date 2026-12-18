@@ -5,7 +5,7 @@ import nylon_ir.{ Arithmetic, Bitwise, Comparison, ExtOp, Operation, Terminator 
 import nylon_syntax.{ NodeId, NodeKind, Parsed }
 import nylon_types.{ CopyPayload, DataType, Scalar, ScalarArray, SliceBacking, SliceElement }
 import nylon_frontend as frontend
-import super.super.{ Builder, LocalEvent, LoweringError, Value, child, parameter_value, value_type }
+import super.super.{ Builder, LocalEvent, LoweringError, UnsupportedReason, Value, child, parameter_value, value_type }
 import super.super.places.{ storage_place }
 import super.super.patterns.{ field_data_type }
 import super.byte_views.{ lower_byte_view_op }
@@ -43,7 +43,7 @@ fn emit_is_ascii_ws<region r>(mut builder: Builder<region r>, b: Value, span: Sp
 }
 
 pub parent fn field_type_at(mut types: nylon_types.TypeStore, read fields: List<frontend.ProductField>, index: usize, span: Span): DataType throws LoweringError {
-    if index >= fields.len() { throw LoweringError.Unsupported(span) }
+    if index >= fields.len() { throw LoweringError.Unsupported(span, UnsupportedReason.FieldIndex) }
     try field_data_type(mut types, fields[index].field_type, span)
 }
 
@@ -52,7 +52,7 @@ pub parent fn lower_text_split<region r>(mut builder: Builder<region r>, read ch
         let present(pat_in) = arg_opt else { throw LoweringError.Inconsistent(span) }
         let present(fr_dt) = fact_res else { throw LoweringError.Inconsistent(span) }
         let present(CopyPayload.Product(tuple_id)) = builder.types.optional_payload_of(fr_dt) else { throw LoweringError.Inconsistent(span) }
-        if tuple_id.module_index >= checked.len() || tuple_id.index >= checked[tuple_id.module_index].products.len() { throw LoweringError.Unsupported(span) }
+        if tuple_id.module_index >= checked.len() || tuple_id.index >= checked[tuple_id.module_index].products.len() { throw LoweringError.Unsupported(span, UnsupportedReason.ProductMissing) }
         let tfields = read checked[tuple_id.module_index].products[tuple_id.index].fields
         let f0_ty = try field_type_at(mut builder.types, tfields, 0usize, span)
         let f1_ty = try field_type_at(mut builder.types, tfields, 1usize, span)
@@ -257,7 +257,7 @@ pub parent fn lower_text_iter_next<region r>(mut builder: Builder<region r>, rea
         return
     }
     if let present(iter_prod) = if let present(p) = builder.types.product_of(cur.value_type) { present(p) } else if let present((p, _)) = builder.types.region_product_of(cur.value_type) { present(p) } else { none } {
-        if iter_prod.module_index >= checked.len() || iter_prod.index >= checked[iter_prod.module_index].products.len() { throw LoweringError.Unsupported(span) }
+        if iter_prod.module_index >= checked.len() || iter_prod.index >= checked[iter_prod.module_index].products.len() { throw LoweringError.Unsupported(span, UnsupportedReason.ProductMissing) }
         let iprod = read checked[iter_prod.module_index].products[iter_prod.index]
         let pname = iprod.name.as_slice()
         let opt_ty = builder.types.optional_data(CopyPayload.Text)
@@ -569,5 +569,5 @@ pub parent fn lower_text_iter_next<region r>(mut builder: Builder<region r>, rea
             return
         }
     }
-    throw LoweringError.Unsupported(span)
+    throw LoweringError.Unsupported(span, UnsupportedReason.TextIteratorReceiver)
 }
