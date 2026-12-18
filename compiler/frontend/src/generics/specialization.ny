@@ -1781,10 +1781,18 @@ internal fn generic_call_argument<region r>(read context: Context<region r>, ann
         if nylon_types.store.layout.object_layout(context.types.store, inner_id).is_none() {
             throw CheckError(CheckPhase.Type, inner.span, "Optional payload requires a sized type")
         }
-        if let present(pt) = context.types.store.identity_pointee(inner_ident),
-            let success(cp) = capture super.super.types.type_resolution.copy_payload_from_pointee(pt, inner.span),
-            let present(opt_id) = context.types.store.find_identity_optional(cp) {
-            return GenericArgument.Store(opt_id.id())
+        if let present(pt) = context.types.store.identity_pointee(inner_ident) {
+            let cp = if let Pointee.Optional(_) = pt {
+                present(nylon_types.CopyPayload.Store(inner_id))
+            } else {
+                match capture super.super.types.type_resolution.copy_payload_from_pointee(pt, inner.span) {
+                    success(payload) => present(payload),
+                    failure(_) => none
+                }
+            }
+            if let present(payload) = cp, let present(opt_id) = context.types.store.find_identity_optional(payload) {
+                return GenericArgument.Store(opt_id.id())
+            }
         }
         if let present(tid) = context.declarations[owner].typed_annotations.get(annotation.span.begin) {
             return GenericArgument.Store(*tid)

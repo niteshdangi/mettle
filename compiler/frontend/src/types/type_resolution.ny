@@ -95,7 +95,7 @@ internal copy enum TypeWork {
     EnterAlias(AliasId, usize), LeaveAlias(AliasId), LeaveAliasBorrow(AliasId, PointerAccess),
     Target(usize, SyntaxNode, TypeBindings, usize, bool), Tuple(usize, SyntaxNode),
     PushOptional(Span), PushTuplePointee, PushTupleOptional(Span), PushTuplePointer(PointerAccess), PushTupleText, PushTupleBorrowedText, FinishTupleOutcome(Span, bool, bool),
-    Argument(ApplicationFrame), Bind(ApplicationFrame, TypeIdentity?), BindOptional(ApplicationFrame), BindPointer(ApplicationFrame, PointerAccess), RefCell(usize)
+    Argument(ApplicationFrame), Bind(ApplicationFrame, TypeIdentity?), BindPointer(ApplicationFrame, PointerAccess), RefCell(usize)
 }
 
 fn tuple_field_name(index: usize): List<u8> {
@@ -1052,7 +1052,7 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
                             }
                             work.push(TypeWork.Bind(frame, present(registry.store.identity_text())))
                         } else if actual.kind.is(NodeKind.TypeOptional) {
-                            work.push(TypeWork.BindOptional(frame))
+                            work.push(TypeWork.Bind(frame, none))
                             work.push(TypeWork.Target(frame.scope, actual, frame.bindings, frame.depth + 1usize, frame.alias_rhs))
                         } else if actual.kind.is(NodeKind.TypePointer) {
                             let access = try thin_pointer_access(source.bytes.as_slice(), parsed, actual)
@@ -1087,20 +1087,6 @@ internal fn resolve_concrete_type(read sources: List<SourceModule>, mut declarat
             },
             TypeWork.Bind(frame, resolved) => {
                 let argument = if let present(value) = resolved { value } else { registry.store.identity_named(values.pop().or_panic()) }
-                let stored = argument
-                let parameter = if frame.is_enum {
-                    read declarations[frame.origin.module_index].enumerations[frame.origin.index].parameters[frame.index]
-                } else {
-                    read declarations[frame.origin.module_index].products[frame.origin.index].parameters[frame.index]
-                }
-                environments[frame.environment].arguments.push(argument)
-                let _ = environments[frame.environment].substitutions.insert(parameter.name.as_slice().to_vec(), take stored)
-                var next = frame
-                next.index += 1usize
-                work.push(TypeWork.Argument(next))
-            },
-            TypeWork.BindOptional(frame) => {
-                let argument = registry.store.identity_named(values.pop().or_panic())
                 let stored = argument
                 let parameter = if frame.is_enum {
                     read declarations[frame.origin.module_index].enumerations[frame.origin.index].parameters[frame.index]

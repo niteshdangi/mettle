@@ -43,6 +43,10 @@ fn nested_optional<T: Copy>(value: T): NestedOptional<T> {
     NestedOptional(value, present(present(value)))
 }
 
+fn identity<T: Copy>(value: T): T {
+    value
+}
+
 fn regional<region r, T: Copy>(read value: T from r): T {
     value
 }
@@ -62,6 +66,7 @@ fn main(): i32 {
     let direct: i32?? = nested.second
     let n = direct.or_panic().or_panic()
     if n != explicit_nested.second.or_panic().or_panic() { return 1 }
+    if n != identity<i32??>(present(present(n))).or_panic().or_panic() { return 1 }
     let f = 15i32
     if regional_call(f) != regional(f) { return 1 }
     io.print(f"{a.first} {a.second} {b.first} {b.second.value} {c.first} {c.second.value} {d.first} {d.second.or_panic()} {e.first} {e.second.or_panic()} {n} {regional(f)} {regional<region static, i32>(read NUMBER)}\n")

@@ -4381,13 +4381,29 @@ fn check_opaque_results(read store: nylon_types.TypeStore, read sources: List<So
             } else if let present(id) = store.enumeration_of(declarations[owner].functions[index].result) {
                 interfaces.Target.Enumeration(id)
             } else { continue }
+            let hidden = match target {
+                interfaces.Target.Scalar(scalar) => DataType.from_scalar(scalar).id(),
+                interfaces.Target.Product(id) => store.product_id_type(id).or_panic(),
+                interfaces.Target.Enumeration(id) => store.enumeration_id_type(id).or_panic()
+            }
             let bytes = source_file(sources, owner).bytes.as_slice()
             // Every interface bound of `some A + B` must hold; marker bounds carry no witness.
             for position in annotation.children.begin..annotation.children.end {
                 let bound = node(syntax, syntax.children[position as usize])
                 let spelling = read bytes[bound.span.begin as usize..bound.span.end as usize]
-                if spelling == b"Copy" || spelling == b"Unpin" || spelling == b"Sized" ||
-                    spelling == b"Transferable" || spelling == b"Shareable" { continue }
+                if spelling == b"Copy" {
+                    if !store.is_copy(hidden) {
+                        throw CheckError(CheckPhase.Type, bound.span, "hidden type does not satisfy the opaque Copy bound")
+                    }
+                    continue
+                }
+                if spelling == b"Unpin" {
+                    if !store.is_unpin(hidden) {
+                        throw CheckError(CheckPhase.Type, bound.span, "hidden type does not satisfy the opaque Unpin bound")
+                    }
+                    continue
+                }
+                if spelling == b"Sized" || spelling == b"Transferable" || spelling == b"Shareable" { continue }
                 let present(NominalType.Interface(contract)) = try annotation_nominal(sources, declarations,
                     mounts[sources[owner].package_index], libraries, owner, bound) else { continue }
                 try declarations[contract.module_index].interfaces.require_instance(contract.index, target, Map<usize, Pointee>(), bound.span)

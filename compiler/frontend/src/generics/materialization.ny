@@ -1945,9 +1945,13 @@ internal fn materialize_generic_apply_product(read sources: List<SourceModule>, 
         if raw.kind.is(NodeKind.TypeRegionArgument) { continue }
         let actual = try generic_type_argument(parsed, parsed.children[pos as usize])
         let identity = if actual.kind.is(NodeKind.TypeOptional) {
-            let pt = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
-                mut applications, outer_env, TypeWork.Target(scope, actual, mode, 0usize, false))
-            registry.store.identity_named(pt)
+            if outer_env.is_empty(), let present(tid) = declarations[scope].typed_annotations.get(actual.span.begin) {
+                TypeIdentity.Store(*tid)
+            } else {
+                let pt = try resolve_concrete_type(sources, mut declarations, mounts, libraries, mut registry,
+                    mut applications, outer_env, TypeWork.Target(scope, actual, mode, 0usize, false))
+                registry.store.identity_named(pt)
+            }
         } else if actual.kind.is(NodeKind.TypePointer) {
             let acc = try thin_pointer_access(bytes, parsed, actual)
             let pt = node(parsed, child(parsed, actual, 0u32))
