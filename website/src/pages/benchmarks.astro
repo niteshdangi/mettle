@@ -1,0 +1,79 @@
+---
+import "@fontsource-variable/geist/index.css";
+import "@fontsource-variable/geist-mono/index.css";
+import "../home.css";
+import Nav from "../components/Nav.astro";
+import Benchmarks from "../components/Benchmarks.astro";
+const checklist = [
+    "Record the CPU, RAM, operating system, compiler versions and release flags.",
+    "Pin source revisions and record the input checksum. Verify identical output.",
+    "Time execution separately from compilation. Exclude input generation.",
+    "Clear build artifacts and compiler caches before each clean build.",
+    "Start each incremental build from a completed build. Apply the same one-line change.",
+    "Collect 30 samples per case. Publish medians, raw timings, source and runner.",
+];
+---
+
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <meta name="robots" content="noindex" />
+        <title>Benchmarks · nylon</title>
+        <link rel="icon" href="/mark.svg" />
+    </head>
+    <body>
+        <Nav />
+        <main class="report">
+            <Benchmarks detailed />
+            <div class="band" id="method">
+                <div class="wrap">
+                    <h2>Measurement protocol</h2>
+                    <p>
+                        The charts use illustrative values. No performance
+                        conclusions can be drawn from them.
+                    </p>
+                    <ol>
+                        {checklist.map((step) => (
+                            <li>{step}</li>
+                        ))}
+                    </ol>
+                    <a
+                        download="benchmark-plan.txt"
+                        href={
+                            "data:text/plain;charset=utf-8," +
+                            encodeURIComponent(checklist.join("\n"))
+                        }
+                    >
+                        Download checklist ↓
+                    </a>
+                </div>
+            </div>
+        </main>
+        <footer>
+            <a href="/">← Home</a>
+            <a href="/docs/reference/build/">Build reference →</a>
+        </footer>
+    </body>
+</html>
+<style>
+    .report {
+        display: block;
+        width: 100%;
+        padding: 0;
+    }
+    ol {
+        padding-left: 22px;
+        line-height: 1.7;
+        margin: 24px 0;
+    }
+    li {
+        margin-bottom: 7px;
+    }
+    footer {
+        display: flex;
+        height: auto;
+        justify-content: space-between;
+    }
+</style>

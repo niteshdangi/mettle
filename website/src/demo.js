@@ -91,80 +91,6 @@ async function copyCode(el) {
     }
     setTimeout(() => (el.textContent = "Copy"), 1500);
 }
-function chart() {
-    protocol.href =
-        "data:text/plain;charset=utf-8," +
-        encodeURIComponent(
-            "Workload: " +
-                job.selectedOptions[0].textContent +
-                "\nRecord machine, OS, compiler versions, flags, source revisions and input checksum. Verify outputs match. Clear build cache before each clean build. Change the same function for each incremental run. Time execution separately. Publish all 30 timings per case and medians with the runner and input generator.",
-        );
-    let rows = ["simulated,workload,language,runtime_ms,clean_s,rebuild_ms"];
-    let n = +job.value;
-    description.textContent =
-        (n
-            ? "Sort one million 32-bit integers."
-            : "Parse a 100 MB JSON file.") +
-        " Compare runtime, clean builds, and rebuilds.";
-    plots.innerHTML = ["Runtime", "Clean build", "Incremental build"]
-        .map((t, i) => {
-            let v = (
-                n
-                    ? [
-                          [44, 48, 42, 43, 41],
-                          [1.8, 3.2, 1.5, 2.1, 2.4],
-                          [112, 142, 94, 122, 171],
-                      ]
-                    : [
-                          [82, 78, 94, 83, 76],
-                          [2.8, 4.6, 3.2, 2.7, 3.4],
-                          [136, 218, 152, 162, 189],
-                      ]
-            )[i];
-            return (
-                '<div class="plot"><h2>' +
-                t +
-                "</h2><p>" +
-                [
-                    "Execute the compiled program",
-                    "Build with an empty cache",
-                    "Rebuild after a one-line edit",
-                ][i] +
-                "</p>" +
-                v
-                    .map(
-                        (x, j) =>
-                            '<div class="metric">' +
-                            ["nylon", "Rust", "Go", "Zig", "C++"][j] +
-                            '<div class="rail"><div style="width:' +
-                            (100 * x) / Math.max(...v) +
-                            '%"></div></div><span>' +
-                            x +
-                            (i === 1 ? " s" : " ms") +
-                            "</span></div>",
-                    )
-                    .join("") +
-                "</div>"
-            );
-        })
-        .join("");
-    ["nylon", "Rust", "Go", "Zig", "C++"].forEach((l, j) =>
-        rows.push(
-            [
-                "true",
-                job.selectedOptions[0].textContent,
-                l,
-                ...Array.from(document.querySelectorAll(".plot"), (a) =>
-                    parseFloat(
-                        a.querySelectorAll(".metric span")[j].textContent,
-                    ),
-                ),
-            ].join(","),
-        ),
-    );
-    csv.href =
-        "data:text/csv;charset=utf-8," + encodeURIComponent(rows.join("\n"));
-}
 const tabButtons = [...document.querySelectorAll("#tabs button")];
 function tab(i) {
     tabButtons.forEach((b, j) => selectButton(b, i === j));
@@ -187,36 +113,6 @@ function selectButton(button, on) {
     button.classList.toggle("active", on);
     button.setAttribute("aria-pressed", String(on));
 }
-const systemTheme = matchMedia("(prefers-color-scheme: dark)");
-let customTheme = false;
-function applyTheme(dark) {
-    document.body.classList.toggle("dark", dark);
-    theme.setAttribute(
-        "aria-label",
-        dark ? "Switch to light theme" : "Switch to dark theme",
-    );
-}
-applyTheme(systemTheme.matches);
-systemTheme.onchange = () => {
-    if (!customTheme) applyTheme(systemTheme.matches);
-};
-theme.onclick = () => {
-    customTheme = true;
-    applyTheme(!document.body.classList.contains("dark"));
-};
-function toggleMenu(open) {
-    links.classList.toggle("open", open);
-    menu.setAttribute("aria-expanded", String(open));
-}
-menu.onclick = () => toggleMenu(!links.classList.contains("open"));
-links.onclick = () => toggleMenu(false);
-document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && links.classList.contains("open")) {
-        toggleMenu(false);
-        menu.focus();
-    }
-});
 const platform = navigator.userAgentData?.platform || navigator.platform || "";
 show(0);
 tab(/win/i.test(platform) ? 2 : /mac/i.test(platform) ? 1 : 0);
-chart();

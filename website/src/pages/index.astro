@@ -1,4 +1,6 @@
 ---
+import Nav from "../components/Nav.astro";
+import Benchmarks from "../components/Benchmarks.astro";
 import "@fontsource-variable/geist/index.css";
 import "@fontsource-variable/geist-mono/index.css";
 import "../home.css";
@@ -16,40 +18,7 @@ const script = "const examples = " + JSON.stringify(examples) + ";\n" + demo;
         <link rel="icon" href="/mark.svg" />
     </head>
     <body id="top">
-        <nav>
-            <a class="brand" href="#top">
-                <img src="/mark.svg" width="31" height="31" alt="" />
-                nylon
-            </a>
-            <div id="links">
-                <a href="/docs/">Docs</a>
-                <a href="/playground/">Playground</a>
-                <a href="#bench">Benchmarks</a>
-                <a href="#community">Community</a>
-            </div>
-            <span>
-                <a href="https://github.com/niteshdangi/mettle">GitHub</a>
-            </span>
-            <button id="theme" aria-label="Switch theme">
-                <svg
-                    viewBox="0 0 20 20"
-                    width="20"
-                    height="20"
-                    fill="none"
-                    stroke="currentColor"
-                >
-                    <circle cx="10" cy="10" r="8" />
-                    <path fill="currentColor" d="M10 2a8 8 0 0 1 0 16Z" />
-                </svg>
-            </button>
-            <button
-                id="menu"
-                aria-label="Menu"
-                onclick="links.classList.toggle('open')"
-            >
-                ☰
-            </button>
-        </nav>
+        <Nav />
         <main>
             <header>
                 <h1>
@@ -134,55 +103,7 @@ const script = "const examples = " + JSON.stringify(examples) + ";\n" + demo;
             </div>
         </section>
         <div class="band" id="bench">
-            <div class="wrap">
-                <div class="row">
-                    <div>
-                        <h3>Benchmarks</h3>
-                        <div class="note" style="margin-top:8px">
-                            Simulated data for layout review
-                        </div>
-                    </div>
-                    <select id="job" aria-label="Workload" onchange="chart()">
-                        <option value="0">JSON parsing</option>
-                        <option value="1">Sorting integers</option>
-                    </select>
-                </div>
-                <p id="description"></p>
-                <div class="plots" id="plots"></div>
-                <div class="meta">
-                    <details>
-                        <summary>Methodology &amp; reproduction</summary>
-                        <p>
-                            Use identical inputs and check that every program
-                            produces the same output. Time a clean build with an
-                            empty cache, then repeat after changing one
-                            function. Measure execution separately.
-                        </p>
-                        <p>
-                            Example configuration · Ryzen 9 7950X · 32 GB RAM ·
-                            Linux x86-64 · Release builds · Median of 30 runs
-                        </p>
-                        <p>
-                            Example compiler versions · nylon dev · Rust 1.85.0
-                            · Go 1.24.0 · Zig 0.14.0 · Clang 19
-                        </p>
-                        <p>
-                            <a id="csv" download="sample.csv">
-                                Download sample CSV ↓
-                            </a>{" "}
-                            &nbsp;{" "}
-                            <a id="protocol" download="benchmark-plan.txt">
-                                Reproduction checklist ↓
-                            </a>
-                        </p>
-                        <small id="sources">
-                            Design preview. Benchmark artifacts will accompany
-                            measured results.
-                        </small>
-                    </details>
-                    <span class="note">Lower is better</span>
-                </div>
-            </div>
+            <Benchmarks />
         </div>
         <div class="wrap row start" id="install">
             <div>
@@ -252,7 +173,7 @@ const script = "const examples = " + JSON.stringify(examples) + ";\n" + demo;
             <div>
                 Tools<a href="#install">Installation</a>
                 <a href="/docs/reference/commands/">CLI reference</a>
-                <a href="#bench">Benchmarks</a>
+                <a href="/benchmarks/">Benchmarks</a>
             </div>
             <div>
                 Community
