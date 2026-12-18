@@ -1,3 +1,5 @@
+<img src="docs/assets/brand/nylon-app-icon.svg" width="72" height="72" alt="">
+
 # nylon
 
 nylon is a statically typed systems programming language. Its compiler checks

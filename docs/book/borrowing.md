@@ -72,6 +72,36 @@ The field is now six. The argument to `add` refers to a separate local. In the n
 
 [Conflicting access example](../../tests/source/fail/ownership/activation-conflicts-with-read.ny)
 
+## Keep the old count
+
+A receipt must show both the old and new counts. Which of these records the old count even after the room changes?
+
+```nylon
+let before = studio.free
+```
+
+```nylon
+let before = read studio.free
+```
+
+Try the first form in the opening program by replacing the lines from `let first` through the last print with this fragment.
+
+```nylon
+    let before = studio.free
+    let accepted = reserve(mut studio, 3)
+    if accepted {
+        io.print(f"Free seats: {before} -> {studio.free}\n")
+    }
+```
+
+The receipt reads `Free seats: 4 -> 1`. Now change the initializer to `read studio.free` and read through the view with `let old = *before` after the call. Print `old` in place of `before`.
+
+The second version has to keep the read alive across the reservation. The call needs exclusive access to the room, including the field the receipt will read. Moving `let old = *before` above the call and using only `old` afterwards lets the read end before the reservation.
+
+A view answers “what is in this field?” A receipt answers “what was in this field when the group arrived?” Even if you could delay the read until after the update, it would answer the wrong question.
+
+[Diagnose a live read loan](../errors/README.md#live-read-loan)
+
 ---
 
 [← Methods and receivers](methods.md) · [Contents](README.md) · [Copying values →](copy.md)

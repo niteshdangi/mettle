@@ -50,6 +50,33 @@ The first call to `issue` infers `T` as `i32`. The second infers `Delivery`. The
 
 Try `detail_copy(parcel)`. The delivery type doesn’t implement `Copy`. If all you need is the room number, the existing field access already gives you that integer without duplicating the delivery. The [cache](cache.md) uses the same distinction between owning a value and copying it out.
 
+## Unpack a delivery
+
+A courier needs the whole `Delivery` and has no further use for the receipt. Should unpacking require `T: Copy`?
+
+Start with the last expression. To return `receipt.detail` by value for any `T`, the function must be allowed to move the field. Give it the receipt. Add this function above `main`.
+
+```nylon
+fn unpack<T>(take receipt: Receipt<T>): T {
+    receipt.detail
+}
+```
+
+Replace `let room = parcel.detail.room` with these lines.
+
+```nylon
+    let delivery = unpack(take parcel)
+    let room = delivery.room
+```
+
+The printed receipt number still comes from `second`, which was saved before the move. Try moving `let second = serial(parcel)` below the call to `unpack`. The compiler rejects the read even though `unpack` returns only the detail. The caller surrendered the whole receipt.
+
+| What the caller needs | Operation | What remains |
+| --- | --- | --- |
+| Receipt number | `serial(parcel)` | Receipt and contents |
+| Independent copy of a copyable detail | `detail_copy(tickets)` | Receipt and contents |
+| Original detail of any type | `unpack(take parcel)` | The returned detail |
+
 ---
 
 [← Project · A command-line calculator](calculator.md) · [Contents](README.md) · [Project · A one-entry cache →](cache.md)

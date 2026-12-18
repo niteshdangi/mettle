@@ -88,6 +88,29 @@ Expect `2 min 5 s` from the first command and `1 min 0 s` from the last. The fir
 | The module resolves but `minutes` is inaccessible | Check the `pub` on the function. |
 | A locked check fails after editing the library | Review the dependency changes, run `nylon check show` and inspect the lockfile changes. |
 
+## Reproduce a build without changing the lock
+
+Stay in `duration/`. After the successful run above, both packages are on disk and the application has a lockfile.
+
+```sh
+nylon check show --frozen
+nylon build show --frozen -o duration-frozen
+./duration-frozen 125
+```
+
+Expect `2 min 5 s`. To see which part the lock protects, copy the project to a new directory without the application lock. The following commands use a fresh temporary directory and leave your original project intact.
+
+```sh
+scratch=$(mktemp -d) &&
+mkdir "$scratch/show" &&
+mkdir "$scratch/clock" &&
+cp -R clock/src clock/nylon.pkg "$scratch/clock/" &&
+cp -R show/src show/nylon.pkg "$scratch/show/" &&
+nylon check "$scratch/show" --locked
+```
+
+The final command should fail because the copy lacks `show/nylon.lock`. Both source packages are present. Restore the selection by copying `show/nylon.lock` into the scratch application's directory, or permit fresh resolution there with `nylon check "$scratch/show"`. Run the locked check again. A successful check now verifies that the selected dependencies match the copied manifests.
+
 Next, [test and document the calculation](documentation.md).
 
 [Guides](README.md) · [Package manifest reference](../reference/packages.md)

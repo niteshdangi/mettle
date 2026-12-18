@@ -58,6 +58,22 @@ A future can retain the values it will need after suspension. A borrow used on b
 
 Use a short block to decide the booking under the lock. Copy the decision into a result that owns its data, leave the block and then await the write. This releases the lock promptly. It also creates a new question. What if the write fails after the booking has already been recorded?
 
+## Where can a retry go wrong?
+
+A client asks for three of four seats. The desk accepts, then the connection closes before the client reads a reply. The client retries the same request. Work out the answer if the server keeps only the free count.
+
+The first attempt leaves one seat. The retry sees one seat and refuses the group. The customer now has a reservation and a refusal for the same request.
+
+A useful test is to interrupt the operation at three different points.
+
+| Interruption | What the next attempt must find |
+| --- | --- |
+| Before the reservation | Four seats and no decision |
+| After committing the reservation | One seat and the recorded acceptance |
+| After sending the response | The same recorded acceptance |
+
+Give the request an identity and record the decision together with the seat update. A retry with the same identity and input can then return that decision. The next chapter explores what survives cancellation. A process restart would also require durable storage.
+
 ---
 
 [← Threads and shared state](threads.md) · [Contents](README.md) · [Task scopes and cancellation →](tasks.md)

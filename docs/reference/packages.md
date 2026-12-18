@@ -43,6 +43,23 @@ An optional dependency can be activated through a feature. `dep:x` enables depen
 
 A locked dependency graph alone does not constrain the host capabilities of [build scripts](build.md).
 
+## Which lock policy applies?
+
+| Situation | Ordinary | `--locked` | `--offline` | `--frozen` |
+| --- | --- | --- | --- | --- |
+| Lock missing, inputs available locally | May create | Reject | May create | Reject |
+| Lock matches, required Git commit absent locally | May fetch | May fetch | Reject | Reject |
+| Selection must change, all inputs available locally | May update | Reject | May update | Reject |
+| Lock matches and all inputs are local | Reuse | Reuse | Reuse | Reuse |
+
+The table assumes compatible versions and valid checksums. A missing local checkout and a mismatched checksum are different failures. Fetching a missing commit can supply the first. Investigate a checksum mismatch before trusting the source.
+
+## Follow a dependency from import to disk
+
+For the example manifest in `/work/desk/nylon.pkg`, the dependency path resolves to `/work/booking`. Its own manifest selects the library entry, normally `/work/booking/src/lib.ny`. The directory from which the driver was invoked does not change that calculation.
+
+If `import booking` resolves but a function is inaccessible, check its visibility and re-exports. Changing the lockfile cannot make a private declaration public. See [the two-package walkthrough](../guides/packages.md).
+
 ## Related material
 
 [`compiler/packages`](../../compiler/packages)

@@ -78,6 +78,8 @@ Suppose each worker released its guard after checking, then locked again to reco
 
 A retained handle keeps the allocation alive. The lock controls access to the count. The caller waits for both workers without holding the lock, even if one fails. Holding it through `join` could leave the caller waiting for a worker that was waiting for the caller.
 
+[Atomic publication](../reference/threads.md#publishing-a-value) explains when seeing a ready flag also guarantees visibility of a separate value.
+
 ## Which customer gets the last seat?
 
 A mutex lets one desk at a time update the count. It doesn’t promise that the customer who arrived first will acquire the lock first. That distinction matters when groups have different sizes.

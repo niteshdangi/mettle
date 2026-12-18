@@ -12,6 +12,16 @@ The later chapters ask what changes when two workers share the last seat, when a
 
 For a complete program, save the code in a file such as `example.ny` and run `nylon run example.ny`. Unless a chapter asks you to edit an earlier program, use a fresh file. Some examples report their result through the exit status alone. In Bash, run `echo "$?"` immediately afterwards. Zero means the check passed.
 
+## Practice
+
+Choose a question and predict the outcome before reading the explanation.
+
+- [What happens when only one branch gives a value away?](ownership.md#what-if-only-one-branch-closes-the-batch)
+- [How do you keep the original count through a mutation?](borrowing.md#keep-the-old-count)
+- [Can a caller rely on which input a function returns?](regions.md#narrow-a-promise)
+- [Can you unpack a receipt without copying its contents?](generics.md#unpack-a-delivery)
+- [Can a retry refuse a booking that succeeded?](async.md#where-can-a-retry-go-wrong)
+
 ## Projects
 
 Start with a [number game](guess.md) to practice loops. Then use command-line arguments in a [calculator](calculator.md), store data in a [cache](cache.md) and a [task list](queue.md), and build a [word counter](words.md). Use the [booking desk](desk.md) to turn a file of requests into a CSV report. The [TCP project](echo.md) brings four clients and a server together in one process.

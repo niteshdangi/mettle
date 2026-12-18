@@ -39,6 +39,8 @@ Keep the index instead. Finish appending, check that the entry still exists and 
 
 For a device buffer, find out who owns it and when the device can write again. If the device can overwrite the sample during the correction, obtain exclusive access through its API before taking the pointer. An `unsafe` block provides no synchronization.
 
+For a worked example with a truncated packet, [review a buffer boundary](../guides/unsafe.md).
+
 [Raw pointer operations](../../library/core/ptr.ny)
 
 ---

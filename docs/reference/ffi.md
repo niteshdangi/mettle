@@ -35,6 +35,8 @@ A foreign function retaining a pointer after return needs storage valid beyond t
 
 A foreign variadic signature requires a compatible C ABI and at least one named fixed parameter. It ends in `...`. Extra arguments follow the target’s C default promotions. The callee must interpret the promoted types in the supplied order. A native aggregate or managed owner needs an explicitly compatible representation before it can cross that boundary. See [target profiles](platforms.md).
 
+See [Review a buffer boundary](../guides/unsafe.md) for an example that checks capacity, initialized length and the lifetime of foreign writes.
+
 ## Related material
 
 [`library/core/ffi.ny`](../../library/core/ffi.ny)

@@ -10,12 +10,14 @@ Each page contains a complete single-file program. Save the listing under the fi
 
 ## Values and ownership
 
+- [Move a reservation between rooms](transfer.md) checks both balances before changing either.
 - [Split a bill exactly](split.md) distributes leftover cents using integer division.
 - [Keep a snapshot while editing a string](snapshot.md) separates a temporary view from an independent copy.
 - [Undo the last edit](undo.md) moves owned strings between a current value and a history list.
 
 ## Failure and concurrency
 
+- [Decode a two-byte length](header.md) checks byte order and arithmetic boundaries.
 - [Validate a port number](port.md) separates invalid input from an out-of-range value using typed errors.
 - [Combine independent worker results](workers.md) joins both workers before producing a total.
 

@@ -29,23 +29,33 @@ A booking needs at least one person. The first `return` ends the call immediatel
 
 ## Try three calls in a row
 
-Replace the body of `main` with the following lines. The requests arrive in the same order as in the [booking desk](desk.md).
+At the [booking desk](desk.md), a group of three arrives, then a pair, then a single visitor. Four seats are free. Predict the number admitted at each step. In particular, does the pair leave a seat for the last visitor?
+
+Replace `main` with this version. Keep the import and `admit` above it.
 
 ```nylon
+fn main(): i32 {
     var free = 4
     let first = admit(free, 3)
     free -= first
     let second = admit(free, 2)
     free -= second
-    let third = admit(free, 1)
-    free -= third
-    io.print(f"Seats left: {free}\n")
+    let last = admit(free, 1)
+    free -= last
+    io.print(f"Admitted: {first}, {second}, {last}\n")
+    io.print(f"Free: {free}\n")
     0
+}
 ```
 
-The arguments passed to the first call are 4 and 3. The second call sees 1 and 2, so it returns zero. The third sees 1 and 1. The caller owns the changing seat count. The function only answers a question about two numbers.
+```text
+Admitted: 3, 0, 1
+Free: 0
+```
 
-What if you removed `free -= first`? The function would still return three, but nobody would subtract it. In [Methods](methods.md) we’ll put the check and the update in one operation.
+The important line is `free -= second`. A rejected request returns zero, so the caller can apply the same update after every decision. Subtracting the requested size instead would make the count negative after the second group.
+
+Try removing just `free -= first`. Each individual call still gives the right answer for the numbers it receives. Together they admit six people to a room with four seats. Later, [borrowing](borrowing.md) will let us put the check and the update in one function.
 
 ---
 

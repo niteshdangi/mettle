@@ -86,6 +86,22 @@ The count influences *which* result the function returns. The parameter `room_na
 
 This distinction also explains why the [booking desk](desk.md) can discard each input line. Its parser returns an integer by value. There’s no reference to a character in the original line, even though the line determines the answer.
 
+## Narrow a promise
+
+In `choose`, replace the body with `read first`. Can the caller now keep the view after `second` goes away?
+
+The caller still sees `from (first, second)`. The implementation could switch back to choosing either argument without changing that declaration. A caller that relied on the body always choosing `first` would then have a dangling view.
+
+If the operation always selects the first reading, expose that fact in its type. Add this declaration beside `choose`.
+
+```nylon
+fn first_reading(read first: i32): read i32 from first {
+    read first
+}
+```
+
+This removes both the unnecessary argument and its lifetime from the contract. If selection really depends on both inputs and the result must outlive one of them, copy the integer while both inputs are valid, as `main` does in the opening example.
+
 ---
 
 [← Copying values](copy.md) · [Contents](README.md) · [Enums and pattern matching →](matching.md)

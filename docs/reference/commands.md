@@ -32,6 +32,32 @@ A diagnostic such as `error[parse]` identifies a category. Read its primary sour
 
 See [packages](packages.md), [test selection](testing.md) and [debugging](editor.md).
 
+## Isolate a failure
+
+From a package containing `src/main.ny`, use a fresh output name and stop at the first command that fails. These commands assume a Bash shell.
+
+```sh
+nylon check . &&
+nylon build . -o desk-debug -g &&
+./desk-debug requests.txt
+```
+
+| First failure | What to inspect |
+| --- | --- |
+| `check` | Manifest location, dependency resolution and the first [compiler diagnostic](../errors/README.md) |
+| `build` | Target tools, object generation, runtime and foreign symbols |
+| `./desk-debug` | Program arguments, working directory, input permissions and the exit value of `main` |
+
+The `&&` operators prevent an old executable from running after a failed build. To pass a program option such as `--help` through the driver, use `nylon run . -- --help`. Without the separator, the driver can interpret the option itself.
+
+## Choose the input
+
+Use a file for a self-contained example. Use the package directory when the manifest selects the entry or supplies dependencies. A path ending in `src/main.ny` identifies a source file even when you happen to be inside a package.
+
+- [Lock dependency selection](packages.md#locking) with `--locked`, `--offline` or `--frozen`.
+- [Select tests and documentation examples](testing.md) before running a whole suite.
+- [Generate the API](../api/README.md) for the same sources you build.
+
 ## Related material
 
 [`compiler/driver`](../../compiler/driver)

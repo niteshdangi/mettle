@@ -29,6 +29,21 @@ Each atomic location has a total modification order. Sequentially consistent ope
 
 An acquire read that observes a release store or its release sequence synchronizes with the release. Contiguous read-modify-write operations extend the sequence. An intervening ordinary store ends it.
 
+### Publishing a value
+
+Consider two atomic locations, `data` initially zero and `ready` initially false. One writer publishes once. No other thread writes either location.
+
+```text
+writer                              reader
+store 42 to data (Relaxed)
+store true to ready (Release) ----> load ready (Acquire) observes true
+                                    load data (Relaxed)
+```
+
+The arrow requires the reader to observe the published value. The write of 42 precedes the release. The acquire precedes the final read. Together these edges require the reader to see 42. If the flag load returns false, there is no such guarantee. If both flag operations are relaxed, seeing true alone cannot establish that guarantee either.
+
+Reusing the flag for several messages raises a separate question. A reader must know which publication it observed and when the writer may overwrite the data. A [mutex](../book/threads.md) can protect both the value and its sequence number in a single critical section.
+
 ## Compare and exchange
 
 Success performs a read-modify-write. Failure performs only a load and cannot use `Release` or `AcqRel`. A weak operation may fail despite matching bits. A strong operation cannot fail solely for that reason. An invalid runtime ordering panics before access.

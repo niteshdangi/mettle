@@ -56,6 +56,7 @@ Examples show either complete declarations or fragments in their enclosing conte
 
 ## Tools
 
+- [Compiler errors and repairs](../errors/README.md)
 - [Compiler commands and diagnostics](commands.md)
 - [Build scripts and caching](build.md)
 - [Tests, benchmarks and doctests](testing.md)

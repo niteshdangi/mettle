@@ -28,6 +28,17 @@ C layout uses the selected target’s field alignment and padding rules. The off
 
 `@align(N)` and `@packed(N)` require a power of two within the target’s limits and the language range 1 through 2²⁹. They cannot both apply to one type. A packed type cannot contain an explicitly over-aligned type by value, even through nested fields. A packed field may be insufficiently aligned for a normal reference.
 
+### Example layout
+
+For a C ABI with one-byte alignment for `u8`, four-byte size and alignment for `u32`, and ordinary C struct padding, the `Header` above occupies eight bytes.
+
+```text
+offset    0      1  2  3      4  5  6  7
+field    kind    padding        length
+```
+
+The padding allows `length` to start at a multiple of four. A five-byte packet containing a tag immediately followed by four length bytes has a different representation. An unaligned load alone cannot correct the offset or the byte order. [Decode protocol fields explicitly](../examples/header.md).
+
 ## Pointer provenance
 
 In-bounds arithmetic stays within the originating live allocation and may form a pointer one past its end. That pointer cannot be dereferenced. Wrapping arithmetic can produce a numerical address without permission to access it. Extracting an integer address alone does not preserve a dereferenceable reference.

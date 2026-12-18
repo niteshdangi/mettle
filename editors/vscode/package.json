@@ -1,5 +1,6 @@
 {
   "name": "nylon-language",
+  "icon": "icons/nylon-app-icon-256.png",
   "displayName": "nylon Language",
   "description": "Syntax highlighting for .ny sources, nylon.pkg and nylon.lock.",
   "version": "0.0.4",
@@ -11,6 +12,8 @@
   "categories": ["Programming Languages"],
   "files": [
     "README.md",
+    "icons/nylon-app-icon-256.png",
+    "icons/ny-file-icon.svg",
     "language-configuration.json",
     "nylon-data-configuration.json",
     "syntaxes/nylon.tmLanguage.json",
@@ -22,6 +25,10 @@
         "id": "nylon",
         "aliases": ["nylon"],
         "extensions": [".ny"],
+        "icon": {
+          "light": "./icons/ny-file-icon.svg",
+          "dark": "./icons/ny-file-icon.svg"
+        },
         "configuration": "./language-configuration.json"
       },
       {

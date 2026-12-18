@@ -1,3 +1,5 @@
+<img src="icons/nylon-app-icon-256.png" width="48" height="48" alt="">
+
 # nylon language support for VS Code
 
 Local, declarative support for `.ny` and `nylon.pkg` and `nylon.lock` files: language recognition, syntax

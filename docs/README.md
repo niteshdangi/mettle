@@ -1,3 +1,5 @@
+<img src="assets/brand/nylon-app-icon.svg" width="56" height="56" alt="">
+
 # nylon documentation
 
 [Install nylon](book/installation.md) · [Run your first program](book/first-program.md) · [Read the book](book/README.md)
@@ -10,6 +12,14 @@
 | Run one small program | [Standalone examples](examples/README.md) |
 | Create a package, test it or debug a failure | [Practical guides](guides/README.md) |
 | Build a command that reads a file and produces a report | [Process a booking list](book/desk.md) |
+
+## Design a library
+
+[Choose parameter and result types](guides/idioms.md) · [Review a foreign buffer](guides/unsafe.md) · [Test public examples](guides/documentation.md)
+
+## Fix a problem
+
+[Find a compiler message](errors/README.md) · [Resolve an ownership error](guides/ownership.md) · [Debug a failing test](guides/debugging.md)
 
 ## Look up a rule or an API
 

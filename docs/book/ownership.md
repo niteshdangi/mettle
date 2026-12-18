@@ -88,6 +88,49 @@ The two integers have identical bits. Neither grants permission to increment the
 
 Imagine replacing the integer field with an open file. If two callers both thought they owned the file, both might try to close it. A move transfers the responsibility for cleanup. The old binding no longer has anything to clean up. The [cleanup chapter](cleanup.md) makes that moment visible.
 
+## What if only one branch closes the batch?
+
+Suppose a clerk can either close the batch or leave it open. Keep the import, `Counter` and its functions from the first listing. Replace `main` with these two functions.
+
+```nylon,compile_fail
+fn report(take batch: Counter, close: bool): i32 {
+    if close {
+        let _ = finish(take batch)
+    }
+    inspect(batch)
+}
+
+fn main(): i32 {
+    let count = report(Counter(42), false)
+    io.print(f"Count: {count}\n")
+    0
+}
+```
+
+Why reject this when `main` passes `false`? The function promises to accept either Boolean. Trace the two ways to reach its last line.
+
+```text
+                   batch owned
+                   /         \
+            close = true   close = false
+             finish takes    still owned
+                   \         /
+                  inspect(batch)
+```
+
+The final read needs a live counter on **every** path that reaches it. A single path that gives it away is enough to invalidate the read.
+
+If the report needs the final number, `finish` already returns it. Replace `report` with this version.
+
+```nylon
+fn report(take batch: Counter, close: bool): i32 {
+    if close { return finish(take batch) }
+    inspect(batch)
+}
+```
+
+Only the open path reaches `inspect`. Run the program with `false`, then with `true`. Both runs print `Count: 42`. There is still a design problem if the clerk wants to keep counting. Even with `close` set to `false`, `report` took ownership from its caller. For that use case, keep `inspect` and `finish` separate and let the caller choose between them.
+
 ---
 
 [← User-defined types](user-types.md) · [Contents](README.md) · [Methods and receivers →](methods.md)
