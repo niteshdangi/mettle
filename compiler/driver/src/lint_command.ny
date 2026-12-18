@@ -5,12 +5,13 @@ import std.{ env, fs, io, path }
 import std.ffi.os_str_from_text
 import std.io.Writer
 import std.macros.format
-import nylon_editor.{ LintBinding, LintFact, LintFinding, LintKind, LintLevel, LintOverride, LintRule, LintStatement, LintUse, lint_attribute_level, lint_block, lint_findings, lint_rule, lint_structure, lint_unused_bindings }
+import nylon_editor.{ LintBinding, LintFact, LintFinding, LintKind, LintLevel, LintOverride, LintRule, LintStatement, LintUse, lint_attribute_level, lint_block, lint_findings, lint_rule, lint_structure_with_policy, LintPolicy, lint_unused_bindings }
 import nylon_foundation.Span
 import nylon_packages.ResolveOptions
 import nylon_pipeline.{ SourceModule, check_modules, source_file }
 import nylon_syntax.{ Kind, NodeId, NodeKind, Parsed, SyntaxNode }
 import nylon_syntax.macros.Origin
+import super.lint_config.project_lint_policy
 import super.{ PackageFlags, PackageOption, line_starts, load_build_input, package_input, report_compile_error, supported_target, write_mapped_issue }
 import super.inspection.write_json_text
 import super.sources.PackageSources
@@ -524,7 +525,8 @@ fn token_used_in_ranges(read bytes: [u8], read tree: Parsed, read name: [u8],
     false
 }
 
-fn lint_source_module(read loaded: PackageSources, index: usize, mut facts: List<LintFact>): Unit {
+fn lint_source_module(read loaded: PackageSources, index: usize, read policy: LintPolicy,
+    mut facts: List<LintFact>): Unit {
     let source = source_file(loaded.sources, index)
     let bytes = source.bytes.as_slice()
     let tree = read source.syntax
@@ -533,11 +535,11 @@ fn lint_source_module(read loaded: PackageSources, index: usize, mut facts: List
     // Apply size limits to the author's source, not generated macro bodies.
     let expansion = read loaded.paths[index].expansion
     if expansion.origins.is_empty() {
-        lint_structure(bytes, tree, mut facts)
+        lint_structure_with_policy(bytes, tree, policy, mut facts)
     } else {
         let original = expansion.bytes.as_slice()
         let parsed = nylon_syntax.parse(original, index as u32)
-        lint_structure(original, parsed, mut facts)
+        lint_structure_with_policy(original, parsed, policy, mut facts)
     }
     var imports = List<ImportCandidate>()
     var functions = List<NodeId>()
@@ -686,6 +688,8 @@ pub parent fn run_lint(read args: env.ArgsOs): i32 throws io.Error {
         io.eprint("nylon: error[package]: --entry, --no-default-features, --registry, --locked, --offline and --frozen need a package directory or nylon.pkg\n")
         return 2
     }
+    let present(policy) = take try project_lint_policy(source) else { return 2 }
+    policy.apply(mut overrides)
     let library_buf = if let present(idx) = libraries { path.path_from_os_str(args[idx].as_os_str()).to_path_buf() }
         else { super.default_library_dir() }
     let library_dir = library_buf.as_path()
@@ -699,7 +703,7 @@ pub parent fn run_lint(read args: env.ArgsOs): i32 throws io.Error {
     for idx in 0usize..loaded.sources.len() {
         if loaded.sources[idx].package_index != 0usize || loaded.sources[idx].file != idx { continue }
         if loaded.paths[idx].source.as_os_str().is_empty() { continue }
-        lint_source_module(loaded, idx, mut facts)
+        lint_source_module(loaded, idx, policy, mut facts)
     }
     let findings = lint_findings(facts.as_slice(), overrides.as_slice())
     try report_findings(loaded, findings, json)

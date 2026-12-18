@@ -32,8 +32,8 @@ fn counts_physical_lines_once(): Unit {
     let warning = findings_for(file.as_slice(), levels.as_slice())
     expect_level(warning.as_slice(), LintRule.FileLength, LintLevel.Warn)
     for _ in 501usize..801usize { file.push(b'\n') }
-    let denied = findings_for(file.as_slice(), levels.as_slice())
-    expect_level(denied.as_slice(), LintRule.FileLength, LintLevel.Deny)
+    let large = findings_for(file.as_slice(), levels.as_slice())
+    expect_level(large.as_slice(), LintRule.FileLength, LintLevel.Warn)
 }
 
 @test
@@ -44,10 +44,10 @@ fn checks_function_extent_and_overrides(): Unit {
     for _ in 0usize..99usize { code.push(b'\n') }
     code.push(b'}')
     let findings = findings_for(code.as_slice(), levels.as_slice())
-    expect_level(findings.as_slice(), LintRule.FunctionLength, LintLevel.Deny)
-    let warn = [LintOverride(present(LintRule.FunctionLength), LintLevel.Warn)]
-    let downgraded = findings_for(code.as_slice(), warn)
-    expect_level(downgraded.as_slice(), LintRule.FunctionLength, LintLevel.Warn)
+    expect_level(findings.as_slice(), LintRule.FunctionLength, LintLevel.Warn)
+    let deny = [LintOverride(present(LintRule.FunctionLength), LintLevel.Deny)]
+    let denied = findings_for(code.as_slice(), deny)
+    expect_level(denied.as_slice(), LintRule.FunctionLength, LintLevel.Deny)
 }
 
 @test

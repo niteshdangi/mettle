@@ -35,19 +35,19 @@ See [packages](packages.md), [test selection](testing.md) and [debugging](editor
 ## Structural lints
 
 Run `nylon lint .` from a package directory or supply a single source file.
-Each rule reports the measured value and the threshold it exceeded. A denied
-finding gives the command a failing exit status.
+All eleven rules warn by default. A warning leaves the exit status unchanged.
+A denied finding makes the command exit with status 1.
 
-| Rule | Warn above | Deny above |
-| --- | ---: | ---: |
-| `file-length` | 500 lines | 800 lines |
-| `function-length` | 50 lines | 100 lines |
-| `nesting-depth` | 4 levels | 5 levels |
-| `parameter-count` | 6 parameters | 8 parameters |
-| `cyclomatic-complexity` | 15 | 25 |
+| Rule | Default warning threshold |
+| --- | ---: |
+| `file-length` | 500 lines |
+| `function-length` | 50 lines |
+| `nesting-depth` | 4 levels |
+| `parameter-count` | 6 parameters |
+| `cyclomatic-complexity` | 15 |
 
-A 50-line function passes the length check, a 51-line function warns and a
-101-line function fails. Physical lines include blank lines and comments within
+A measurement must exceed its threshold. A 50-line function passes and a
+51-line function warns. Physical lines include blank lines and comments within
 the measured span. A final newline ends the last line. The file count uses the
 original source before macro expansion.
 
@@ -63,6 +63,39 @@ parameters, excluding generic parameters and implicit receivers.
   condition after the first. For example, a function containing only
   `if a && b { 1 } else { 0 }` scores three.
 
+### Configure a project
+
+Place a UTF-8 `nylon.lint` file in the package directory or a parent directory.
+The driver searches upwards from the input directory (or a file’s containing
+directory) through the nearest Git root or filesystem root. The first file
+wins. Settings apply to the entire invocation. Unlisted rules use their defaults.
+
+```text
+# Reject unused imports and suppress mutability suggestions.
+unused-import deny
+unused-mutability allow
+
+function-length warn 60 deny 120
+nesting-depth deny 5
+parameter-count warn 7
+```
+
+With these settings, functions of 61 through 120 lines warn. Longer functions
+fail the lint check. Nesting deeper than five levels fails immediately.
+Parameter counts over seven only warn.
+
+Use one rule per line. Blank lines and lines beginning with `#` are ignored.
+The file size limit is 64 KiB. Unknown or repeated rules and malformed settings
+produce a configuration error.
+
+- Every rule accepts `allow`, `warn` or `deny`. The six other rule names are
+  `unused-binding`, `unused-mutability`, `unused-import`, `unreachable-code`,
+  `unused-outcome` and `implicit-argument-access`.
+- For structural rules, `warn N` or `deny N` sets a single threshold.
+  Use `warn N deny M` for two thresholds, with `M` greater than `N`.
+  Thresholds are nonnegative decimal integers.
+- Use `allow` without a number to suppress a rule.
+
 ### Adjust severity
 
 ```sh
@@ -71,12 +104,23 @@ nylon lint . --warn file-length --format json
 nylon lint . --allow warnings --deny nesting-depth
 ```
 
-An explicit level replaces the default severity above the warning threshold.
-For example, `--warn file-length` also downgrades files over 800 lines.
-A rule-specific option takes precedence over the group selector `warnings`.
-A declaration attribute such as `@allow(parameter_count)` takes precedence
-over command-line settings for that declaration. Set file length policy on
-the command line.
+The highest priority is a declaration attribute, followed by a rule-specific
+command-line flag, the `warnings` group flag, project settings and defaults.
+Overrides change severity while retaining the first configured threshold.
+For example, `--warn function-length` makes every function over 60 lines
+in the example above a warning, including functions over 120 lines.
+
+Use a declaration attribute for a local exception. Explain why the exception
+belongs on that declaration. File length applies to the whole source file
+and can only be configured through the project or command line.
+
+```nylon
+// The callback signature fixes one argument per day of the week.
+@allow(parameter_count)
+fn weekly_total(mon: i32, tue: i32, wed: i32, thu: i32, fri: i32, sat: i32, sun: i32): i32 {
+    mon + tue + wed + thu + fri + sat + sun
+}
+```
 
 ## Isolate a failure
 

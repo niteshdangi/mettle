@@ -22,7 +22,7 @@ them. Never publish a partial result as a successful cache entry.
 
 ### Review structural lint findings
 
-Run `nylon lint` on the affected package. Use the [structural rules](../reference/commands.md#structural-lints)
+Run `nylon lint` on the affected package. The repository [lint policy](../../nylon.lint) sets warning and denial thresholds for nylon sources. Use the [structural rules](../reference/commands.md#structural-lints)
 to locate code that mixes responsibilities. For example, a parser routine
 that also resolves names belongs in two phases. Keep token handling in the
 parser and move lookup into the frontend. Splitting the routine into numbered

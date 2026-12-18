@@ -5,18 +5,19 @@ import super.doctest.decimal
 import super.lint.{ LintFact, LintKind, LintLevel, LintRule, lint_attribute_level }
 import super.text.{ build_starts, line_number }
 
-copy type Limit { rule: LintRule; warn: usize; deny: usize }
+import super.lint_policy.{ Limit, LintPolicy, default_lint_policy }
+
 copy type Metrics { parameters: usize; nesting: usize; complexity: usize }
 
 fn record(limit: Limit, value: usize, span: Span, level: LintLevel?, mut facts: List<LintFact>): Unit {
     if value <= limit.warn { return }
-    let hard = value > limit.deny
+    let hard = if let present(high) = limit.deny { value > high } else { false }
     var message = List<u8>()
     message.extend_from_slice(limit.rule.name().as_bytes())
     message.extend_from_slice(" is ".as_bytes())
     decimal(mut message, value)
     message.extend_from_slice(", exceeding the limit of ".as_bytes())
-    decimal(mut message, if hard { limit.deny } else { limit.warn })
+    decimal(mut message, if hard { limit.deny.or_panic() } else { limit.warn })
     facts.push(LintFact(LintKind.Structural(limit.rule, hard), span, take message, level))
 }
 
@@ -79,17 +80,17 @@ fn measure(read bytes: [u8], read tree: Parsed, id: NodeId): Metrics {
 }
 
 fn check_function(read bytes: [u8], read tree: Parsed, id: NodeId, read starts: [usize],
-    mut facts: List<LintFact>): Unit {
+    read policy: LintPolicy, mut facts: List<LintFact>): Unit {
     let span = tree.nodes[id.index as usize].span
     if span.end <= span.begin || span.end as usize > bytes.len() { return }
     let first = line_number(starts, span.begin as usize)
     let lines = line_number(starts, span.end as usize - 1) - first + 1
     let metrics = measure(bytes, tree, id)
     let checks = [
-        (Limit(LintRule.FunctionLength, 50usize, 100usize), lines),
-        (Limit(LintRule.NestingDepth, 4usize, 5usize), metrics.nesting),
-        (Limit(LintRule.ParameterCount, 6usize, 8usize), metrics.parameters),
-        (Limit(LintRule.CyclomaticComplexity, 15usize, 25usize), metrics.complexity)
+        (policy.limit(LintRule.FunctionLength, 50usize), lines),
+        (policy.limit(LintRule.NestingDepth, 4usize), metrics.nesting),
+        (policy.limit(LintRule.ParameterCount, 6usize), metrics.parameters),
+        (policy.limit(LintRule.CyclomaticComplexity, 15usize), metrics.complexity)
     ]
     for (limit, value) in checks {
         if value <= limit.warn { continue }
@@ -99,15 +100,21 @@ fn check_function(read bytes: [u8], read tree: Parsed, id: NodeId, read starts: 
 }
 
 pub fn lint_structure(read bytes: [u8], read tree: Parsed, mut facts: List<LintFact>): Unit {
+    let policy = default_lint_policy()
+    lint_structure_with_policy(bytes, tree, policy, mut facts)
+}
+
+pub fn lint_structure_with_policy(read bytes: [u8], read tree: Parsed, read policy: LintPolicy,
+    mut facts: List<LintFact>): Unit {
     let present(root) = tree.root else { return }
     let starts = build_starts(bytes)
     let trailing = starts[starts.len() - 1] == bytes.len()
     let lines = if trailing { starts.len() - 1 } else { starts.len() }
     let source = tree.nodes[root.index as usize].span.source
-    record(Limit(LintRule.FileLength, 500usize, 800usize), lines, Span(source, 0u32, 0u32), none, mut facts)
+    record(policy.limit(LintRule.FileLength, 500usize), lines, Span(source, 0u32, 0u32), none, mut facts)
     for i in 0usize..tree.nodes.len() {
         if callable(tree.nodes[i].kind) {
-            check_function(bytes, tree, NodeId(i as u32), starts.as_slice(), mut facts)
+            check_function(bytes, tree, NodeId(i as u32), starts.as_slice(), policy, mut facts)
         }
     }
 }

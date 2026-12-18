@@ -1,0 +1,6 @@
+# Rule                     Warn above   Deny above
+file-length                warn 500     deny 800
+function-length            warn 50      deny 100
+nesting-depth              warn 4       deny 5
+parameter-count            warn 6       deny 8
+cyclomatic-complexity      warn 15      deny 25
