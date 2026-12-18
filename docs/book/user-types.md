@@ -1,8 +1,10 @@
 # User-defined types
 
-Passing two integers to `admit` makes it easy to swap the number booked and the room capacity. Give the room its own type.
+Passing two integers to `admit` makes it easy to swap the group size and the number of free seats. Give the room its own type.
 
 ```nylon
+import std.io
+
 type Room {
     capacity: i32
     booked: i32
@@ -16,7 +18,9 @@ fn main(): i32 {
     var studio = Room(capacity: 12, booked: 8)
     let before = free(studio)
     studio.booked += 3
-    if before == 4 && free(studio) == 1 { 0 } else { 1 }
+    let after = free(studio)
+    io.print(f"Free seats fell from {before} to {after}.\n")
+    0
 }
 ```
 
@@ -30,7 +34,11 @@ The compiler can reject a Boolean supplied for `booked`. Both `capacity: 8` and 
 
 Notice that `free(studio)` appears twice. The next chapter explains why passing the room to the first call leaves it available for the second.
 
-Reference · [Types, fields, methods and receivers](../reference/records.md)
+## A record or a tuple?
+
+A tuple like `(12, 8)` is easy to construct and easy to misread. At a call site, `room.0 - room.1` asks readers to remember the order. Named fields let the same expression explain itself.
+
+There’s a trade-off even with a named type. `Room(12, 8)` uses declaration order, so it’s still possible to reverse the arguments. At boundaries where the numbers come from different sources, prefer `Room(capacity: limit, booked: sold)`. Use the shorter form when the roles are already clear.
 
 ---
 

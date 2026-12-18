@@ -3,6 +3,8 @@
 A server counts requests in batches. While a batch is open, you can read the count and keep adding requests. Closing the batch gives you the final count. A second attempt to close the same batch should be a compile error.
 
 ```nylon
+import std.io
+
 type Counter {
     value: i32
 }
@@ -21,15 +23,12 @@ fn finish(take counter: Counter): i32 {
 
 fn main(): i32 {
     var counter = Counter(41)
-    let _ = counter
     increment(mut counter)
     let observed = inspect(counter)
     let result = finish(take counter)
-    if observed == 42 && result == 42 {
-        0
-    } else {
-        1
-    }
+    io.print(f"Latest count: {observed}\n")
+    io.print(f"Closed batch: {result} requests\n")
+    0
 }
 ```
 
@@ -43,13 +42,13 @@ fn main(): i32 {
 
 ## When does the count change?
 
-`var` lets the caller change the counter. Passing `mut counter` gives `increment` exclusive access for the duration of the call. The function adds one to the caller’s count, bringing it to 42. Both reads happen after the increment, so the program exits with status 0.
+`var` lets the caller change the counter. Passing `mut counter` gives `increment` exclusive access for the duration of the call. The function adds one to the caller’s count, bringing it to 42. Both lines report 42 requests.
 
-Move `let observed = inspect(counter)` just above `increment(mut counter)`. Now `observed` holds 41 and `result` holds 42. The program exits with status 1. Change the first comparison to `observed == 41` and it exits with status 0 again.
+Move `let observed = inspect(counter)` above `increment(mut counter)`. The first line now reports 41. The final count is still 42. Try moving the inspection below `finish` instead. Why can the program print `result` there but no longer call `inspect(counter)`?
 
 ## Moving a value into a binding
 
-In `main`, the wildcard in `let _ = counter` discards the expression without moving the counter. Replacing the wildcard with a name changes the ownership of the value.
+You can transfer ownership without calling a function. Save this short example separately and run `nylon check` on it. The last expression deliberately reads from the old owner.
 
 ```nylon,compile_fail
 type Counter {
@@ -67,10 +66,25 @@ The ownership check fails at `first.value`. The previous line moved the counter 
 
 If you need to keep using `first`, copy just the count with `let second = first.value`. The new binding holds an `i32`, and `first` still owns the counter.
 
-[Complete batch program](../../tests/conformance/core/ownership.ny) · [Rejected program](../../tests/conformance/core/reject-use-after-move.ny)
+[Rejected program](../../tests/conformance/core/reject-use-after-move.ny)
 
-Reference · [Moves, copies and parameter modes](../reference/ownership.md)
+## Who owns each value in the original program?
+
+```text
+main owns Counter(41)
+  │
+  ├── increment borrows it exclusively, then returns
+  │   main owns Counter(42)
+  ├── inspect borrows it for reading, then returns 42
+  │   main owns Counter(42) and the separate integer 42
+  └── finish takes Counter(42) and returns 42
+      main has two integers and no counter
+```
+
+The two integers have identical bits. Neither grants permission to increment the original counter. Ownership describes responsibility for a value, even when a particular implementation could keep the entire value in one register.
+
+Imagine replacing the integer field with an open file. If two callers both thought they owned the file, both might try to close it. A move transfers the responsibility for cleanup. The old binding no longer has anything to clean up. The [cleanup chapter](cleanup.md) makes that moment visible.
 
 ---
 
-[← User-defined types](user-types.md) · [Contents](README.md) · [Borrowing and mutation →](borrowing.md)
+[← User-defined types](user-types.md) · [Contents](README.md) · [Methods and receivers →](methods.md)

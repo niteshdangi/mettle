@@ -2,6 +2,19 @@
 
 The instructions below build the compiler from a source checkout on Linux x86-64. On Windows, use an x86-64 Ubuntu installation under WSL2. Keep the checkout in the Linux filesystem to avoid slow builds across the Windows mount.
 
+## Do you need to build?
+
+If someone has already set up the compiler on your machine, try `nylon --version`. If the command prints a version, continue to [Your first program](first-program.md). Compiling that program will also check that the compiler can find its runtime and linker.
+
+To build your own copy, start with Git and a shell. If you already have a checkout, use it. Otherwise, with access to the repository, run
+
+```sh
+git clone https://github.com/niteshdangi/mettle.git nylon
+cd nylon
+```
+
+The last argument names the local directory. The compiler command is `nylon` regardless of the directory name.
+
 ## Build from source
 
 Open a terminal at the repository root, where `CMakeLists.txt` and `tools/` live. On Ubuntu, install the build prerequisites.
@@ -35,8 +48,6 @@ The path printed by `command -v` should end in `Release/nylon`. If another copy 
 Leave the compiler alongside its runtime and keep the checkout in place. You can now change to an empty directory for the first program.
 
 [Build instructions and incremental builds](../../README.md#building-the-compiler)
-
-Reference · [Compiler commands and diagnostics](../reference/commands.md)
 
 ---
 

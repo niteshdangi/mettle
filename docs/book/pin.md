@@ -1,25 +1,44 @@
 # Pinning values
 
-Some values depend on their address. Imagine a suspended operation that stores a pointer into its own buffer. Moving the operation could leave the pointer aimed at the old location. A pinned view restricts what a caller can do with the value.
+A packet decoder reads part of a message, pauses for more bytes and then resumes. What should it remember about its position?
+
+Picture a decoder partway through a packet. It has stored a pointer to the third byte of its own inline buffer. The addresses below are illustrative.
+
+```text
+before move    buffer at 1000    cursor holds 1002
+after move     buffer at 2000    cursor holds 1002
+```
+
+Copying the fields to the new location preserved the bits of the pointer. The next read could access dead storage. The decoder must establish address stability before creating that pointer and maintain it through cleanup.
+
+If you control the decoder, store the offset `2` instead. On every read, check the offset against the current length and index the current buffer. The offset survives a move and the decoder has one fewer safety condition to maintain.
+
+## When ordinary mutation is safe
+
+A decoder that stores only an offset can move without invalidating that offset. Here’s a helper that lets a caller update a pinned offset when its type permits ordinary mutable access.
 
 ```nylon
+import std.io
+
 fn access<T: Unpin>(mut value: pinned mut T): mut T from value {
     value.get_mut()
 }
-fn main() {
-    var value = 41
+
+fn main(): i32 {
+    var offset = 2usize
     {
-        var handle = core.pin.Pin.new(mut value)
+        var handle = core.pin.Pin.new(mut offset)
         let view = access(handle)
-        *view += 1
+        *view += 3usize
     }
-    if value == 42 { 0 } else { 1 }
+    io.print(f"Resume at byte {offset}\n")
+    0
 }
 ```
 
-[Source](../../tests/source/run/machine/machine-generic-unpin-bound-and-safe-pin-construction.ny)
+The decoder has consumed three more bytes. `Pin.new` borrows the offset in place. `get_mut` returns a view of that same integer. After the inner block, the program prints `Resume at byte 5`.
 
-Start with the inner block. `Pin.new(mut value)` creates a handle to an integer. `access` obtains a mutable view, and `*view += 1` updates the original integer. When the block ends, the caller can inspect `value` again.
+Pinning the offset alone would give no guarantee about a separate buffer. If a decoder stores a pointer into itself, the promise must cover the decoder and the field containing the bytes for as long as that pointer can be used.
 
 ## Why require Unpin?
 
@@ -29,8 +48,6 @@ The `T: Unpin` bound tells the compiler that `access` can safely recover ordinar
 
 When writing a future, keep the pinned receiver intact unless the operation you need has a sound way to expose the relevant field. The [pin library](../../library/core/pin.ny) distinguishes checked access from operations whose safety depends on the caller.
 
-Reference · [Pinning and address stability](../reference/pin.md)
-
 ---
 
-[← Resource cleanup](cleanup.md) · [Contents](README.md) · [Unsafe code and raw pointers →](unsafe.md)
+[← Unsafe code and raw pointers](unsafe.md) · [Contents](README.md) · [Calling foreign functions →](ffi.md)

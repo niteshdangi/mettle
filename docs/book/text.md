@@ -3,6 +3,8 @@
 A room label might start as a literal, then grow as you add a building name. Borrow text for inspection and use an owned string to assemble the label.
 
 ```nylon
+import std.io
+
 import alloc.string
 import core.text.Text
 
@@ -15,7 +17,9 @@ fn main(): i32 {
     let before = byte_count(label.as_text())
     label.push_str(" B")
     let after = byte_count(label.as_text())
-    if before == 5usize && after == 7usize { 0 } else { 1 }
+    let name = label.as_text()
+    io.print(f"{name} grew from {before} to {after} bytes.\n")
+    0
 }
 ```
 
@@ -29,8 +33,23 @@ Use byte lengths to size a file or network message. A display limit needs a diff
 
 [Owned string operations](../../library/alloc/string.ny)
 
-Reference · [Types, conversions and inference](../reference/types.md)
+## Read a line without losing the original
+
+A booking clerk pastes a room name with a space on either side. The input also contains a line ending. Add this code inside `main` before the final zero.
+
+```nylon
+    let raw = string.from_text("  Café B \r\n")
+    let cleaned = raw.as_text().trim()
+    io.print(f"[{cleaned}]\n")
+    let original = raw.as_text().len()
+    let trimmed = cleaned.len()
+    io.print(f"{original} bytes received, {trimmed} kept\n")
+```
+
+The brackets make the boundaries visible. Expect `[Café B]` and lengths of 12 and 7. The two leading spaces, the trailing space and both bytes of the line ending account for the difference. `trim` leaves the space between the words alone.
+
+`cleaned` is a view into `raw`. To save the name after discarding the original line, use `string.from_text(cleaned)` while the line is still alive. To compare the name once and move on, keep just the view. The [number game](guess.md) takes that second approach for every answer.
 
 ---
 
-[← Handling errors with outcomes](outcomes.md) · [Contents](README.md) · [Arrays, slices and collections →](collections.md)
+[← Handling errors with outcomes](outcomes.md) · [Contents](README.md) · [Project · Guess a number →](guess.md)

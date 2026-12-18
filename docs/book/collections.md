@@ -3,6 +3,8 @@
 An array works well for a known set of requests. A slice lets a function process several different lengths. A list can grow as requests arrive.
 
 ```nylon
+import std.io
+
 import alloc.vec.List
 
 fn total(read groups: [i32]): i32 {
@@ -20,7 +22,10 @@ fn main(): i32 {
     var evening = List<i32>()
     evening.push(4)
     evening.push(2)
-    if total(morning) == total(evening.as_slice()) { 0 } else { 1 }
+    let early = total(morning)
+    let late = total(evening.as_slice())
+    io.print(f"Morning: {early}, evening: {late}\n")
+    0
 }
 ```
 
@@ -34,8 +39,25 @@ A push may require a larger allocation. Finish using any slice into the old stor
 
 [Slice length example](../../tests/source/run/arrays/slice-length-uses-view-metadata.ny) · [List implementation](../../library/alloc/vec.ny)
 
-Reference · [Iteration and ranges](../reference/iterators.md)
+## Why a slice has a length of its own
+
+Replace the calculation of `late` with these lines.
+
+```nylon
+    let previous = total(evening.as_slice())
+    evening.push(3)
+    let late = total(evening.as_slice())
+    io.print(f"Before the last request: {previous}\n")
+```
+
+The first slice describes two initialized entries. The next describes three. Even if the allocation had space for the third entry all along, the earlier slice described only two. Spare capacity belongs to the list’s storage manager. A reader can only visit initialized elements.
+
+## When a total loses information
+
+Compare `[3, 2, 1]` with `[2, 3, 1]`. Both total six. With four seats and whole groups, the first order admits four people and the second admits three. The same sum produces different answers because each decision changes the starting point for the next one.
+
+Try writing `fn seats_left(read groups: [i32]): i32` using the [admission rule](functions.md). Start with four seats. The two arrays should leave zero and one respectively. The [booking desk](desk.md) keeps the original order and explains each decision in its output.
 
 ---
 
-[← Strings and text](text.md) · [Contents](README.md) · [Generic functions and types →](generics.md)
+[← Owning a heap allocation](heap.md) · [Contents](README.md) · [Iterators and ranges →](iteration.md)
