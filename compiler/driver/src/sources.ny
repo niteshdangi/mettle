@@ -274,7 +274,7 @@ fn script_error(read scripts: List<HostTool>, owner: usize, read message: Text):
     for tool in scripts.as_slice() {
         if tool.package == owner { tool_error(tool, false, message); return }
     }
-    io.eprint(f"nylon: error[build]: {message} [N0461]\n")
+    io.eprint(f"nylon: error[build]: {message} [N3180]\n")
 }
 
 fn run_scripts(read graph: PackageGraph, read plan: HostPlan, read library_dir: path.Path,

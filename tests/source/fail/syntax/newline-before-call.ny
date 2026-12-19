@@ -1,4 +1,4 @@
-// expect-error: type 3:1 entry function
+// expect-error: type 3:16 expected i32, found Unit
 fn f() { 1 }
-fn main() { f
+fn main(): i32 { f
 () }

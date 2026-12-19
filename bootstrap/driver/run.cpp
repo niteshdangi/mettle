@@ -1,3 +1,4 @@
+#include "diagnostics/codes.h"
 #include "backend/llvm/numeric.h"
 #include "driver/build_script.h"
 #include "driver/cache.h"
@@ -636,7 +637,7 @@ int clean(const Options &options) {
     std::string problem;
     auto removed = store->clear(options.dryRun, problem);
     if (!removed) {
-      std::cerr << "nylon: error[io]: " << problem << " [N0468]\n";
+      std::cerr << "nylon: error[io]: " << problem << " [N3148]\n";
       return 1;
     }
     std::cout << "nylon: cache " << store->root().generic_string() << ": "
@@ -669,7 +670,7 @@ int clean(const Options &options) {
       return error ? 1 : 0;
     PackageWorkCopies workCopies;
     if (!options.dryRun && !workCopies.lock(directory, problem)) {
-      std::cerr << "nylon: error[io]: " << problem << " [N0468]\n";
+      std::cerr << "nylon: error[io]: " << problem << " [N3160]\n";
       return 1;
     }
     if (fs::exists(generated, error)) {
@@ -689,7 +690,7 @@ int clean(const Options &options) {
       if (!options.dryRun)
         fs::remove_all(generated, error);
       if (error) {
-        std::cerr << "nylon: error[io]: " << error.message() << " [N0468]\n";
+        std::cerr << "nylon: error[io]: " << error.message() << " [N3169]\n";
         return 1;
       }
     }
@@ -934,7 +935,8 @@ packages::Request packageRequest(const Options &options) {
 
 int run(const Options &requested) try {
   if (!requested.sanitizerError.empty()) {
-    std::cerr << "nylon: error[option]: " << requested.sanitizerError << " [N0476]\n";
+    std::cerr << "nylon: error[option]: " << requested.sanitizerError
+              << " [" << catalogCode("option", requested.sanitizerError) << "]\n";
     return 2;
   }
   if (!requested.sanitizers.empty() && requested.command != "build" &&
@@ -972,7 +974,7 @@ int run(const Options &requested) try {
     return execute(requested);
   return build(requested, nullptr);
 } catch (const metadata::InvalidMetadata &error) {
-  std::cerr << "nylon: error[metadata]: " << error.what() << " [N3013]\n";
+  std::cerr << "nylon: error[metadata]: " << error.what() << " [N3151]\n";
   return 1;
 }
 
@@ -1003,7 +1005,7 @@ int build(const Options &requested,
     }
     fs::create_directories(dir, error);
     if (error) {
-      std::cerr << "nylon: error[io]: " << error.message() << " [N0468]\n";
+      std::cerr << "nylon: error[io]: " << error.message() << " [N3149]\n";
       return 1;
     }
     options.output = (dir / name).string();

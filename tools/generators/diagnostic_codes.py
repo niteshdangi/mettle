@@ -76,6 +76,10 @@ std::string_view catalogExplanation(std::string_view code);
 # Wording variants use the same identifier, including concrete type and name
 # substitutions that are present in only one compiler.
 ALIASES = {
+    "generic specialization nesting limit exceeded while instantiating '*'":
+        "generic specialization nesting limit exceeded",
+    "generic specialization type grows beyond the compiler size limit while instantiating '*'":
+        "generic specialization type grows beyond the compiler size limit",
     "integer overflow in constant expression (*)": "integer overflow in constant expression",
     "unsatisfied interface obligation: no implementation of '*": "unsatisfied interface obligation: type does not implement this interface",
     "expected i32, found bool": "expected *, found *",

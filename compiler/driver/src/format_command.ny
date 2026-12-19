@@ -1,3 +1,4 @@
+import super.diagnostic_codes
 import std.{ env, fs, io, path }
 import std.ffi.os_str_from_text
 import std.io.Writer
@@ -60,7 +61,8 @@ fn format_file(read source: path.Path, check: bool): i32 throws io.Error {
                 FormatError.NotIdempotent => "formatting would not be idempotent",
                 FormatError.InvalidSource(_) => "invalid source"
             }
-            io.eprint(f"nylon: error[format]: {reason} [N0466]\n")
+            let code = diagnostic_codes.lookup("format", reason)
+            io.eprint(f"nylon: error[format]: {reason} [{code}]\n")
             return 1
         }
     }

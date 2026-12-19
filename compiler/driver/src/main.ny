@@ -893,7 +893,7 @@ fn run_clean(read args: env.ArgsOs): i32 throws io.Error {
             success(usage) => usage,
             failure(ClearError.Io(error)) => {
                 let reason = error.message()
-                io.eprint(f"nylon: error[io]: {reason} [N0468]\n")
+                io.eprint(f"nylon: error[io]: {reason} [N3148]\n")
                 return 1
             },
             failure(ClearError.Busy) => {

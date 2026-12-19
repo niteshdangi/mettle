@@ -1,3 +1,4 @@
+#include "diagnostics/codes.h"
 #include "driver/output.h"
 #include "backend/llvm/lower.h"
 #include "backend/llvm/object.h"
@@ -222,7 +223,7 @@ int linkInProcess(llvm::ArrayRef<std::string> arguments) {
 
 int ioFailure(const std::string &action, const std::error_code &error) {
   std::cerr << "nylon: error[io]: " << action << ": " << error.message()
-            << " [N0468]\n";
+            << " [" << catalogCode("io", action) << "]\n";
   return 1;
 }
 
@@ -661,7 +662,8 @@ static int emitOne(const Options &options, const Source &source,
   const bool archive = options.emit == "static";
   if (nativeLink || (archive && !options.freestanding))
     if (auto reason = linkUnavailable(options, linker, nativeLink)) {
-      std::cerr << "nylon: error[link]: " << *reason << " [N0471]\n";
+      std::cerr << "nylon: error[link]: " << *reason << " ["
+                << catalogCode("link", *reason) << "]\n";
       return 1;
     }
   Temporary output;
@@ -732,7 +734,7 @@ static int emitOne(const Options &options, const Source &source,
     if (auto error = nylon::backend::checkTargetLayout(
             *program.program().types, options.target)) {
       std::cerr << "nylon: error[internal]: "
-                << llvm::toString(std::move(error)) << " [N0467]\n";
+                << llvm::toString(std::move(error)) << " [N3187]\n";
       return 1;
     }
     // The comp_dir is the root source's directory, never a temporary path.
@@ -788,7 +790,7 @@ static int emitOne(const Options &options, const Source &source,
               printed, options.sanitizers.contains("address"),
               options.sanitizers.contains("thread"))) {
         std::cerr << "nylon: error[backend]: "
-                  << llvm::toString(std::move(error)) << " [N0460]\n";
+                  << llvm::toString(std::move(error)) << " [N3147]\n";
         return 1;
       }
       llvm::raw_fd_ostream out(output.path, fileError);
@@ -921,7 +923,7 @@ static int emitOne(const Options &options, const Source &source,
           }
           if (!found) {
             std::cerr << "nylon: error[cache]: "
-                      << llvm::toString(found.takeError()) << " [N3012]\n";
+                      << llvm::toString(found.takeError()) << " [N3159]\n";
             return 1;
           }
           if (*found == packages::Store::Lookup::Hit) {
@@ -1063,7 +1065,7 @@ static int emitOne(const Options &options, const Source &source,
       if (options.explain)
         std::cerr << rootLog.str();
       if (!rootError.empty()) {
-        std::cerr << "nylon: error[backend]: " << rootError << " [N0460]\n";
+        std::cerr << "nylon: error[backend]: " << rootError << " [N3184]\n";
         return 1;
       }
       if (backend.failed) {
@@ -1087,7 +1089,7 @@ static int emitOne(const Options &options, const Source &source,
         auto object = llvm::NewArchiveMember::getFile(objectPath, true);
         if (!object) {
           std::cerr << "nylon: error[io]: "
-                    << llvm::toString(object.takeError()) << " [N0468]\n";
+                    << llvm::toString(object.takeError()) << " [N3158]\n";
           return 1;
         }
         object->MemberName = "main.o";
@@ -1103,7 +1105,7 @@ static int emitOne(const Options &options, const Source &source,
               llvm::object::Archive::create(runtimeBuffer->getMemBufferRef());
           if (!runtime) {
             std::cerr << "nylon: error[link]: "
-                      << llvm::toString(runtime.takeError()) << " [N0471]\n";
+                      << llvm::toString(runtime.takeError()) << " [N3163]\n";
             return 1;
           }
           runtimeArchive = std::move(*runtime);
@@ -1113,14 +1115,14 @@ static int emitOne(const Options &options, const Source &source,
             if (!member) {
               llvm::consumeError(std::move(error));
               std::cerr << "nylon: error[link]: "
-                        << llvm::toString(member.takeError()) << " [N0471]\n";
+                        << llvm::toString(member.takeError()) << " [N3168]\n";
               return 1;
             }
             members.push_back(std::move(*member));
           }
           if (error) {
             std::cerr << "nylon: error[link]: "
-                      << llvm::toString(std::move(error)) << " [N0471]\n";
+                      << llvm::toString(std::move(error)) << " [N3152]\n";
             return 1;
           }
         }
@@ -1129,7 +1131,7 @@ static int emitOne(const Options &options, const Source &source,
                 llvm::object::Archive::getDefaultKindForTriple(target), true,
                 false)) {
           std::cerr << "nylon: error[link]: "
-                    << llvm::toString(std::move(error)) << " [N0471]\n";
+                    << llvm::toString(std::move(error)) << " [N3175]\n";
           return 1;
         }
       } else if (nativeLink) {
@@ -1150,7 +1152,7 @@ static int emitOne(const Options &options, const Source &source,
             auto retained = retainedArchive(path);
             if (!retained) {
               std::cerr << "nylon: error[link]: "
-                        << llvm::toString(retained.takeError()) << " [N0471]\n";
+                        << llvm::toString(retained.takeError()) << " [N3171]\n";
               return false;
             }
             whole = *retained;

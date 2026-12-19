@@ -1,3 +1,4 @@
+import super.diagnostic_codes
 import std.{ env, fs, io, path, process, sys }
 import std.ffi.{ OsStr, os_str_from_text }
 import std.io.Writer
@@ -79,7 +80,8 @@ fn report_emit_error(read loaded: PackageSources, error: EmitError): Unit throws
             }
         }
     }
-    io.eprint(f"nylon: error[backend]: {message} [N0460]\n")
+    let code = diagnostic_codes.lookup("backend", message)
+    io.eprint(f"nylon: error[backend]: {message} [{code}]\n")
 }
 
 pub parent fn runtime_archive(target: Target = hosted_target()): path.PathBuf throws io.Error {

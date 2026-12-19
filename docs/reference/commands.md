@@ -147,9 +147,14 @@ When changing the wording of an existing diagnostic, keep its number and update 
 python3 tools/generators/diagnostic_codes.py
 python3 tools/generators/diagnostic_codes.py --check
 python3 tools/check_diagnostic_codes.py --compiler nylon
+python3 tools/check_catalog_parity.py --compiler nylon --cxx clang++
 ```
 
-The first check detects new literal diagnostics and stale generated files. The second runs `nylon check` on failure fixtures and reports missing, unregistered and category-only codes. It also accepts individual source paths. Build-only failures still need the source test harness.
+The generator checks literal diagnostics and generated files. It rejects category codes hardcoded in the drivers. For an error that contains text supplied by the operating system, choose the code for the failing operation in [driver_diagnostics.py](../../tools/generators/driver_diagnostics.py). Preserve the system message for context.
+
+The fixture audit runs each declared profile and selects the target for architecture-specific cases. If a failure fixture passes `check`, the audit tries `build` in a temporary directory to catch executable-only errors. An unexpected success, missing code, unknown code or category fallback fails the audit. For individual paths it uses only `check`. The source test harness separately verifies which error occurred and where.
+
+The parity check compiles the C++ and Nylon catalog implementations in isolation. It compares every explanation, exact message and a concrete example for each template against the registry. It also exercises native typed reasons. This checks the catalog independently of the full compiler build.
 
 ## In the book
 

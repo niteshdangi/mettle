@@ -482,7 +482,7 @@ fn execute_serve_request(read request: ServeRequest, read executable: path.Path,
         },
         failure(error) => {
             let reason = error.message()
-            let msg = format(f"nylon: error[internal]: {reason} [N0467]\n")
+            let msg = format(f"nylon: error[internal]: {reason} [N3157]\n")
             (1, List<u8>(), msg.as_bytes().to_vec(), 0usize, 0usize, 0usize)
         }
     }

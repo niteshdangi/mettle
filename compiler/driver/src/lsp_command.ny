@@ -343,11 +343,11 @@ fn lsp_document_diagnostics(read canonical_path: path.Path, read bytes: [u8], re
                 break
             },
             failure(CompileError.Lower(LoweringError.BorrowGap(gap))) => {
-                push_loaded_lsp_issue(mut diagnostics, mut extra, loaded, bytes, gap.span, "feature", "native borrow checking does not support this construct yet")
+                push_loaded_lsp_issue(mut diagnostics, mut extra, loaded, bytes, gap.span, "feature", "borrow checker cannot translate this construct yet")
                 break
             },
             failure(CompileError.Lower(_)) => {
-                push_lsp_issue(mut diagnostics, bytes, Span(0u32, 0u32, 0u32), "internal", "native lowering verification failed")
+                push_lsp_issue(mut diagnostics, bytes, Span(0u32, 0u32, 0u32), "internal", "internal compiler error: invalid IR")
                 break
             },
             success(_) => { break }

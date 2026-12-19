@@ -813,7 +813,7 @@ N0812	io	cannot create output beside*
 N0813	build	cannot create source change monitor
 N0814	io	cannot create*
 N0815	io	cannot determine program exit status
-N0816	type	cannot emit invalid verified IR as hosted LLVM IR
+N0816	backend	cannot emit invalid verified IR as hosted LLVM IR
 N0817	build	cannot enter *
 N0818	type	cannot establish the declared quantified callable bound
 N0819	macro	cannot export an invalid macro source
@@ -870,7 +870,7 @@ N0869	name	cannot reexport private or restricted item
 N0870	name	cannot reexport private or restricted item '*
 N0871	io	cannot replace*
 N0872	backend	cannot resolve LLVM verifier 'llvm-as': *
-N0873	type	cannot resolve caller location in the original source
+N0873	backend	cannot resolve caller location in the original source
 N0874	feature	cannot resolve generic function result type
 N0875	feature	cannot resolve generic optional result type
 N0876	package	cannot resolve git dependency '*
@@ -888,7 +888,7 @@ N0887	backend	cannot verify or publish build output: LLVM verifier 'llvm-as' not
 N0888	build	cannot watch source directory
 N0889	build	cannot watch source file
 N0890	package	cannot write
-N0891	build	cannot write *
+N0891	io	cannot write *
 N0892	ownership	cannot write through a read parameter
 N0893	ownership	cannot write through a read slice
 N0894	io	cannot write*
@@ -911,7 +911,7 @@ N0910	macro	cfg_select! has no matching arm and no fallback
 N0911	lex	character is not permitted at the start of an identifier
 N0912	lex	character literal must contain exactly one scalar
 N0913	build	checked *
-N0914	type	checked arithmetic overflow in verified IR
+N0914	backend	checked arithmetic overflow in verified IR
 N0915	type	checked associated constant does not match its initializer
 N0916	type	checked constant contains an invalid enum variant
 N0917	type	checked constant contains an unresolved external name
@@ -2913,7 +2913,7 @@ N2912	type	unsizing cannot upgrade read access to mutable access
 N2913	assembly	unsupported AArch64 assembly register class
 N2914	type	unsupported IR archive format or version
 N2915	feature	unsupported architecture operation in the initial target inventory
-N2916	type	unsupported arithmetic in verified IR
+N2916	backend	unsupported arithmetic in verified IR
 N2917	assembly	unsupported assembly clobber ABI
 N2918	assembly	unsupported assembly option
 N2919	assembly	unsupported assembly register: required feature 'avx'
@@ -3144,3 +3144,83 @@ N3143	ownership	view effect analysis limit exceeded
 N3144	ownership	view effect projection limit exceeded
 N3145	ownership	view origin limit exceeded
 N3146	ownership	view projection limit exceeded
+N3147	backend	LLVM sanitizer instrumentation failed
+N3148	io	cannot clear compiler cache
+N3149	io	cannot create build output directory
+N3150	io	cannot create link directory beside *
+N3151	metadata	cannot decode compiled package metadata
+N3152	link	cannot enumerate runtime archive
+N3153	link	cannot find selected C++ linker
+N3154	io	cannot inspect debug bundle
+N3155	io	cannot inspect output
+N3156	io	cannot inspect staged debug bundle
+N3157	resident	cannot launch requested compiler command
+N3158	io	cannot load archive input object
+N3159	cache	cannot load cached object
+N3160	io	cannot lock package work directory
+N3161	io	cannot move linked output
+N3162	io	cannot open *
+N3163	link	cannot parse runtime archive
+N3164	io	cannot prepare output staging
+N3165	io	cannot preserve existing output
+N3166	io	cannot publish *
+N3167	io	cannot read runtime archive
+N3168	link	cannot read runtime archive member
+N3169	io	cannot remove generated output
+N3170	io	cannot restore *
+N3171	link	cannot retain input archive
+N3172	io	cannot stage object output
+N3173	io	cannot stage requested outputs
+N3174	io	cannot stage reusable object
+N3175	link	cannot write static library
+N3176	format	formatting would change the syntax tree
+N3177	format	formatting would change the token stream
+N3178	format	formatting would not be idempotent
+N3179	format	invalid source
+N3180	build	module '*' collides with another root module
+N3181	resident	resident compiler request failed
+N3182	resident	resident compiler shutdown failed
+N3183	resident	resident compiler startup failed
+N3184	backend	root module code generation failed
+N3185	link	runtime is built for *; use --emit object and link with a target runtime
+N3186	link	runtime library * is missing
+N3187	backend	target layout disagrees with LLVM
+N3188	lint	'var *' is never reassigned or mutably viewed; declare it with 'let'
+N3189	lint	@lint
+N3190	lint	binding '*' is never used; prefix it with '_' or discard the value with 'let _ ='
+N3191	ownership	borrow analysis limit exceeded
+N3192	feature	borrow lowering does not support this construct
+N3193	feature	checked function has no borrow lowering body
+N3194	lint	glob import of '*.*' is never used
+N3195	lint	import '*' is never used
+N3196	feature	native lowering cannot borrow an owned place of this type
+N3197	feature	native lowering cannot find the awaited field of this coroutine
+N3198	feature	native lowering cannot form a place for this union field
+N3199	feature	native lowering cannot initialize a result field from a read place
+N3200	feature	native lowering cannot project an owned field out of a product with a destructor
+N3201	feature	native lowering cannot restore this owned value from a coroutine carry
+N3202	feature	native lowering cannot store this parameter or carry type in a coroutine
+N3203	feature	native lowering cannot unsize a product whose non-first field owns a value
+N3204	feature	native lowering could not find the Ordering enum needed for this comparison
+N3205	feature	native lowering could not resolve the product type needed here
+N3206	feature	native lowering does not support a loop exit path that falls through
+N3207	feature	native lowering does not support a union without fields
+N3208	feature	native lowering does not support array elements without a copy payload
+N3209	feature	native lowering does not support comparing operands of this type
+N3210	feature	native lowering does not support hashing a list of this element type
+N3211	feature	native lowering does not support hashing a value of this type
+N3212	feature	native lowering does not support hashing a zero-width integer
+N3213	feature	native lowering does not support hashing into a writer of this scalar type
+N3214	feature	native lowering does not support this expression form
+N3215	feature	native lowering does not support this operation on a product with a destructor
+N3216	feature	native lowering does not support this operator spelling
+N3217	feature	native lowering does not support this text iterator receiver
+N3218	feature	native lowering does not support unsizing this pointee
+N3219	feature	native lowering expects a two-word product for this view conversion
+N3220	feature	native lowering found a field index outside the product
+N3221	feature	native lowering found no projection step for this storage place
+N3222	feature	native lowering has no zero value for this type
+N3223	feature	native lowering needs a layout that this type does not have
+N3224	feature	native lowering only supports a name or wildcard inside an optional pattern
+N3225	lint	this argument is implicitly borrowed exclusively
+N3226	lint	this argument is implicitly consumed

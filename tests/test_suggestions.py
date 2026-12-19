@@ -63,6 +63,26 @@ class Suggestions(unittest.TestCase):
         chapter.write_text(chapter.read_text().replace("N1432", "N1978"))
         self.assertIn("expected diagnostic N1978", self.invoke(*command, status=1))
 
+    def test_driver_operation_codes(self):
+        self.source.write_text("fn main() {}\n")
+        for flag, code in [("imaginary", "N2821"), ("address,address", "N1315")]:
+            with self.subTest(flag=flag):
+                message = self.invoke(NYLON, "build", self.source, "--sanitize", flag, status=2)
+                self.assertIn(f"[{code}]", message)
+        for name in ("unused", "another_name"):
+            self.source.write_text("fn main() { let " + name + " = 1 }\n")
+            error = self.invoke(NYLON, "lint", self.source, "--deny", "unused-binding", status=1)
+            self.assertIn("error[unused-binding]", error)
+            self.assertIn("[N3190]", error)
+
+    def test_audit_rejects_silent_success(self):
+        audit = [sys.executable, ROOT / "tools/check_diagnostic_codes.py", "--compiler", NYLON]
+        self.source.write_text("fn main() {}\n")
+        bad = self.work / "bad.ny"
+        bad.write_text("fn main(): i32 { true }\n")
+        self.assertIn("1 diagnostics checked", self.invoke(*audit, bad))
+        self.assertIn("expected a diagnosed failure", self.invoke(*audit, self.source, bad, status=1))
+
     def test_diagnostic_identity(self):
         for fn, code in [
             ("fn main() { loop { break label missing 42 } }", "N0012"),
