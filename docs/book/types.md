@@ -26,7 +26,7 @@ A suffix fixes the type of a literal. For example, `255u8` is the largest unsign
 
 For a fraction, write a floating-point literal such as `0.5f64`. To compute occupancy as a fraction, convert before dividing.
 
-```nylon
+```nylon,snippet
     let occupancy = (booked as f64) / (capacity as f64)
 ```
 
@@ -45,7 +45,7 @@ For a signed integer, one bit’s worth of the range goes to negative numbers. A
 
 Consider a device that sends a count as one byte. Widen it *before* adding the next reading. This function can return 510.
 
-```nylon
+```nylon,snippet
 fn combine(a: u8, b: u8): u16 {
     (a as u16) + (b as u16)
 }

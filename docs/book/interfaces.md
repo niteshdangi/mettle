@@ -32,7 +32,7 @@ The bound `T: Priced` lets the compiler check the call to `cents` inside `print_
 
 ## Combining requirements
 
-```nylon
+```nylon,snippet
 interface Stocked: Priced {
     fn available(): i32;
 }

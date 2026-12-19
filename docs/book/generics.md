@@ -56,7 +56,7 @@ A courier needs the whole `Delivery` and has no further use for the receipt. Sho
 
 Start with the last expression. To return `receipt.detail` by value for any `T`, the function must be allowed to move the field. Give it the receipt. Add this function above `main`.
 
-```nylon
+```nylon,snippet
 fn unpack<T>(take receipt: Receipt<T>): T {
     receipt.detail
 }
@@ -64,7 +64,7 @@ fn unpack<T>(take receipt: Receipt<T>): T {
 
 Replace `let room = parcel.detail.room` with these lines.
 
-```nylon
+```nylon,snippet
     let delivery = unpack(take parcel)
     let room = delivery.room
 ```

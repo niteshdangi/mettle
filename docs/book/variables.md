@@ -48,7 +48,7 @@ The compiler rejects `booked += 3`. The declaration already gave `booked` a valu
 
 You could also keep `booked` fixed and name the new total separately. Replace the lines from `var booked` through `let after` with these four lines.
 
-```nylon
+```nylon,snippet
     let booked = 8
     let before = capacity - booked
     let new_total = booked + 3
@@ -91,7 +91,7 @@ Remove the `else` branch and run `nylon check seats.ny` again. If the group is t
 
 When both branches simply choose a value, you can use `if` directly in the declaration. Replace everything from `let accepted: i32` through the end of the `else` block with one line.
 
-```nylon
+```nylon,snippet
     let accepted = if group > 0 && group <= capacity - booked { group } else { 0 }
 ```
 
@@ -101,7 +101,7 @@ Try a group of four. The room should fill exactly. Change `<=` to `<` and the pr
 
 A pair of braces introduces a block. In this alternative to the last calculation, the block itself supplies the value of `accepted`.
 
-```nylon
+```nylon,snippet
     let accepted = {
         let available = capacity - booked
         if group > 0 && group <= available { group } else { 0 }

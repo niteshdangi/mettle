@@ -283,7 +283,7 @@ internal fn report_lowering_error(read sources: List<SourceModule>, error: Lower
             if let present(span) = at { print_issue(sources, "cached borrow summaries no longer match the program", 0u32, span) }
             else { print_issue(sources, "cached borrow summaries no longer match the program", 0u32, Span.no_source()) }
         },
-        LoweringError.DelayedBinding(span, _) => report_lowering_issue(sources, "invalid delayed initialization", 0u32, span),
+        LoweringError.DelayedBinding(span, _, _) => report_lowering_issue(sources, "invalid delayed initialization", 0u32, span),
         LoweringError.Uninitialized(span) => report_lowering_issue(sources, "uninitialized value", 0u32, span)
     }
 }

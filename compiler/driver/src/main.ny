@@ -390,7 +390,7 @@ fn write_module_error(mut out: List<u8>, read loaded: PackageSources, index: usi
             if origins.is_empty(), let present(note) = diagnostic_names.binding_note(source_file(loaded.sources, file), error) {
                 let at = note.0.begin as usize
                 let message = if error.message() == "binding may be uninitialized" {
-                    "the other path may leave this binding uninitialized"
+                    "this path may leave the binding uninitialized"
                 } else { "declared immutable here" }
                 try write_source_issue(mut out, path.source.as_path(), original, line_starts(original), at, "", message)
                 if note.1 {
@@ -494,9 +494,9 @@ fn write_compile_error(mut out: List<u8>, read loaded: PackageSources, error: Co
             let line = format(f"nylon: error[internal]: inconsistent lowering facts at source {source}:{begin}..{end}\n")
             out.extend_from_slice(line.as_text().as_bytes())
         },
-        CompileError.Lower(LoweringError.DelayedBinding(span, repeated)) => {
+        CompileError.Lower(LoweringError.DelayedBinding(span, repeated, path)) => {
             let message = if repeated { "cannot assign immutable binding more than once" } else { "binding may be uninitialized" }
-            try write_module_error(mut out, loaded, span.source as usize, CheckError(CheckPhase.Type, span, message))
+            try write_module_error(mut out, loaded, span.source as usize, CheckError(CheckPhase.Type, span, message).with_path(path))
         },
         CompileError.Lower(LoweringError.Borrow(span, _)) => try write_module_error(mut out, loaded, span.source as usize,
             CheckError(CheckPhase.Ownership, span, "borrow check failed")),

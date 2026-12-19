@@ -120,7 +120,7 @@ extend BorrowGap {
 }
 
 // A remap miss identifies the first affected checked declaration when source is available.
-pub copy enum LoweringError { Inconsistent(Span), Unsupported(Span, UnsupportedReason), Invalid(InvalidIr), Uninitialized(Span), DelayedBinding(Span, bool), Borrow(Span, LoanViolation), BorrowGap(BorrowGap), SummaryRemapMiss(Span?) }
+pub copy enum LoweringError { Inconsistent(Span), Unsupported(Span, UnsupportedReason), Invalid(InvalidIr), Uninitialized(Span), DelayedBinding(Span, bool, Span?), Borrow(Span, LoanViolation), BorrowGap(BorrowGap), SummaryRemapMiss(Span?) }
 
 copy type Value { slot: usize; value_type: DataType; root: usize? }
 

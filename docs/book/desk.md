@@ -10,7 +10,7 @@ A group of five is a valid request even if the room has four seats. The report s
 
 We’ll validate the whole list before printing any decisions. For a workshop, holding one integer per request is a small price for preserving the order.
 
-```nylon
+```nylon,snippet
 import booking
 import alloc.vec.List
 import core.num
@@ -29,7 +29,7 @@ The helper borrows a line and returns an owned integer on success. It treats a b
 
 ## Walk the list once
 
-```nylon
+```nylon,snippet
 fn report(capacity: i32, read requests: [i32]): Unit {
     var free = capacity
     var i = 0usize
@@ -120,7 +120,7 @@ Put `two` in the second line of `requests.txt` and repeat the command. The old `
 
 Append this test to `desk/src/main.ny`. Run `nylon test desk` from `workshop/`. Keep the tests for `admit` in the library.
 
-```nylon
+```nylon,snippet
 @test
 fn submitted_sizes(): Unit {
     match take group_size(" 3\n") {

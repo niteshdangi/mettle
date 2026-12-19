@@ -32,7 +32,7 @@ The `take` on `price` describes how each input enters the closure. It tells you 
 
 In this fragment from the [iterator tests](../../tests/library/core/iter.ny), the counter records how many inputs the transformation has seen.
 
-```nylon
+```nylon,snippet
 let pulls = core.cell.Cell.new(0)
 var lazy = iter.range(0, 100).map(fn(take x: i32): i32 {
     pulls.set(pulls.get() + 1)

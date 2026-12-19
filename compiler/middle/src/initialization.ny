@@ -54,7 +54,7 @@ pub parent fn verify_initialization(read blocks: List<PendingBlock>): Unit throw
             let state = match event {
                 LocalEvent.Read(_, span) => {
                     if let present(previous) = transfers.get((block, slot)) {
-                        if let Initialization.Declared = *previous { throw LoweringError.DelayedBinding(span, false) }
+                        if let Initialization.Declared = *previous { throw LoweringError.DelayedBinding(span, false, none) }
                         if let Initialization.Moved = *previous { throw LoweringError.Uninitialized(span) }
                         continue
                     }
@@ -70,7 +70,7 @@ pub parent fn verify_initialization(read blocks: List<PendingBlock>): Unit throw
                         if let present(previous) = transfers.get((block, id)) {
                             match *previous {
                                 Initialization.Initialized | Initialization.Moved => {
-                                    throw LoweringError.DelayedBinding(span, true)
+                                    throw LoweringError.DelayedBinding(span, true, none)
                                 },
                                 Initialization.Declared => {},
                                 _ => { first_writes.push((block, id, span)) }
@@ -88,17 +88,30 @@ pub parent fn verify_initialization(read blocks: List<PendingBlock>): Unit throw
         }
     }
     var checked = Set<(usize, usize)>()
+    var paths = List<(usize, Span?)>()
     for (block, slot, span) in required_reads.as_slice() {
         if !checked.insert((block, slot)) { continue }
-        visit.push(block)
-        while let present(current) = visit.pop() {
+        paths.push((block, none))
+        while let present((current, path)) = paths.pop() {
+            // Only name a join where another incoming edge initializes this
+            // exact local. Carry the missing edge back to its declaration.
+            var split = false
+            if predecessors[current].len() > 1usize {
+                for incoming in predecessors[current].as_slice() {
+                    if let present(state) = transfers.get((incoming, slot)), let Initialization.Initialized = *state {
+                        split = true
+                        break
+                    }
+                }
+            }
             for previous in predecessors[current].as_slice() {
+                let witness = if split { present(blocks[previous].span) } else { path }
                 if let present(state) = transfers.get((previous, slot)) {
-                    if let Initialization.Declared = *state { throw LoweringError.DelayedBinding(span, false) }
+                    if let Initialization.Declared = *state { throw LoweringError.DelayedBinding(span, false, witness) }
                     if let Initialization.Moved = *state { throw LoweringError.Uninitialized(span) }
                     if let Initialization.Initialized = *state { continue }
                 }
-                if checked.insert((previous, slot)) { visit.push(previous) }
+                if checked.insert((previous, slot)) { paths.push((previous, witness)) }
             }
         }
     }
@@ -112,7 +125,7 @@ pub parent fn verify_initialization(read blocks: List<PendingBlock>): Unit throw
             if !seen.insert(block_index) { continue }
             for previous in predecessors[current].as_slice() {
                 if let present(state) = transfers.get((previous, slot)) {
-                    if let Initialization.Initialized | Initialization.Moved = *state { throw LoweringError.DelayedBinding(span, true) }
+                    if let Initialization.Initialized | Initialization.Moved = *state { throw LoweringError.DelayedBinding(span, true, none) }
                     if let Initialization.Declared = *state { continue }
                 }
                 visit.push(previous)

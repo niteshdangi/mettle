@@ -15,7 +15,7 @@ A private `admit` breaks the first command. Uneven indentation can fail the form
 
 An attribute attaches information to the declaration that follows it. You’ve used `@test` to mark functions for a runner. Try adding this declaration to the library.
 
-```nylon
+```nylon,snippet
 @cfg(false)
 pub fn capacity(): i32 { 12 }
 ```

@@ -33,11 +33,11 @@ fn lowering_error(error: LoweringError): CompileError {
     if let LoweringError.SummaryRemapMiss(_) = error {
         return CompileError.Lower(error)
     }
-    if let LoweringError.DelayedBinding(span, repeated) = error {
+    if let LoweringError.DelayedBinding(span, repeated, path) = error {
         if repeated {
             return CompileError.Check(CheckError(CheckPhase.Type, span, "cannot assign immutable binding more than once"))
         }
-        return CompileError.Check(CheckError(CheckPhase.Type, span, "binding may be uninitialized"))
+        return CompileError.Check(CheckError(CheckPhase.Type, span, "binding may be uninitialized").with_path(path))
     }
     if let LoweringError.Uninitialized(span) = error {
         CompileError.Check(CheckError(CheckPhase.Ownership, span, "binding may have been moved"))
@@ -54,9 +54,9 @@ fn lowering_report(error: LoweringError): ReportedError {
         CompileError.Lower(LoweringError.SummaryRemapMiss(at)) => CheckError(CheckPhase.Feature, at.or(nylon_foundation.Span.no_source()),
             "internal compiler error: cached borrow summaries no longer match the program; clear the query cache and retry"),
         CompileError.Lower(LoweringError.Borrow(span, violation)) => CheckError(CheckPhase.Ownership, span, borrow_message(violation)),
-        CompileError.Lower(LoweringError.DelayedBinding(span, repeated)) => {
+        CompileError.Lower(LoweringError.DelayedBinding(span, repeated, path)) => {
             if repeated { CheckError(CheckPhase.Type, span, "cannot assign immutable binding more than once") }
-            else { CheckError(CheckPhase.Type, span, "binding may be uninitialized") }
+            else { CheckError(CheckPhase.Type, span, "binding may be uninitialized").with_path(path) }
         },
         CompileError.Lower(LoweringError.Uninitialized(span)) => CheckError(CheckPhase.Ownership, span, "binding may have been moved")
     }

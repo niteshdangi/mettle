@@ -29,7 +29,7 @@ Use `==` to compare and `=` to assign. The condition `extra > 0 && extra < per_s
 
 For three print jobs, use an array. Replace the declaration of `tickets` in the program above with these lines.
 
-```nylon
+```nylon,snippet
     let jobs: [i32; 3] = [11, 12, 5]
     let tickets = jobs[0usize]
 ```

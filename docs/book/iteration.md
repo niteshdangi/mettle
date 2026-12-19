@@ -48,7 +48,7 @@ The first two calls return 7 and 8 wrapped in `present`. The third returns `none
 
 A room has a hundred numbered seats. Your customer wants the first seat in the second row, starting at seat 11. Replace the loop in the second program with this one and change the range to `iter.range(1, 101)`.
 
-```nylon
+```nylon,snippet
     loop {
         match take seats.next() {
             present(n) => {

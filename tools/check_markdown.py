@@ -2,6 +2,7 @@
 """Check complete nylon examples in Markdown. See docs/book/README.md."""
 
 import argparse
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 import re
@@ -40,16 +41,25 @@ def examples(document):
             continue
         options = {}
         for tag in tags:
-            key, _, value = tag.partition("=")
-            if key not in {"snippet", "compile_fail", "error", "group", "file", "input", "run"} or key in options:
+            key, equals, value = tag.partition("=")
+            if key in options:
+                raise ValueError(f"{document}:{number}: duplicate tag {key}")
+            if key == "run":
+                if equals and value not in {"true", "false"}:
+                    raise ValueError(f"{document}:{number}: invalid run permission {tag}")
+                value = value or "true"
+            elif key in {"snippet", "compile_fail"}:
+                if equals:
+                    raise ValueError(f"{document}:{number}: invalid flag {tag}")
+            elif key not in {"error", "group", "file", "input"} or not value:
                 raise ValueError(f"{document}:{number}: invalid tag {tag}")
             options[key] = value
         if "snippet" in options:
-            continue
-        if not options and not re.search(r"(?m)^\s*(?:pub\s+)?fn\s+main\s*\(", "".join(code)):
+            if len(options) != 1:
+                raise ValueError(f"{document}:{number}: snippet cannot have other tags")
             continue
         if ("compile_fail" in options) != ("error" in options):
-            raise ValueError(f"{document}:{number}: compile_fail requires error=LINE:MESSAGE")
+            raise ValueError(f"{document}:{number}: compile_fail requires error=LINE:PHASE:MESSAGE")
         filename = options.get("file", "main.ny")
         for path in [filename, options.get("input", filename)]:
             if not path or path.startswith("-") or Path(path).is_absolute() or ".." in Path(path).parts:
@@ -63,22 +73,28 @@ def check(document, blocks, compiler, execute):
     with tempfile.TemporaryDirectory(prefix="nylon-book-") as directory:
         root = Path(directory).resolve()
         locations = {}
-        expectations = []
+        expectations = Counter()
+        permissions = set()
         inputs = set()
         for block in blocks:
             dest = root / block.filename
             dest.parent.mkdir(parents=True, exist_ok=True)
+            if "run" in block.options:
+                permissions.add(block.options["run"])
             if "input" in block.options:
                 inputs.add(block.options["input"])
             if "error" in block.options:
-                offset, _, reason = block.options["error"].partition(":")
-                if not reason or not offset.isdecimal() or not 1 <= int(offset) <= len(block.code):
+                offset, _, diagnostic = block.options["error"].partition(":")
+                phase, _, reason = diagnostic.partition(":")
+                if not phase or not reason or not offset.isdecimal() or not 1 <= int(offset) <= len(block.code):
                     raise ValueError(f"{document}:{block.line}: invalid error location or message")
-                expectations.append((block.line + int(offset), reason))
+                expectations[block.line + int(offset), phase, reason] += 1
             mapping = locations.setdefault(dest, [])
             with dest.open("a") as output:
                 output.writelines(block.code)
             mapping.extend(range(block.line + 1, block.line + len(block.code) + 1))
+        if len(permissions) > 1 or (expectations and "true" in permissions):
+            raise ValueError(f"{document}:{blocks[0].line}: conflicting execution permissions")
         if len(inputs) > 1:
             raise ValueError(f"{document}:{blocks[0].line}: conflicting group inputs")
         target = root / next(iter(inputs), "main.ny")
@@ -86,27 +102,33 @@ def check(document, blocks, compiler, execute):
             raise ValueError(f"{document}:{blocks[0].line}: missing input {target.name}")
         result = subprocess.run([compiler, "check", str(target)], text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
-        errors = []
+        errors = Counter()
 
         def translate(match):
             path, row, column, detail = match.groups()
             mapping = locations.get(root / path, [])
-            if not 1 <= int(row) <= len(mapping):
+            original = mapping[int(row) - 1] if 1 <= int(row) <= len(mapping) else None
+            diagnostic = re.fullmatch(r"error\[([^]]+)\]: (.+)", detail)
+            if diagnostic:
+                errors[original, diagnostic[1], diagnostic[2]] += 1
+            if original is None:
                 return match.group()
-            original = mapping[int(row) - 1]
-            if detail.startswith("error["):
-                errors.append((original, detail))
             return f"{document}:{original}:{column}: {detail}"
 
         report = re.sub(r"(?m)^(.+?):(\d+):(\d+): (.*)$", translate, result.stdout)
         if expectations:
-            if result.returncode == 1 and all(any(row == found and reason in message
-                                                  for found, message in errors)
-                                              for row, reason in expectations):
+            unlocated = re.search(r"(?m)^(?:nylon: )?error\[", result.stdout)
+            if result.returncode == 1 and not unlocated and errors == expectations:
                 return True
-            print(f"{document}:{blocks[0].line}: expected errors {expectations}", file=sys.stderr)
+            for row, phase, reason in expectations:
+                print(f"{document}:{row}: expected error[{phase}]: {reason}", file=sys.stderr)
         elif result.returncode == 0:
-            if execute and any("run" in b.options for b in blocks):
+            # Standalone check also accepts library files. A misspelled
+            # entry must not silently turn a program into a passing library.
+            if target.is_file() and not re.search(r"(?m)^\s*(?:pub\s+)?fn\s+main\s*\(", target.read_text()):
+                print(f"{document}:{blocks[0].line}: missing fn main in {target.name}", file=sys.stderr)
+                return False
+            if execute and "true" in permissions:
                 status = subprocess.run([compiler, "run", str(target)], cwd=root, timeout=300)
                 if status.returncode:
                     print(f"{document}:{blocks[0].line}: exited with {status.returncode}", file=sys.stderr)

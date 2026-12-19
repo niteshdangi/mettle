@@ -242,12 +242,14 @@ pub copy type CheckError {
     pub span: Span
     pub text: read Text from static
     pub reason: CheckReason
+    pub uninitialized_path: Span?
 }
 
 extend CheckError {
     // The default keeps three-argument sites working; their phase supplies a typed fallback.
     // Known message-based decisions are centralized until their producers are converted.
-    pub init(phase: CheckPhase, span: Span, read text: Text from static, reason: CheckReason = CheckReason.Legacy) {
+    pub init(phase: CheckPhase, span: Span, read text: Text from static, reason: CheckReason = CheckReason.Legacy, uninitialized_path: Span? = none) {
+        self.uninitialized_path = uninitialized_path
         self.phase = phase
         self.span = span
         self.reason = if reason.is(CheckReason.Legacy) { error_reporting.legacy_reason(phase, text) } else { reason }
@@ -258,8 +260,12 @@ extend CheckError {
         unsafe { read *core.ptr.from_ref(self.text) }
     }
 
+    pub fn with_path(path: Span?): CheckError {
+        CheckError(self.phase, self.span, self.message(), self.reason, path)
+    }
+
     pub fn at(span: Span): CheckError {
-        CheckError(self.phase, span, self.message(), self.reason)
+        CheckError(self.phase, span, self.message(), self.reason, self.uninitialized_path)
     }
 }
 

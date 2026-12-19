@@ -32,7 +32,7 @@ If a caller only wants the number, returning an `i32` by value avoids this restr
 
 A region parameter gives a name to the lifetime shared by related views. In this declaration, `r` ties the parser’s input to the text it reads.
 
-```nylon
+```nylon,snippet
 import core.text.Text
 
 type Parser<region r> {
@@ -74,7 +74,7 @@ Removing the star would make the block try to return the view itself. Moving a d
 
 A desk has a long-lived room label and a short-lived estimate of the queue length. It wants to return the label only while people are waiting.
 
-```nylon
+```nylon,snippet
 import core.text.Text
 
 fn sign(read room_name: Text, waiting: i32): (read Text from room_name)? {
@@ -94,7 +94,7 @@ The caller still sees `from (first, second)`. The implementation could switch ba
 
 If the operation always selects the first reading, expose that fact in its type. Add this declaration beside `choose`.
 
-```nylon
+```nylon,snippet
 fn first_reading(read first: i32): read i32 from first {
     read first
 }

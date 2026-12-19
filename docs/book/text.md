@@ -36,7 +36,7 @@ Use byte lengths to size a file or network message. A display limit needs a diff
 
 A booking clerk pastes a room name with a space on either side. The input also contains a line ending. Add this code inside `main` before the final zero.
 
-```nylon
+```nylon,snippet
     let raw = string.from_text("  Café B \r\n")
     let cleaned = raw.as_text().trim()
     io.print(f"[{cleaned}]\n")

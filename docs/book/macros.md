@@ -44,13 +44,13 @@ fn main(): i32 {
 
 Write out the expansion before running the program.
 
-```nylon
+```nylon,snippet
     let total = issue(mut last) + issue(mut last)
 ```
 
 The two calls issue tickets 101 and 102. Their sum is 203. Replace the original `let total` line with these two lines.
 
-```nylon
+```nylon,snippet
     let ticket = issue(mut last)
     let total = twice!(ticket)
 ```

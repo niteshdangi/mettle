@@ -32,7 +32,7 @@ The second call sees the seat count left by the first. Its early return leaves t
 
 Suppose you want to reserve every remaining seat. Passing `mut studio` and reading `studio.free` in the same call makes the timing of the read matter. Insert these lines before the final `0` in `main`. They save the remaining count before the next mutable borrow.
 
-```nylon
+```nylon,snippet
     let remaining = studio.free
     if reserve(mut studio, remaining) {
         io.print(f"Reserved: {remaining}\n")
@@ -45,7 +45,7 @@ The snapshot is an independent integer. Even after `studio.free` reaches zero, `
 
 Here’s a small program that the ownership checker should reject. The problem occurs during a single call.
 
-```nylon,compile_fail,error=9:live read loan
+```nylon,compile_fail,error=9:ownership:access or storage conflicts with a live read loan
 type Count {
     value: i32
     fn view(): read i32 from self { read self.value }
@@ -63,7 +63,7 @@ The result of `view` refers to the field inside `count`. The call to `add` would
 
 Replace `count.add(count.view())` with these two lines. They copy the number before borrowing the counter exclusively.
 
-```nylon
+```nylon,snippet
     let previous = count.value
     count.add(previous)
 ```
@@ -76,17 +76,17 @@ The field is now six. The argument to `add` refers to a separate local. In the n
 
 A receipt must show both the old and new counts. Which of these records the old count even after the room changes?
 
-```nylon
+```nylon,snippet
 let before = studio.free
 ```
 
-```nylon
+```nylon,snippet
 let before = read studio.free
 ```
 
 Try the first form in the opening program by replacing the lines from `let first` through the last print with this fragment.
 
-```nylon
+```nylon,snippet
     let before = studio.free
     let accepted = reserve(mut studio, 3)
     if accepted {

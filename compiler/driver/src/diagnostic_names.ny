@@ -210,7 +210,12 @@ pub parent fn owner_position(read source: SourceFile, error: CheckError): Span {
 // Search enclosing blocks, excluding declarations in completed sibling scopes.
 pub parent fn binding_note(read source: SourceFile, error: CheckError): (Span, bool)? {
     let repeated = error.message() == "cannot assign immutable binding more than once"
-    if !repeated && error.message() != "binding may be uninitialized" { return none }
+    if !repeated {
+        let present(path) = error.uninitialized_path else { return none }
+        if !path.has_source() || path.source != error.span.source || path.begin >= path.end ||
+            path.end as usize > source.bytes.len() { return none }
+        return present((path, false))
+    }
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
     var target: Span? = none
@@ -235,21 +240,6 @@ pub parent fn binding_note(read source: SourceFile, error: CheckError): (Span, b
     }
     let present(index) = best else { return none }
     let binding = parsed.nodes[index]
-    if !repeated {
-        // Point to a one-armed conditional only when it assigns this binding.
-        for branch in parsed.nodes.as_slice() {
-            if !branch.kind.is(NodeKind.If) || branch.span.begin < binding.span.end || branch.span.end > name.begin ||
-                branch.children.end - branch.children.begin != 2u32 { continue }
-            for item in parsed.nodes.as_slice() {
-                if !item.kind.is(NodeKind.Assign) || item.span.begin < branch.span.begin || item.span.end > branch.span.end { continue }
-                let lhs = parsed.nodes[parsed.children[item.children.begin as usize].index as usize]
-                if lhs.kind.is(NodeKind.Name) && read bytes[lhs.span.begin as usize..lhs.span.end as usize] == word {
-                    return present((branch.span, false))
-                }
-            }
-        }
-        return none
-    }
     let present(op) = binding.operation else { return none }
     let keyword = parsed.tokens[op as usize].span
     if read bytes[keyword.begin as usize..keyword.end as usize] != b"let" { return none }

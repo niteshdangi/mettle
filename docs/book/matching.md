@@ -38,7 +38,7 @@ Remove the `Invalid` arm. A caller could pass zero, so a complete match must acc
 
 Call `decide(0, 1)`. The answer is `TooLarge(0)`. If the only change is the wording on a sign, split that arm into two patterns.
 
-```nylon
+```nylon,snippet
         Decision.TooLarge(0) => io.print("Sold out.\n"),
         Decision.TooLarge(n) => io.print(f"Only {n} seats remain.\n"),
 ```

@@ -4,7 +4,7 @@ The desk program checks one booking. Put the rule’s boundary cases beside the 
 
 Append these functions to `booking/src/lib.ny` from the [package example](packages.md).
 
-```nylon
+```nylon,snippet
 @test
 fn last_seat(): Unit {
     assert(admit(1, 1) == 1, "the last seat is available")
@@ -36,7 +36,7 @@ The first test uses the smallest positive exact fit. That keeps the cause of a f
 
 Add a module comment at the top of `booking/src/lib.ny`. Put the item comment directly above `admit`, keeping the existing tests below it.
 
-```nylon
+```nylon,snippet
 //! Admission rules for the workshop.
 
 /// Returns the whole group size if it is positive and fits, or zero otherwise.

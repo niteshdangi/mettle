@@ -65,6 +65,59 @@ class Suggestions(unittest.TestCase):
         self.assertIn(":3:", message)
         self.assertNotIn("var x", message)
 
+    def test_branch_note_ignores_shadowed_assignment(self):
+        self.source.write_text("""fn f(flag: bool, other: bool): i32 {
+    let x: i32
+    if flag {
+        let x: i32
+        if other { x = 1 }
+    }
+    if other { x = 2 }
+    x
+}
+""")
+        message = self.invoke(NYLON, "check", self.source, status=1)
+        self.assertIn("may be uninitialized", message)
+        self.assertRegex(message, r"sample\.ny:7:\d+: note:")
+        self.assertNotRegex(message, r"sample\.ny:[35]:\d+: note:")
+
+    def test_markdown_permissions(self):
+        chapter = self.work / "permissions.md"
+        command = [sys.executable, ROOT / "tools/check_markdown.py", "--compiler", NYLON, chapter, "--run"]
+        chapter.write_text("```nylon,run=false\nfn main() { 7 }\n```\n")
+        self.invoke(*command)
+        chapter.write_text("```nylon,run=maybe\nfn main() { 7 }\n```\n")
+        self.assertIn("invalid run permission", self.invoke(*command, status=1))
+        chapter.write_text("```nylon,group=a,run=false\nfn main() { 7 }\n```\n"
+                           "```nylon,group=a,run\nfn helper() {}\n```\n")
+        self.assertIn("conflicting execution permissions", self.invoke(*command, status=1))
+
+    def test_markdown_entry_typo(self):
+        chapter = self.work / "typo.md"
+        command = [sys.executable, ROOT / "tools/check_markdown.py", "--compiler", NYLON, chapter]
+        chapter.write_text("```nylon\nfn mian() { 7 }\n```\n")
+        self.assertIn("missing fn main", self.invoke(*command, status=1))
+        chapter.write_text("```nylon\nfn mian() { missing() }\n```\n")
+        self.assertIn("typo.md:2:", self.invoke(*command, status=1))
+
+    def test_markdown_wrong_reason(self):
+        chapter = self.work / "failure.md"
+        command = [sys.executable, ROOT / "tools/check_markdown.py", "--compiler", NYLON, chapter]
+        chapter.write_text("```nylon,compile_fail,error=2:ownership:moved\n"
+                           "fn main(): i32 {\n moved_typo()\n}\n```\n")
+        self.assertIn("error[name]", self.invoke(*command, status=1))
+        chapter.write_text(chapter.read_text().replace("ownership:moved", "name:moved"))
+        self.assertIn("error[name]", self.invoke(*command, status=1))
+
+    def test_markdown_rejects_extra_errors(self):
+        chapter = self.work / "extra.md"
+        command = [sys.executable, ROOT / "tools/check_markdown.py", "--compiler", NYLON, chapter]
+        chapter.write_text("```nylon,compile_fail,error=2:name:unresolved or inaccessible function 'absent'\n"
+                           "fn a() { missing() }\nfn main() { absent() }\n```\n")
+        message = self.invoke(*command, status=1)
+        self.assertIn("extra.md:2:", message)
+        self.assertIn("extra.md:3:", message)
+
     def test_markdown_execution_and_groups(self):
         chapter = self.work / "run.md"
         command = [sys.executable, ROOT / "tools/check_markdown.py", "--compiler", NYLON, chapter]
@@ -81,7 +134,7 @@ class Suggestions(unittest.TestCase):
     def test_markdown(self):
         chapter = self.work / "chapter.md"
         command = [sys.executable, ROOT / "tools/check_markdown.py", "--compiler", NYLON, chapter]
-        source = "# Heading\n\n```nylon,compile_fail,error=2:immutable\nfn main() { let x = 1\n x = 2 }\n```\n"
+        source = "# Heading\n\n```nylon,compile_fail,error=2:type:cannot assign immutable binding 'x' more than once\nfn main() { let x = 1\n x = 2 }\n```\n"
         chapter.write_text(source)
         self.invoke(*command)
         chapter.write_text(source.replace("x = 2", "missing()"))

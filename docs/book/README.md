@@ -16,10 +16,10 @@ For a complete program, save the code in a file such as `example.ny` and run `ny
 
 Run `python3 tools/check_markdown.py docs/book/ownership.md` with `nylon` on your path. Pass several chapters or select a compiler with `--compiler PATH`. The checker compiles complete `nylon` fences containing `fn main` and reports diagnostics on the chapter’s original lines.
 
-- Mark a replacement fragment with `nylon,snippet`. Fences without an entry point or explicit tags are skipped.
-- Use `nylon,compile_fail,error=10:moved` to require a compiler error containing `moved` on the tenth line inside the fence.
+- Mark a replacement fragment with `nylon,snippet`. Every unmarked nylon fence is checked as a program. A standalone program needs a `main` function.
+- Use `nylon,compile_fail,error=10:ownership:binding 'first.value' may have been moved` to require that exact diagnostic on line ten inside the fence. The format is `error=LINE:PHASE:MESSAGE`. Extra errors fail the example.
 - Give related fences the same `group` within one chapter. Set `file` to a relative path such as `desk/src/main.ny`. Repeated paths append in order. The default file and input are `main.ny`. Set `input=desk` on one fence to check the package directory. See [Packages](packages.md).
-- To execute an example, mark it `nylon,run` and pass `--run`. Each example runs in its own temporary directory and must exit successfully. This does not restrict network or filesystem access. Only check trusted chapters because package builds can also invoke host tools.
+- To execute an example, mark it `nylon,run` and pass `--run`. `run=false` disables execution even with `--run`. Conflicting permissions in a group are errors. Each example runs in its own temporary directory and must exit successfully. This does not restrict network or filesystem access. Only check trusted chapters because package builds can also invoke host tools.
 
 ## Practice
 

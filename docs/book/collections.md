@@ -43,7 +43,7 @@ A push may require a larger allocation. Finish using any slice into the old stor
 
 Replace the calculation of `late` with these lines.
 
-```nylon
+```nylon,snippet
     let previous = total(evening.as_slice())
     evening.push(3)
     let late = total(evening.as_slice())
