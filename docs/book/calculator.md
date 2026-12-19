@@ -4,7 +4,7 @@ A ticket clerk needs to multiply a quantity by a unit price or add two subtotals
 
 Save the argument reader in `calc.ny`.
 
-```nylon
+```nylon,group=calculator
 import core.num
 import std.io
 import std.ffi.OsString
@@ -26,7 +26,7 @@ An argument can fail twice. The operating system may supply bytes that aren’t 
 
 Append the command dispatcher.
 
-```nylon
+```nylon,group=calculator
 fn main(): i32 {
     let args = std.env.args_os()
     if args.len() != 4usize {

@@ -6,8 +6,9 @@ Build a local echo service and its clients in one program. Each client sends a d
 
 Start `echo.ny` with the following functions. The listener belongs to the server. Each client needs only the address. The server handles one connection at a time while the clients can all make progress independently.
 
-```nylon
+```nylon,group=exchange
 import std.task
+import std.task.Timed
 import std.net.{AsyncTcpListener, SocketAddr}
 import std.io
 import std.time.from_millis
@@ -67,10 +68,11 @@ async fn client(addr: SocketAddr, value: u8): i32 {
 
 Append this entry point. Binding to port zero lets the operating system pick an available port. Ask for the resulting address before moving the listener into the server.
 
-```nylon
-fn completed(take handle: task.JoinHandle<i32>): bool {
+```nylon,group=exchange
+fn completed(take handle: task.JoinHandle<Timed<i32>>): bool {
     match take capture handle.join() {
-        success(status) => status == 0,
+        success(Timed.Completed(status)) => status == 0,
+        success(Timed.Expired) => { io.eprint("Timed out waiting for the exchange.\n"); false },
         failure(_) => { io.eprint("Task failed to join.\n"); false }
     }
 }
@@ -88,30 +90,12 @@ fn main(): i32 {
         failure(_) => { io.eprint("Could not read local address.\n"); return 1 }
     }
     let executor = task.executor()
-    let server = executor.spawn(echo(take listener, 4))
-    let first = executor.spawn(client(address, 31u8))
-    let second = executor.spawn(client(address, 47u8))
-    let third = executor.spawn(client(address, 83u8))
-    let fourth = executor.spawn(client(address, 109u8))
-    var ticks = 0
-    while !(server.is_finished() && first.is_finished() && second.is_finished() &&
-            third.is_finished() && fourth.is_finished()) {
-        if ticks == 50 {
-            server.abort()
-            first.abort()
-            second.abort()
-            third.abort()
-            fourth.abort()
-            io.eprint("Timed out waiting for the exchange.\n")
-            return 1
-        }
-        let tick = executor.spawn(task.sleep(from_millis(100u64)))
-        match take capture tick.join() {
-            success(_) => {},
-            failure(_) => { io.eprint("Timer failed.\n"); return 1 }
-        }
-        ticks += 1
-    }
+    let limit = from_millis(5000u64)
+    let server = executor.spawn(task.timeout(echo(take listener, 4), limit))
+    let first = executor.spawn(task.timeout(client(address, 31u8), limit))
+    let second = executor.spawn(task.timeout(client(address, 47u8), limit))
+    let third = executor.spawn(task.timeout(client(address, 83u8), limit))
+    let fourth = executor.spawn(task.timeout(client(address, 109u8), limit))
     let served = completed(take server)
     let a = completed(take first)
     let b = completed(take second)
@@ -125,11 +109,9 @@ fn main(): i32 {
 
 Run `nylon run echo.ny`. Expect `Four replies verified.` Each worker reports its own error to standard error and returns one on failure. Joining a task can also fail before it produces a result. `completed` checks both cases.
 
-## Why join the timer?
+## Why give each task a deadline?
 
-Imagine one client fails to connect. Three clients finish, but the server is still waiting for a fourth connection. Waiting for every task to finish would leave the program stuck there.
-
-Joining a timer drives the [same executor](../../library/std/task.ny) as the network tasks. After each 100 ms tick, the caller checks whether all five workers finished. After 50 ticks it cancels outstanding work. This gives the exchange roughly five seconds, plus scheduling overhead. It also adds up to one tick of delay to a successful run. A timer can interrupt a wait for socket readiness only if the tasks yield control.
+If one client fails to connect, the server could wait forever for a fourth connection. [`task.timeout`](../../library/std/task.ny) polls each operation before its timer, so work that is ready at the deadline wins. A completed task keeps its own status. A pending task gets roughly five seconds from its first pending poll before the wrapper returns `Timed.Expired`. The executor drops the finished wrapper, which releases any outstanding socket or timer registration. A task that never yields can still delay the others.
 
 ## Try two failures
 

@@ -4,7 +4,7 @@ Move the booking rule into its own file so that the entry point can concentrate 
 
 **booking.ny**
 
-```nylon
+```nylon,group=modules,file=booking.ny
 pub fn admit(free: i32, group: i32): i32 {
     if group > 0 && group <= free { group } else { 0 }
 }
@@ -12,7 +12,7 @@ pub fn admit(free: i32, group: i32): i32 {
 
 **main.ny**
 
-```nylon
+```nylon,group=modules
 module booking
 
 import std.io

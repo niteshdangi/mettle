@@ -1,10 +1,10 @@
 # nylon suggestions
 
-Temporary, non-normative notes from writing the book. Each proposal stays open until reviewed.
+Temporary, non-normative notes from writing the book. The notes below preserve the examples that motivated each change.
 
 ## 001 · Explain reassignment to an immutable binding
 
-**Open** · Compiler diagnostics · [Variables and mutability](docs/book/variables.md)
+**Implemented** · Both drivers point to the declaration and give conditional advice for integer updates. · Compiler diagnostics · [Variables and mutability](docs/book/variables.md)
 
 ```nylon
 fn main(): i32 {
@@ -33,7 +33,7 @@ Suggest `var` only when changing the declaration would make the update legal. If
 
 ## 002 · Check standalone Markdown examples
 
-**Open** · Tooling · [Running the examples](docs/book/README.md#running-the-examples)
+**Implemented** · [The Markdown checker](tools/check_markdown.py) checks chapter examples, including grouped projects and expected diagnostics. · Tooling · [Running the examples](docs/book/README.md#running-the-examples)
 
 `nylon test --doc` runs examples from source comments. A complete program in a book chapter can drift away from the language without triggering that check.
 
@@ -43,7 +43,7 @@ Keep execution opt-in. Examples that touch files or sockets need an isolated wor
 
 ## 003 · Show help for individual commands
 
-**Open** · CLI · [Checking and building a project](docs/book/tools.md)
+**Implemented** · Both drivers support command help before package resolution. · CLI · [Checking and building a project](docs/book/tools.md)
 
 A reader who knows how to run a file may still need to find the separator for program arguments or learn whether a command accepts a package directory.
 
@@ -51,7 +51,7 @@ Support `nylon run --help` and `nylon build --help` in both drivers. Show accept
 
 ## 004 · Give async operations a deadline
 
-**Open** · Standard library · [TCP project](docs/book/echo.md)
+**Implemented** · [`std.task.timeout`](library/std/task.ny) returns `Timed.Completed` or `Timed.Expired`. The operation wins ties. · Standard library · [TCP project](docs/book/echo.md)
 
 A server waiting for a missing client needs a way to stop waiting. The book joins short timers and checks each task handle. This adds latency even when all four clients succeed immediately.
 
@@ -63,7 +63,7 @@ Consider a `std.task.timeout` helper that races a future against a timer and ret
 
 ## 006 · Let a Unit-returning main exit successfully
 
-**Open** · Program entry · [Your first program](docs/book/first-program.md)
+**Implemented** · Both compilers accept inferred and explicit `Unit` and preserve integer exit codes. · Program entry · [Your first program](docs/book/first-program.md)
 
 ```nylon
 import std.io

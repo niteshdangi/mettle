@@ -582,7 +582,7 @@ internal fn check_program(read program: Program, mut issues: List<InvalidIr>): U
             throw InvalidIr(Violation.Entry, Span.no_source())
         }
         if function.c_symbol.is_present() || function.error.is_present() || !function.parameters.is_empty() ||
-            !function.result.is_scalar(Scalar.I32) {
+            (!function.result.is_scalar(Scalar.I32) && !function.result.is_scalar(Scalar.Unit)) {
             throw InvalidIr(Violation.Entry, function.span)
         }
     }

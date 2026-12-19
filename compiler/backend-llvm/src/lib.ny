@@ -3200,20 +3200,31 @@ pub fn emit_ir(read verified: VerifiedProgram, checks: OverflowChecks,
         argument.push_str("ptr ")
         try callers.append(mut argument, entry_function.span, false)
     }
+    let unit_entry = is_unit_type(entry_function.result)
     let operand = argument.as_text()
     if can_panic || message_panic || has_frame {
         out.push_str("declare i32 @nylon_rt_main(ptr, ptr)\n\n")
         out.push_str("define internal void @nylon.entry(ptr %slot) uwtable {\nentry:\n")
-        append_format(mut out, f"  %result = call i32 @nylon.{module_index}.{function_index}({operand})\n")
-        out.push_str("  store i32 %result, ptr %slot\n  ret void\n}\n\n")
+        if unit_entry {
+            append_format(mut out, f"  call void @nylon.{module_index}.{function_index}({operand})\n")
+            out.push_str("  ret void\n}\n\n")
+        } else {
+            append_format(mut out, f"  %result = call i32 @nylon.{module_index}.{function_index}({operand})\n")
+            out.push_str("  store i32 %result, ptr %slot\n  ret void\n}\n\n")
+        }
         out.push_str("define i32 @main() uwtable {\nentry:\n  %slot = alloca i32\n")
         out.push_str("  store i32 0, ptr %slot\n  %status = call i32 @nylon_rt_main(ptr %slot, ptr @nylon.entry)\n")
         out.push_str("  %result = load i32, ptr %slot\n  %failed = icmp ne i32 %status, 0\n")
         out.push_str("  %exit = select i1 %failed, i32 %status, i32 %result\n  ret i32 %exit\n}\n")
     } else {
         out.push_str("define i32 @main() {\nentry:\n")
-        append_format(mut out, f"  %result = call i32 @nylon.{module_index}.{function_index}({operand})\n")
-        out.push_str("  ret i32 %result\n}\n")
+        if unit_entry {
+            append_format(mut out, f"  call void @nylon.{module_index}.{function_index}({operand})\n")
+            out.push_str("  ret i32 0\n}\n")
+        } else {
+            append_format(mut out, f"  %result = call i32 @nylon.{module_index}.{function_index}({operand})\n")
+            out.push_str("  ret i32 %result\n}\n")
+        }
     }
     out
 }

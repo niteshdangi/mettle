@@ -1191,9 +1191,10 @@ std::optional<CheckedModule> Checker::run() {
                            facts(f).targetFeatures))
       error("feature", f.span,
             "hosted entry requires baseline target feature availability");
-    if (!f.parameters.empty() || facts(f).result != Type::I32)
+    if (!f.parameters.empty() ||
+        (facts(f).result != Type::I32 && facts(f).result != Type::Unit))
       error("type", f.span,
-            "entry function must have no parameters and return i32");
+            "entry function must have no parameters and return i32 or Unit");
     if (facts(f).error != Type::Unknown)
       error("effects", f.span,
             "entry function cannot expose an unhandled typed failure");

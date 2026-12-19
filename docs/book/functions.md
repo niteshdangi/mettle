@@ -33,7 +33,7 @@ At the [booking desk](desk.md), a group of three arrives, then a pair, then a si
 
 Replace `main` with this version. Keep the import and `admit` above it.
 
-```nylon
+```nylon,snippet
 fn main(): i32 {
     var free = 4
     let first = admit(free, 3)

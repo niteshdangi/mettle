@@ -54,7 +54,7 @@ The index starts at zero for the slice. Incrementing it just before printing giv
 
 ## Read until the end of the file
 
-```nylon
+```nylon,snippet
 fn main(): i32 {
     let input = io.stdin()
     var requests = List<i32>()

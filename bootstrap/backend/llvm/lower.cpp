@@ -236,8 +236,7 @@ public:
       } else if (availableExternally(index))
         function = llvm::cast<llvm::Function>(
             module
-                ->getOrInsertFunction("nylon." + displayPath(f.name),
-                                      signature)
+                ->getOrInsertFunction("nylon." + displayPath(f.name), signature)
                 .getCallee());
       else
         function =
@@ -358,7 +357,11 @@ public:
         if (program.functions[i].trackCaller)
           arguments.push_back(callerSite(program.functions[i].span));
         if (canEnterWithoutRuntime(*functions[i])) {
-          builder.CreateRet(builder.CreateCall(functions[i], arguments));
+          auto *result = builder.CreateCall(functions[i], arguments);
+          if (program.functions[i].result == Type::Unit)
+            builder.CreateRet(builder.getInt32(0));
+          else
+            builder.CreateRet(result);
           break;
         }
         auto *callback = lowering.callback("nylon.main");
@@ -366,7 +369,8 @@ public:
         builder.SetInsertPoint(
             llvm::BasicBlock::Create(context, "entry", callback));
         auto *result = builder.CreateCall(functions[i], arguments);
-        builder.CreateStore(result, callback->getArg(0));
+        if (program.functions[i].result != Type::Unit)
+          builder.CreateStore(result, callback->getArg(0));
         builder.CreateRetVoid();
         builder.restoreIP(saved);
         auto *resultSlot = builder.CreateAlloca(builder.getInt32Ty());

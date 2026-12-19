@@ -25,7 +25,7 @@ For one price, store the integer directly. For a growing sequence, use a [collec
 
 Consider a program that borrows the integer, transfers the owner and then tries to use the old view.
 
-```nylon,compile_fail
+```nylon,compile_fail,error=6:live read loan
 import alloc.boxed
 
 fn main(): i32 {

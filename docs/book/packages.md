@@ -12,11 +12,17 @@ workshop/
     └── src/main.ny
 ```
 
-Copy the public `admit` function from [Modules](modules.md) into `booking/src/lib.ny`. The library has no `main` function. Its manifest selects the library entry.
+Save the public `admit` function from [Modules](modules.md) in `booking/src/lib.ny`. The library has no `main` function. Its manifest selects the library entry.
+
+```nylon,group=workshop,file=booking/src/lib.ny
+pub fn admit(free: i32, group: i32): i32 {
+    if group > 0 && group <= free { group } else { 0 }
+}
+```
 
 **booking/nylon.pkg**
 
-```text
+```nylon,group=workshop,file=booking/nylon.pkg
 name: "booking"
 version: "0.1.0"
 kind: "library"
@@ -24,7 +30,7 @@ kind: "library"
 
 **desk/nylon.pkg**
 
-```text
+```nylon,group=workshop,file=desk/nylon.pkg
 name: "desk"
 version: "0.1.0"
 dependencies {
@@ -36,7 +42,7 @@ The dependency path starts at the directory containing the desk manifest. The tw
 
 **desk/src/main.ny**
 
-```nylon
+```nylon,group=workshop,file=desk/src/main.ny,input=desk
 import booking
 
 import std.io

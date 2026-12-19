@@ -1391,8 +1391,8 @@ internal fn check_modules_impl(read sources: List<SourceModule>, read mounts: Li
             throw CheckError(CheckPhase.Effects, node(parsed, function.declaration).span,
                 "entry function cannot expose an unhandled typed failure")
         }
-        if !function.result.is_scalar(Scalar.I32) || !function.parameters.is_empty() {
-            throw CheckError(CheckPhase.Type, node(parsed, function.declaration).span, "entry function must have no parameters and return i32")
+        if (!function.result.is_scalar(Scalar.I32) && !function.result.is_scalar(Scalar.Unit)) || !function.parameters.is_empty() {
+            throw CheckError(CheckPhase.Type, node(parsed, function.declaration).span, "entry function must have no parameters and return i32 or Unit")
         }
         entry = present(index)
     }

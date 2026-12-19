@@ -37,7 +37,7 @@ A destructor has no ordinary result for the caller to inspect. If you need to re
 
 Keep the import and `Guard` declaration. Replace `main` with these functions.
 
-```nylon
+```nylon,snippet
 fn process(take guard: Guard, valid: bool): Unit {
     if !valid {
         io.print("Rejected\n")

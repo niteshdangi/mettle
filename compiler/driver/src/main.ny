@@ -386,7 +386,19 @@ fn write_module_error(mut out: List<u8>, read loaded: PackageSources, index: usi
         diagnostic_names.describe_name(source_file(loaded.sources, file), error, mut description)
         if !description.is_empty() {
             let shown = error.at(diagnostic_names.owner_position(source_file(loaded.sources, file), error))
-            return try write_check_error(mut out, path.source.as_path(), original, shown, origins, description.as_text())
+            try write_check_error(mut out, path.source.as_path(), original, shown, origins, description.as_text())
+            if origins.is_empty(), let present(note) = diagnostic_names.binding_note(source_file(loaded.sources, file), error) {
+                let at = note.0.begin as usize
+                let message = if error.message() == "binding may be uninitialized" {
+                    "the other path may leave this binding uninitialized"
+                } else { "declared immutable here" }
+                try write_source_issue(mut out, path.source.as_path(), original, line_starts(original), at, "", message)
+                if note.1 {
+                    let name = String.from_utf8_lossy(read original[at..note.0.end as usize])
+                    try out.write_line(f"help: if this value should change, declare it with 'var {name}'")
+                }
+            }
+            return
         }
     }
     // The catch-all feature errors name the construct the checker or lowering stopped at.
@@ -960,6 +972,35 @@ fn run(): i32 throws io.Error {
         args[1].as_os_str().same(os_str_from_text("-h"))) {
         print_usage()
         return 0
+    }
+    if args.len() == 3 && (args[2].as_os_str().same(os_str_from_text("--help")) ||
+        args[2].as_os_str().same(os_str_from_text("-h"))) {
+        if args[1].as_os_str().same(os_str_from_text("run")) {
+            io.print("Usage: nylon run [INPUT] [options] [-- ARGS...]\n")
+            io.print("Build and run an executable. Arguments after -- go to the program.\n")
+            io.print("INPUT is a .ny file or package directory. It defaults to the current package.\n")
+            io.print("  --profile debug|release   Select the build profile\n")
+            io.print("  --target TRIPLE           Select the target platform\n")
+            io.print("  --entry NAME              Select a package entry\n")
+            io.print("  --features a,b            Enable package features\n")
+            io.print("  --locked | --offline | --frozen   Control dependency resolution\n")
+            io.print("Example: nylon run hello.ny -- Alice\n")
+            return 0
+        }
+        if args[1].as_os_str().same(os_str_from_text("build")) {
+            io.print("Usage: nylon build [INPUT] [options]\n")
+            io.print("  -o FILE                   Write the artifact to FILE\n")
+            io.print("  --emit KIND               executable, object, llvm, ir, static, shared or package\n")
+            io.print("  --entryless               Skip entry selection for non-executable output\n")
+            io.print("INPUT is a .ny file or package directory. It defaults to the current package.\n")
+            io.print("  --profile debug|release   Select the build profile\n")
+            io.print("  --target TRIPLE           Select the target platform\n")
+            io.print("  --entry NAME              Select a package entry\n")
+            io.print("  --features a,b            Enable package features\n")
+            io.print("  --locked | --offline | --frozen   Control dependency resolution\n")
+            io.print("Example: nylon build hello.ny -o hello\n")
+            return 0
+        }
     }
     if args.len() >= 2 && args[1].as_os_str().same(os_str_from_text("check")) {
         return try run_check(args)

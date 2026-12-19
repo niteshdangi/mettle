@@ -3,7 +3,7 @@ import std.task
 import std.net.{AsyncTcpListener, SocketAddr}
 import std.io.Writer
 import std.time.from_millis
-import core.future.{Context, Future, Poll}
+import std.task.Timed
 
 async fn echo(take listener: AsyncTcpListener, count: i32): i32 {
     var served = 0
@@ -52,37 +52,6 @@ async fn client(addr: SocketAddr, value: u8): i32 {
     0
 }
 
-type AcceptTimeout<F> {
-    operation: F
-    timer: task.Sleep
-}
-
-extend<F: Future> AcceptTimeout<F> implements Future {
-    type Output = bool
-    fn poll(receiver take self: pinned mut Self, mut cx: Context): Poll<bool> {
-        // The parent stays pinned, so neither polled field is moved afterward.
-        let me = unsafe { self.get_unchecked_mut() }
-        let operation = unsafe {
-            core.pin.Pin.new_unchecked(mut me.operation).poll(mut cx)
-        }
-        match take operation {
-            Poll.Ready(_) => { return Poll.Ready(false) },
-            Poll.Pending => {}
-        }
-        let timer = unsafe {
-            core.pin.Pin.new_unchecked(mut me.timer).poll(mut cx)
-        }
-        match take timer {
-            Poll.Ready(_) => Poll.Ready(true),
-            Poll.Pending => Poll.Pending
-        }
-    }
-}
-
-fn accept_timeout<F: Future>(take operation: F, duration: std.time.Duration): AcceptTimeout<F> {
-    AcceptTimeout(operation, task.sleep(duration))
-}
-
 fn main(): i32 {
     let bound = capture std.net.async_tcp_listen(
         std.net.socket_addr(std.net.localhost(), 0u16)
@@ -105,8 +74,13 @@ fn main(): i32 {
     }
 
     // The timer wins; dropping the still-pending accept must unregister it.
-    if !task.block_on(accept_timeout(listener.accept(), from_millis(5u64))) {
-        return 22
+    match take task.block_on(task.timeout(listener.accept(), from_millis(5u64))) {
+        Timed.Expired => {},
+        Timed.Completed(_) => { return 22 }
+    }
+    match take task.block_on(task.timeout(core.future.ready(42), from_millis(0u64))) {
+        Timed.Completed(value) => { if value != 42 { return 37 } },
+        Timed.Expired => { return 38 }
     }
 
     let executor = task.executor()

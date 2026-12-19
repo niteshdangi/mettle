@@ -4,6 +4,8 @@ For the options exposed by the installed compiler, consult `nylon --help`. The d
 
 ## Command forms
 
+Run `nylon run --help` or `nylon build --help` for usage and an example, even outside a package. Both accept `-h`.
+
 | Invocation | Effect |
 | --- | --- |
 | `nylon check [INPUT]` | Check a file or package |
@@ -33,7 +35,9 @@ A standalone source file can be checked without `main`. Standalone `--emit llvm`
 `--emit ir` and `--emit object` also accept files without `main`. If a root
 `main` is present, these commands still validate it and retain it as the entry;
 an invalid `main` remains an error. A standalone executable build and `run`
-still require a valid `main`.
+still require a valid `main`. It takes no parameters and returns `Unit` or `i32`,
+explicitly or by inference. Normal completion returns zero for `Unit` and the
+returned integer for `i32`. An unhandled typed failure is invalid at entry.
 
 Use `--entryless` (also spelled `--no-entry`) with standalone `check` or a
 non-executable `build` to explicitly suppress entry selection, even when the

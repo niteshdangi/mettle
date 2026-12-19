@@ -56,7 +56,7 @@ A view returned by `choose` can be used inside the overlap. Carrying it past the
 
 If you only need the selected integer afterwards, dereference the view while both values are still available. With `choose` defined above, replace `main` with this version.
 
-```nylon
+```nylon,snippet
 fn main(): i32 {
     let first = 40
     let selected = {

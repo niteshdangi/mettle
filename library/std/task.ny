@@ -288,6 +288,44 @@ pub fn sleep(duration: Duration): Sleep {
     Sleep(duration, super.time.now(), false, none)
 }
 
+/// A completed operation keeps its original output, including any failure.
+pub enum Timed<T> { Completed(T), Expired }
+
+pub type Timeout<F> {
+    operation: F
+    timer: Sleep
+}
+
+extend<F: Future> Timeout<F> implements Future {
+    type Output = Timed<F.Output>
+    fn poll(receiver take self: pinned mut Self, mut cx: Context): Poll<Timed<F.Output>> {
+        // Both fields remain pinned until destruction. Never move the loser.
+        let me = unsafe { self.get_unchecked_mut() }
+        let operation = unsafe {
+            core.pin.Pin.new_unchecked(mut me.operation).poll(mut cx)
+        }
+        match take operation {
+            Poll.Ready(value) => { return Poll.Ready(Timed.Completed(value)) },
+            Poll.Pending => {}
+        }
+        let timer = unsafe {
+            core.pin.Pin.new_unchecked(mut me.timer).poll(mut cx)
+        }
+        match take timer {
+            Poll.Ready(_) => Poll.Ready(Timed.Expired),
+            Poll.Pending => Poll.Pending
+        }
+    }
+}
+
+/// Race an operation against a duration starting on the first pending poll.
+/// The operation wins ties, even for a zero duration. Polling is cooperative.
+/// Dropping the wrapper after completion or cancellation drops both futures
+/// in place. Pending socket and timer registrations unregister on drop.
+pub fn timeout<F: Future>(take operation: F, duration: Duration): Timeout<F> {
+    Timeout(operation, sleep(duration))
+}
+
 // The result is independent of task/waker lifetime. Status is protected by
 // the mutex: 0 running, 1 ready, 2 cancelled, 3 panicked.
 type ResultState<T> { value: T?; status: u8; code: i32 }

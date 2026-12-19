@@ -28,7 +28,7 @@ The exclamation mark selects a macro call. The pattern `$value:expr` matches one
 
 Keep `twice` and the import. Replace `main` with these two functions.
 
-```nylon
+```nylon,snippet
 fn issue(mut last: i32): i32 {
     last += 1
     last

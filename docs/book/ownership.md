@@ -50,7 +50,7 @@ Move `let observed = inspect(counter)` above `increment(mut counter)`. The first
 
 You can transfer ownership without calling a function. Save this short example separately and run `nylon check` on it. The call to `io.print` deliberately reads from the old owner.
 
-```nylon,compile_fail
+```nylon,compile_fail,error=10:moved
 import std.io
 
 type Counter {
@@ -92,7 +92,7 @@ Imagine replacing the integer field with an open file. If two callers both thoug
 
 Suppose a clerk can either close the batch or leave it open. Keep the import, `Counter` and its functions from the first listing. Replace `main` with these two functions.
 
-```nylon,compile_fail
+```nylon,snippet
 fn report(take batch: Counter, close: bool): i32 {
     if close {
         let _ = finish(take batch)

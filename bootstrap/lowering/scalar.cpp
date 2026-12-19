@@ -224,7 +224,7 @@ void Builder::branch(const Node &condition, Value value, int a, int b) {
   if (auto literal = booleanLiteral(condition))
     jump(*literal ? a : b);
   else
-    terminate({Exit::Branch, value, a, b});
+    terminate({Exit::Branch, value, a, b, condition.span});
 }
 ir::Value Builder::merge(Type type, const std::vector<Value> &values,
                          const std::vector<int> &blocks) {

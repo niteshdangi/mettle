@@ -8,14 +8,44 @@
 int main(int argc, char **argv) {
   if (argc == 2 && (std::string_view(argv[1]) == "--version" ||
                     std::string_view(argv[1]) == "-V")) {
-    std::cout << "nylon " NYLON_VERSION
-                 "\n";
+    std::cout << "nylon " NYLON_VERSION "\n";
     return 0;
   }
   if (argc == 2 && (std::string_view(argv[1]) == "--help" ||
                     std::string_view(argv[1]) == "-h")) {
     nylon::driver::usage();
     return 0;
+  }
+  if (argc == 3 && (std::string_view(argv[2]) == "--help" ||
+                    std::string_view(argv[2]) == "-h")) {
+    if (std::string_view(argv[1]) == "run") {
+      std::cout << R"(Usage: nylon run [INPUT] [options] [-- ARGS...]
+Build and run an executable. Arguments after -- go to the program.
+INPUT is a .ny file or package directory. It defaults to the current package.
+  --profile debug|release   Select the build profile
+  --target TRIPLE           Select the target platform
+  --entry NAME              Select a package entry
+  --features a,b            Enable package features
+  --locked | --offline | --frozen   Control dependency resolution
+Example: nylon run hello.ny -- Alice
+)";
+      return 0;
+    }
+    if (std::string_view(argv[1]) == "build") {
+      std::cout << R"(Usage: nylon build [INPUT] [options]
+  -o FILE                   Write the artifact to FILE
+  --emit KIND               executable, object, llvm, ir, static, shared or package
+  --entryless               Skip entry selection for non-executable output
+INPUT is a .ny file or package directory. It defaults to the current package.
+  --profile debug|release   Select the build profile
+  --target TRIPLE           Select the target platform
+  --entry NAME              Select a package entry
+  --features a,b            Enable package features
+  --locked | --offline | --frozen   Control dependency resolution
+Example: nylon build hello.ny -o hello
+)";
+      return 0;
+    }
   }
   if (argc >= 2 && std::string_view(argv[1]) == "lsp") {
     int status = nylon::driver::languageServer(argc, argv);

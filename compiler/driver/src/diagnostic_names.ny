@@ -205,3 +205,60 @@ pub parent fn owner_position(read source: SourceFile, error: CheckError): Span {
     }
     error.span
 }
+
+// Only offer an edit for a direct assignment to a simple initialized local.
+// Search enclosing blocks, excluding declarations in completed sibling scopes.
+pub parent fn binding_note(read source: SourceFile, error: CheckError): (Span, bool)? {
+    let repeated = error.message() == "cannot assign immutable binding more than once"
+    if !repeated && error.message() != "binding may be uninitialized" { return none }
+    let parsed = read source.syntax
+    let bytes = source.bytes.as_slice()
+    var target: Span? = none
+    for item in parsed.nodes.as_slice() {
+        if item.kind.is(NodeKind.Name) && item.span.begin == error.span.begin {
+            target = present(item.span)
+        }
+    }
+    let present(name) = target else { return none }
+    let word = read bytes[name.begin as usize..name.end as usize]
+    var best: usize? = none
+    for index in 0usize..parsed.nodes.len() {
+        let item = parsed.nodes[index]
+        if !item.kind.is(NodeKind.Binding) || item.span.end > name.begin || item.children.begin == item.children.end { continue }
+        let pattern = parsed.nodes[parsed.children[item.children.begin as usize].index as usize]
+        if !pattern.kind.is(NodeKind.Name) || read bytes[pattern.span.begin as usize..pattern.span.end as usize] != word { continue }
+        let present(parent) = parent_of(source, index) else { continue }
+        let scope = parsed.nodes[parent]
+        if !scope.kind.is(NodeKind.Block) || scope.span.end <= name.begin { continue }
+        if let present(previous) = best, parsed.nodes[previous].span.begin > item.span.begin { continue }
+        best = present(index)
+    }
+    let present(index) = best else { return none }
+    let binding = parsed.nodes[index]
+    if !repeated {
+        // Point to a one-armed conditional only when it assigns this binding.
+        for branch in parsed.nodes.as_slice() {
+            if !branch.kind.is(NodeKind.If) || branch.span.begin < binding.span.end || branch.span.end > name.begin ||
+                branch.children.end - branch.children.begin != 2u32 { continue }
+            for item in parsed.nodes.as_slice() {
+                if !item.kind.is(NodeKind.Assign) || item.span.begin < branch.span.begin || item.span.end > branch.span.end { continue }
+                let lhs = parsed.nodes[parsed.children[item.children.begin as usize].index as usize]
+                if lhs.kind.is(NodeKind.Name) && read bytes[lhs.span.begin as usize..lhs.span.end as usize] == word {
+                    return present((branch.span, false))
+                }
+            }
+        }
+        return none
+    }
+    let present(op) = binding.operation else { return none }
+    let keyword = parsed.tokens[op as usize].span
+    if read bytes[keyword.begin as usize..keyword.end as usize] != b"let" { return none }
+    let pattern = parsed.nodes[parsed.children[binding.children.begin as usize].index as usize]
+    let last = parsed.nodes[parsed.children[(binding.children.end - 1u32) as usize].index as usize]
+    for item in parsed.nodes.as_slice() {
+        if !item.kind.is(NodeKind.Assign) || item.span.begin != name.begin { continue }
+        let lhs = parsed.nodes[parsed.children[item.children.begin as usize].index as usize]
+        return present((pattern.span, lhs.kind.is(NodeKind.Name) && last.kind.is(NodeKind.Integer)))
+    }
+    present((pattern.span, false))
+}

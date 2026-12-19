@@ -1744,7 +1744,8 @@ bool verify(const Program &program, Diagnostics &diagnostics,
         index && trusted && i < trusted->size() && (*trusted)[i]) {
       archived.push_back(index->name);
       if (index->name == "main")
-        entry = index->parameters == 0 && index->result == Type::I32;
+        entry = index->parameters == 0 &&
+                (index->result == Type::I32 || index->result == Type::Unit);
       continue;
     }
     const auto &f = program.functions[i];
@@ -1756,7 +1757,8 @@ bool verify(const Program &program, Diagnostics &diagnostics,
       lengths.resize(f.name.size() + 1);
     lengths[f.name.size()] = true;
     if (f.name == "main")
-      entry = f.parameters == 0 && f.result == Type::I32;
+      entry = f.parameters == 0 &&
+              (f.result == Type::I32 || f.result == Type::Unit);
     if (trusted && i < trusted->size() && (*trusted)[i])
       continue;
     valid = function(f, program, diagnostics, normalize, unpinProof) && valid;

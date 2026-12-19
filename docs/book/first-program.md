@@ -31,6 +31,8 @@ The program sends two things to different places. It writes the greeting to stan
 
 The `: i32` in `fn main(): i32` says that `main` returns a signed 32-bit integer. The last expression in the function supplies that value. Here it’s `0`, the conventional exit status for success.
 
+For a program that always succeeds on normal completion, you can omit both `: i32` and the final `0`. A `main` returning `Unit` exits with status zero whether the type is written or inferred. An inferred integer result still sets the status, so `fn main() { 7 }` exits with status 7.
+
 In Bash, `$?` holds the exit status of the last command. Run these two commands together so nothing else changes it.
 
 ```sh

@@ -219,7 +219,7 @@ void checkFunction(const ir::Function &function, const TypeStore &types,
              instruction.op == ir::Op::StorageWrite) &&
             !local.mutableBinding && local.mode != ParameterMode::Mut &&
             local.mode != ParameterMode::Read)
-          observe(index, everBit);
+          observe(index, everBit | definiteBit);
         if (instruction.op == ir::Op::Declare ||
             instruction.op == ir::Op::Store ||
             instruction.op == ir::Op::StorageWrite)
@@ -488,10 +488,34 @@ void checkFunction(const ir::Function &function, const TypeStore &types,
         auto index = tree.index(instruction.place);
         if (!invalidHandle && !tree.all(state.definite, index)) {
           bool moved = tree.any(state.moved, index);
+          std::vector<DiagnosticMessage> related;
+          // Replay incoming edges only on failure, using converged inputs.
+          if (!moved && predecessors[b].size() > 1) {
+            auto saved = state;
+            for (auto previous : predecessors[b]) {
+              if (!inputs[previous])
+                continue;
+              restore(previous);
+              const auto &block = function.blocks[previous];
+              for (const auto &item : block.instructions)
+                apply(state, item);
+              if (!tree.all(state.definite, index)) {
+                auto at = block.exit.span;
+                if (at.end <= at.begin && predecessors[previous].size() == 1)
+                  at = function.blocks[predecessors[previous][0]].exit.span;
+                if (at.end > at.begin)
+                  related.push_back({"note", at,
+                                     "this path may leave '" +
+                                         tree.name(index) + "' uninitialized"});
+              }
+            }
+            state = std::move(saved);
+          }
           diagnostics.error(
               moved ? "ownership" : "type", instruction.span,
               "binding '" + tree.name(index) +
-                  (moved ? "' may have been moved" : "' may be uninitialized"));
+                  (moved ? "' may have been moved" : "' may be uninitialized"),
+              std::move(related));
         }
       }
       if (instruction.op == ir::Op::Move) {
@@ -571,11 +595,28 @@ void checkFunction(const ir::Function &function, const TypeStore &types,
       if ((instruction.op == ir::Op::Store ||
            instruction.op == ir::Op::StorageWrite) &&
           !readOnly && !writable &&
-          tree.any(state.ever, tree.index(instruction.place)))
+          tree.any(state.ever, tree.index(instruction.place))) {
+        const auto root = static_cast<std::size_t>(instruction.place.root);
+        const auto &binding = function.locals[root];
+        std::vector<DiagnosticMessage> related;
+        if (root >= function.parameters &&
+            binding.storage == StorageDuration::Automatic &&
+            instruction.place.fields.empty() &&
+            binding.span.end > binding.span.begin) {
+          related.push_back({"note", binding.span, "declared immutable here"});
+          if (tree.all(state.definite, tree.index(instruction.place)) &&
+              binding.mode == ParameterMode::Value && isInteger(binding.type))
+            related.push_back(
+                {"help", std::nullopt,
+                 "if this value should change, declare it with 'var " +
+                     binding.name + "'"});
+        }
         diagnostics.error("type", instruction.span,
                           "cannot assign immutable binding '" +
                               tree.name(tree.index(instruction.place)) +
-                              "' more than once");
+                              "' more than once",
+                          std::move(related));
+      }
       apply(state, instruction);
     }
     if (function.blocks[b].exit.kind == ir::Exit::Return)
