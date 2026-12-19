@@ -39,8 +39,15 @@ void Checker::function(Function &f) {
   scopes.emplace_back();
   loopResults.clear();
   for (auto &p : f.parameters) {
-    if (scopes.back().contains(nameKey(p.name, p.context)))
-      error("name", p.span, "duplicate parameter '" + p.name + "'");
+    if (auto prior = scopes.back().find(nameKey(p.name, p.context));
+        prior != scopes.back().end()) {
+      std::vector<DiagnosticMessage> related;
+      if (prior->second.slot >= 0)
+        related.push_back({"note", facts(f).locals[prior->second.slot].span,
+                           "first declaration here"});
+      error("name", p.span, "duplicate parameter '" + p.name + "'",
+            std::move(related));
+    }
     auto t = annotation(p.annotation, p.span, f.owner);
     auto mode = p.mode == "take"           ? ParameterMode::Take
                 : p.mode == "read"         ? ParameterMode::Read

@@ -57,7 +57,8 @@ fn report(read diagnostics: Diagnostics): i32 {
         let begin = issue.span.begin
         let end = issue.span.end
         let message = issue.message
-        io.eprint(f"error[{phase}] {begin}:{end} {message}\n")
+        let code = diagnostic_codes.lookup(phase, message)
+        io.eprint(f"error[{phase}] {begin}:{end} {message} [{code}]\n")
     }
     if diagnostics.error_count == 0 { 0 } else { 1 }
 }
@@ -84,7 +85,7 @@ fn line_starts(read bytes: [u8]): List<usize> {
 
 fn write_source_issue(mut out: Writer, read source: path.Path, read bytes: [u8],
     read starts: List<usize>, offset: usize, read phase: Text, read message: Text,
-    read level: Text = "error"): Unit throws io.Error {
+    read level: Text = "error", read supplied_code: Text = ""): Unit throws io.Error {
     let line = starts.as_slice().partition_point(fn(read start: usize): bool { start <= offset })
     let start = starts[line - 1usize]
     let end = if line < starts.len() { starts[line] - 1usize } else { bytes.len() }
@@ -94,7 +95,10 @@ fn write_source_issue(mut out: Writer, read source: path.Path, read bytes: [u8],
     }
     try out.write_path(source)
     if phase.is_empty() { try out.write_line(f":{line}:{column}: note: {message}") }
-    else { try out.write_line(f":{line}:{column}: {level}[{phase}]: {message}") }
+    else if level.as_bytes() == b"error" {
+        let code = if supplied_code.is_empty() { diagnostic_codes.lookup(phase, message) } else { read supplied_code }
+        try out.write_line(f":{line}:{column}: {level}[{phase}]: {message} [{code}]")
+    } else { try out.write_line(f":{line}:{column}: {level}[{phase}]: {message}") }
     try write_printable(mut out, read bytes[start..end])
     try out.write("\n")
     for byte in bytes[start..offset] {
@@ -111,23 +115,23 @@ type MacroSource {
 }
 
 fn write_mapped_issue(mut out: Writer, read display: path.Path, read original: [u8], read starts: List<usize>,
-    read origins: [Origin], at: usize, read phase: Text, read message: Text): Unit throws io.Error {
+    read origins: [Origin], at: usize, read phase: Text, read message: Text, read code: Text = ""): Unit throws io.Error {
     if !origins.is_empty() {
         let index = origins.partition_point(fn(read origin: Origin): bool { origin.start <= at })
         let origin = origins[index - 1usize]
         if let present(call) = origin.invocation, origin.spelling.source != call.source {
-            try write_source_issue(mut out, display, original, starts, call.begin as usize, phase, message, "error")
+            try write_source_issue(mut out, display, original, starts, call.begin as usize, phase, message, "error", code)
             return
         }
         let offset = origin.spelling.begin as usize + if origin.spelling.begin == origin.spelling.end { 0usize } else { at - origin.start }
-        try write_source_issue(mut out, display, original, starts, offset, phase, message, "error")
+        try write_source_issue(mut out, display, original, starts, offset, phase, message, "error", code)
         if let present(call) = origin.invocation {
             if offset < call.begin as usize || offset >= call.end as usize {
                 try write_source_issue(mut out, display, original, starts, call.begin as usize, "", "expanded from this macro invocation", "error")
             }
         }
     } else {
-        try write_source_issue(mut out, display, original, starts, at, phase, message, "error")
+        try write_source_issue(mut out, display, original, starts, at, phase, message, "error", code)
     }
 }
 
@@ -238,7 +242,7 @@ fn report_read_error(read source: path.Path, read error: io.Error): i32 throws i
     let message = error.message()
     try out.write("nylon: error[io]: cannot read ")
     try out.write_path(source)
-    try out.write_line(f": {message}")
+    try out.write_line(f": {message} [N0866]")
     try out.flush()
     1
 }
@@ -253,7 +257,8 @@ fn report_package_error(read error: PackageError): i32 throws io.Error {
         PackagePhase.Manifest => "manifest", PackagePhase.Package => "package",
         PackagePhase.Lock => "lock", PackagePhase.Io => "io", PackagePhase.Feature => "feature"
     }
-    try out.write_line(f":{begin}:{end}: error[{phase}]: {message}")
+    let code = diagnostic_codes.lookup(phase, message)
+    try out.write_line(f":{begin}:{end}: error[{phase}]: {message} [{code}]")
     try out.flush()
     1
 }
@@ -292,20 +297,16 @@ fn write_check_error(mut out: Writer, read source: path.PathInput, read bytes: [
             phase, "a closure cannot capture a 'format' parameter")
     }
     let message = if detail.is_empty() { error.message() } else { read detail }
-    let code = diagnostic_codes.code(error.reason)
+    let code = diagnostic_codes.code(error.reason, phase, error.message())
     let starts = line_starts(bytes)
-    if code.is_empty() {
-        try write_mapped_issue(mut out, display, bytes, starts, origins, error.span.begin as usize, phase, message)
-    } else {
-        let shown = format(f"{message} [{code}]")
-        try write_mapped_issue(mut out, display, bytes, starts, origins, error.span.begin as usize, phase, shown.as_text())
-    }
+    try write_mapped_issue(mut out, display, bytes, starts, origins, error.span.begin as usize, phase, message, code)
     if let present(at) = error.related_span, at.has_source() && at.source == error.span.source &&
         at.begin != error.span.begin && at.begin < at.end && (origins.is_empty() && (at.end as usize) <= bytes.len()) {
         let note = match error.reason {
             CheckReason.UninitializedBinding => "this path may leave the binding uninitialized",
             CheckReason.MovedBinding => "ownership transferred here",
             CheckReason.ReadConflict | CheckReason.ExclusiveConflict => "conflicting borrow starts here",
+            CheckReason.NameResolution => "first declaration here",
             _ => "related location"
         }
         try write_source_issue(mut out, display, bytes, starts, at.begin as usize, "", note)
@@ -392,12 +393,8 @@ fn write_module_error(mut out: List<u8>, read loaded: PackageSources, index: usi
     if !error.span.has_source() {
         let message = if detail.is_empty() { error.message() } else { read detail }
         let phase = check_phase_name(error.phase)
-        let code = diagnostic_codes.code(error.reason)
-        if code.is_empty() {
-            out.extend_from_slice(format(f"nylon: error[{phase}]: {message}\n").as_text().as_bytes())
-        } else {
-            out.extend_from_slice(format(f"nylon: error[{phase}]: {message} [{code}]\n").as_text().as_bytes())
-        }
+        let code = diagnostic_codes.code(error.reason, phase, error.message())
+        out.extend_from_slice(format(f"nylon: error[{phase}]: {message} [{code}]\n").as_text().as_bytes())
         return
     }
     let file = loaded.sources[index].file
@@ -480,7 +477,7 @@ fn write_internal_summary(mut out: List<u8>, read loaded: PackageSources, at: Sp
             }
         }
     }
-    out.extend_from_slice(b"nylon: error[internal]: cached borrow summaries no longer match the program; clear the query cache and retry\n")
+    out.extend_from_slice(b"nylon: error[internal]: cached borrow summaries no longer match the program; clear the query cache and retry [N0770]\n")
 }
 
 fn check_loaded(read loaded: PackageSources, executable: bool, report_gaps: bool): i32 throws io.Error {
@@ -503,7 +500,7 @@ fn write_compile_error(mut out: List<u8>, read loaded: PackageSources, error: Co
             let begin = error.span.begin
             let end = error.span.end
             let violation = error.violation as u32
-            let line = format(f"nylon: error[internal]: invalid IR (violation {violation}, source {source}:{begin}..{end})\n")
+            let line = format(f"nylon: error[internal]: invalid IR (violation {violation}, source {source}:{begin}..{end}) [N1753]\n")
             out.extend_from_slice(line.as_text().as_bytes())
         },
         CompileError.Lower(LoweringError.Inconsistent(span)) => {
@@ -511,7 +508,7 @@ fn write_compile_error(mut out: List<u8>, read loaded: PackageSources, error: Co
             let source = span.source
             let begin = span.begin
             let end = span.end
-            let line = format(f"nylon: error[internal]: inconsistent lowering facts at source {source}:{begin}..{end}\n")
+            let line = format(f"nylon: error[internal]: inconsistent lowering facts at source {source}:{begin}..{end} [N1688]\n")
             out.extend_from_slice(line.as_text().as_bytes())
         },
         CompileError.Lower(LoweringError.DelayedBinding(span, repeated, path)) => {
@@ -527,7 +524,7 @@ fn write_compile_error(mut out: List<u8>, read loaded: PackageSources, error: Co
             if let present(span) = at {
                 try write_internal_summary(mut out, loaded, span)
             } else {
-                out.extend_from_slice(b"nylon: error[internal]: cached borrow summaries no longer match the program; clear the query cache and retry\n")
+                out.extend_from_slice(b"nylon: error[internal]: cached borrow summaries no longer match the program; clear the query cache and retry [N0770]\n")
             }
         },
         CompileError.Lower(LoweringError.Uninitialized(span, at)) => try write_module_error(mut out, loaded, span.source as usize,
@@ -575,7 +572,7 @@ fn check_input(read source: path.Path, read entry: Text, read options: ResolveOp
     read library_dir: path.Path, debug_assertions: bool, report_gaps: bool, entryless: bool, target: Target): i32 throws io.Error {
     if !package_input(source) {
         if package_options {
-            io.eprint("nylon: error[package]: --entry, --no-default-features, --registry, --locked, --offline and --frozen need a package directory or nylon.pkg\n")
+            io.eprint("nylon: error[package]: --entry, --no-default-features, --registry, --locked, --offline and --frozen need a package directory or nylon.pkg [N0444]\n")
             return 2
         }
         return try check_source(source, options.features, library_dir, debug_assertions, report_gaps, entryless, target)
@@ -606,7 +603,7 @@ fn entryless_option(read value: OsStr): bool {
 }
 
 fn invalid_entryless(): i32 {
-    io.eprint("nylon: error[package]: --entryless is only supported for standalone source files\n")
+    io.eprint("nylon: error[package]: --entryless is only supported for standalone source files [N0448]\n")
     2
 }
 
@@ -617,7 +614,7 @@ fn is_supported_target(read value: OsStr): bool {
 fn supported_target(read value: OsStr): bool {
     if is_supported_target(value) { return true }
     let triple = target_triple()
-    io.eprint(f"nylon: error[feature]: unsupported target; native compilation supports {triple} and aarch64-unknown-linux-gnu\n")
+    io.eprint(f"nylon: error[feature]: unsupported target; native compilation supports {triple} and aarch64-unknown-linux-gnu [N2952]\n")
     false
 }
 
@@ -782,7 +779,7 @@ fn report_path_io(read source: path.Path, read action: Text, read reason: Text):
     try out.write(f"nylon: error[io]: cannot {action} ")
     try out.write_path(source)
     if !reason.is_empty() { try out.write(f": {reason}") }
-    try out.write("\n")
+    try out.write(" [N0793]\n")
     try out.flush()
 }
 
@@ -821,7 +818,7 @@ fn clean_generated(read target: path.Path, dry_run: bool): i32 throws io.Error {
     match take capture fs.symlink_metadata(target) {
         success(metadata) => {
             if metadata.is_symlink() {
-                io.eprint("nylon: error[io]: package target is a symlink\n")
+                io.eprint("nylon: error[io]: package target is a symlink [N2308]\n")
                 return 1
             }
         },
@@ -833,7 +830,7 @@ fn clean_generated(read target: path.Path, dry_run: bool): i32 throws io.Error {
     match take capture fs.symlink_metadata(generated.as_path()) {
         success(metadata) => {
             if metadata.is_symlink() {
-                io.eprint("nylon: error[io]: output directory is a symlink\n")
+                io.eprint("nylon: error[io]: output directory is a symlink [N2283]\n")
                 return 1
             }
         },
@@ -854,7 +851,7 @@ fn clean_generated(read target: path.Path, dry_run: bool): i32 throws io.Error {
                 !name.same(os_str_from_text("package-work")) && !name.same(os_str_from_text("build-script")) &&
                 !name.same(os_str_from_text("host")) && !name.same(os_str_from_text("targets")) &&
                 !name.same(os_str_from_text("build-script.stdout"))) {
-                io.eprint("nylon: error[io]: unexpected output entry\n")
+                io.eprint("nylon: error[io]: unexpected output entry [N2734]\n")
                 return 1
             }
         }
@@ -889,25 +886,25 @@ fn run_clean(read args: env.ArgsOs): i32 throws io.Error {
     }
     if configured.is_present() {
         let present(root) = take cache_root(configured) else {
-            io.eprint("nylon: error[io]: no cache directory (use --cache-dir or NYLON_CACHE_DIR)\n")
+            io.eprint("nylon: error[io]: no cache directory (use --cache-dir or NYLON_CACHE_DIR) [N2209]\n")
             return 1
         }
         let usage = match take capture clear_store(root.as_path(), dry_run) {
             success(usage) => usage,
             failure(ClearError.Io(error)) => {
                 let reason = error.message()
-                io.eprint(f"nylon: error[io]: {reason}\n")
+                io.eprint(f"nylon: error[io]: {reason} [N0468]\n")
                 return 1
             },
             failure(ClearError.Busy) => {
-                io.eprint("nylon: error[io]: cache store has live build leases\n")
+                io.eprint("nylon: error[io]: cache store has live build leases [N0769]\n")
                 return 1
             },
             failure(ClearError.Unexpected(entry)) => {
                 var out = io.buf_writer(io.stderr())
                 try out.write("nylon: error[io]: cache directory contains unexpected entry: ")
                 try out.write_path(entry)
-                try out.write("\n")
+                try out.write(" [N0768]\n")
                 try out.flush()
                 return 1
             },
@@ -915,7 +912,7 @@ fn run_clean(read args: env.ArgsOs): i32 throws io.Error {
                 var out = io.buf_writer(io.stderr())
                 try out.write("nylon: error[io]: ")
                 try out.write_path(root)
-                try out.write(" is not a nylon store in the native cache format; refusing to delete\n")
+                try out.write(" is not a nylon store in the native cache format; refusing to delete [N3010]\n")
                 try out.flush()
                 return 1
             }
@@ -934,7 +931,7 @@ fn run_clean(read args: env.ArgsOs): i32 throws io.Error {
     let source = if let present(selected) = input { path.path_from_os_str(args[selected].as_os_str()) }
         else { path.path_from_text(".") }
     if !source.is_dir() && !source.ends_with(path.path_from_text("nylon.pkg")) {
-        io.eprint("nylon: error[io]: expected a package directory\n")
+        io.eprint("nylon: error[io]: expected a package directory [N1460]\n")
         return 1
     }
     let directory = if source.is_dir() { source } else { source.parent().or_panic() }
@@ -1075,7 +1072,7 @@ fn run(): i32 throws io.Error {
     }
     let source = path.path_from_os_str(args[if args.len() == 3 { 2usize } else { 1usize }].as_os_str())
     if (tokens || syntax) && package_input(source) {
-        io.eprint("nylon: error[package]: only 'check', 'lint' and 'build' accept a package\n")
+        io.eprint("nylon: error[package]: only 'check', 'lint' and 'build' accept a package [N2254]\n")
         return 2
     }
     let loaded = match take capture load_source(source) {
@@ -1085,7 +1082,7 @@ fn run(): i32 throws io.Error {
             throw error
         }
     }
-    let present(bytes) = loaded else { io.eprint("error[limit] 0:0 source file must be smaller than 4 GiB\n"); return 1 }
+    let present(bytes) = loaded else { io.eprint("error[limit] 0:0 source file must be smaller than 4 GiB [N2514]\n"); return 1 }
     if syntax {
         let parsed = parse(bytes.as_slice(), 0u32)
         let recovered = parsed.diagnostics.error_count != 0usize
@@ -1105,7 +1102,7 @@ fn run(): i32 throws io.Error {
                         return try report_source(source, bytes.as_slice(), diagnostics, List<Origin>().as_slice())
                     },
                     InspectionError.InvalidTree => {
-                        io.eprint("nylon: error[internal]: cannot inspect a valid native syntax tree\n")
+                        io.eprint("nylon: error[internal]: cannot inspect a valid native syntax tree [N0841]\n")
                         return 1
                     }
                 }

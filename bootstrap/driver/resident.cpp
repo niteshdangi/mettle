@@ -446,7 +446,7 @@ Descriptor start(const Endpoint &endpoint) {
       auto failure = errno ? errno : EIO;
       if (writeReady.get() >= 0)
         ::write(writeReady.get(), &failure, sizeof(failure));
-      std::cerr << "nylon: error[resident]: " << error.what() << '\n';
+      std::cerr << "nylon: error[resident]: " << error.what() << " [N0483]\n";
       ::_exit(1);
     }
   }
@@ -523,7 +523,7 @@ std::optional<int> residentCompilation(const Options &options, int argc,
     return static_cast<int>(*value);
   } catch (const std::exception &error) {
     std::cerr << "nylon: error[resident]: " << error.what()
-              << "; use --standalone to compile without the service\n";
+              << "; use --standalone to compile without the service [N0483]\n";
     return 1;
   }
 #else
@@ -548,7 +548,7 @@ int stopResidentCompilation(const Options &options) {
       throw std::runtime_error("resident compiler did not confirm shutdown");
     return 0;
   } catch (const std::exception &error) {
-    std::cerr << "nylon: error[resident]: " << error.what() << '\n';
+    std::cerr << "nylon: error[resident]: " << error.what() << " [N0483]\n";
     return 1;
   }
 #else

@@ -4,6 +4,8 @@ import argparse
 import json
 from pathlib import Path
 
+from diagnostic_inventory import explanation, registry
+
 ROOT = Path(__file__).resolve().parents[2]
 CATALOG = [
     ("N0001", "ImmutableReassignment",
@@ -64,36 +66,226 @@ inline std::string_view diagnosticCode(DiagnosticCode kind) {
         return entry.code;
   return {};
 }
+std::string_view catalogCode(std::string_view phase, std::string_view message);
+std::string_view catalogExplanation(std::string_view code);
+} // namespace nylon\n'''
+
+
+
+
+# Wording variants use the same identifier, including concrete type and name
+# substitutions that are present in only one compiler.
+ALIASES = {
+    "integer overflow in constant expression (*)": "integer overflow in constant expression",
+    "unsatisfied interface obligation: no implementation of '*": "unsatisfied interface obligation: type does not implement this interface",
+    "expected i32, found bool": "expected *, found *",
+    "expected bool, found i32": "expected *, found *",
+    "expected i32, found Unit": "expected *, found *",
+    "expected Unit, found i32": "expected *, found *",
+    "scalar type does not match the expected type": "expected *, found *",
+    "unknown field '*": "unknown field",
+    "unresolved value '*": "unresolved value",
+    "unknown loop label '*": "unknown loop label",
+}
+
+
+def tables(rows):
+    constant_features = {code for code, phase, key in rows if phase == "constant"}
+    codes = {key: code for code, _, key in rows}
+    for key, code in list(codes.items()):
+        if key.startswith('duplicate ') and key.endswith(" '*") and key[:-3] in codes:
+            codes[key] = codes[key[:-3]]
+        if key.startswith('this ') and code in constant_features:
+            codes[key + ' is not supported in constant evaluation'] = code
+    for alias, canonical in ALIASES.items():
+        codes[alias] = codes[canonical]
+    exact = sorted((key, code) for key, code in codes.items() if not key.startswith(('@', '#')) and '*' not in key)
+    patterns = sorted(((key, code) for key, code in codes.items() if '*' in key),
+                      key=lambda row: (-len(row[0].replace('*', '')), row[0]))
+    phases = sorted((key[1:], code) for code, _, key in rows if key.startswith("@"))
+    descriptions = [entry[2] for entry in CATALOG]
+    descriptions.extend(explanation(key, phase) for _, phase, key in rows[len(CATALOG):])
+    return exact, patterns, phases, descriptions
+
+
+def cpp(rows):
+    exact, patterns, phases, descriptions = tables(rows)
+    yield HEADER + '''#include "diagnostics/codes.h"
+#include <algorithm>
+#include <iterator>
+
+namespace nylon {
+namespace {
+using namespace std::string_view_literals;
+struct Entry { std::string_view key, code; };
+'''
+    for name, items in [('exact', exact), ('patterns', patterns), ('phases', phases)]:
+        yield f'constexpr Entry {name}[] = {{\n'
+        for key, code in items:
+            yield f'    {{{json.dumps(key)}sv, "{code}"}},\n'
+        yield '};\n'
+    yield 'constexpr Entry explanations[] = {\n'
+    for (code, _, _), desc in sorted(zip(rows, descriptions)):
+        yield f'    {{"{code}", {json.dumps(desc)}sv}},\n'
+    yield '''};
+template <size_t N>
+std::string_view findEntry(const Entry (&table)[N], std::string_view key) {
+  auto it = std::lower_bound(std::begin(table), std::end(table), key,
+      [](const Entry &e, std::string_view k) { return e.key < k; });
+  return it != std::end(table) && it->key == key ? it->code : std::string_view{};
+}
+
+bool matches(std::string_view pattern, std::string_view text) {
+  auto star = pattern.find('*');
+  if (!text.starts_with(pattern.substr(0, star)))
+    return false;
+  text.remove_prefix(star);
+  pattern.remove_prefix(star + 1);
+  while ((star = pattern.find('*')) != std::string_view::npos) {
+    auto part = pattern.substr(0, star);
+    auto pos = text.find(part);
+    if (pos == std::string_view::npos)
+      return false;
+    text.remove_prefix(pos + part.size());
+    pattern.remove_prefix(star + 1);
+  }
+  return text.ends_with(pattern);
+}
+} // namespace
+
+std::string_view catalogCode(std::string_view phase, std::string_view message) {
+  if (auto code = findEntry(exact, message); !code.empty())
+    return code;
+  for (const auto &entry : patterns)
+    if (matches(entry.key, message))
+      return entry.code;
+  if (auto code = findEntry(phases, phase); !code.empty())
+    return code;
+  return findEntry(phases, "other");
+}
+
+std::string_view catalogExplanation(std::string_view code) {
+  return findEntry(explanations, code);
+}
 } // namespace nylon
 '''
 
 
-def native():
+def native(rows):
+    exact, patterns, phases, descriptions = tables(rows)
     yield HEADER + 'import nylon_pipeline.CheckReason\n\n'
-    yield 'pub parent fn code(reason: CheckReason): read Text from static {\n    match reason {\n'
+    for name, values in [('CODES', [code for code, _, _ in rows]), ('HELP', descriptions),
+                         ('KEYS', [key for key, _ in exact]), ('PATTERNS', [key for key, _ in patterns])]:
+        yield f'static {name}: [read Text from static; {len(values)}] = [\n'
+        yield ',\n'.join('    ' + json.dumps(value, ensure_ascii=False) for value in values)
+        yield '\n]\n\n'
+    for name, pairs in [('EXACT_IDS', exact), ('PATTERN_IDS', patterns)]:
+        yield f'static {name}: [usize; {len(pairs)}] = [\n'
+        yield ',\n'.join('    ' + str(int(code[1:]) - 1) for _, code in pairs)
+        yield '\n]\n\n'
+    yield '''// The referenced texts are immutable literals stored for the entire process.
+fn at(index: usize): read Text from static {
+    unsafe { read *core.ptr.from_ref(CODES[index]) }
+}
+
+fn key_at(index: usize): read Text from static {
+    unsafe { read *core.ptr.from_ref(KEYS[index]) }
+}
+
+fn pattern_at(index: usize): read Text from static {
+    unsafe { read *core.ptr.from_ref(PATTERNS[index]) }
+}
+
+fn index_of(read key: Text): usize? {
+    let bytes = key.as_bytes()
+    if bytes.len() < 5usize || bytes[0] != b'N' || (bytes.len() > 5usize && bytes[1] == b'0') { return none }
+    var number = 0usize
+    for digit in bytes[1usize..] {
+        if digit < b'0' || digit > b'9' { return none }
+        if number > CODES.len() { return none }
+        number = number * 10usize + ((digit - b'0') as usize)
+    }
+    if number == 0usize || number > CODES.len() { return none }
+    present(number - 1usize)
+}
+
+pub parent fn canonical(read key: Text): read Text from static {
+    let present(index) = index_of(key) else { return "" }
+    at(index)
+}
+
+pub parent fn explanation(read key: Text): read Text from static {
+    let present(index) = index_of(key) else { return "" }
+    unsafe { read *core.ptr.from_ref(HELP[index]) }
+}
+
+fn matches(read pattern: [u8], read text: [u8]): bool {
+    var start = 0usize
+    var cursor = 0usize
+    for end in 0usize..pattern.len() {
+        if pattern[end] != b'*' { continue }
+        let part = read pattern[start..end]
+        while cursor + part.len() <= text.len() && (read text[cursor..cursor + part.len()]) != part {
+            if start == 0usize { return false }
+            cursor += 1usize
+        }
+        cursor += part.len()
+        if cursor > text.len() { return false }
+        start = end + 1usize
+    }
+    let tail = read pattern[start..]
+    tail.len() <= text.len() - cursor && (read text[text.len() - tail.len()..]) == tail
+}
+
+pub parent fn lookup(read phase: Text, read message: Text): read Text from static {
+    let text = message.as_bytes()
+    var low = 0usize
+    var high = KEYS.len()
+    while low < high {
+        let mid = low + (high - low) / 2usize
+        let key = key_at(mid).as_bytes()
+        var i = 0usize
+        while i < key.len() && i < text.len() && key[i] == text[i] { i += 1usize }
+        if i == key.len() && i == text.len() { return at(EXACT_IDS[mid]) }
+        if i == key.len() || (i < text.len() && key[i] < text[i]) { low = mid + 1usize }
+        else { high = mid }
+    }
+    for i in 0usize..PATTERNS.len() {
+        if matches(pattern_at(i).as_bytes(), text) { return at(PATTERN_IDS[i]) }
+    }
+'''
+    for phase, code in phases:
+        yield f'    if phase.as_bytes() == b"{phase}" {{ return "{code}" }}\n'
+    yield '    "' + dict(phases)['other'] + '"\n}\n\n'
+    yield 'pub parent fn code(reason: CheckReason, read phase: Text, read message: Text): read Text from static {\n'
+    yield '    match reason {\n'
     for code, name, _ in CATALOG:
         yield f'        CheckReason.{name} => "{code}",\n'
-    yield '        _ => ""\n    }\n}\n'
-    for function in ('canonical', 'explanation'):
-        yield f'\npub parent fn {function}(read key: Text): read Text from static {{\n'
-        for code, _, message in CATALOG:
-            value = message if function == 'explanation' else code
-            yield f'    if key.as_bytes() == b"{code}" {{ return {json.dumps(value)} }}\n'
-        yield '    ""\n}\n'
+    yield '        _ => {\n            if message.as_bytes() == b"native semantic checking does not support this construct yet" {\n                match reason {\n'
+    for code, _, key in rows:
+        if key.startswith('#'):
+            yield f'                    CheckReason.{key[1:]} => {{ return "{code}" }},\n'
+    yield '''                    _ => {}
+                }
+            }
+            lookup(phase, message)
+        }
+    }
+}
+'''
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--check', action='store_true')
     args = parser.parse_args()
-    if len({row[0] for row in CATALOG}) != len(CATALOG):
-        parser.error('duplicate diagnostic code')
-    for path, generate in [('bootstrap/diagnostics/codes.h', bootstrap),
-                           ('compiler/driver/src/diagnostic_codes.ny', native)]:
+    rows = registry(args.check)
+    for path, content in [('bootstrap/diagnostics/codes.h', bootstrap()),
+                          ('bootstrap/source/catalog.cpp', cpp(rows)),
+                          ('compiler/driver/src/diagnostic_codes.ny', native(rows))]:
         target = ROOT / path
-        content = ''.join(generate())
-        if args.check:
-            if target.read_text() != content:
+        text = ''.join(content)
+        if not target.exists() or target.read_text() != text:
+            if args.check:
                 parser.error(f'stale diagnostic catalog in {path}')
-        else:
-            target.write_text(content)
+            target.write_text(text)

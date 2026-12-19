@@ -64,4 +64,6 @@ inline std::string_view diagnosticCode(DiagnosticCode kind) {
         return entry.code;
   return {};
 }
+std::string_view catalogCode(std::string_view phase, std::string_view message);
+std::string_view catalogExplanation(std::string_view code);
 } // namespace nylon

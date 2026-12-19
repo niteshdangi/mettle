@@ -29,14 +29,39 @@ class Suggestions(unittest.TestCase):
 
     def test_diagnostic_catalog(self):
         self.invoke(sys.executable, ROOT / "tools/generators/diagnostic_codes.py", "--check")
-        for number in range(1, 15):
-            code = f"N{number:04}"
+        rows = (ROOT / "tools/generators/diagnostics.tsv").read_text().splitlines()
+        numbers = [line.split("\t")[0] for line in rows]
+        self.assertEqual(numbers, [f"N{i:04}" for i in range(1, len(rows) + 1)])
+        samples = numbers[:14] + numbers[::97] + numbers[-1:]
+        for code in samples:
             output = self.invoke(NYLON, "--explain", code)
             self.assertEqual(output.splitlines()[0], code)
             self.assertGreater(len(output.splitlines()[1]), 20)
-        self.assertIn("unknown diagnostic code", self.invoke(NYLON, "--explain", "N9999", status=2))
+        for invalid in ("N0000", "N00001", "N12", "N123x", f"N{len(rows) + 1:04}"):
+            self.assertIn("unknown diagnostic code", self.invoke(NYLON, "--explain", invalid, status=2))
         self.assertIn("usage:", self.invoke(NYLON, "--explain", status=2))
         self.assertEqual([], list(self.work.iterdir()))
+
+    def test_catalog_across_phases(self):
+        for source, code in [
+            ('fn main() { let text = "\\q" }', "N1978"),
+            ("fn main(): i32 { true }", "N1432"),
+            ("fn main(): bool { 7 }", "N1432"),
+            ("fn main() { let a = [1, 2]; let b = a[3] }", "N0649"),
+        ]:
+            with self.subTest(source=source):
+                self.source.write_text(source + "\n")
+                message = self.invoke(NYLON, "check", self.source, status=1)
+                self.assertIn(f"[{code}]", message)
+                self.assertIn(code, self.invoke(NYLON, "--explain", code))
+
+    def test_markdown_type_identity(self):
+        chapter = self.work / "types.md"
+        command = [sys.executable, ROOT / "tools/check_markdown.py", "--compiler", NYLON, chapter]
+        chapter.write_text("```nylon,compile_fail,error=1:N1432\nfn main(): i32 { true }\n```\n")
+        self.invoke(*command)
+        chapter.write_text(chapter.read_text().replace("N1432", "N1978"))
+        self.assertIn("expected diagnostic N1978", self.invoke(*command, status=1))
 
     def test_diagnostic_identity(self):
         for fn, code in [
@@ -75,8 +100,27 @@ class Suggestions(unittest.TestCase):
         self.assertIn("[N0006]", message)
 
     def test_editor_code(self):
+        self.assertIn("N0001", self.editor_codes("fn main() { let x = 1; x = 2 }"))
+        self.assertIn("N1432", self.editor_codes("fn main(): i32 { true }"))
+
+    def test_duplicate_locations(self):
+        for code, source, line in [
+            ("N1282", "type Pair {\n left: i32\n left: i32\n}\nfn main() {}", 2),
+            ("N1306", "fn f(a: i32, a: i32) {}\nfn main() {}", 1),
+        ]:
+            with self.subTest(code=code):
+                self.source.write_text(source + "\n")
+                error = self.invoke(NYLON, "check", self.source, status=1)
+                self.assertIn(f"[{code}]", error)
+                self.assertRegex(error, rf"sample\.ny:{line}:\d+: note: first declaration here")
+                issue = self.editor_codes(source)[code]
+                location = issue["relatedInformation"][0]["location"]
+                self.assertEqual(location["uri"], self.source.as_uri())
+                self.assertEqual(location["range"]["start"]["line"], line - 1)
+
+    def editor_codes(self, source):
         uri = self.source.as_uri()
-        self.source.write_text("fn main() { let x = 1; x = 2 }\n")
+        self.source.write_text(source + "\n")
         messages = [
             {"id": 1, "method": "initialize", "params": {"capabilities": {}}},
             {"method": "initialized", "params": {}},
@@ -92,15 +136,15 @@ class Suggestions(unittest.TestCase):
         result = subprocess.run([NYLON, "lsp"], input=packet, capture_output=True, cwd=self.work)
         self.assertEqual(result.returncode, 0, result.stderr)
         replies = result.stdout
-        codes = []
+        codes = {}
         while replies:
             header, body = replies.split(b"\r\n\r\n", 1)
             length = int(header.splitlines()[0].split(b":")[1])
             reply = json.loads(body[:length])
             replies = body[length:]
             if reply.get("method") == "textDocument/publishDiagnostics" and reply["params"]["uri"] == uri:
-                codes.extend(issue["code"] for issue in reply["params"]["diagnostics"])
-        self.assertIn("N0001", codes)
+                codes.update((issue["code"], issue) for issue in reply["params"]["diagnostics"])
+        return codes
 
     def test_move_location(self):
         self.source.write_text("type A { x: i32 }\nfn main(): i32 {\n let a = A(0)\n let b = a\n a.x\n}\n")

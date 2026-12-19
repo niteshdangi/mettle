@@ -79,7 +79,7 @@ seats.ny:2:5: note: declared immutable here
     ^
 ```
 
-Use `nylon --explain N0001` anywhere to read the reason and possible repairs. The separate command `nylon build --explain` still reports [cache decisions](build.md). The language server uses the same identifiers in its diagnostic `code` field. Diagnostics outside this table retain their category.
+Use `nylon --explain N0001` anywhere to read the reason and possible repairs. The separate command `nylon build --explain` still reports [cache decisions](build.md). The language server uses the same identifiers in its diagnostic `code` field. The table below lists common examples. The [complete registry](../../tools/generators/diagnostics.tsv) also covers syntax, type inference, interfaces, patterns, effects, regions, unsafe operations, constants, macros, packages, and driver errors. A diagnostic keeps its category alongside the code. When a compiler or external tool supplies a message with no specific match, the code identifies its category.
 
 | Code | Meaning |
 | --- | --- |
@@ -97,8 +97,15 @@ Use `nylon --explain N0001` anywhere to read the reason and possible repairs. Th
 | `N0012` | Unknown loop label |
 | `N0013` | Write to immutable static storage |
 | `N0014` | Mutable borrow of immutable static storage |
+| `N0649` | Array index outside the array |
+| `N1432` | Expected and actual types differ |
+| `N1716` | Integer overflow during constant evaluation |
+| `N1978` | Invalid escape in a text literal |
+| `N2230` | Non-exhaustive match |
+| `N2270` | Operation requires an unsafe context |
+| `N2899` | Missing interface implementation |
 
-When a move or a borrow has a known origin, the compiler can point to it in a separate source note. [Book checks](../book/README.md#check-a-chapter-from-the-repository) can require a code on a particular line without matching the English message.
+The compiler can point to an earlier declaration, move or borrow in a separate source note. Editors can jump to same-file locations through the language server’s `relatedInformation` field. [Book checks](../book/README.md#check-a-chapter-from-the-repository) can require a code on a particular line without matching the English message.
 
 ## Isolate a failure
 
@@ -129,6 +136,20 @@ Use a file for a self-contained example. Use the package directory when the mani
 ## Related material
 
 [`compiler/driver`](../../compiler/driver)
+
+## Maintaining diagnostic codes
+
+Keep published identifiers in [diagnostics.tsv](../../tools/generators/diagnostics.tsv). Each row contains a code, a category and a lookup key. A key beginning with `#` identifies a native compiler reason. A key beginning with `@` supplies a category fallback. In message templates, `*` stands for changing text such as a type name. Exact text takes precedence over templates.
+
+When changing the wording of an existing diagnostic, keep its number and update its key. Add an alias in `tools/generators/diagnostic_codes.py` when both spellings remain in use. For a new error, run the generator and review the appended entries and their advice. Use `SPECIFIC` in `diagnostic_inventory.py` for a custom explanation. Never recycle a published number.
+
+```sh
+python3 tools/generators/diagnostic_codes.py
+python3 tools/generators/diagnostic_codes.py --check
+python3 tools/check_diagnostic_codes.py --compiler nylon
+```
+
+The first check detects new literal diagnostics and stale generated files. The second runs `nylon check` on failure fixtures and reports missing, unregistered and category-only codes. It also accepts individual source paths. Build-only failures still need the source test harness.
 
 ## In the book
 

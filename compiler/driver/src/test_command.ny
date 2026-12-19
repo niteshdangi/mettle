@@ -135,7 +135,7 @@ fn prepare_test_harness(mut loaded: PackageSources, debug_assertions: bool,
     let generated = (take generator).source()
     let cutoff = source_file(loaded.sources, 0usize).bytes.len()
     if generated.as_bytes().len() > SOURCE_BYTES - cutoff {
-        if !quiet { io.eprint("nylon: error[limit]: source file with generated harness must be smaller than 4 GiB\n") }
+        if !quiet { io.eprint("nylon: error[limit]: source file with generated harness must be smaller than 4 GiB [N2515]\n") }
         return none
     }
     let (original, references) = {
@@ -147,7 +147,7 @@ fn prepare_test_harness(mut loaded: PackageSources, debug_assertions: bool,
     let syntax = parse_expanded(bytes.as_slice(), 0u32, loaded.root_assemblies.as_slice())
     if syntax.diagnostics.error_count != 0usize {
         if !quiet {
-            io.eprint("nylon: error[internal]: cannot parse the generated test harness\n")
+            io.eprint("nylon: error[internal]: cannot parse the generated test harness [N0856]\n")
             let _ = report(syntax.diagnostics)
         }
         return none
@@ -912,7 +912,7 @@ pub parent fn run_test(read args: env.ArgsOs): i32 throws io.Error {
     let source = if let present(selected) = input { path.path_from_os_str(args[selected].as_os_str()) }
         else { path.path_from_text(".") }
     if package.package_only && !package_input(source) {
-        io.eprint("nylon: error[package]: --entry, --no-default-features, --registry, --locked, --offline and --frozen need a package directory or nylon.pkg\n")
+        io.eprint("nylon: error[package]: --entry, --no-default-features, --registry, --locked, --offline and --frozen need a package directory or nylon.pkg [N0444]\n")
         return 2
     }
     let library_buf = if let present(idx) = libraries { path.path_from_os_str(args[idx].as_os_str()).to_path_buf() }

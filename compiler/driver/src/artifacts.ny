@@ -47,14 +47,14 @@ fn report_tool_error(take error: LinkError, artifact: BuildArtifact): Unit {
         _ => ("link", "link native executable", "linker")
     }
     match take error {
-        LinkError.UnsupportedHost => io.eprint(f"nylon: error[feature]: cannot {output} outside a Linux x86-64 host\n"),
-        LinkError.UnsupportedTarget => io.eprint(f"nylon: error[feature]: cannot {output} for a cross-target without a target runtime and linker\n"),
+        LinkError.UnsupportedHost => io.eprint(f"nylon: error[feature]: cannot {output} outside a Linux x86-64 host [N0792]\n"),
+        LinkError.UnsupportedTarget => io.eprint(f"nylon: error[feature]: cannot {output} for a cross-target without a target runtime and linker [N0791]\n"),
         LinkError.Io(error) => {
             let reason = error.message()
-            io.eprint(f"nylon: error[{phase}]: cannot {output}: {reason}\n")
+            io.eprint(f"nylon: error[{phase}]: cannot {output}: {reason} [N3014]\n")
         },
         LinkError.Failed(status) => {
-            io.eprint(f"nylon: error[{phase}]: native {tool} failed: {status}\n")
+            io.eprint(f"nylon: error[{phase}]: native {tool} failed: {status} [N3015]\n")
         }
     }
 }
@@ -79,7 +79,7 @@ fn report_emit_error(read loaded: PackageSources, error: EmitError): Unit throws
             }
         }
     }
-    io.eprint(f"nylon: error[backend]: {message}\n")
+    io.eprint(f"nylon: error[backend]: {message} [N0460]\n")
 }
 
 pub parent fn runtime_archive(target: Target = hosted_target()): path.PathBuf throws io.Error {
@@ -108,8 +108,8 @@ fn require_runtime(target: Target): path.PathBuf? {
         failure(error) => {
             let reason = error.message()
             if !target.is_hosted() && error.kind().is(io.ErrorKind.NotFound) {
-                io.eprint("nylon: error[link]: cross-target runtime archive not found; set NYLON_RUNTIME_AARCH64 to the target archive\n")
-            } else { io.eprint(f"nylon: error[link]: cannot locate the runtime archive: {reason}\n") }
+                io.eprint("nylon: error[link]: cross-target runtime archive not found; set NYLON_RUNTIME_AARCH64 to the target archive [N1153]\n")
+            } else { io.eprint(f"nylon: error[link]: cannot locate the runtime archive: {reason} [N0845]\n") }
             return none
         }
     }
@@ -117,15 +117,15 @@ fn require_runtime(target: Target): path.PathBuf? {
         success(info) => {
             if info.is_file() { return present(take runtime) }
             let shown = runtime.display()
-            io.eprint(f"nylon: error[link]: runtime archive is not a regular file: {shown}\n")
+            io.eprint(f"nylon: error[link]: runtime archive is not a regular file: {shown} [N2480]\n")
         },
         failure(error) => {
             let reason = error.message()
             let shown = runtime.display()
             if error.kind().is(io.ErrorKind.NotFound) || error.kind().is(io.ErrorKind.NotADirectory) {
-                io.eprint(f"nylon: error[link]: runtime archive not found: {shown}\n")
+                io.eprint(f"nylon: error[link]: runtime archive not found: {shown} [N2481]\n")
             } else {
-                io.eprint(f"nylon: error[link]: cannot access runtime archive {shown}: {reason}\n")
+                io.eprint(f"nylon: error[link]: cannot access runtime archive {shown}: {reason} [N0794]\n")
             }
         }
     }
@@ -202,10 +202,10 @@ fn stage_artifact(read temporary: path.Path, read output: path.Path, read bytes:
         success(tool) => take tool,
         failure(error) => {
             if error.kind().is(io.ErrorKind.NotFound) {
-                io.eprint("nylon: error[backend]: cannot verify or publish build output: LLVM verifier 'llvm-as' not found on PATH\n")
+                io.eprint("nylon: error[backend]: cannot verify or publish build output: LLVM verifier 'llvm-as' not found on PATH [N0887]\n")
             } else {
                 let reason = error.message()
-                io.eprint(f"nylon: error[backend]: cannot resolve LLVM verifier 'llvm-as': {reason}\n")
+                io.eprint(f"nylon: error[backend]: cannot resolve LLVM verifier 'llvm-as': {reason} [N0872]\n")
             }
             return false
         }
@@ -217,12 +217,12 @@ fn stage_artifact(read temporary: path.Path, read output: path.Path, read bytes:
         success(status) => status,
         failure(error) => {
             let reason = error.message()
-            io.eprint(f"nylon: error[backend]: cannot run LLVM verifier 'llvm-as': {reason}\n")
+            io.eprint(f"nylon: error[backend]: cannot run LLVM verifier 'llvm-as': {reason} [N0877]\n")
             return false
         }
     }
     if !status.succeeded() {
-        io.eprint(f"nylon: error[backend]: LLVM rejected the generated module (llvm-as: {status})\n")
+        io.eprint(f"nylon: error[backend]: LLVM rejected the generated module (llvm-as: {status}) [N0504]\n")
         return false
     }
     if let BuildArtifact.Llvm = artifact {
@@ -311,7 +311,7 @@ fn publish_artifact(read output: path.Path, read bytes: [u8], read native_ir: [u
     read loaded: PackageSources, opt: OptLevel, artifact: BuildArtifact,
     read clang: path.Path, read libraries: List<String>, sanitize: bool): i32 throws io.Error {
     let present(filename) = output.file_name() else {
-        io.eprint("nylon: error[io]: build output must be a file path\n")
+        io.eprint("nylon: error[io]: build output must be a file path [N0751]\n")
         return 1
     }
     let parent = output.parent().or_panic()
@@ -322,7 +322,7 @@ fn publish_artifact(read output: path.Path, read bytes: [u8], read native_ir: [u
     match take result {
         failure(error) => {
             let reason = error.message()
-            io.eprint(f"nylon: error[io]: cannot verify or publish build output: {reason}\n")
+            io.eprint(f"nylon: error[io]: cannot verify or publish build output: {reason} [N0886]\n")
             1
         },
         success(published) => {
@@ -399,7 +399,7 @@ pub parent fn build_llvm_targets(read loaded: PackageSources, read targets: [Bui
     opt: OptLevel, read clang: path.Path, read libraries: List<String> = List<String>(), sanitize: bool = false): i32 throws io.Error {
     for target in targets {
         if !loaded.executable, let BuildArtifact.Executable = target.artifact {
-            io.eprint("nylon: error[package]: a library entry cannot emit an executable\n")
+            io.eprint("nylon: error[package]: a library entry cannot emit an executable [N0559]\n")
             return 1
         }
     }

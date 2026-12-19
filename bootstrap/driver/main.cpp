@@ -9,11 +9,10 @@
 int main(int argc, char **argv) {
   if (argc >= 2 && std::string_view(argv[1]) == "--explain") {
     if (argc == 3) {
-      for (const auto &entry : nylon::diagnosticCatalog)
-        if (entry.code == argv[2]) {
-          std::cout << entry.code << "\n" << entry.explanation << "\n";
-          return 0;
-        }
+      if (auto explanation = nylon::catalogExplanation(argv[2]); !explanation.empty()) {
+        std::cout << argv[2] << "\n" << explanation << "\n";
+        return 0;
+      }
       std::cerr << "nylon: unknown diagnostic code '" << argv[2] << "'\n";
     } else {
       std::cerr << "usage: nylon --explain CODE\n";
@@ -83,7 +82,8 @@ Example: nylon build hello.ny -o hello
     options->processExit = true;
     return nylon::driver::run(*options);
   } catch (const std::exception &error) {
-    std::cerr << "nylon: error[internal]: " << error.what() << '\n';
+    std::cerr << "nylon: error[internal]: " << error.what() << " ["
+              << nylon::catalogCode("internal", error.what()) << "]\n";
     return 1;
   }
 }

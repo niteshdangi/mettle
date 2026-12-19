@@ -558,8 +558,9 @@ internal fn collect(mut store: nylon_types.TypeStore, read sources: List<SourceM
         if constant_names.contains_key(identifier) {
             throw CheckError(CheckPhase.Name, item.span, "duplicate value")
         }
-        if names.insert(take identifier, position).is_present() {
-            throw CheckError(CheckPhase.Name, item.span, "duplicate function")
+        if let present(previous) = names.insert(take identifier, position) {
+            let first = node(parsed, headers[previous].declaration)
+            throw CheckError(CheckPhase.Name, item.span, "duplicate function").with_related(present(first.span))
         }
         headers.push(take header)
         parameters.push(take scope)

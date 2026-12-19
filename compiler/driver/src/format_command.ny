@@ -40,7 +40,7 @@ fn format_file(read source: path.Path, check: bool): i32 throws io.Error {
     let bytes = match take capture load_source(source) {
         success(present(bytes)) => take bytes,
         success(none) => {
-            io.eprint("nylon: error[limit]: source exceeds the source byte limit\n")
+            io.eprint("nylon: error[limit]: source exceeds the source byte limit [N2511]\n")
             return 1
         },
         failure(_) => {
@@ -60,7 +60,7 @@ fn format_file(read source: path.Path, check: bool): i32 throws io.Error {
                 FormatError.NotIdempotent => "formatting would not be idempotent",
                 FormatError.InvalidSource(_) => "invalid source"
             }
-            io.eprint(f"nylon: error[format]: {reason}\n")
+            io.eprint(f"nylon: error[format]: {reason} [N0466]\n")
             return 1
         }
     }

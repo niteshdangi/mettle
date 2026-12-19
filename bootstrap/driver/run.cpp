@@ -630,13 +630,13 @@ int clean(const Options &options) {
     auto store = openStore(selected, false);
     if (!store) {
       std::cerr << "nylon: error[io]: no cache directory (use --cache-dir or "
-                   "NYLON_CACHE_DIR)\n";
+                   "NYLON_CACHE_DIR) [N2209]\n";
       return 1;
     }
     std::string problem;
     auto removed = store->clear(options.dryRun, problem);
     if (!removed) {
-      std::cerr << "nylon: error[io]: " << problem << '\n';
+      std::cerr << "nylon: error[io]: " << problem << " [N0468]\n";
       return 1;
     }
     std::cout << "nylon: cache " << store->root().generic_string() << ": "
@@ -653,23 +653,23 @@ int clean(const Options &options) {
     if (directory.filename() == "nylon.pkg")
       directory = directory.has_parent_path() ? directory.parent_path() : fs::path(".");
     if (!fs::is_directory(directory, error)) {
-      std::cerr << "nylon: error[io]: expected a package directory\n";
+      std::cerr << "nylon: error[io]: expected a package directory [N1460]\n";
       return 1;
     }
     if (fs::is_symlink(fs::symlink_status(directory / "build", error))) {
-      std::cerr << "nylon: error[io]: package target is a symlink\n";
+      std::cerr << "nylon: error[io]: package target is a symlink [N2308]\n";
       return 1;
     }
     auto generated = directory / "build" / "nylon";
     if (fs::is_symlink(fs::symlink_status(generated, error))) {
-      std::cerr << "nylon: error[io]: output directory is a symlink\n";
+      std::cerr << "nylon: error[io]: output directory is a symlink [N2283]\n";
       return 1;
     }
     if (!fs::exists(generated, error))
       return error ? 1 : 0;
     PackageWorkCopies workCopies;
     if (!options.dryRun && !workCopies.lock(directory, problem)) {
-      std::cerr << "nylon: error[io]: " << problem << '\n';
+      std::cerr << "nylon: error[io]: " << problem << " [N0468]\n";
       return 1;
     }
     if (fs::exists(generated, error)) {
@@ -678,7 +678,7 @@ int clean(const Options &options) {
         if (it->is_symlink(error) ||
             (name != "bin" && name != "out" && name != "doc" && name != "macros" &&
              name != "package-work" && name != "build-script" && name != "build-script.stdout")) {
-          std::cerr << "nylon: error[io]: unexpected output entry: " << name << '\n';
+          std::cerr << "nylon: error[io]: unexpected output entry: " << name << " [N2735]\n";
           return 1;
         }
       }
@@ -689,7 +689,7 @@ int clean(const Options &options) {
       if (!options.dryRun)
         fs::remove_all(generated, error);
       if (error) {
-        std::cerr << "nylon: error[io]: " << error.message() << '\n';
+        std::cerr << "nylon: error[io]: " << error.message() << " [N0468]\n";
         return 1;
       }
     }
@@ -726,7 +726,7 @@ int formatFiles(const Options &options) {
     std::string text((std::istreambuf_iterator<char>(in)),
                      std::istreambuf_iterator<char>());
     if (!in && !in.eof()) {
-      std::cerr << "nylon: error[io]: cannot read " << input << '\n';
+      std::cerr << "nylon: error[io]: cannot read " << input << " [N0866]\n";
       status = 1;
       continue;
     }
@@ -763,7 +763,7 @@ int formatFiles(const Options &options) {
     std::string temporary = input + ".nylon-fmt.XXXXXX";
     int descriptor = mkstemp(temporary.data());
     if (descriptor < 0) {
-      std::cerr << "nylon: error[io]: cannot stage " << input << '\n';
+      std::cerr << "nylon: error[io]: cannot stage " << input << " [N0882]\n";
       status = 1;
       continue;
     }
@@ -785,7 +785,7 @@ int formatFiles(const Options &options) {
     if (close(descriptor) != 0)
       staged = false;
     if (!staged) {
-      std::cerr << "nylon: error[io]: cannot write " << input << '\n';
+      std::cerr << "nylon: error[io]: cannot write " << input << " [N0894]\n";
       status = 1;
       fs::remove(temporary, error);
       continue;
@@ -793,7 +793,7 @@ int formatFiles(const Options &options) {
     fs::rename(temporary, input, error);
     if (error) {
       std::cerr << "nylon: error[io]: cannot replace " << input << ": "
-                << error.message() << '\n';
+                << error.message() << " [N0871]\n";
       status = 1;
       fs::remove(temporary, error);
       continue;
@@ -934,31 +934,31 @@ packages::Request packageRequest(const Options &options) {
 
 int run(const Options &requested) try {
   if (!requested.sanitizerError.empty()) {
-    std::cerr << "nylon: error[option]: " << requested.sanitizerError << '\n';
+    std::cerr << "nylon: error[option]: " << requested.sanitizerError << " [N0476]\n";
     return 2;
   }
   if (!requested.sanitizers.empty() && requested.command != "build" &&
       requested.command != "run" && requested.command != "test") {
     std::cerr << "nylon: error[option]: --sanitize is supported only by "
-                 "build, run and test\n";
+                 "build, run and test [N0454]\n";
     return 2;
   }
   if (requested.sanitizers.contains("undefined")) {
     std::cerr << "nylon: error[feature]: --sanitize undefined is not "
                  "implemented for emitted nylon IR; nylon already checks "
-                 "integer overflow\n";
+                 "integer overflow [N0457]\n";
     return 1;
   }
   if (requested.sanitizers.contains("address") &&
       requested.sanitizers.contains("thread")) {
     std::cerr << "nylon: error[feature]: --sanitize address and thread "
-                 "cannot be combined\n";
+                 "cannot be combined [N0450]\n";
     return 1;
   }
   if (!requested.sanitizers.empty() && requested.command == "build" &&
       requested.emit == "ir") {
     std::cerr << "nylon: error[feature]: --sanitize requires LLVM "
-                 "instrumentation and cannot be used with --emit ir\n";
+                 "instrumentation and cannot be used with --emit ir [N0455]\n";
     return 1;
   }
   if (requested.command == "clean")
@@ -972,7 +972,7 @@ int run(const Options &requested) try {
     return execute(requested);
   return build(requested, nullptr);
 } catch (const metadata::InvalidMetadata &error) {
-  std::cerr << "nylon: error[metadata]: " << error.what() << '\n';
+  std::cerr << "nylon: error[metadata]: " << error.what() << " [N3013]\n";
   return 1;
 }
 
@@ -997,13 +997,13 @@ int build(const Options &requested,
     auto dir = root / "build" / "nylon" / "bin";
     for (const auto &part : {root / "build", dir.parent_path(), dir, dir / name}) {
       if (fs::is_symlink(fs::symlink_status(part, error))) {
-        std::cerr << "nylon: error[io]: output path contains a symlink\n";
+        std::cerr << "nylon: error[io]: output path contains a symlink [N2284]\n";
         return 1;
       }
     }
     fs::create_directories(dir, error);
     if (error) {
-      std::cerr << "nylon: error[io]: " << error.message() << '\n';
+      std::cerr << "nylon: error[io]: " << error.message() << " [N0468]\n";
       return 1;
     }
     options.output = (dir / name).string();
@@ -1027,14 +1027,14 @@ int build(const Options &requested,
   }
   if (options.entryless && packageInput(options)) {
     std::cerr << "nylon: error[package]: --entryless is only supported for "
-                 "standalone source files\n";
+                 "standalone source files [N0448]\n";
     return 2;
   }
   if (packageInput(options)) {
     if (options.command != "build" && options.command != "check" &&
         options.command != "lint") {
       std::cerr << "nylon: error[package]: only 'check', 'lint' and 'build' "
-                   "accept a package\n";
+                   "accept a package [N2254]\n";
       return 2;
     }
     Diagnostics planning;
@@ -1046,7 +1046,7 @@ int build(const Options &requested,
     std::string workProblem;
     if (!workCopies.prepare(options, *outcome.plan, workProblem)) {
       std::cerr << "nylon: error[build]: cannot prepare package work: "
-                << workProblem << '\n';
+                << workProblem << " [N0858]\n";
       return 1;
     }
     if (options.unitTests) {
@@ -1061,7 +1061,7 @@ int build(const Options &requested,
       else if (error) {
         std::cerr << "nylon: error[io]: cannot inspect "
                   << directory.generic_string() << ": " << error.message()
-                  << '\n';
+                  << " [N0843]\n";
         return 1;
       }
     }
@@ -1076,14 +1076,14 @@ int build(const Options &requested,
     }
     if (options.library && options.emit == "executable") {
       std::cerr << "nylon: error[package]: a library entry cannot emit an "
-                   "executable\n";
+                   "executable [N0559]\n";
       return 1;
     }
     if (!options.library &&
         (options.emit == "static" || options.emit == "shared" ||
          options.emit == "package")) {
       std::cerr << "nylon: error[package]: library emission requires a "
-                   "library entry\n";
+                   "library entry [N2022]\n";
       return 1;
     }
     macros = outcome.plan->macros;
@@ -1123,13 +1123,13 @@ int build(const Options &requested,
   } else if (options.packageOptions) {
     std::cerr << "nylon: error[package]: --entry, --no-default-features, "
                  "--registry, --locked, --offline and --frozen need a package "
-                 "directory or nylon.pkg\n";
+                 "directory or nylon.pkg [N0444]\n";
     return 2;
   }
   auto buffer = llvm::MemoryBuffer::getFile(input);
   if (!buffer) {
     std::cerr << "nylon: error[io]: cannot read " << input << ": "
-              << buffer.getError().message() << '\n';
+              << buffer.getError().message() << " [N0866]\n";
     return 1;
   }
   if (!packageInput(options) &&
@@ -1141,7 +1141,7 @@ int build(const Options &requested,
   if (options.entryless && options.command == "build" &&
       options.emit == "executable") {
     std::cerr << "nylon: error[package]: --entryless cannot emit an "
-                 "executable\n";
+                 "executable [N0446]\n";
     return 1;
   }
   auto requestsEmit = [&](const std::string &format) {
@@ -1152,7 +1152,7 @@ int build(const Options &requested,
   if (options.command == "build" && options.freestanding &&
       (requestsEmit("executable") || requestsEmit("shared"))) {
     std::cerr << "nylon: error[feature]: freestanding builds emit static, "
-                 "object, LLVM or IR output\n";
+                 "object, LLVM or IR output [N1550]\n";
     return 1;
   }
   if (options.command == "build" &&
@@ -1161,7 +1161,7 @@ int build(const Options &requested,
            options.emits.end())) {
     std::cerr
         << "nylon: error[feature]: compiled nylon package interfaces require "
-           "the self-hosted compiler; source dependencies remain supported\n";
+           "the self-hosted compiler; source dependencies remain supported [N1003]\n";
     return 1;
   }
   std::error_code pathError;
@@ -1435,7 +1435,7 @@ int build(const Options &requested,
   if (tree && options.command == "build" &&
       (outputOverwritesSource(options, source, diagnostics) ||
        workCopies.protects(options, diagnostics))) {
-    std::cerr << "nylon: error[io]: output would overwrite the source\n";
+    std::cerr << "nylon: error[io]: output would overwrite the source [N2285]\n";
     return 1;
   }
   // Executables and objects are reused when every input of the build,

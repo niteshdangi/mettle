@@ -318,8 +318,8 @@ pub parent fn tool_error(read tool: HostTool, is_macro: bool, read message: Text
     let name = tool.name.as_text()
     let package = tool.package_name.as_text()
     let version = tool.version.as_text()
-    if is_macro { io.eprint(f"nylon: error[build]: procedural macro '{name}' of '{package}' {version}: {message}\n") }
-    else { io.eprint(f"nylon: error[build]: build script of '{package}' {version}: {message}\n") }
+    if is_macro { io.eprint(f"nylon: error[build]: procedural macro '{name}' of '{package}' {version}: {message} [N2355]\n") }
+    else { io.eprint(f"nylon: error[build]: build script of '{package}' {version}: {message} [N0754]\n") }
 }
 
 fn command(read tool: HostTool, read profile: Text, is_macro: bool): process.Command {

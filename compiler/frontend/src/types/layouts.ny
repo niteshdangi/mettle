@@ -1,4 +1,4 @@
-import alloc.hash_map.{ Map, Set }
+import alloc.hash_map.Map
 import alloc.vec.{ List, with_capacity }
 import nylon_foundation.Span
 import nylon_syntax.{ NodeKind, Parsed, SyntaxNode }
@@ -49,7 +49,7 @@ fn product_fields(mut store: TypeStore, read sources: List<SourceModule>, read d
     if members.kind.is(NodeKind.Module) { return List<ProductField>() }
     let union_type = node(parsed, header.declaration).kind.is(NodeKind.Union)
     let template = !header.parameters.is_empty()
-    var names = Set<List<u8>>()
+    var names = Map<List<u8>, Span>()
     var fields = List<ProductField>()
     for index in members.children.begin..members.children.end {
         let id = parsed.children[index as usize]
@@ -62,8 +62,8 @@ fn product_fields(mut store: TypeStore, read sources: List<SourceModule>, read d
             continue
         }
         let (spelling, annotation, exported) = try product_member(bytes, parsed, field)
-        if !names.insert(spelling.as_slice().to_vec()) {
-            throw CheckError(CheckPhase.Name, field.span, "duplicate field")
+        if let present(first) = names.insert(spelling.as_slice().to_vec(), node(parsed, id).span) {
+            throw CheckError(CheckPhase.Name, field.span, "duplicate field").with_related(present(first))
         }
         if union_type, let present(unsized) = try unsized_union_field(bytes, parsed, header, annotation) {
             throw CheckError(CheckPhase.Type, unsized.span, "union field must have a sized type")

@@ -113,7 +113,7 @@ bool ProcedureHost::prepare() {
     if (error) {
       std::cerr << "nylon: error[build]: procedural macro '" << macro.name
                 << "' of '" << macro.package << "': cannot create "
-                << work.generic_string() << ": " << error.message() << '\n';
+                << work.generic_string() << ": " << error.message() << " [N2354]\n";
       return false;
     }
     program.binary = (work / macro.name).generic_string();
@@ -143,7 +143,7 @@ bool ProcedureHost::prepare() {
     if (!hash) {
       std::cerr << "nylon: error[build]: procedural macro '" << macro.name
                 << "' of '" << macro.package << "' " << macro.version
-                << ": compiling the program failed\n";
+                << ": compiling the program failed [N2354]\n";
       return false;
     }
     program.binaryHash = *hash;

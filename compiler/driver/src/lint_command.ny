@@ -674,7 +674,7 @@ pub parent fn run_lint(read args: env.ArgsOs): i32 throws io.Error {
     let source = if let present(selected) = input { path.path_from_os_str(args[selected].as_os_str()) }
         else { path.path_from_text(".") }
     if package.package_only && !package_input(source) {
-        io.eprint("nylon: error[package]: --entry, --no-default-features, --registry, --locked, --offline and --frozen need a package directory or nylon.pkg\n")
+        io.eprint("nylon: error[package]: --entry, --no-default-features, --registry, --locked, --offline and --frozen need a package directory or nylon.pkg [N0444]\n")
         return 2
     }
     let library_buf = if let present(idx) = libraries { path.path_from_os_str(args[idx].as_os_str()).to_path_buf() }

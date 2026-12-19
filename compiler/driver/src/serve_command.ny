@@ -454,17 +454,17 @@ fn try_resident_check(read args: [List<u8>], mut state: ResidentState): (i32, Li
 fn execute_serve_request(read request: ServeRequest, read executable: path.Path,
     mut state: ResidentState): (i32, List<u8>, List<u8>, usize, usize, usize) {
     if request.arguments.is_empty() {
-        return (2, List<u8>(), "nylon: error[request]: expected a nonempty arguments array\n".as_bytes().to_vec(), 0usize, 0usize, 0usize)
+        return (2, List<u8>(), "nylon: error[request]: expected a nonempty arguments array [N1459]\n".as_bytes().to_vec(), 0usize, 0usize, 0usize)
     }
     for arg in request.arguments.as_slice() {
         for b in arg.as_slice() {
             if b == 0u8 {
-                return (2, List<u8>(), "nylon: error[request]: arguments must be strings without NUL\n".as_bytes().to_vec(), 0usize, 0usize, 0usize)
+                return (2, List<u8>(), "nylon: error[request]: arguments must be strings without NUL [N0644]\n".as_bytes().to_vec(), 0usize, 0usize, 0usize)
             }
         }
     }
     if !valid_serve_command(request.arguments[0usize].as_slice()) {
-        return (2, List<u8>(), "nylon: error[request]: resident requests support check, build, fmt and lint\n".as_bytes().to_vec(), 0usize, 0usize, 0usize)
+        return (2, List<u8>(), "nylon: error[request]: resident requests support check, build, fmt and lint [N2464]\n".as_bytes().to_vec(), 0usize, 0usize, 0usize)
     }
     match take try_resident_check(request.arguments.as_slice(), mut state) {
         present(in_proc) => { return take in_proc },
@@ -482,7 +482,7 @@ fn execute_serve_request(read request: ServeRequest, read executable: path.Path,
         },
         failure(error) => {
             let reason = error.message()
-            let msg = format(f"nylon: error[internal]: {reason}\n")
+            let msg = format(f"nylon: error[internal]: {reason} [N0467]\n")
             (1, List<u8>(), msg.as_bytes().to_vec(), 0usize, 0usize, 0usize)
         }
     }
@@ -518,7 +518,7 @@ pub parent fn run_serve(read args: env.ArgsOs): i32 throws io.Error {
                     break
                 } else if request.arguments.is_empty() {
                     try write_serve_response(mut output, request.id_raw.as_slice(), 2,
-                        b"", "nylon: error[request]: expected a nonempty arguments array\n".as_bytes())
+                        b"", "nylon: error[request]: expected a nonempty arguments array [N1459]\n".as_bytes())
                 } else {
                     let (status, out_bytes, err_bytes, q_hits, f_hits, i_hits) =
                         execute_serve_request(request, executable.as_path(), mut state)
@@ -528,7 +528,7 @@ pub parent fn run_serve(read args: env.ArgsOs): i32 throws io.Error {
             },
             failure(_) => {
                 try write_serve_response(mut output, "null".as_bytes(), 2,
-                    b"", "nylon: error[request]: expected one JSON object per line\n".as_bytes())
+                    b"", "nylon: error[request]: expected one JSON object per line [N1499]\n".as_bytes())
             }
         }
         try output.flush()

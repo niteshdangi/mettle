@@ -1,4 +1,5 @@
 #include "driver/session.h"
+#include "diagnostics/codes.h"
 #include "driver/cache.h"
 #include "driver/checked_library.h"
 #include "driver/options.h"
@@ -97,7 +98,7 @@ int compile(const lsp::Json &request,
       values->size() >=
           static_cast<std::size_t>(std::numeric_limits<int>::max())) {
     std::cerr
-        << "nylon: error[request]: expected a nonempty arguments array\n";
+        << "nylon: error[request]: expected a nonempty arguments array [N1459]\n";
     return 2;
   }
   std::vector<std::string> strings{"nylon"};
@@ -105,14 +106,14 @@ int compile(const lsp::Json &request,
     auto text = value.asString();
     if (!text || text->find('\0') != std::string::npos) {
       std::cerr
-          << "nylon: error[request]: arguments must be strings without NUL\n";
+          << "nylon: error[request]: arguments must be strings without NUL [N0644]\n";
       return 2;
     }
     strings.push_back(*text);
   }
   if (strings[1] != "check" && strings[1] != "build") {
     std::cerr << "nylon: error[request]: resident requests support check and "
-                 "build\n";
+                 "build [N2463]\n";
     return 2;
   }
   std::vector<char *> argv;
@@ -150,12 +151,13 @@ lsp::Json CompilationSession::request(const lsp::Json &request) {
     CapturedStream outputCapture(stdout), errorCapture(stderr);
     if (request.type() != lsp::Json::Type::Object) {
       std::cerr
-          << "nylon: error[request]: expected one JSON object per line\n";
+          << "nylon: error[request]: expected one JSON object per line [N1499]\n";
     } else {
       try {
         status = compile(request, queries, functions);
       } catch (const std::exception &error) {
-        std::cerr << "nylon: error[internal]: " << error.what() << '\n';
+        std::cerr << "nylon: error[internal]: " << error.what() << " ["
+                  << nylon::catalogCode("internal", error.what()) << "]\n";
         status = 1;
       }
     }

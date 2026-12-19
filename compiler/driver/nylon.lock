@@ -23,7 +23,7 @@ packages: [
         version: "0.1.0"
         id: "nylon-editor@0.1.0|path+../editor|target"
         source: "path+../editor"
-        checksum: "sha256-tree-2:fa5b0899c5847fc1b5631247535928faf6c984cc9cab3a11260df8eda3b4f679"
+        checksum: "sha256-tree-2:b8f2bd3bd843b2e7e536c0d2c3bd71261195c18f2ddf2bea8044c5fa17e4613f"
         features: []
         dependencies: ["nylon-foundation@0.1.0|path+../foundation|target", "nylon-syntax@0.1.0|path+../syntax|target"]
     }
@@ -41,7 +41,7 @@ packages: [
         version: "0.1.0"
         id: "nylon-frontend@0.1.0|path+../frontend|target"
         source: "path+../frontend"
-        checksum: "sha256-tree-2:6f3efaa2d74cd7d322589c566e4ccb21cf9c4bcd9ba5df94f7808151a778b290"
+        checksum: "sha256-tree-2:a51a0fef17e5d0028e1e37b7b0e5bd72eec1ef4a9476b7522d5e24ed1d74bccb"
         features: []
         dependencies: ["nylon-foundation@0.1.0|path+../foundation|target", "nylon-syntax@0.1.0|path+../syntax|target", "nylon-types@0.1.0|path+../types|target"]
     }

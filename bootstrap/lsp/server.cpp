@@ -644,14 +644,30 @@ private:
                   std::to_string(column) + ": " + message;
         end = contents.empty() ? 0 : nextCharacter(contents, 0);
       }
-      list.push(Json::object(
+      auto diagnostic = Json::object(
           {{"range", rangeJson(doc.lines, begin, end)},
            {"severity", Json::integer(1)},
            {"code", Json::string(item.code == DiagnosticCode::Uncoded
-                                     ? item.phase
+                                     ? std::string(catalogCode(item.phase, item.message))
                                      : std::string(diagnosticCode(item.code)))},
            {"source", Json::string("nylon")},
-           {"message", Json::string(message)}}));
+           {"message", Json::string(message)}});
+      auto relatedLocations = Json::array();
+      for (const auto &related : item.related) {
+        if (!related.span)
+          continue;
+        auto at = diagnostics.debugSpan(*related.span);
+        if (!own || at.source != shown.source || at.begin >= at.end ||
+            at.end > contents.size())
+          continue;
+        relatedLocations.push(Json::object({
+            {"location", Json::object({{"uri", Json::string(doc.uri)},
+                                      {"range", rangeJson(doc.lines, at.begin, at.end)}})},
+            {"message", Json::string(related.message)}}));
+      }
+      if (!relatedLocations.asArray()->empty())
+        diagnostic.add("relatedInformation", std::move(relatedLocations));
+      list.push(std::move(diagnostic));
     }
     auto dumped = list.dump();
     bool changed = !doc.analyzed || dumped != doc.published;

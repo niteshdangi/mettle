@@ -206,7 +206,9 @@ public:
   std::size_t count() const { return items.size(); }
   void print(const Source &source, std::ostream &out) const {
     for (const auto &item : items) {
-      const auto code = diagnosticCode(item.code);
+      const auto code = item.code == DiagnosticCode::Uncoded && item.severity == "error"
+                            ? catalogCode(item.phase, item.message)
+                            : diagnosticCode(item.code);
       auto message = item.message;
       if (!code.empty())
         message += " [" + std::string(code) + "]";

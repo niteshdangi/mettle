@@ -195,7 +195,7 @@ int runProgram(const Options &options) {
   WorkDirectory work;
   if (auto error = work.create()) {
     std::cerr << "nylon: error[io]: cannot create a temporary directory: "
-              << error.message() << '\n';
+              << error.message() << " [N0810]\n";
     return 1;
   }
   std::string program;
@@ -204,7 +204,7 @@ int runProgram(const Options &options) {
   auto outcome = spawn(program, options.programArguments, "");
   if (!outcome.started) {
     std::cerr << "nylon: error[io]: cannot run the program: "
-              << outcome.problem << '\n';
+              << outcome.problem << " [N0879]\n";
     return 1;
   }
   if (outcome.signaled) {
@@ -519,7 +519,7 @@ int runUnitTests(const Options &options, bool &built,
   WorkDirectory work;
   if (auto error = work.create()) {
     std::cerr << "nylon: error[io]: cannot create a temporary directory: "
-              << error.message() << '\n';
+              << error.message() << " [N0810]\n";
     return 1;
   }
   std::string program;
@@ -621,7 +621,7 @@ int runDoctests(const Options &requested,
   WorkDirectory work;
   if (auto error = work.create()) {
     std::cerr << "nylon: error[io]: cannot create a temporary directory: "
-              << error.message() << '\n';
+              << error.message() << " [N0810]\n";
     return 1;
   }
   if (sourceModules.empty()) {
@@ -771,7 +771,7 @@ int runBenchmarks(const Options &options) {
   WorkDirectory work;
   if (auto error = work.create()) {
     std::cerr << "nylon: error[io]: cannot create a temporary directory: "
-              << error.message() << '\n';
+              << error.message() << " [N0810]\n";
     return 1;
   }
   std::string program;

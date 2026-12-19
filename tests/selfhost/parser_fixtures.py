@@ -5123,7 +5123,9 @@ fn main(): i32 {
             assert all(message["method"] == "textDocument/publishDiagnostics"
                        and message["params"]["uri"] == uri for message in published), messages
             assert published[0]["params"]["diagnostics"] == published[2]["params"]["diagnostics"] == [], messages
-            assert {issue["code"] for issue in published[1]["params"]["diagnostics"]} == {"parse"}, messages
+            # The two parsers recover at different tokens for an unfinished parameter list.
+            expected_code = "N1481" if tool == executable else "N1388"
+            assert {issue["code"] for issue in published[1]["params"]["diagnostics"]} == {expected_code}, messages
             assert messages[4]["error"]["code"] == -32700 and messages[4]["id"] is None, messages
             assert messages[5] == {"jsonrpc": "2.0", "id": 2, "result": None}, messages
             run([tool, "lsp"], 1, input_text="Content-Length: 5\r\n\r\n{}")

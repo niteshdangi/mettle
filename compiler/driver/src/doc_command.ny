@@ -89,7 +89,7 @@ fn document_file(read source: path.Path, read name: [u8], private_items: bool, s
         }
     }
     let present(bytes) = take content else {
-        io.eprint("nylon: error[limit]: source file must be smaller than 4 GiB\n")
+        io.eprint("nylon: error[limit]: source file must be smaller than 4 GiB [N2514]\n")
         return false
     }
     let source_id = pages.len() as u32
@@ -135,7 +135,7 @@ fn publish_docs(read directory: path.Path, read pages: List<NamedDocPage>): i32 
                     var out = io.buf_writer(io.stderr())
                     try out.write("nylon: error[io]: documentation output contains a symlink: ")
                     try out.write_path(prefix)
-                    try out.write("\n")
+                    try out.write(" [N1236]\n")
                     try out.flush()
                     return 1
                 }
@@ -225,7 +225,7 @@ pub parent fn run_doc(read args: env.ArgsOs): i32 throws io.Error {
     let is_package = if input.is_dir() { try regular_source(manifest.as_path()) } else { package_input(input) }
     let first_extra = if is_package { 1usize } else { 0usize }
     if package.package_only && !is_package {
-        io.eprint("nylon: error[package]: package options need a package directory or nylon.pkg\n")
+        io.eprint("nylon: error[package]: package options need a package directory or nylon.pkg [N2305]\n")
         return 2
     }
     var pages = List<NamedDocPage>()

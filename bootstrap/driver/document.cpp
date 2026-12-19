@@ -62,14 +62,14 @@ bool gather(const std::string &argument, std::vector<Input> &inputs) {
     }
     if (error) {
       std::cerr << "nylon: error[io]: cannot read " << argument << ": "
-                << error.message() << '\n';
+                << error.message() << " [N0866]\n";
       return false;
     }
     inputs.insert(inputs.end(), found.begin(), found.end());
     return true;
   }
   if (!fs::is_regular_file(path, error)) {
-    std::cerr << "nylon: error[io]: cannot read " << argument << '\n';
+    std::cerr << "nylon: error[io]: cannot read " << argument << " [N0866]\n";
     return false;
   }
   inputs.push_back({path, pageName(path.filename())});
@@ -224,7 +224,7 @@ int document(const Options &options) {
     auto root = read(outcome.plan->root);
     if (!root) {
       std::cerr << "nylon: error[io]: cannot read " << outcome.plan->root
-                << '\n';
+                << " [N0866]\n";
       return 1;
     }
     resolution::SourceProvider provider = [&](const std::string &path) {
@@ -326,7 +326,7 @@ int document(const Options &options) {
         continue;
       auto source = read(identity);
       if (!source) {
-        std::cerr << "nylon: error[io]: cannot read " << identity << '\n';
+        std::cerr << "nylon: error[io]: cannot read " << identity << " [N0866]\n";
         status = 1;
         continue;
       }
@@ -347,7 +347,7 @@ int document(const Options &options) {
   } else {
     if (options.packageOptions) {
       std::cerr << "nylon: error[package]: package options need a package "
-                   "directory or nylon.pkg\n";
+                   "directory or nylon.pkg [N2305]\n";
       return 2;
     }
     std::vector<std::string> arguments{options.input};
@@ -372,7 +372,7 @@ int document(const Options &options) {
       std::string text((std::istreambuf_iterator<char>(in)),
                        std::istreambuf_iterator<char>());
       if (!in && !in.eof()) {
-        std::cerr << "nylon: error[io]: cannot read " << display << '\n';
+        std::cerr << "nylon: error[io]: cannot read " << display << " [N0866]\n";
         status = 1;
         continue;
       }
@@ -465,7 +465,7 @@ int document(const Options &options) {
     if (fs::is_symlink(fs::symlink_status(prefix, error))) {
       std::cerr
           << "nylon: error[io]: documentation output contains a symlink: "
-          << prefix.string() << '\n';
+          << prefix.string() << " [N1236]\n";
       return 1;
     }
     error.clear();
@@ -473,13 +473,13 @@ int document(const Options &options) {
   fs::create_directories(directory, error);
   if (error) {
     std::cerr << "nylon: error[io]: cannot create " << directory.string()
-              << ": " << error.message() << '\n';
+              << ": " << error.message() << " [N0814]\n";
     return 1;
   }
   for (const auto &file : documentation::render(pages, resolver))
     if (!write(directory / file.name, file.content)) {
       std::cerr << "nylon: error[io]: cannot write "
-                << (directory / file.name).string() << '\n';
+                << (directory / file.name).string() << " [N0894]\n";
       return 1;
     }
   if (!diagnostics.empty()) {

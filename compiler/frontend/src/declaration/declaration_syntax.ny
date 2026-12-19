@@ -853,8 +853,9 @@ internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration
             region_binder = present(child(parsed, parameter, 0u32))
         }
         if constant_names.contains_key(identifier) { throw CheckError(CheckPhase.Name, members.span, "duplicate value") }
-        if names.insert(identifier.as_slice().to_vec(), headers.len()).is_present() {
-            throw CheckError(CheckPhase.Name, name_span, "duplicate function")
+        if let present(previous) = names.insert(identifier.as_slice().to_vec(), headers.len()) {
+            let first = node(parsed, headers[previous].declaration)
+            throw CheckError(CheckPhase.Name, name_span, "duplicate function").with_related(present(first.span))
         }
         headers.push(FunctionHeader(declaration.id, body, result, take ids, visibility, hint, unsafe_block || unsafe_call,
             false, present(CSymbol(take symbol, variadic, unwind)), none, none, none, region_binder, none, false, take variadic_cursor))
@@ -943,8 +944,9 @@ internal fn foreign_functions(read bytes: [u8], read parsed: Parsed, declaration
             if parameter.operation.is_present() || parameter_annotation(parsed, parameter) != 1u32 { throw unsupported_reason(parameter.span, CheckReason.UnsupportedForeignParameter) }
         }
         if constant_names.contains_key(identifier) { throw CheckError(CheckPhase.Name, member.span, "duplicate value") }
-        if names.insert(identifier.as_slice().to_vec(), headers.len()).is_present() {
-            throw CheckError(CheckPhase.Name, name_span, "duplicate function")
+        if let present(previous) = names.insert(identifier.as_slice().to_vec(), headers.len()) {
+            let first = node(parsed, headers[previous].declaration)
+            throw CheckError(CheckPhase.Name, name_span, "duplicate function").with_related(present(first.span))
         }
         headers.push(FunctionHeader(id, id, result, take ids, visibility, InlineHint.Default, unsafe_block || unsafe_call,
             false, present(CSymbol(take symbol, variadic, unwind)), none, none, none, none, none, false, none))
@@ -1052,8 +1054,11 @@ internal fn signature_syntax(read bytes: [u8], read parsed: Parsed, item: Syntax
         let binding = node(parsed, child(parsed, parameter, 0))
         if !binding.kind.is(NodeKind.Name) { throw unsupported_reason(binding.span, CheckReason.UnsupportedParameterBinding) }
         let spelling = try name(bytes, parsed, binding)
-        if locals.insert(take spelling, ids.len() + (has_receiver as usize)).is_present() {
-            throw CheckError(CheckPhase.Name, binding.span, "duplicate parameter")
+        if let present(previous) = locals.insert(take spelling, ids.len() + (has_receiver as usize)) {
+            let duplicate = CheckError(CheckPhase.Name, binding.span, "duplicate parameter")
+            if has_receiver && previous == 0usize { throw duplicate }
+            let first = node(parsed, ids[previous - (has_receiver as usize)])
+            throw duplicate.with_related(present(first.span))
         }
         ids.push(id)
     }

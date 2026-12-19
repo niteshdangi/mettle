@@ -210,7 +210,7 @@ private:
 
   bool fail(const packages::BuildScript &script, const std::string &message) {
     std::cerr << "nylon: error[build]: build script of '" << script.package
-              << "' " << script.version << ": " << message << '\n';
+              << "' " << script.version << ": " << message << " [N0753]\n";
     return false;
   }
 

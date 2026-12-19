@@ -10,7 +10,7 @@ import nylon_editor.{ LSP_HEADER_BYTES, LineIndex, LspDiagnostic, LspFrame, LspS
 import nylon_syntax.{ NodeKind, parse }
 import nylon_syntax.macros.Origin
 import nylon_foundation.Span
-import nylon_pipeline.{ CheckError, CompileError, LoweringError, ModuleLink, SourceFile, SourceModule, active_items, check_modules_with_detail, source_file }
+import nylon_pipeline.{ borrow_error, CheckError, CompileError, LoweringError, ModuleLink, SourceFile, SourceModule, active_items, check_modules_with_detail, source_file }
 import super.{ NYLON_VERSION, MacroSource, check_phase_name, diagnostic_help, phase_name, supported_target }
 import super.diagnostic_names.describe_name
 import super.diagnostic_codes
@@ -24,8 +24,10 @@ type DocumentDiagnostics {
 }
 
 fn push_lsp_issue_local(mut diagnostics: List<LspDiagnostic>, read bytes: [u8], span: Span,
-    read phase: Text from static, read message: Text): Unit {
-    push_lsp_message(mut diagnostics, bytes, span, phase, with_help(message))
+    read phase: Text from static, read message: Text, related: Span? = none): Unit {
+    let supplied = diagnostic_codes.canonical(phase)
+    let code = if supplied.is_empty() { diagnostic_codes.lookup(phase, message) } else { supplied }
+    push_lsp_message(mut diagnostics, bytes, span, code, with_help(message), related)
 }
 
 // The message shown for an issue, followed by the same help line the command line prints.
@@ -40,7 +42,7 @@ fn with_help(read message: Text): List<u8> {
 }
 
 fn push_lsp_message(mut diagnostics: List<LspDiagnostic>, read bytes: [u8], span: Span,
-    read phase: Text from static, take message: List<u8>): Unit {
+    read phase: Text from static, take message: List<u8>, related: Span? = none): Unit {
     var begin = span.begin as usize
     if begin > bytes.len() { begin = bytes.len() }
     var end = span.end as usize
@@ -55,7 +57,12 @@ fn push_lsp_message(mut diagnostics: List<LspDiagnostic>, read bytes: [u8], span
             while begin != 0usize && ((bytes[begin] as u8) & 192u8) == 128u8 { begin -= 1usize }
         }
     }
-    diagnostics.push(LspDiagnostic(begin, end, 1usize, read phase, take message))
+    var location: (usize, usize)? = none
+    if let present(at) = related, at.has_source() && at.source == span.source && at.begin < at.end &&
+        at.begin != span.begin && (at.end as usize) <= bytes.len() {
+        location = present((at.begin as usize, at.end as usize))
+    }
+    diagnostics.push(LspDiagnostic(begin, end, 1usize, read phase, take message, location))
 }
 
 // One-based line and column (in characters) of a byte offset.
@@ -84,9 +91,9 @@ fn push_lsp_issue(mut diagnostics: List<LspDiagnostic>, read bytes: [u8], span: 
 }
 
 fn push_loaded_lsp_issue(mut root_diagnostics: List<LspDiagnostic>, mut extra: List<DocumentDiagnostics>,
-    read loaded: PackageSources, read root_bytes: [u8], span: Span, read phase: Text from static, read message: Text): Unit {
+    read loaded: PackageSources, read root_bytes: [u8], span: Span, read phase: Text from static, read message: Text, related: Span? = none): Unit {
     if span.source == 0u32 {
-        push_lsp_issue_local(mut root_diagnostics, root_bytes, span, phase, message)
+        push_lsp_issue_local(mut root_diagnostics, root_bytes, span, phase, message, related)
         return
     }
     let idx = span.source as usize
@@ -96,7 +103,7 @@ fn push_loaded_lsp_issue(mut root_diagnostics: List<LspDiagnostic>, mut extra: L
         let child_path = loaded.paths[file].source.as_os_str().as_bytes()
         let child_uri = uri_from_path(child_path)
         var child_diags = List<LspDiagnostic>()
-        push_lsp_issue_local(mut child_diags, child_bytes, span, phase, message)
+        push_lsp_issue_local(mut child_diags, child_bytes, span, phase, message, related)
         extra.push(DocumentDiagnostics(take child_uri, child_bytes.to_vec(), take child_diags))
         // The open document also shows where its import failed, as "path:line:column: message".
         if loaded.paths[file].expansion.origins.is_empty() {
@@ -209,8 +216,7 @@ fn canonical_uri_for(read uri: [u8]): List<u8> throws io.Error {
 }
 
 fn lsp_code(error: CheckError): read Text from static {
-    let code = diagnostic_codes.code(error.reason)
-    if code.is_empty() { check_phase_name(error.phase) } else { code }
+    diagnostic_codes.code(error.reason, check_phase_name(error.phase), error.message())
 }
 
 fn static_phase_name(read phase: Text): read Text from static {
@@ -236,7 +242,7 @@ fn static_phase_name(read phase: Text): read Text from static {
 }
 
 fn clone_lsp_diagnostic(read d: LspDiagnostic): LspDiagnostic {
-    LspDiagnostic(d.begin, d.end, d.severity, static_phase_name(d.phase), d.message.as_slice().to_vec())
+    LspDiagnostic(d.begin, d.end, d.severity, static_phase_name(d.phase), d.message.as_slice().to_vec(), d.related)
 }
 
 fn push_unique_diagnostic(mut out: List<LspDiagnostic>, read d: LspDiagnostic): Unit {
@@ -318,7 +324,7 @@ fn lsp_document_diagnostics(read canonical_path: path.Path, read bytes: [u8], re
         match capture check_modules_with_detail(loaded.sources, loaded.mounts, false, mut detail, loaded.libraries) {
             failure(CompileError.Check(error)) => {
                 let message = lsp_check_message(loaded, error, detail.as_text())
-                push_loaded_lsp_issue(mut diagnostics, mut extra, loaded, bytes, error.span, lsp_code(error), message.as_text())
+                push_loaded_lsp_issue(mut diagnostics, mut extra, loaded, bytes, error.span, lsp_code(error), message.as_text(), error.related_span)
                 round += 1usize
                 if round >= 16usize { break }
                 if !stub_failing_function(loaded, error.span, mut local_overrides) { break }
@@ -327,12 +333,13 @@ fn lsp_document_diagnostics(read canonical_path: path.Path, read bytes: [u8], re
                 push_loaded_lsp_issue(mut diagnostics, mut extra, loaded, bytes, span, "feature", reason.message())
                 break
             },
-            failure(CompileError.Lower(LoweringError.Uninitialized(span, _))) => {
-                push_loaded_lsp_issue(mut diagnostics, mut extra, loaded, bytes, span, "ownership", "use of possibly uninitialized binding")
+            failure(CompileError.Lower(LoweringError.Uninitialized(span, origin))) => {
+                push_loaded_lsp_issue(mut diagnostics, mut extra, loaded, bytes, span, "N0003", "binding may have been moved", present(origin))
                 break
             },
-            failure(CompileError.Lower(LoweringError.Borrow(span, _, _))) => {
-                push_loaded_lsp_issue(mut diagnostics, mut extra, loaded, bytes, span, "ownership", "borrow violation")
+            failure(CompileError.Lower(LoweringError.Borrow(span, violation, origin))) => {
+                let issue = borrow_error(span, violation, origin)
+                push_loaded_lsp_issue(mut diagnostics, mut extra, loaded, bytes, span, lsp_code(issue), issue.message(), origin)
                 break
             },
             failure(CompileError.Lower(LoweringError.BorrowGap(gap))) => {

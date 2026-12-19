@@ -32,7 +32,7 @@ fn build_usage(command: BuildCommand): i32 {
 
 fn sanitize_option(read bytes: [u8]): i32 {
     if bytes.is_empty() {
-        io.eprint("nylon: error[option]: --sanitize requires a non-empty list\n")
+        io.eprint("nylon: error[option]: --sanitize requires a non-empty list [N0456]\n")
         return 2
     }
     var begin = 0usize
@@ -44,21 +44,21 @@ fn sanitize_option(read bytes: [u8]): i32 {
         if end < bytes.len() && bytes[end] != b',' { end += 1usize; continue }
         let item = read bytes[begin..end]
         if item.is_empty() {
-            io.eprint("nylon: error[option]: --sanitize requires a non-empty list\n")
+            io.eprint("nylon: error[option]: --sanitize requires a non-empty list [N0456]\n")
             return 2
         }
         if item == b"address" {
-            if address { io.eprint("nylon: error[option]: duplicate sanitizer 'address'\n"); return 2 }
+            if address { io.eprint("nylon: error[option]: duplicate sanitizer 'address' [N1315]\n"); return 2 }
             address = true
         } else if item == b"undefined" {
-            if undefined { io.eprint("nylon: error[option]: duplicate sanitizer 'undefined'\n"); return 2 }
+            if undefined { io.eprint("nylon: error[option]: duplicate sanitizer 'undefined' [N1317]\n"); return 2 }
             undefined = true
         } else if item == b"thread" {
-            if thread { io.eprint("nylon: error[option]: duplicate sanitizer 'thread'\n"); return 2 }
+            if thread { io.eprint("nylon: error[option]: duplicate sanitizer 'thread' [N1316]\n"); return 2 }
             thread = true
         } else {
             let name = String.from_utf8_lossy(item)
-            io.eprint(f"nylon: error[option]: unknown sanitizer '{name}'\n")
+            io.eprint(f"nylon: error[option]: unknown sanitizer '{name}' [N2821]\n")
             return 2
         }
         end += 1usize
@@ -66,16 +66,16 @@ fn sanitize_option(read bytes: [u8]): i32 {
     }
     if undefined {
         if address || thread {
-            io.eprint("nylon: error[feature]: --sanitize address/thread is not implemented for native builds\n")
+            io.eprint("nylon: error[feature]: --sanitize address/thread is not implemented for native builds [N0452]\n")
             return 1
         }
         return 0
     }
     if address && thread {
-        io.eprint("nylon: error[feature]: --sanitize address and thread cannot be combined\n")
+        io.eprint("nylon: error[feature]: --sanitize address and thread cannot be combined [N0450]\n")
         return 1
     }
-    io.eprint("nylon: error[feature]: --sanitize address/thread is not implemented for native builds\n")
+    io.eprint("nylon: error[feature]: --sanitize address/thread is not implemented for native builds [N0452]\n")
     1
 }
 
@@ -86,7 +86,7 @@ fn execute_artifact(read program: path.Path, read args: env.ArgsOs, first: usize
         success(status) => status,
         failure(error) => {
             let reason = error.message()
-            io.eprint(f"nylon: error[io]: cannot run the program: {reason}\n")
+            io.eprint(f"nylon: error[io]: cannot run the program: {reason} [N0878]\n")
             return 1
         }
     }
@@ -97,7 +97,7 @@ fn execute_artifact(read program: path.Path, read args: env.ArgsOs, first: usize
         return 128 + signal
     }
     let present(code) = status.code() else {
-        io.eprint("nylon: error[io]: cannot determine program exit status\n")
+        io.eprint("nylon: error[io]: cannot determine program exit status [N0815]\n")
         return 1
     }
     code
@@ -109,7 +109,7 @@ pub parent fn create_command_directory(): path.PathBuf? {
         success(directory) => present(take directory),
         failure(error) => {
             let reason = error.message()
-            io.eprint(f"nylon: error[io]: cannot create a temporary directory: {reason}\n")
+            io.eprint(f"nylon: error[io]: cannot create a temporary directory: {reason} [N0809]\n")
             none
         }
     }
@@ -150,7 +150,7 @@ fn prepare_benchmarks(mut loaded: PackageSources, debug_assertions: bool): List<
     let generated = (take generator).source()
     let cutoff = source_file(loaded.sources, 0usize).bytes.len()
     if generated.as_bytes().len() > SOURCE_BYTES - cutoff {
-        io.eprint("nylon: error[limit]: source file with generated harness must be smaller than 4 GiB\n")
+        io.eprint("nylon: error[limit]: source file with generated harness must be smaller than 4 GiB [N2515]\n")
         return none
     }
     let (original, references) = {
@@ -161,7 +161,7 @@ fn prepare_benchmarks(mut loaded: PackageSources, debug_assertions: bool): List<
     bytes.extend_from_slice(generated.as_bytes())
     let syntax = parse_expanded(bytes.as_slice(), 0u32, loaded.root_assemblies.as_slice())
     if syntax.diagnostics.error_count != 0usize {
-        io.eprint("nylon: error[internal]: cannot parse the generated benchmark harness\n")
+        io.eprint("nylon: error[internal]: cannot parse the generated benchmark harness [N0855]\n")
         let _ = report(syntax.diagnostics)
         return none
     }
@@ -821,16 +821,16 @@ pub parent fn run_build(read args: env.ArgsOs, command: BuildCommand): i32 throw
             else { return build_usage(command) }
         } else if option.same(os_str_from_text("--sanitize")) {
             if bench {
-                io.eprint("nylon: error[option]: --sanitize is supported only by build and run\n")
+                io.eprint("nylon: error[option]: --sanitize is supported only by build and run [N0453]\n")
                 return 2
             }
             if sanitize {
-                io.eprint("nylon: error[option]: duplicate --sanitize option\n")
+                io.eprint("nylon: error[option]: duplicate --sanitize option [N1241]\n")
                 return 2
             }
             index += 1usize
             if index == args.len() {
-                io.eprint("nylon: error[option]: --sanitize requires a non-empty list\n")
+                io.eprint("nylon: error[option]: --sanitize requires a non-empty list [N0456]\n")
                 return 2
             }
             let status = sanitize_option(args[index].as_os_str().as_bytes())
@@ -858,18 +858,18 @@ pub parent fn run_build(read args: env.ArgsOs, command: BuildCommand): i32 throw
     }
     if bench_options.include_ignored && bench_options.only_ignored { return build_usage(command) }
     if (execute || bench) && !target.is_hosted() {
-        io.eprint("nylon: error[feature]: running or benchmarking a cross-target program is unsupported\n")
+        io.eprint("nylon: error[feature]: running or benchmarking a cross-target program is unsupported [N2479]\n")
         return 1
     }
     if !target.native() {
-        io.eprint("nylon: error[feature]: native code generation supports only Linux targets\n")
+        io.eprint("nylon: error[feature]: native code generation supports only Linux targets [N2171]\n")
         return 1
     }
     let source = if let present(selected) = input { path.path_from_os_str(args[selected].as_os_str()) }
         else { path.path_from_text(".") }
     if entryless && package_input(source) { return invalid_entryless() }
     if package.package_only && !package_input(source) {
-        io.eprint("nylon: error[package]: --entry, --no-default-features, --registry, --locked, --offline and --frozen need a package directory or nylon.pkg\n")
+        io.eprint("nylon: error[package]: --entry, --no-default-features, --registry, --locked, --offline and --frozen need a package directory or nylon.pkg [N0444]\n")
         return 2
     }
     let library_buf = if let present(index) = libraries { path.path_from_os_str(args[index].as_os_str()).to_path_buf() }
@@ -895,7 +895,7 @@ pub parent fn run_build(read args: env.ArgsOs, command: BuildCommand): i32 throw
         for format in emits.as_slice() {
             let present(parsed) = parse_artifact(format.as_text()) else {
                 let name = format.as_text()
-                io.eprint(f"nylon: error[package]: unsupported emit format '{name}'\n")
+                io.eprint(f"nylon: error[package]: unsupported emit format '{name}' [N2926]\n")
                 return 1
             }
             requested.push(parsed)
@@ -913,7 +913,7 @@ pub parent fn run_build(read args: env.ArgsOs, command: BuildCommand): i32 throw
             },
             BuildArtifact.Executable => {
                 if entryless {
-                    io.eprint("nylon: error[package]: --entryless cannot emit an executable\n")
+                    io.eprint("nylon: error[package]: --entryless cannot emit an executable [N0446]\n")
                     return 1
                 }
             }
@@ -937,7 +937,7 @@ pub parent fn run_build(read args: env.ArgsOs, command: BuildCommand): i32 throw
         targets.push(BuildOutput(requested[0usize], output_path.to_path_buf()))
     }
     if output_overwrites_source(loaded, outputs) {
-        io.eprint("nylon: error[io]: output would overwrite the source\n")
+        io.eprint("nylon: error[io]: output would overwrite the source [N2285]\n")
         return 1
     }
     if targets.len() > 1usize {

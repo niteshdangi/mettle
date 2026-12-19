@@ -1,0 +1,3146 @@
+N0001	type	cannot assign immutable binding more than once
+N0002	type	binding may be uninitialized
+N0003	ownership	binding may have been moved
+N0004	ownership	access or storage conflicts with a live read loan
+N0005	ownership	access or storage conflicts with a live exclusive loan
+N0006	name	missing entry function 'main'
+N0007	type	entry function must have no parameters and return i32 or Unit
+N0008	effects	entry function cannot expose an unhandled typed failure
+N0009	name	unresolved function
+N0010	name	unresolved value
+N0011	name	unknown field
+N0012	name	unknown loop label
+N0013	ownership	cannot write to immutable static storage
+N0014	ownership	cannot borrow immutable static storage as mutable
+N0015	feature	#Assembly
+N0016	feature	#AtomicTypeArgument
+N0017	feature	#GenericApplicationDemand
+N0018	feature	#GenericArrayDemand
+N0019	feature	#GenericEnumerationDemand
+N0020	feature	#GenericMethodDemand
+N0021	feature	#GenericOutcomeDemand
+N0022	feature	#GenericPrecheck
+N0023	feature	#GenericProductDemand
+N0024	feature	#GenericWitnessDemand
+N0025	feature	#InvalidCallableAnnotation
+N0026	feature	#InvalidErasedInterface
+N0027	feature	#InvalidGenericAliasApplication
+N0028	feature	#InvalidGenericAliasParameters
+N0029	feature	#InvalidLayoutRepresentation
+N0030	feature	#InvalidNominalDeclaration
+N0031	feature	#InvalidNominalParameters
+N0032	feature	#InvalidOptionalPattern
+N0033	feature	#InvalidOutcomeArguments
+N0034	feature	#InvalidOutcomePattern
+N0035	feature	#InvalidPatternLiteral
+N0036	feature	#InvalidPatternRange
+N0037	feature	#InvalidPatternShape
+N0038	feature	#InvalidProductField
+N0039	feature	#MissingGenericDefaultArgument
+N0040	feature	#MissingGenericNominalArguments
+N0041	feature	#MissingNominalTypeIdentity
+N0042	feature	#MissingOwnerLibrary
+N0043	feature	#MissingOwnerMethod
+N0044	feature	#MissingOwnerModule
+N0045	feature	#MissingOwnerSignature
+N0046	feature	#NominalPointee
+N0047	feature	#NonCopyGenericField
+N0048	feature	#OptionalCellTypeArgument
+N0049	feature	#ScalarAnnotation
+N0050	feature	#ScalarSpelling
+N0051	feature	#SyntaxErrors
+N0052	feature	#SyntaxIdentifier
+N0053	feature	#SyntaxRoot
+N0054	feature	#TupleDemand
+N0055	feature	#UnsupportedAbstractDefaultMatch
+N0056	feature	#UnsupportedAbstractDefaultResult
+N0057	feature	#UnsupportedAbstractDefaultUnary
+N0058	feature	#UnsupportedAbstractEnumDefault
+N0059	feature	#UnsupportedAbstractEnumMethod
+N0060	feature	#UnsupportedAbstractOptionalPattern
+N0061	feature	#UnsupportedArrayArgument
+N0062	feature	#UnsupportedArrayBranchResult
+N0063	feature	#UnsupportedArrayElement
+N0064	feature	#UnsupportedArrayExtent
+N0065	feature	#UnsupportedArrayField
+N0066	feature	#UnsupportedArrayLayout
+N0067	feature	#UnsupportedArrayLengthExpression
+N0068	feature	#UnsupportedArrayValue
+N0069	feature	#UnsupportedAssignmentOperator
+N0070	feature	#UnsupportedAssignmentTarget
+N0071	feature	#UnsupportedAssociatedBound
+N0072	feature	#UnsupportedAssociatedBoundTarget
+N0073	feature	#UnsupportedAssociatedFamilyEnumeration
+N0074	feature	#UnsupportedAssociatedFamilyProduct
+N0075	feature	#UnsupportedAssociatedRequirementTarget
+N0076	feature	#UnsupportedAsyncOutcome
+N0077	feature	#UnsupportedAwaitTarget
+N0078	feature	#UnsupportedBareInterfaceFunction
+N0079	feature	#UnsupportedBareInterfaceParameter
+N0080	feature	#UnsupportedBinaryDefaultExpression
+N0081	feature	#UnsupportedBinaryDefaultField
+N0082	feature	#UnsupportedBinaryDefaultLiteral
+N0083	feature	#UnsupportedBinaryDefaultProduct
+N0084	feature	#UnsupportedBinaryDefaultResult
+N0085	feature	#UnsupportedBinaryOperation
+N0086	feature	#UnsupportedBindingShape
+N0087	feature	#UnsupportedBindingValue
+N0088	feature	#UnsupportedBoolBitwise
+N0089	feature	#UnsupportedBorrowPointee
+N0090	feature	#UnsupportedBorrowedAlias
+N0091	feature	#UnsupportedByteDescriptor
+N0092	feature	#UnsupportedCLayoutOptionalPayload
+N0093	feature	#UnsupportedCallBacking
+N0094	feature	#UnsupportedCallCapture
+N0095	feature	#UnsupportedCallConstructorType
+N0096	feature	#UnsupportedCallInterfaceTarget
+N0097	feature	#UnsupportedCallLayout
+N0098	feature	#UnsupportedCallMaterialization
+N0099	feature	#UnsupportedCallMethod
+N0100	feature	#UnsupportedCallOperand
+N0101	feature	#UnsupportedCallPointerType
+N0102	feature	#UnsupportedCallShape
+N0103	feature	#UnsupportedCallTarget
+N0104	feature	#UnsupportedCallTypeName
+N0105	feature	#UnsupportedCallableType
+N0106	feature	#UnsupportedCallableValue
+N0107	feature	#UnsupportedCaptureCall
+N0108	feature	#UnsupportedCellPayload
+N0109	feature	#UnsupportedClosure
+N0110	feature	#UnsupportedClosureParameter
+N0111	feature	#UnsupportedClosureShape
+N0112	feature	#UnsupportedCompoundAssignment
+N0113	feature	#UnsupportedConditionPattern
+N0114	feature	#UnsupportedConstantType
+N0115	feature	#UnsupportedConstantValue
+N0116	feature	#UnsupportedConstructor
+N0117	feature	#UnsupportedConstructorSignature
+N0118	feature	#UnsupportedConstructorTarget
+N0119	feature	#UnsupportedConsumingArgument
+N0120	feature	#UnsupportedConsumingBound
+N0121	feature	#UnsupportedConsumingClosure
+N0122	feature	#UnsupportedConsumingDefaultArgument
+N0123	feature	#UnsupportedConsumingDefaultBody
+N0124	feature	#UnsupportedConsumingDefaultCall
+N0125	feature	#UnsupportedConsumingDefaultConstructor
+N0126	feature	#UnsupportedConsumingDefaultWrapper
+N0127	feature	#UnsupportedConsumingFunctionReference
+N0128	feature	#UnsupportedConsumingGenericBinder
+N0129	feature	#UnsupportedConsumingGenericBody
+N0130	feature	#UnsupportedConsumingGenericBound
+N0131	feature	#UnsupportedConsumingGenericParameter
+N0132	feature	#UnsupportedConsumingGenericResult
+N0133	feature	#UnsupportedConsumingMethodShape
+N0134	feature	#UnsupportedConsumingProductDemand
+N0135	feature	#UnsupportedConsumingReceiver
+N0136	feature	#UnsupportedConsumingResult
+N0137	feature	#UnsupportedConsumingResultProduct
+N0138	feature	#UnsupportedControlExpression
+N0139	feature	#UnsupportedCopyPayload
+N0140	feature	#UnsupportedDeclarationShape
+N0141	feature	#UnsupportedDeclarationVisibility
+N0142	feature	#UnsupportedDefaultScalarLiteral
+N0143	feature	#UnsupportedDefaultSelfArgument
+N0144	feature	#UnsupportedDefaultValue
+N0145	feature	#UnsupportedDependentProductAccess
+N0146	feature	#UnsupportedEffectPayload
+N0147	feature	#UnsupportedEnumCast
+N0148	feature	#UnsupportedEnumDeclaration
+N0149	feature	#UnsupportedEnumDiscriminantExpression
+N0150	feature	#UnsupportedEnumGenericParameters
+N0151	feature	#UnsupportedEnumPayload
+N0152	feature	#UnsupportedEnumPayloadDiscriminant
+N0153	feature	#UnsupportedEnumRepresentation
+N0154	feature	#UnsupportedEnumValue
+N0155	feature	#UnsupportedEnumVariant
+N0156	feature	#UnsupportedEnumerationLayout
+N0157	feature	#UnsupportedEnumerationSignature
+N0158	feature	#UnsupportedErasedLayout
+N0159	feature	#UnsupportedExplicitReceiverAccess
+N0160	feature	#UnsupportedExtensionConstructor
+N0161	feature	#UnsupportedExtensionOwner
+N0162	feature	#UnsupportedExtensionPackage
+N0163	feature	#UnsupportedFailureType
+N0164	feature	#UnsupportedFamilyDefaultBody
+N0165	feature	#UnsupportedFieldLayout
+N0166	feature	#UnsupportedFieldProjection
+N0167	feature	#UnsupportedFieldType
+N0168	feature	#UnsupportedFieldValue
+N0169	feature	#UnsupportedForPattern
+N0170	feature	#UnsupportedForRange
+N0171	feature	#UnsupportedForeignAbi
+N0172	feature	#UnsupportedForeignAttribute
+N0173	feature	#UnsupportedForeignCall
+N0174	feature	#UnsupportedForeignDeclaration
+N0175	feature	#UnsupportedForeignFunctionSignature
+N0176	feature	#UnsupportedForeignMember
+N0177	feature	#UnsupportedForeignParameter
+N0178	feature	#UnsupportedForeignRegionParameter
+N0179	feature	#UnsupportedForeignStatic
+N0180	feature	#UnsupportedForeignSymbol
+N0181	feature	#UnsupportedFormatChoice
+N0182	feature	#UnsupportedFormatMessage
+N0183	feature	#UnsupportedFormatParameter
+N0184	feature	#UnsupportedFormatProtocol
+N0185	feature	#UnsupportedFormatValue
+N0186	feature	#UnsupportedForwardDefaultArgument
+N0187	feature	#UnsupportedForwardDefaultBody
+N0188	feature	#UnsupportedForwardDefaultCall
+N0189	feature	#UnsupportedForwardDefaultDiscard
+N0190	feature	#UnsupportedForwardDefaultEnumConstructor
+N0191	feature	#UnsupportedForwardDefaultEnumPayload
+N0192	feature	#UnsupportedForwardDefaultEnumTarget
+N0193	feature	#UnsupportedForwardDefaultReceiver
+N0194	feature	#UnsupportedForwardDefaultResult
+N0195	feature	#UnsupportedForwardDefaultTarget
+N0196	feature	#UnsupportedFunctionParameter
+N0197	feature	#UnsupportedFunctionRegionParameter
+N0198	feature	#UnsupportedFunctionSignature
+N0199	feature	#UnsupportedFunctionValue
+N0200	feature	#UnsupportedGenericAnnotation
+N0201	feature	#UnsupportedGenericApplication
+N0202	feature	#UnsupportedGenericApplicationTarget
+N0203	feature	#UnsupportedGenericArgument
+N0204	feature	#UnsupportedGenericArray
+N0205	feature	#UnsupportedGenericArrayDemand
+N0206	feature	#UnsupportedGenericAssignment
+N0207	feature	#UnsupportedGenericBinary
+N0208	feature	#UnsupportedGenericBinding
+N0209	feature	#UnsupportedGenericBody
+N0210	feature	#UnsupportedGenericBounds
+N0211	feature	#UnsupportedGenericCall
+N0212	feature	#UnsupportedGenericCallTarget
+N0213	feature	#UnsupportedGenericCallable
+N0214	feature	#UnsupportedGenericCallbackResult
+N0215	feature	#UnsupportedGenericCallbackTarget
+N0216	feature	#UnsupportedGenericCapture
+N0217	feature	#UnsupportedGenericCast
+N0218	feature	#UnsupportedGenericClosureCapture
+N0219	feature	#UnsupportedGenericClosureDemand
+N0220	feature	#UnsupportedGenericClosureEnvironment
+N0221	feature	#UnsupportedGenericClosureMode
+N0222	feature	#UnsupportedGenericClosureShape
+N0223	feature	#UnsupportedGenericConstArray
+N0224	feature	#UnsupportedGenericConstant
+N0225	feature	#UnsupportedGenericConstructor
+N0226	feature	#UnsupportedGenericConstructorField
+N0227	feature	#UnsupportedGenericControlFlow
+N0228	feature	#UnsupportedGenericDefault
+N0229	feature	#UnsupportedGenericEffect
+N0230	feature	#UnsupportedGenericEffectPayload
+N0231	feature	#UnsupportedGenericEnumVariant
+N0232	feature	#UnsupportedGenericEnumeration
+N0233	feature	#UnsupportedGenericEnumerationDemand
+N0234	feature	#UnsupportedGenericError
+N0235	feature	#UnsupportedGenericFailure
+N0236	feature	#UnsupportedGenericField
+N0237	feature	#UnsupportedGenericFieldType
+N0238	feature	#UnsupportedGenericFor
+N0239	feature	#UnsupportedGenericFormat
+N0240	feature	#UnsupportedGenericIdentity
+N0241	feature	#UnsupportedGenericImplicitReadCall
+N0242	feature	#UnsupportedGenericIndex
+N0243	feature	#UnsupportedGenericInterfaceArgument
+N0244	feature	#UnsupportedGenericLayout
+N0245	feature	#UnsupportedGenericLetElse
+N0246	feature	#UnsupportedGenericLoop
+N0247	feature	#UnsupportedGenericMethod
+N0248	feature	#UnsupportedGenericMutableArgument
+N0249	feature	#UnsupportedGenericObligation
+N0250	feature	#UnsupportedGenericOptional
+N0251	feature	#UnsupportedGenericOptionalField
+N0252	feature	#UnsupportedGenericOptionalPayload
+N0253	feature	#UnsupportedGenericOutcome
+N0254	feature	#UnsupportedGenericParameter
+N0255	feature	#UnsupportedGenericPattern
+N0256	feature	#UnsupportedGenericPatternPayload
+N0257	feature	#UnsupportedGenericPointer
+N0258	feature	#UnsupportedGenericPointerArgument
+N0259	feature	#UnsupportedGenericPointerLayout
+N0260	feature	#UnsupportedGenericProduct
+N0261	feature	#UnsupportedGenericProductDemand
+N0262	feature	#UnsupportedGenericProjection
+N0263	feature	#UnsupportedGenericReadonlyArgument
+N0264	feature	#UnsupportedGenericReceiver
+N0265	feature	#UnsupportedGenericRefCell
+N0266	feature	#UnsupportedGenericRegionResult
+N0267	feature	#UnsupportedGenericRemap
+N0268	feature	#UnsupportedGenericResult
+N0269	feature	#UnsupportedGenericScalarMember
+N0270	feature	#UnsupportedGenericSignature
+N0271	feature	#UnsupportedGenericSlice
+N0272	feature	#UnsupportedGenericSliceArgument
+N0273	feature	#UnsupportedGenericSliceElement
+N0274	feature	#UnsupportedGenericSpecializationParameter
+N0275	feature	#UnsupportedGenericSpecializationSignature
+N0276	feature	#UnsupportedGenericSpecializationSubstitution
+N0277	feature	#UnsupportedGenericTuple
+N0278	feature	#UnsupportedGenericTupleComponent
+N0279	feature	#UnsupportedGenericTypeArgument
+N0280	feature	#UnsupportedGenericTypeIdentity
+N0281	feature	#UnsupportedGenericUnary
+N0282	feature	#UnsupportedGenericValue
+N0283	feature	#UnsupportedGenericVariantType
+N0284	feature	#UnsupportedGenericView
+N0285	feature	#UnsupportedIndex
+N0286	feature	#UnsupportedIndexedAssignment
+N0287	feature	#UnsupportedInlineModule
+N0288	feature	#UnsupportedIntegerLiteral
+N0289	feature	#UnsupportedInterfaceApplicationHead
+N0290	feature	#UnsupportedInterfaceAssociatedType
+N0291	feature	#UnsupportedInterfaceBound
+N0292	feature	#UnsupportedInterfaceImplementation
+N0293	feature	#UnsupportedInterfaceMethodAttribute
+N0294	feature	#UnsupportedInterfaceMethodBody
+N0295	feature	#UnsupportedInterfaceMethodConstraint
+N0296	feature	#UnsupportedInterfaceMethodModifier
+N0297	feature	#UnsupportedInterfaceMethodParameter
+N0298	feature	#UnsupportedInterfaceMethodReceiver
+N0299	feature	#UnsupportedInterfaceMethodResult
+N0300	feature	#UnsupportedInterfaceMethodShape
+N0301	feature	#UnsupportedInterfaceParameter
+N0302	feature	#UnsupportedInterfaceReceiver
+N0303	feature	#UnsupportedInterfaceType
+N0304	feature	#UnsupportedInterfaceWitness
+N0305	feature	#UnsupportedIntrinsic
+N0306	feature	#UnsupportedIntrinsicOperand
+N0307	feature	#UnsupportedIntrinsicTarget
+N0308	feature	#UnsupportedItemAttribute
+N0309	feature	#UnsupportedIterable
+N0310	feature	#UnsupportedIteratorShape
+N0311	feature	#UnsupportedLayoutArgument
+N0312	feature	#UnsupportedLoanBinding
+N0313	feature	#UnsupportedLoopControl
+N0314	feature	#UnsupportedMacroOrigin
+N0315	feature	#UnsupportedMacroTarget
+N0316	feature	#UnsupportedMatchAccess
+N0317	feature	#UnsupportedMethodReceiver
+N0318	feature	#UnsupportedModuleDeclaration
+N0319	feature	#UnsupportedModuleInput
+N0320	feature	#UnsupportedModuleTarget
+N0321	feature	#UnsupportedMutableResult
+N0322	feature	#UnsupportedNakedAssembly
+N0323	feature	#UnsupportedNegativeExtensionMarker
+N0324	feature	#UnsupportedNegativeExtensionShape
+N0325	feature	#UnsupportedNestedOutcome
+N0326	feature	#UnsupportedNestedScalarArray
+N0327	feature	#UnsupportedNeverPayload
+N0328	feature	#UnsupportedNominalApplication
+N0329	feature	#UnsupportedNominalArray
+N0330	feature	#UnsupportedNominalExtensionShape
+N0331	feature	#UnsupportedNominalExtensionTarget
+N0332	feature	#UnsupportedNominalLayout
+N0333	feature	#UnsupportedOperator
+N0334	feature	#UnsupportedOptionalArgument
+N0335	feature	#UnsupportedOptionalCell
+N0336	feature	#UnsupportedOptionalField
+N0337	feature	#UnsupportedOptionalOperation
+N0338	feature	#UnsupportedOptionalPattern
+N0339	feature	#UnsupportedOptionalPayload
+N0340	feature	#UnsupportedOptionalResult
+N0341	feature	#UnsupportedOptionalType
+N0342	feature	#UnsupportedOutcomePayload
+N0343	feature	#UnsupportedOutcomeType
+N0344	feature	#UnsupportedOwnedProduct
+N0345	feature	#UnsupportedParameterAccess
+N0346	feature	#UnsupportedParameterBinding
+N0347	feature	#UnsupportedParameterDefault
+N0348	feature	#UnsupportedPartitionPredicate
+N0349	feature	#UnsupportedPattern
+N0350	feature	#UnsupportedPatternBinding
+N0351	feature	#UnsupportedPatternPayload
+N0352	feature	#UnsupportedPatternScope
+N0353	feature	#UnsupportedPatternShape
+N0354	feature	#UnsupportedPatternType
+N0355	feature	#UnsupportedPlaceArgument
+N0356	feature	#UnsupportedPlaceBinding
+N0357	feature	#UnsupportedPointerCast
+N0358	feature	#UnsupportedPointerCastTarget
+N0359	feature	#UnsupportedPointerCreation
+N0360	feature	#UnsupportedPointerField
+N0361	feature	#UnsupportedPointerMethod
+N0362	feature	#UnsupportedPointerPointee
+N0363	feature	#UnsupportedProductLayout
+N0364	feature	#UnsupportedProductSignature
+N0365	feature	#UnsupportedProductValue
+N0366	feature	#UnsupportedRange
+N0367	feature	#UnsupportedReadProduct
+N0368	feature	#UnsupportedReceiverAccess
+N0369	feature	#UnsupportedReceiverEnumeration
+N0370	feature	#UnsupportedReceiverMethod
+N0371	feature	#UnsupportedReceiverModifier
+N0372	feature	#UnsupportedReceiverMove
+N0373	feature	#UnsupportedReceiverProduct
+N0374	feature	#UnsupportedReceiverShape
+N0375	feature	#UnsupportedRegionBacking
+N0376	feature	#UnsupportedRegionField
+N0377	feature	#UnsupportedRegionLayout
+N0378	feature	#UnsupportedRegionOrigin
+N0379	feature	#UnsupportedRegionParameter
+N0380	feature	#UnsupportedRegionSliceElement
+N0381	feature	#UnsupportedRegionSource
+N0382	feature	#UnsupportedRegionalIterator
+N0383	feature	#UnsupportedRegionalWitnessMethods
+N0384	feature	#UnsupportedRequiredConstant
+N0385	feature	#UnsupportedScopedByteArgument
+N0386	feature	#UnsupportedSliceBacking
+N0387	feature	#UnsupportedSliceElement
+N0388	feature	#UnsupportedSortKey
+N0389	feature	#UnsupportedSourcedDefaultBody
+N0390	feature	#UnsupportedStatement
+N0391	feature	#UnsupportedStatementOwner
+N0392	feature	#UnsupportedStaticStorage
+N0393	feature	#UnsupportedTaggedExpression
+N0394	feature	#UnsupportedTextBacking
+N0395	feature	#UnsupportedTransmuteLayout
+N0396	feature	#UnsupportedTransmuteOperand
+N0397	feature	#UnsupportedTransmuteTarget
+N0398	feature	#UnsupportedTupleComponent
+N0399	feature	#UnsupportedTupleMaterialization
+N0400	feature	#UnsupportedTypeAnnotation
+N0401	feature	#UnsupportedTypeApplication
+N0402	feature	#UnsupportedTypeBinding
+N0403	feature	#UnsupportedTypeComponent
+N0404	feature	#UnsupportedTypeNode
+N0405	feature	#UnsupportedTypePointer
+N0406	feature	#UnsupportedUnwindEqualities
+N0407	feature	#UnsupportedUnwindField
+N0408	feature	#UnsupportedUnwindImplementation
+N0409	feature	#UnsupportedUnwindProduct
+N0410	feature	#UnsupportedUnwindTarget
+N0411	feature	#UnsupportedValueExpression
+N0412	feature	#UnsupportedWitnessAssociatedReceiver
+N0413	feature	#UnsupportedWitnessAssociatedResult
+N0414	feature	#UnsupportedWitnessCall
+N0415	feature	#UnsupportedWitnessMethodBody
+N0416	feature	#UnsupportedWitnessProductStorage
+N0417	feature	#UnsupportedWitnessReceiverStorage
+N0418	feature	#UnsupportedWitnessScalarStorage
+N0419	package	'*' must be a boolean
+N0420	package	'*' must be a string
+N0421	package	'*' must be an array
+N0422	attribute	'@ignore' and '@should_panic' need '@test' or '@bench' on the same function
+N0423	attribute	'@should_panic' applies to '@test' functions
+N0424	attribute	'@test' and '@bench' functions are plain functions without parameters or generics; a '@test' function has no result other than Unit
+N0425	name	'Self' is only available inside a type or extend body
+N0426	package	'api' must be an integer major version
+N0427	package	'emit' must not be empty
+N0428	package	'features' must be an array of strings
+N0429	package	'git' must be a string
+N0430	package	'git' must be nonempty and contain no NUL bytes
+N0431	package	'git' must not be empty
+N0432	package	'nylon-version' must be a minimum compiler version in MAJOR.MINOR.PATCH form
+N0433	name	'package' is not a path head; use the package name `main` instead
+N0434	package	'packages' must be a list of objects
+N0435	name	'pub parent' needs a parent module; the package root has none
+N0436	parse	'pub(path)' visibility was removed; use 'internal' for package visibility or 'pub parent' for the parent module
+N0437	constant	'return' outside a const function
+N0438	package	'rev', 'tag' and 'branch' require 'git'
+N0439	name	'super' escapes the package root
+N0440	feature	'take' is an access mode, not a type qualifier
+N0441	package	* '*' does not exist
+N0442	package	* must be a string
+N0443	io	*; cannot remove temporary lock: *
+N0444	package	--entry, --no-default-features, --registry, --locked, --offline and --frozen need a package directory or nylon.pkg
+N0445	package	--entry, --no-default-features,*
+N0446	package	--entryless cannot emit an executable
+N0447	package	--entryless cannot emit an*
+N0448	package	--entryless is only supported for standalone source files
+N0449	package	--entryless is only supported for*
+N0450	feature	--sanitize address and thread cannot be combined
+N0451	feature	--sanitize address and thread*
+N0452	feature	--sanitize address/thread is not implemented for native builds
+N0453	option	--sanitize is supported only by build and run
+N0454	option	--sanitize is supported only by*
+N0455	feature	--sanitize requires LLVM*
+N0456	option	--sanitize requires a non-empty list
+N0457	feature	--sanitize undefined is not*
+N0458	assembly	@assembly
+N0459	attribute	@attribute
+N0460	backend	@backend
+N0461	build	@build
+N0462	constant	@constant
+N0463	debug	@debug
+N0464	effects	@effects
+N0465	feature	@feature
+N0466	format	@format
+N0467	internal	@internal
+N0468	io	@io
+N0469	lex	@lex
+N0470	limit	@limit
+N0471	link	@link
+N0472	lock	@lock
+N0473	macro	@macro
+N0474	manifest	@manifest
+N0475	name	@name
+N0476	option	@option
+N0477	other	@other
+N0478	ownership	@ownership
+N0479	package	@package
+N0480	parse	@parse
+N0481	region	@region
+N0482	request	@request
+N0483	resident	@resident
+N0484	signature	@signature
+N0485	type	@type
+N0486	unsafe	@unsafe
+N0487	assembly	AArch64 assembly does not support att_syntax
+N0488	internal	CFG has no owned type store
+N0489	type	Copy enum payload is not Copy
+N0490	type	Copy product field '*
+N0491	type	Copy product field is not Copy
+N0492	type	Copy product has a user destructor
+N0493	type	IR archive exceeds compiler file size limit
+N0494	type	IR archive string exceeds compiler file size limit
+N0495	type	IR collection exceeds compiler count limit
+N0496	type	IR function body checksum mismatch
+N0497	type	IR function body index is out of range
+N0498	type	IR function exceeds compiler instruction limit
+N0499	type	IR function index does not match its callable header
+N0500	type	IR integer exceeds destination representation
+N0501	type	IR integer exceeds its width
+N0502	type	IR record exceeds compiler file size limit
+N0503	type	IR string table exceeds compiler count limit
+N0504	backend	LLVM rejected the generated module (llvm-as: *)
+N0505	type	Optional field payload is not Copy
+N0506	type	Optional payload requires a sized type
+N0507	type	Optional size exceeds target address space
+N0508	parse	Outcome arguments must be positional types
+N0509	type	Outcome failure does not match the parameter type
+N0510	type	Outcome payload must be sized
+N0511	type	Outcome payload requires a sized type
+N0512	parse	Outcome requires a success type and an error type
+N0513	type	Outcome size exceeds target address space
+N0514	package	SHA-256 checksum mismatch for '*' * from '*': expected *, got *
+N0515	type	Static is derived and cannot be declared
+N0516	region	Text borrows from a different source
+N0517	type	Text cannot be indexed by an integer
+N0518	type	Text does not implement this interface
+N0519	type	Text.as_bytes takes no arguments
+N0520	type	Thin is derived and cannot be declared
+N0521	lex	Unicode escape requires '\u{hex}'
+N0522	feature	Unicode identifiers are not implemented in I02
+N0523	type	Unpin declaration must cover every type parameter
+N0524	type	Unpin declarations cannot contain associated items
+N0525	type	Unpin implementation must belong to the type's package
+N0526	type	Unpin implementations require a local nominal type
+N0527	constant	UnsafeCell raw_get requires a pointer
+N0528	constant	UnsafeCell requires an exclusive view
+N0529	type	VaList construction requires a compiler-owned variadic frame
+N0530	type	VaList must be opaque, non-Copy, and have one frame region
+N0531	package	[*] must be a table
+N0532	package	[build] must be a table with 'script'
+N0533	package	[features] must be a table
+N0534	package	[macros] must be a table of macros
+N0535	package	[registry] cannot specify both 'path' and 'url'
+N0536	package	[registry] must be a table with 'path'
+N0537	package	[registry] must be a table with 'path' or 'url'
+N0538	signature	`async(heap)` method parameters must be named
+N0539	type	`await` is only valid inside an async function body
+N0540	parse	`let mut` is not valid syntax
+N0541	type	a 'format' parameter can only be forwarded to another 'format' parameter or used as a method receiver
+N0542	signature	a 'format' parameter must have type core.fmt.Message
+N0543	type	a Copy enum cannot store an exclusive view
+N0544	type	a Copy product cannot store an exclusive view
+N0545	type	a closure cannot capture a 'format' parameter
+N0546	io	a compilation requires a root source
+N0547	signature	a constructor cannot be async
+N0548	type	a constructor cannot return a value
+N0549	name	a constructor parameter cannot shadow 'self'
+N0550	type	a constructor requires a nominal product target
+N0551	package	a dependency cannot specify both 'path' and 'git'
+N0552	package	a dependency must be a version string or a table
+N0553	package	a feature item must be a string
+N0554	attribute	a function is either '@test' or '@bench', once
+N0555	constant	a function used as a value
+N0556	type	a function with a 'format' parameter cannot be used as a value
+N0557	package	a git dependency may specify only one of 'rev', 'tag' or 'branch'
+N0558	parse	a label must introduce a loop
+N0559	package	a library entry cannot emit an executable
+N0560	package	a library entry cannot emit an*
+N0561	macro	a macro expansion produced unbalanced delimiters
+N0562	package	a macro must be a table with 'source' and 'api'
+N0563	type	a message must be an object
+N0564	ownership	a mut slice parameter requires a mutable slice
+N0565	attribute	a naked function body must be exactly naked_asm
+N0566	package	a named entry requires 'path'
+N0567	package	a package has at most one library entry
+N0568	parse	a pattern binding before '@' must be a name
+N0569	parse	a product pattern has only one rest
+N0570	type	a range needs integer bounds
+N0571	ownership	a readonly match payload cannot escape its arm
+N0572	macro	a repetition in an expansion of macro '*
+N0573	macro	a repetition needs '*', '+' or '?', optionally after one separator token
+N0574	lex	a single '}' in an f-string must be written '}}'
+N0575	type	a slice pattern has only one rest
+N0576	region	a stored read view requires a stable backing place
+N0577	ownership	a stored view requires a stable backing place
+N0578	lex	a text block's opening """ must end its line
+N0579	parse	a type may declare only one destructor
+N0580	type	a type with a destructor cannot be Copy
+N0581	type	a union must have at least one field
+N0582	type	a value of this type cannot fill an f-string hole; it must be Text or implement core.fmt.Display
+N0583	ownership	a variadic cursor cannot be passed outside its invocation
+N0584	ownership	a variadic cursor cannot escape into aggregate or closure storage
+N0585	ownership	a variadic cursor cannot escape its invocation
+N0586	signature	a variadic cursor requires a foreign definition
+N0587	parse	a variadic cursor requires a foreign definition with a fixed parameter
+N0588	parse	a variadic cursor requires a named fixed parameter
+N0589	parse	a variadic function requires a named fixed parameter
+N0590	package	a version requirement list must not be empty
+N0591	ownership	access or storage conflicts with a live *
+N0592	limit	active loan limit exceeded
+N0593	type	add `extend *
+N0594	constant	address macro requires a place
+N0595	constant	address macro requires one place
+N0596	constant	address requires a mutable place
+N0597	type	aggregate lengths do not match
+N0598	limit	alias declaration limit exceeded
+N0599	attribute	align and packed cannot be combined
+N0600	attribute	alignment must be a power of two in 1..2^29
+N0601	type	ambiguous associated projection
+N0602	type	ambiguous constructor applicability
+N0603	type	ambiguous dereference join requires a type annotation
+N0604	type	ambiguous erased interface region contract
+N0605	name	ambiguous import
+N0606	type	ambiguous inherent associated function
+N0607	type	ambiguous inherent receiver method
+N0608	type	ambiguous interface implementation
+N0609	type	ambiguous interface method; use explicit disambiguation
+N0610	name	ambiguous macro import for '*
+N0611	type	ambiguous view result requires an explicit from relationship
+N0612	signature	an `async(heap)` method declares its output type
+N0613	signature	an `async(heap)` method needs a read or mut receiver
+N0614	constant	an array count cannot be negative
+N0615	type	an array count must be an integer
+N0616	type	an associated constant cannot be used as a type
+N0617	package	an entry map declares 'kind' and 'emit' per entry
+N0618	package	an entry map must define 'main'
+N0619	package	an entry must be a nonempty path without NUL bytes
+N0620	attribute	an enum cannot have multiple integer representations
+N0621	type	an f-string can only be passed to a 'format' parameter
+N0622	parse	an import group requires at least one name
+N0623	parse	an inclusive range requires an upper bound
+N0624	type	an interface is not a type; write `any I` or `some I`
+N0625	type	an interface method without a body cannot be called through the interface name; call it as a method or as 'T.(*
+N0626	type	an interface method without a body cannot be called through the interface name; call it as a method or as 'T.(Interface).method'
+N0627	macro	an optional repetition cannot have a separator
+N0628	ownership	an owned place must be moved with take
+N0629	attribute	an unaligned packed field cannot be structurally pinned
+N0630	constant	an unbounded range
+N0631	attribute	an uninhabited enum cannot specify a tag representation
+N0632	constant	an untyped uninitialized declaration
+N0633	internal	annotation region scope escaped declaration checking
+N0634	type	architecture operation argument count mismatch
+N0635	feature	architecture operation is unavailable on this target
+N0636	type	architecture operation target mismatch
+N0637	type	argument count does not match '*
+N0638	type	argument does not match the expected format message type
+N0639	type	argument does not match the interface parameter type
+N0640	type	argument does not match the parameter type
+N0641	type	argument does not match the region parameter type
+N0642	type	argument does not match the slice parameter type
+N0643	type	argument is not a readonly optional cell
+N0644	request	arguments must be strings without NUL
+N0645	type	arithmetic operands must be integers of the same type
+N0646	region	array backing must stay within its enclosing consuming call
+N0647	type	array count on non-array product
+N0648	type	array element type does not match the list element type
+N0649	type	array index is out of bounds
+N0650	type	array index must be i32 or usize, found *
+N0651	constant	array index out of bounds
+N0652	limit	array length evaluation depth limit exceeded
+N0653	limit	array length limit exceeded
+N0654	type	array length must be a constant integer
+N0655	type	array length must have an integer type
+N0656	type	array length requires an integer constant
+N0657	type	array pattern does not match
+N0658	type	array pattern has more than one rest
+N0659	type	array pattern requires an array or slice scrutinee
+N0660	feature	array patterns over large arrays are not implemented
+N0661	type	array pointer projection requires one constant length argument
+N0662	ownership	array repetition requires Copy elements
+N0663	type	array repetition requires a bounded nonnegative integer constant
+N0664	type	array size exceeds target address space
+N0665	region	array-backed result escapes the consuming call
+N0666	ownership	as_mut_ptr requires a mutable receiver
+N0667	parse	assembly argument span is outside the source
+N0668	type	assembly const operand requires a scalar constant
+N0669	parse	assembly operand is missing value
+N0670	assembly	assembly operands exceed the available register inventory
+N0671	type	assembly output requires a mutable place
+N0672	type	assembly output requires a writable local
+N0673	type	assembly output requires a writable place
+N0674	type	assembly outputs require distinct local destinations
+N0675	type	assembly references an unresolved symbol identity
+N0676	assembly	assembly requires at least one template
+N0677	name	assembly sym requires a resolved function or static symbol
+N0678	assembly	assembly template contains NUL
+N0679	parse	assembly templates must precede operands
+N0680	constant	assert_unchecked precondition is false
+N0681	type	assert_unchecked requires bool
+N0682	type	assignment requires a local place
+N0683	type	assignment requires a value of type Never
+N0684	constant	assignment target is not a constant place
+N0685	limit	associated constant evaluation exceeded the nesting limit
+N0686	type	associated constant has no declaring implementation
+N0687	internal	associated constant initializer has an invalid owner
+N0688	internal	associated constant initializer has no owner environment
+N0689	type	associated constant owner does not match its implementation
+N0690	feature	associated constant payload cannot yet be freshly materialized
+N0691	type	associated constant requires a definition
+N0692	type	associated constant type does not match its declaration
+N0693	feature	associated constant type is not implemented
+N0694	type	associated constant value does not match its declared type
+N0695	type	associated default type does not satisfy Copy
+N0696	type	associated default type does not satisfy Sized
+N0697	type	associated default type does not satisfy Unpin
+N0698	type	associated family argument count does not match
+N0699	region	associated family argument must name the declared region
+N0700	type	associated family arguments do not satisfy their declared constraints
+N0701	type	associated family outlives obligation is not proven
+N0702	type	associated family parameter count does not match
+N0703	type	associated family region argument count does not match
+N0704	region	associated family region escapes its binder
+N0705	type	associated family region parameter count does not match
+N0706	type	associated family requires a region argument
+N0707	type	associated family strengthens its declared outlives requirements
+N0708	type	associated family strengthens its interface bounds
+N0709	type	associated family strengthens parameter capabilities
+N0710	type	associated item does not satisfy its Sized contract
+N0711	type	associated item does not satisfy its interface bounds
+N0712	type	associated item has no implementation
+N0713	name	associated item is not declared by the interface
+N0714	type	associated item kind does not match interface
+N0715	type	associated item requires a definition
+N0716	type	associated projection requires its interface bound
+N0717	limit	associated region solving is inconclusive
+N0718	type	associated type does not satisfy Copy
+N0719	type	associated type does not satisfy Sized
+N0720	type	associated type does not satisfy Unpin
+N0721	name	associated type is not declared by this interface
+N0722	name	associated type requires an interface bound
+N0723	type	async interface default future does not satisfy Sized
+N0724	type	async method '*
+N0725	type	async method future family parameters do not match
+N0726	type	atomic pointer initializer does not match the declared pointee
+N0727	type	atomic pointer requires a thin pointer payload
+N0728	type	atomic pointer requires one pointee type
+N0729	feature	atomic static pointer relocation is not implemented
+N0730	feature	atomic static pointer relocation requires a named scalar static
+N0731	ownership	atomic storage requires shared access
+N0732	feature	atomic width is not provided as a target-supported lock-free alias
+N0733	feature	attribute '*
+N0734	attribute	attribute '@*
+N0735	attribute	attribute '@ignore' takes at most one constant text argument
+N0736	attribute	attribute '@should_panic' takes at most one constant text argument
+N0737	feature	attribute 'track_caller' requires its implementation
+N0738	feature	attributes on this declaration require their compile-time implementation
+N0739	type	await requires a Future value
+N0740	lex	backtick contents must be an identifier
+N0741	ownership	binding '*
+N0742	parse	binding requires an initializer or a declared type
+N0743	limit	block nesting limit exceeded
+N0744	feature	borrow checker cannot translate this construct yet
+N0745	region	borrowed Text does not have static backing storage
+N0746	ownership	borrowed argument conflicts with the mutable receiver
+N0747	region	borrowed byte slice does not have static backing storage
+N0748	region	borrowed product outlives its source
+N0749	region	borrowed result requires a stable backing place
+N0750	type	branch requires bool
+N0751	io	build output must be a file path
+N0752	package	build script '*
+N0753	build	build script of '
+N0754	build	build script of '*' *: *
+N0755	macro	built-in macro arguments cannot be empty
+N0756	type	by-value enum payload requires a sized type
+N0757	type	by-value interface Self requires a Sized bound
+N0758	feature	by-value iteration over a large array of droppable elements is not implemented
+N0759	type	by-value parameter requires a sized type
+N0760	type	by-value use of a possibly unsized type parameter requires a Sized bound
+N0761	type	byte array element must be u8
+N0762	lex	byte escape requires two hexadecimal digits
+N0763	lex	byte literal must contain exactly one ASCII byte
+N0764	type	byte slice strip_prefix requires a byte slice prefix
+N0765	lex	byte text blocks are reserved
+N0766	limit	byte text exceeds the array length limit
+N0767	lex	byte text must contain only ASCII characters
+N0768	io	cache directory contains unexpected entry:*
+N0769	io	cache store has live build leases
+N0770	internal	cached borrow summaries no longer match the program; clear the query cache and retry
+N0771	package	cached checkout contains modified or untracked files
+N0772	package	cached checkout does not match commit *
+N0773	constant	call to non-const function '*
+N0774	constant	call to non-const function 'deref' in a constant expression
+N0775	constant	call to non-const function 'deref_mut' in a constant expression
+N0776	constant	call to non-const function in a constant expression
+N0777	constant	call to non-const or unavailable float method '*
+N0778	type	callable ABI result does not match success type
+N0779	type	callable ABI result does not preserve typed failure
+N0780	type	callable does not satisfy its declared invocation mode
+N0781	type	callable does not satisfy its declared signature or invocation mode
+N0782	type	callable parameter count does not match its bound
+N0783	type	callable parameter type does not match its bound
+N0784	type	callable region arity mismatch
+N0785	ownership	callable result source is not a view
+N0786	type	callable result type does not match its bound
+N0787	ownership	callable view result requires an unambiguous from contract
+N0788	type	callback result does not match the callable bound
+N0789	type	callback result does not match the generic type argument
+N0790	constant	calling '*
+N0791	feature	cannot * for a cross-target without a target runtime and linker
+N0792	feature	cannot * outside a Linux x86-64 host
+N0793	io	cannot complete a filesystem operation
+N0794	link	cannot access runtime archive *: *
+N0795	io	cannot acquire builtin method index lease
+N0796	type	cannot assign immutable binding
+N0797	type	cannot assign immutable binding '*
+N0798	ownership	cannot assign to an immutable binding
+N0799	constant	cannot assign to immutable binding '*
+N0800	ownership	cannot borrow a readonly place as mutable
+N0801	ownership	cannot borrow immutable binding as mut
+N0802	type	cannot cast *
+N0803	package	cannot close
+N0804	type	cannot construct an unsized product by value
+N0805	ownership	cannot consume a primitive receiver through a viewed handle
+N0806	ownership	cannot consume static storage
+N0807	ownership	cannot consume storage through a viewed receiver
+N0808	build	cannot create *
+N0809	io	cannot create a temporary directory: *
+N0810	io	cannot create a temporary directory:*
+N0811	package	cannot create lock staging directory for
+N0812	io	cannot create output beside*
+N0813	build	cannot create source change monitor
+N0814	io	cannot create*
+N0815	io	cannot determine program exit status
+N0816	type	cannot emit invalid verified IR as hosted LLVM IR
+N0817	build	cannot enter *
+N0818	type	cannot establish the declared quantified callable bound
+N0819	macro	cannot export an invalid macro source
+N0820	ownership	cannot form a destructor function pointer
+N0821	io	cannot identify *
+N0822	internal	cannot identify declaration queries: *
+N0823	type	cannot index *
+N0824	type	cannot index non-array in constant
+N0825	type	cannot index this value in a constant
+N0826	type	cannot infer async interface default future
+N0827	type	cannot infer closure parameter or local type
+N0828	type	cannot infer closure result; add ': Type'
+N0829	type	cannot infer element type of empty array
+N0830	type	cannot infer generic argument '*
+N0831	type	cannot infer generic associated constant arguments
+N0832	type	cannot infer generic const argument
+N0833	type	cannot infer generic constructor argument '*
+N0834	type	cannot infer generic constructor arguments
+N0835	type	cannot infer generic function-value arguments; use <...>
+N0836	type	cannot infer generic type argument
+N0837	type	cannot infer local type; add ': Type'
+N0838	type	cannot infer match input type
+N0839	type	cannot infer recursive result; add ': Type'
+N0840	build	cannot inspect *
+N0841	internal	cannot inspect a valid native syntax tree
+N0842	package	cannot inspect lock staging directory for
+N0843	io	cannot inspect*
+N0844	ownership	cannot invoke a destructor directly
+N0845	link	cannot locate the runtime archive: *
+N0846	ownership	cannot move a consuming callable out of a viewed place
+N0847	ownership	cannot move from a readonly place
+N0848	ownership	cannot move out of a viewed place
+N0849	ownership	cannot move out of a viewed place for the selected consuming receiver
+N0850	ownership	cannot move out of a viewed place; a `take` argument consumes its value, so copy it into a binding first
+N0851	ownership	cannot move out of borrowed atomic storage
+N0852	ownership	cannot move out of static storage
+N0853	build	cannot observe mount changes
+N0854	io	cannot open package: *
+N0855	internal	cannot parse the generated benchmark harness
+N0856	internal	cannot parse the generated test harness
+N0857	ownership	cannot partially move a value with a user destructor
+N0858	build	cannot prepare package work:*
+N0859	type	cannot project field in constant
+N0860	io	cannot publish builtin method index
+N0861	io	cannot publish output:*
+N0862	io	cannot read *
+N0863	macro	cannot read included file
+N0864	macro	cannot read included file '*
+N0865	build	cannot read the compiled script
+N0866	io	cannot read*
+N0867	ownership	cannot reborrow a readonly byte product as mutable
+N0868	build	cannot receive source lease invalidation
+N0869	name	cannot reexport private or restricted item
+N0870	name	cannot reexport private or restricted item '*
+N0871	io	cannot replace*
+N0872	backend	cannot resolve LLVM verifier 'llvm-as': *
+N0873	type	cannot resolve caller location in the original source
+N0874	feature	cannot resolve generic function result type
+N0875	feature	cannot resolve generic optional result type
+N0876	package	cannot resolve git dependency '*
+N0877	backend	cannot run LLVM verifier 'llvm-as': *
+N0878	io	cannot run the program: *
+N0879	io	cannot run the program:*
+N0880	internal	cannot specialize library*
+N0881	package	cannot stage
+N0882	io	cannot stage*
+N0883	ownership	cannot store a view of local storage into caller-owned storage
+N0884	package	cannot update
+N0885	package	cannot use lock staging directory for
+N0886	io	cannot verify or publish build output: *
+N0887	backend	cannot verify or publish build output: LLVM verifier 'llvm-as' not found on PATH
+N0888	build	cannot watch source directory
+N0889	build	cannot watch source file
+N0890	package	cannot write
+N0891	build	cannot write *
+N0892	ownership	cannot write through a read parameter
+N0893	ownership	cannot write through a read slice
+N0894	io	cannot write*
+N0895	region	capture of a borrowed receiver slice requires an immediate match
+N0896	effects	captured effects must have the same error type
+N0897	region	captured receiver slice cannot escape its match
+N0898	region	captured receiver slice requires a stable receiver place
+N0899	type	casts apply to scalar types only
+N0900	type	cell payload does not match the parameter type
+N0901	type	cell payload requires a sized type
+N0902	ownership	cell storage requires shared access
+N0903	macro	cfg predicate '*
+N0904	limit	cfg predicate nesting limit exceeded
+N0905	attribute	cfg predicate requires = "value"
+N0906	attribute	cfg predicate requires a constant text value
+N0907	attribute	cfg requires one predicate
+N0908	macro	cfg_select! arms use `cfg(predicate) => expression`
+N0909	macro	cfg_select! fallback must be unique and last
+N0910	macro	cfg_select! has no matching arm and no fallback
+N0911	lex	character is not permitted at the start of an identifier
+N0912	lex	character literal must contain exactly one scalar
+N0913	build	checked *
+N0914	type	checked arithmetic overflow in verified IR
+N0915	type	checked associated constant does not match its initializer
+N0916	type	checked constant contains an invalid enum variant
+N0917	type	checked constant contains an unresolved external name
+N0918	type	checked constant count does not match its declaration directory
+N0919	type	checked constant does not match its declaration directory
+N0920	internal	checked constant function has no body
+N0921	build	checked core source requested after its interface was mounted: *
+N0922	type	checked declaration nesting limit exceeded
+N0923	type	checked default does not match its mounted declaration
+N0924	internal	checked erased dispatch has no matching witness entry
+N0925	type	checked expression contains an empty child
+N0926	type	checked expression has an invalid operand inventory
+N0927	type	checked expression has no executable root
+N0928	type	checked function does not match its mounted declaration
+N0929	type	checked function has inconsistent declaration provenance
+N0930	type	checked function has no admitted canonical name
+N0931	type	checked function has no indexed canonical name
+N0932	type	checked function payload integrity mismatch
+N0933	type	checked function record exceeds its payload
+N0934	type	checked implementation is absent from its header
+N0935	type	checked implementation selection does not match its record
+N0936	type	checked implementation selection inventory mismatch
+N0937	type	checked interface does not match its resolved declaration index
+N0938	type	checked interface phases have conflicting inventories
+N0939	internal	checked outcome propagation has an invalid value
+N0940	type	checked parameter contract is invalid
+N0941	type	checked pattern has an invalid operand inventory
+N0942	type	checked phase changes exceed their inventory
+N0943	type	checked phase inventory exceeds its representation
+N0944	type	checked static index is invalid
+N0945	internal	checked target facts disagree with*
+N0946	type	checked type count does not match its declaration directory
+N0947	type	checked type declarations have no retained reader
+N0948	type	checked type does not match its declaration directory
+N0949	lock	checksum mismatch for immutable package '*
+N0950	lock	checksum mismatch for immutable package '*' *: the lock records * but its sources hash to *; either the package or nylon.lock was altered
+N0951	constant	clamp bounds require non-NaN min <= max
+N0952	assembly	clobber-only classes require an explicit register
+N0953	type	clobber_abi is not valid on global or naked assembly
+N0954	assembly	clobber_abi requires explicit assembly output registers
+N0955	limit	closure capture capability inference limit exceeded
+N0956	limit	closure capture limit exceeded
+N0957	type	closure environment does not refer to its product or origin
+N0958	limit	closure function limit exceeded
+N0959	type	closure inventory exceeds its payload
+N0960	constant	closure is not allowed in deferred constant initializer
+N0961	type	closure is not compatible with a foreign function pointer
+N0962	type	closure or function is not compatible with the function pointer
+N0963	type	closure parameter count does not match context
+N0964	effects	closure typed failure requires an explicit throws annotation
+N0965	ownership	closure view result requires an unambiguous from contract
+N0966	type	coherence check exceeded recursion depth limit
+N0967	type	cold_path requires no arguments
+N0968	type	compact or symbolic array has expanded fields
+N0969	type	comparison operands must have the same type
+N0970	type	comparison protocol must return bool
+N0971	parse	comparisons do not chain
+N0972	macro	compile_error! expects one text argument
+N0973	build	compiled IR definitions do not match the declaration header
+N0974	build	compiled IR function body loader is absent
+N0975	build	compiled IR is missing a source function or default helper
+N0976	build	compiled body destination exceeds its support table
+N0977	build	compiled body occupies a consumer default-helper slot
+N0978	build	compiled closure declarations do not form the header prefix
+N0979	build	compiled closure destinations conflict or exceed the header
+N0980	build	compiled closure destinations contain a gap
+N0981	build	compiled default helpers exceed the compiler function limit
+N0982	build	compiled function inventory is incomplete
+N0983	build	compiled library declaration directory is absent
+N0984	type	compiled library effect summary is invalid
+N0985	build	compiled library header was not mounted before its consumer
+N0986	type	compiled library import failed
+N0987	build	compiled library is missing authenticated payload commitments
+N0988	macro	compiled macro conflicts with an existing definition
+N0989	macro	compiled macro contains an unknown fragment kind
+N0990	macro	compiled macro definition has no owning module
+N0991	macro	compiled macro import has no owning module
+N0992	macro	compiled macro import index is invalid
+N0993	macro	compiled macro import provenance is invalid
+N0994	macro	compiled macro library does not own the requested module
+N0995	limit	compiled macro library exceeds source limit
+N0996	macro	compiled macro module conflicts with an existing module
+N0997	macro	compiled macro module declaration has no name
+N0998	macro	compiled macro module declaration has no owner
+N0999	macro	compiled macro reexports conflict with an existing module '*
+N1000	macro	compiled macro source identity could not be remapped
+N1001	name	compiled module declarations could not be decoded
+N1002	name	compiled module has no declaration provider
+N1003	feature	compiled nylon package interfaces require*
+N1004	build	compiled package identity is absent from the consumer
+N1005	name	compiled source has conflicting module identities
+N1006	name	compiled source has conflicting package identities
+N1007	name	compiled source identity collides with loaded code
+N1008	build	compiled static destination does not match its header
+N1009	build	compiled support destinations contain a gap
+N1010	build	compiled support identity exceeds its artifact-local table
+N1011	build	compiler and package identities are required
+N1012	package	compiler build has an invalid version
+N1013	build	compiler, content or configuration identity mismatch
+N1014	name	compiler-owned storage fields are private
+N1015	type	compiler-owned target facts do not match the selected profile
+N1016	build	compiling the script failed
+N1017	type	compound assignment requires a mutable Unit-returning protocol
+N1018	macro	concat! operands must be supported literals
+N1019	type	condition must be bool, found *
+N1020	type	conditional clause must be bool
+N1021	assembly	conflicting assembly registers
+N1022	type	conflicting declaration source binding
+N1023	type	conflicting declaration source revision
+N1024	type	conflicting declarations for the same external C symbol
+N1025	signature	conflicting external function and storage symbol
+N1026	signature	conflicting external function and storage symbol '*
+N1027	signature	conflicting external static storage contract
+N1028	signature	conflicting external symbol
+N1029	signature	conflicting external symbol '*
+N1030	type	conflicting implementation is declared here
+N1031	type	conflicting imported coroutine or dynamic-drop definitions
+N1032	type	conflicting imported interface adapter definitions
+N1033	type	conflicting inferred callback types
+N1034	type	conflicting inferred generic arguments
+N1035	type	conflicting logical definition contract
+N1036	type	conflicting logical or structural type definition
+N1037	type	conflicting logical primitive type
+N1038	type	conflicting logical region identity
+N1039	type	conflicting logical region universe
+N1040	type	conflicting logical type family
+N1041	type	conflicting logical type identity
+N1042	type	conflicting numeric literal carriers
+N1043	type	conflicting remapped region intersection
+N1044	package	conflicting requirements for dependency alias '*'
+N1045	type	const and sym assembly operands do not take register modifiers
+N1046	parse	const and sym assembly operands take one expression
+N1047	type	const argument does not match its declared type
+N1048	limit	const fn call depth limit exceeded
+N1049	limit	const function call depth exceeded the limit of *
+N1050	type	const function requires a const callee
+N1051	type	const generic argument type does not match parameter type
+N1052	type	const generic parameter requires a constant argument
+N1053	type	const parameter did not evaluate in generic instance
+N1054	type	const parameter is not a type
+N1055	parse	const parameter requires a declared scalar type
+N1056	type	const parameter requires a supported scalar type
+N1057	type	const-function execution is not implemented
+N1058	type	constant RefCell constructor requires one payload
+N1059	type	constant address cannot form an unaligned static reference
+N1060	type	constant address index is out of bounds
+N1061	type	constant address projection requires a product
+N1062	type	constant address requires static storage
+N1063	type	constant address requires static storage provenance
+N1064	type	constant address type does not match its storage
+N1065	limit	constant aggregate exceeds the step budget
+N1066	constant	constant aggregate length does not match
+N1067	constant	constant aggregate scalar does not match its storage
+N1068	type	constant arithmetic requires integer operands
+N1069	type	constant array repetition requires Copy elements
+N1070	feature	constant assignment requires a local variable
+N1071	limit	constant byte storage exceeds the step budget
+N1072	limit	constant copy exceeds the step budget
+N1073	type	constant dereference requires a pointer or view
+N1074	limit	constant evaluation exceeded the aggregate size limit
+N1075	limit	constant evaluation exceeded the step budget
+N1076	limit	constant evaluation exceeded the step budget of *
+N1077	constant	constant exclusive argument requires a mutable place
+N1078	constant	constant exclusive argument requires exclusive access
+N1079	type	constant field or index is out of bounds
+N1080	type	constant field projection requires a product
+N1081	type	constant function address has an incompatible signature
+N1082	internal	constant function lookup returned conflicting bodies
+N1083	type	constant indexing requires an array
+N1084	constant	constant initializer requires a validated constant expression
+N1085	name	constant is private
+N1086	constant	constant memory extent overflow
+N1087	name	constant method is not accessible
+N1088	constant	constant mut view requires a mutable place
+N1089	constant	constant mut view requires writable provenance
+N1090	constant	constant mutable pointer requires a mutable place
+N1091	constant	constant mutable pointer requires writable provenance
+N1092	type	constant native constructor type does not match
+N1093	type	constant native value has an incompatible type
+N1094	constant	constant nonoverlapping copy has overlapping ranges
+N1095	type	constant pattern supports only integer and bool constants
+N1096	constant	constant place changed while evaluating its index
+N1097	constant	constant pointer arithmetic requires allocation provenance
+N1098	constant	constant pointer comparison requires common provenance
+N1099	constant	constant pointer construction requires a live view
+N1100	type	constant pointer conversion requires address provenance
+N1101	constant	constant pointer distance is outside its result domain
+N1102	constant	constant pointer distance requires a nonzero-sized type
+N1103	constant	constant pointer distance requires common provenance
+N1104	constant	constant pointer is dangling, misaligned or out of bounds
+N1105	constant	constant pointer offset overflow
+N1106	constant	constant pointer view requires non-null data
+N1107	unsafe	constant pointer view requires unsafe
+N1108	type	constant product constructor type does not match
+N1109	type	constant product field index out of bounds
+N1110	type	constant projection has an incompatible type
+N1111	feature	constant projection of a large array is not implemented
+N1112	type	constant projection requires an immutable constant value
+N1113	type	constant projection requires immutable static storage
+N1114	limit	constant read exceeds the step budget
+N1115	constant	constant read requires an initialized value of its type
+N1116	type	constant repetition cannot execute an element destructor
+N1117	constant	constant result cannot retain a pointer or view of local storage
+N1118	type	constant safe view cannot target mutable static storage
+N1119	constant	constant slice extent overflow
+N1120	constant	constant slice metadata is outside usize
+N1121	constant	constant transmute requires equal target layouts
+N1122	feature	constant union bit reinterpretation is not implemented
+N1123	type	constant union initialization selects one named field
+N1124	constant	constant value is not fully initialized
+N1125	type	constant variant initializer has the wrong payload count
+N1126	constant	constant view requires a live place
+N1127	constant	constant write has an incompatible storage type
+N1128	constant	constant write requires exclusive access
+N1129	constant	constant write requires exclusive writable provenance
+N1130	constant	constant write requires writable provenance
+N1131	type	constructor applicability does not match its signature index
+N1132	type	constructor argument count does not match its fields
+N1133	type	constructor field may be uninitialized
+N1134	name	constructor has a private product field
+N1135	type	constructor inventory does not match its declaration directory
+N1136	type	constructor inventory exceeds the function inventory
+N1137	name	constructor is private
+N1138	type	constructor operand does not match the ordered type parameter
+N1139	type	constructor result does not match self storage
+N1140	parse	constructors belong to product or extension bodies
+N1141	signature	constructors cannot be declared in an interface
+N1142	parse	constructors require a block body
+N1143	signature	constructors require an inherent extension without a receiver
+N1144	ownership	consuming callable may have been moved
+N1145	ownership	consuming enum method requires an owned receiver
+N1146	ownership	consuming method requires an owned receiver
+N1147	parse	continue cannot carry a value
+N1148	ownership	copy_from_slice requires a mutable destination slice
+N1149	type	copy_from_slice source must be a slice or array with matching element type
+N1150	type	coroutine interior without closure
+N1151	type	coroutine state requires output and body types
+N1152	limit	could not create constant evaluation worker with required stack
+N1153	link	cross-target runtime archive not found; set NYLON_RUNTIME_AARCH64 to the target archive
+N1154	parse	custom constructors cannot select a receiver modifier
+N1155	constant	cycle in associated constant definition
+N1156	constant	cycle in constant evaluation
+N1157	constant	cycle in required static initialization
+N1158	constant	cycle in required static type
+N1159	type	cyclic associated projection
+N1160	type	cyclic dereference coercion
+N1161	type	cyclic exported region universe
+N1162	build	cyclic generation provenance
+N1163	type	cyclic generic type alias
+N1164	type	cyclic index dereference
+N1165	type	cyclic or dangling region universe ancestry
+N1166	type	cyclic or noncanonical region intersection
+N1167	type	cyclic receiver dereference
+N1168	type	cyclic return type inference
+N1169	type	cyclic structural type identity
+N1170	type	cyclic superinterface bounds
+N1171	type	cyclic superinterface requirements
+N1172	type	cyclic type alias '*
+N1173	type	cyclic type alias has no concrete target
+N1174	type	cyclic type graph
+N1175	type	dangling callable constraint parameter
+N1176	type	dangling callable result source
+N1177	type	dangling enumeration field
+N1178	type	dangling exported region reference
+N1179	type	dangling exported region universe
+N1180	type	dangling exported type reference
+N1181	type	dangling intersection source
+N1182	type	dangling pinned field
+N1183	type	dangling region binder universe
+N1184	type	dangling type graph reference
+N1185	type	dangling type graph region reference
+N1186	type	dangling type graph universe reference
+N1187	package	data file must be smaller than 4 GiB
+N1188	package	data nesting limit exceeded
+N1189	package	data value limit exceeded
+N1190	type	declaration collection exceeds its payload
+N1191	internal	declaration discards live owned storage
+N1192	type	declaration environment does not match its parameter index
+N1193	type	declaration hygiene reference exceeds its representation
+N1194	type	declaration integer exceeds its representation
+N1195	type	declaration map exceeds its payload
+N1196	limit	declaration nesting limit exceeded
+N1197	type	declaration query collection exceeds its payload
+N1198	type	declaration source reference exceeds its representation
+N1199	type	declaration string exceeds its payload
+N1200	type	declaration symbol counts do not match their headers
+N1201	type	declaration symbol exceeds its representation
+N1202	type	declaration syntax does not match its query
+N1203	type	default body does not match the declared result type
+N1204	type	default contract exceeds the parameter inventory
+N1205	type	default helper does not match its declaration directory
+N1206	type	default of a borrowed unsized parameter must be a literal or a view of static storage; an array literal is not static
+N1207	type	deferred checked-library body has no loader
+N1208	type	deferred checked-library body size is unavailable
+N1209	constant	deferred constant initializer did not converge
+N1210	internal	deferred interface bound was not region-checked
+N1211	package	dependency '*
+N1212	package	dependency '*' collides with another module root
+N1213	package	dependency '*' has the name of its own package; a package name and its dependency names share one namespace
+N1214	package	dependency '*' needs a 'path' or a 'version' requirement
+N1215	package	dependency path contains a NUL byte
+N1216	package	dependency resolution failed
+N1217	type	dependent owner inference requires a nominal product pointer
+N1218	ownership	dependent product requires an owned value and a consuming use
+N1219	limit	dereference coercion search limit exceeded
+N1220	type	dereference requires a view
+N1221	attribute	derive applies to type and enum declarations
+N1222	attribute	derive requires a parenthesized list of interfaces
+N1223	constant	destruction is not permitted during constant evaluation
+N1224	parse	destructors belong to product or extension bodies
+N1225	type	destructuring requires an initializer
+N1226	package	development dependencies cannot be optional
+N1227	build	directory traversal failed: *
+N1228	parse	discard uses 'let _ = expression'
+N1229	assembly	discarded assembly register class is unsupported
+N1230	type	discriminant suffix does not match the enum representation
+N1231	type	discriminant type does not match the enum representation
+N1232	type	distinct logical definitions resolve to the same type
+N1233	type	distinct logical regions resolve to the same region
+N1234	type	distinct logical universes resolve to the same universe
+N1235	constant	division by zero in constant expression
+N1236	io	documentation output contains a symlink:*
+N1237	package	downloaded registry index could not be read
+N1238	type	droppable array exceeds compiler resource limit
+N1239	debug	dsymutil failed
+N1240	name	duplicate *
+N1241	option	duplicate --sanitize option
+N1242	internal	duplicate CFG function
+N1243	type	duplicate IR definition identity
+N1244	type	duplicate IR set entry
+N1245	type	duplicate argument
+N1246	type	duplicate assembly operand
+N1247	assembly	duplicate assembly option
+N1248	parse	duplicate assembly option or clobber ABI
+N1249	type	duplicate associated binding
+N1250	name	duplicate associated constant
+N1251	name	duplicate associated item
+N1252	name	duplicate associated item '*
+N1253	name	duplicate associated type declaration
+N1254	name	duplicate associated type definition
+N1255	type	duplicate associated type equality
+N1256	attribute	duplicate attribute 'cfg'; combine predicates with all(...)
+N1257	type	duplicate canonical indexed type
+N1258	type	duplicate checked function identity
+N1259	type	duplicate checked implementation candidate
+N1260	type	duplicate checked implementation source revision
+N1261	type	duplicate checked interface identity
+N1262	type	duplicate checked static identity
+N1263	name	duplicate closure parameter
+N1264	build	duplicate compiled function destination
+N1265	type	duplicate constant variant argument
+N1266	type	duplicate constructor argument
+N1267	name	duplicate constructor field argument
+N1268	type	duplicate declaration lookup key
+N1269	type	duplicate declaration map key
+N1270	type	duplicate declaration set item
+N1271	type	duplicate declaration source revision
+N1272	name	duplicate destructor
+N1273	package	duplicate emit format '*
+N1274	package	duplicate emit format '*'
+N1275	type	duplicate enum discriminant
+N1276	name	duplicate enum payload binding
+N1277	name	duplicate enum variant
+N1278	name	duplicate enum variant field
+N1279	name	duplicate explicit binding '*
+N1280	name	duplicate explicit import binding
+N1281	name	duplicate external C definition
+N1282	name	duplicate field
+N1283	name	duplicate field '*
+N1284	attribute	duplicate floating relaxation
+N1285	name	duplicate function
+N1286	name	duplicate function '*
+N1287	name	duplicate generic parameter
+N1288	name	duplicate generic parameter '*
+N1289	name	duplicate generic type parameter
+N1290	type	duplicate hygienic declaration name
+N1291	name	duplicate implementation method
+N1292	name	duplicate inherent implementation method
+N1293	name	duplicate interface '*
+N1294	type	duplicate interface bound
+N1295	name	duplicate interface method
+N1296	name	duplicate interface type parameter
+N1297	package	duplicate key '*'
+N1298	attribute	duplicate layout representation
+N1299	package	duplicate lock package identity '*
+N1300	package	duplicate lock package identity '*'
+N1301	type	duplicate logical definition identity
+N1302	parse	duplicate macro capture
+N1303	name	duplicate module
+N1304	type	duplicate or aliased IR closure identity
+N1305	type	duplicate or aliased IR definition identity
+N1306	name	duplicate parameter
+N1307	name	duplicate parameter '*
+N1308	name	duplicate parameter binding '*
+N1309	name	duplicate pattern binding
+N1310	name	duplicate pattern binding '*
+N1311	name	duplicate pattern field
+N1312	attribute	duplicate pinned field attribute
+N1313	region	duplicate region parameter
+N1314	name	duplicate region parameter '*
+N1315	option	duplicate sanitizer 'address'
+N1316	option	duplicate sanitizer 'thread'
+N1317	option	duplicate sanitizer 'undefined'
+N1318	attribute	duplicate singleton attribute
+N1319	attribute	duplicate singleton attribute '*
+N1320	attribute	duplicate singleton attribute 'export_name'
+N1321	attribute	duplicate singleton attribute 'fallback'
+N1322	attribute	duplicate singleton attribute 'inline'
+N1323	attribute	duplicate singleton attribute 'layout'
+N1324	attribute	duplicate singleton attribute 'link_name'
+N1325	attribute	duplicate singleton attribute 'track_caller'
+N1326	attribute	duplicate singleton module attribute
+N1327	io	duplicate source identity in source catalog: *
+N1328	build	duplicate source revision
+N1329	type	duplicate static initializer field
+N1330	attribute	duplicate target feature
+N1331	name	duplicate tuple pattern binding
+N1332	name	duplicate type
+N1333	name	duplicate type '*
+N1334	type	duplicate type graph target feature
+N1335	name	duplicate type parameter
+N1336	name	duplicate value
+N1337	type	duplicate value definition
+N1338	name	duplicate variadic cursor binding
+N1339	name	duplicate variant '*
+N1340	type	duplicate variant argument
+N1341	name	duplicate variant field '*
+N1342	type	dynamic borrow guard field arity mismatch
+N1343	feature	dynamic drop for this erased unsized payload is unsupported
+N1344	feature	dynamic drop for this unsized owner payload is unsupported
+N1345	feature	dynamic drop for this unsized payload is unsupported
+N1346	feature	dynamic drop requires core.slice.drop_values
+N1347	link	embedded linker cannot recover
+N1348	package	emit format '*
+N1349	package	emit format '*' is incompatible with '*'
+N1350	type	empty or reversed range pattern
+N1351	type	entry block has predecessors
+N1352	type	entry function cannot be generic
+N1353	package	entry kind must be 'library' or 'executable'
+N1354	type	enum construction requires a named variant
+N1355	type	enum constructor has the wrong number of payload arguments
+N1356	type	enum discriminant is outside its representation
+N1357	type	enum discriminant requires a concrete integer constant
+N1358	type	enum does not implement PartialEq
+N1359	ownership	enum method requires shared access
+N1360	type	enum pattern arity does not match variant payload
+N1361	type	enum pattern does not match the scrutinee type
+N1362	type	enum size exceeds target address space
+N1363	name	enum type is private
+N1364	type	enum variant requires payload arguments
+N1365	type	enumeration discriminant arity mismatch
+N1366	macro	environment lookup is unavailable during macro expansion
+N1367	macro	environment variable '*
+N1368	type	erased associated binding key is not a declaration
+N1369	type	erased associated constant requires a typed value
+N1370	type	erased associated constant value type mismatch
+N1371	type	erased interface dispatch arity mismatch
+N1372	region	erased receiver does not satisfy its declared region contract
+N1373	type	erased value has no static layout
+N1374	limit	erased witness table limit exceeded
+N1375	type	erasure requires exactly one interface
+N1376	constant	evaluated constant does not match the declared type
+N1377	type	excess explicit generic arguments
+N1378	region	excess explicit region arguments
+N1379	type	excess generic arguments
+N1380	type	excess generic constructor arguments
+N1381	type	excess generic type arguments
+N1382	ownership	exclusive descriptor requires a scoped field reborrow
+N1383	type	exclusive loan value used for multiple parameters
+N1384	type	expanded array element type mismatch
+N1385	parse	expanded source exceeds the span representation
+N1386	parse	expected '!'
+N1387	parse	expected '('
+N1388	parse	expected ')'
+N1389	parse	expected '*
+N1390	attribute	expected ',' between derive names
+N1391	attribute	expected ',' between floating relaxations
+N1392	attribute	expected ',' or ')' in the cfg predicate
+N1393	parse	expected '.'
+N1394	parse	expected '..'
+N1395	parse	expected ':'
+N1396	package	expected ':' or '{' after key
+N1397	parse	expected '<'
+N1398	parse	expected '='
+N1399	parse	expected '=>'
+N1400	macro	expected '=>' after the matcher
+N1401	parse	expected '>'
+N1402	parse	expected '>' after a raw pointer type
+N1403	parse	expected '>' after generic arguments
+N1404	parse	expected '>' after generic parameters
+N1405	parse	expected '?'
+N1406	parse	expected '['
+N1407	parse	expected ']'
+N1408	parse	expected 'as'
+N1409	parse	expected 'clobber_abi'
+N1410	parse	expected 'enum'
+N1411	parse	expected 'extend'
+N1412	parse	expected 'extern'
+N1413	parse	expected 'fn'
+N1414	parse	expected 'for'
+N1415	parse	expected 'heap'
+N1416	parse	expected 'import'
+N1417	parse	expected 'in'
+N1418	parse	expected 'init'
+N1419	parse	expected 'interface'
+N1420	parse	expected 'let'
+N1421	parse	expected 'match'
+N1422	parse	expected 'module'
+N1423	region	expected 'region'
+N1424	parse	expected 'shared'
+N1425	parse	expected 'shared' or 'weak' after 'local'
+N1426	parse	expected 'type'
+N1427	parse	expected 'while'
+N1428	parse	expected '{'
+N1429	parse	expected '}'
+N1430	parse	expected '}' to close the interpolation
+N1431	type	expected *
+N1432	type	expected *, found *
+N1433	signature	expected `heap`, the supported erased future storage
+N1434	macro	expected a '(matcher) => { expansion }' rule
+N1435	parse	expected a block
+N1436	lex	expected a byte string literal
+N1437	attribute	expected a cfg predicate
+N1438	macro	expected a compile-time text literal
+N1439	parse	expected a constant ABI text literal
+N1440	type	expected a constant argument
+N1441	parse	expected a constant text literal
+N1442	package	expected a data value
+N1443	parse	expected a declaration
+N1444	parse	expected a declaration or macro invocation
+N1445	macro	expected a delimited expansion after '=>'
+N1446	parse	expected a delimited token tree
+N1447	parse	expected a field pattern separator
+N1448	parse	expected a foreign function or static declaration
+N1449	parse	expected a generic argument
+N1450	parse	expected a generic parameter
+N1451	parse	expected a macro body
+N1452	parse	expected a match arm separator
+N1453	macro	expected a metavariable name after '$'
+N1454	macro	expected a metavariable, a repetition or $capture after '$'
+N1455	parse	expected a newline after *
+N1456	package	expected a newline or ',' between entries
+N1457	parse	expected a newline or ';' between fields
+N1458	parse	expected a newline or ';' between statements
+N1459	request	expected a nonempty arguments array
+N1460	io	expected a package directory
+N1461	type	expected a raw pointer
+N1462	type	expected a readonly slice
+N1463	type	expected a readonly text view
+N1464	parse	expected a region binder
+N1465	attribute	expected a representation separator
+N1466	type	expected a scalar, found a product
+N1467	type	expected a scalar, found a raw pointer
+N1468	type	expected a static read byte slice
+N1469	package	expected a string
+N1470	type	expected a tuple type
+N1471	type	expected a type argument
+N1472	parse	expected a type name before '.('
+N1473	parse	expected a type or enum after 'copy'
+N1474	parse	expected a variant field separator
+N1475	parse	expected a variant separator
+N1476	type	expected an array of *
+N1477	parse	expected an assembly operand mode
+N1478	parse	expected an associated item separator
+N1479	parse	expected an attribute name
+N1480	parse	expected an expression
+N1481	parse	expected an identifier
+N1482	package	expected an identifier or quoted key
+N1483	parse	expected an integer literal after '-' in a pattern
+N1484	type	expected an interface bound
+N1485	parse	expected an interface member after a pointer or slice type
+N1486	attribute	expected an interface name in derive(...)
+N1487	parse	expected an interpolation closing brace
+N1488	parse	expected an interpolation piece or expression hole
+N1489	package	expected digits after decimal point
+N1490	package	expected exponent digits
+N1491	attribute	expected feature separator
+N1492	type	expected fn with borrowed parameter, found by-value fn
+N1493	type	expected fn(), found capturing closure
+N1494	type	expected fn, found extern "C" fn
+N1495	type	expected fn, found unsafe fn
+N1496	constant	expected function pointers
+N1497	feature	expected global_asm at module scope
+N1498	type	expected mutable view, found read view
+N1499	request	expected one JSON object per line
+N1500	type	expected scalar constant value
+N1501	type	expected scalar or fieldless enum constant
+N1502	type	expected unsafe fn without target_feature, found unsafe fn
+N1503	type	explicit assembly register name cannot be empty
+N1504	assembly	explicit assembly registers cannot appear in template placeholders
+N1505	type	explicit generic variant argument does not match expected type
+N1506	signature	explicit receiver cannot combine with a receiver modifier
+N1507	signature	explicit receiver must be first and bind self
+N1508	signature	explicit receiver must wrap Self
+N1509	signature	explicit receiver requires an owning type or interface
+N1510	effects	expression combines incompatible typed failure types
+N1511	type	expression does not match the generic signature
+N1512	type	expression is not callable
+N1513	limit	expression nesting limit exceeded
+N1514	type	external function has a body or owned locals
+N1515	signature	external main symbol conflicts with the hosted entry point
+N1516	name	external module matches both source paths
+N1517	package	failed to extract package '*' *: *
+N1518	package	failed to fetch '*': *
+N1519	attribute	fallback does not accept arguments
+N1520	attribute	fast_math requires a comma-separated list of relaxations
+N1521	package	feature '*
+N1522	package	feature '*' must list its enabled items
+N1523	package	feature '*': '*' is not a feature of this package
+N1524	package	feature '*': '*' must name an optional dependency
+N1525	package	feature '*': '*' names no dependency
+N1526	package	feature '*': a feature cannot enable itself
+N1527	type	field access requires a product value
+N1528	type	fieldless enum pattern cannot have payloads
+N1529	package	file is not valid UTF-8
+N1530	type	float constructor and receiver call forms do not match
+N1531	constant	floating evaluation without a numeric adapter
+N1532	lex	floating literal requires a floating suffix
+N1533	type	for requires a concrete range or array
+N1534	type	for requires a concrete range or array, or an iterator, collection or view implementing core.iter.Iterator, OwnedIterable, Iterable or MutableIterable for its mode
+N1535	signature	foreign ABI cannot carry a native typed failure
+N1536	parse	foreign declaration blocks cannot contain function bodies
+N1537	parse	foreign declarations cannot have bodies
+N1538	parse	foreign declarations cannot have parameter defaults
+N1539	parse	foreign declarations require named parameters
+N1540	signature	foreign functions cannot have generic type or const parameters
+N1541	feature	foreign parameter has no specified C-compatible representation
+N1542	feature	foreign result has no specified C-compatible representation
+N1543	parse	foreign varargs require a named fixed parameter
+N1544	type	format parameters select their own read access
+N1545	type	formatted panic arguments must be positional
+N1546	type	formatted panic has more placeholders than arguments
+N1547	type	formatted panic supports only sequential '{}' placeholders
+N1548	macro	fragment '$*
+N1549	feature	freestanding abort mode cannot*
+N1550	feature	freestanding builds emit static,*
+N1551	ownership	from_mut cannot create a mutable slice pointer from a read-only view
+N1552	ownership	from_mut requires a mutable place
+N1553	type	function address requires a function-pointer type or bound
+N1554	type	function argument count does not match its parameters
+N1555	type	function body does not match its declared result type
+N1556	name	function conflicts with type constructor '*
+N1557	parse	function declarations require an explicit result type
+N1558	type	function does not accept generic arguments
+N1559	type	function does not accept generic type arguments
+N1560	type	function does not take type arguments
+N1561	type	function failure requires a sized type
+N1562	type	function inventory does not match its declaration directory
+N1563	type	function inventory exceeds its payload
+N1564	name	function is inaccessible
+N1565	name	function is private
+N1566	type	function item does not match the callable contract
+N1567	limit	function limit exceeded
+N1568	type	function pointer has a closure environment or function identity
+N1569	type	function pointer membership is derived and cannot be declared
+N1570	type	function result requires a sized type
+N1571	parse	function results use ': Type', not '->'
+N1572	type	function value requires its declaration result to be resolved
+N1573	type	function-pointer Freeze implementations are compiler-derived
+N1574	limit	generic alias expansion limit exceeded
+N1575	type	generic argument count does not match its region parameters
+N1576	type	generic argument count does not match its type parameters
+N1577	type	generic argument does not satisfy Copy
+N1578	type	generic argument does not satisfy Freeze
+N1579	type	generic argument does not satisfy Sized
+N1580	type	generic argument does not satisfy Thin
+N1581	type	generic argument does not satisfy Unpin
+N1582	type	generic argument does not satisfy its callable bound
+N1583	type	generic argument does not satisfy its callable region contract
+N1584	type	generic argument has no declaration binding
+N1585	limit	generic argument limit exceeded
+N1586	ownership	generic binding has already been moved
+N1587	type	generic const parameter requires a supported scalar type
+N1588	type	generic definition has no structural identity
+N1589	name	generic enum requires a named variant
+N1590	name	generic function is inaccessible
+N1591	type	generic function value has incompatible arity
+N1592	type	generic instance contains an unresolved parameter
+N1593	type	generic instance does not satisfy Unpin
+N1594	type	generic list contains a non-definition parameter
+N1595	feature	generic nominal associated constant requires a concrete owner type
+N1596	type	generic parameter cannot take type arguments
+N1597	limit	generic parameter limit exceeded
+N1598	type	generic product constant argument is not constant
+N1599	type	generic product constant argument type mismatch
+N1600	limit	generic specialization nesting limit exceeded
+N1601	limit	generic specialization type grows beyond the compiler size limit
+N1602	type	generic type argument count does not match
+N1603	type	generic type argument does not satisfy Copy bound
+N1604	type	generic type argument does not satisfy Thin bound
+N1605	type	generic type argument does not satisfy Unpin bound
+N1606	type	generic type argument does not satisfy callable bound
+N1607	type	generic type argument does not satisfy the required associated type equality
+N1608	type	generic type argument does not satisfy the required interface
+N1609	type	generic type argument must be sized
+N1610	type	generic type argument must have a known size
+N1611	type	generic type equality is not satisfied
+N1612	limit	generic type expansion limit exceeded
+N1613	type	generic variant '*
+N1614	type	generic variant argument count does not match
+N1615	package	git * failed (*)
+N1616	feature	git dependencies require the system git provider
+N1617	package	git dependency '*
+N1618	package	git dependency '*' at '*' is the package '*'
+N1619	package	git dependency '*' does not satisfy its version requirement
+N1620	package	git did not return a commit object ID
+N1621	package	git selector contains a NUL byte
+N1622	type	glob import of '*
+N1623	type	global_asm and naked_asm only support const and sym operands
+N1624	attribute	global_asm is only permitted at module scope
+N1625	type	global_asm only supports att_syntax and raw options
+N1626	type	hidden type does not satisfy the opaque Copy bound
+N1627	type	hidden type does not satisfy the opaque Unpin bound
+N1628	assembly	high-byte explicit assembly input registers are unsupported
+N1629	parse	higher-ranked binders may contain only regions
+N1630	type	higher-ranked callable region would escape its binder
+N1631	type	higher-ranked region would escape its binder
+N1632	feature	hosted entry requires baseline target feature availability
+N1633	type	hygienic declaration map exceeds its payload
+N1634	type	if branches must have the same result type
+N1635	type	if condition must be bool
+N1636	ownership	immutable static declared here
+N1637	type	immutable static storage requires a Shareable type
+N1638	parse	implementation blocks must start with `extend`
+N1639	limit	implementation constraint resource limit exceeded
+N1640	limit	implementation constraint solving is inconclusive
+N1641	type	implementation inventory exceeds its payload
+N1642	type	implementation is missing an interface method
+N1643	type	implementation is missing associated types
+N1644	type	implementation is missing interface methods
+N1645	type	implementation method async modifier does not match interface
+N1646	type	implementation method contract does not match interface
+N1647	internal	implementation method has an invalid owner
+N1648	type	implementation method strengthens Sized requirements
+N1649	type	implementation method strengthens its interface bounds
+N1650	limit	implementation region solving is inconclusive
+N1651	feature	implicit destructor dispatch cannot establish non-baseline target features
+N1652	type	import '*
+N1653	parse	import group members must be single names
+N1654	name	import is private
+N1655	type	imported closure inventory is not contiguous
+N1656	type	imported default has no verified symbolic helper
+N1657	type	imported function has no verified symbolic body
+N1658	type	imported header inventory is incomplete
+N1659	type	imported library target facts do not match the consumer
+N1660	type	imported metadata contains unplaced definitions
+N1661	name	imported module '*
+N1662	type	imported runtime declaration unexpectedly has a source body
+N1663	type	imported static metadata does not match its declarations
+N1664	type	imported symbol index is not representable
+N1665	type	imported type nesting exceeds compiler depth limit
+N1666	macro	include_str! file is not valid UTF-8
+N1667	limit	included file exceeds the source limit
+N1668	type	incompatible aggregate shape
+N1669	type	incompatible callable bound parameter counts
+N1670	type	incompatible constant aggregate type
+N1671	type	incompatible declared callable bounds
+N1672	type	incompatible logical region binder equality
+N1673	type	incompatible logical region graph
+N1674	type	incompatible logical region intersection
+N1675	type	incompatible logical region kind
+N1676	type	incompatible logical region universe ancestry
+N1677	type	incompatible type graph target pointer width
+N1678	type	incompatible type graph version
+N1679	lex	incomplete byte escape
+N1680	lex	incomplete character escape
+N1681	type	incomplete checked implementation selection
+N1682	type	incomplete declaration lookup directory
+N1683	type	incomplete declaration symbol directory
+N1684	type	incomplete default-helper declaration directory
+N1685	type	incomplete or extraneous type lookup index
+N1686	lex	incomplete text escape
+N1687	type	inconsistent checked associated constant value
+N1688	internal	inconsistent lowering facts at source *:*..*
+N1689	build	inconsistent mapping origin
+N1690	type	inconsistent or aliased IR logical symbol mapping
+N1691	type	inconsistent product destructor
+N1692	type	incorrect number of interface type arguments
+N1693	limit	index dereference search limit exceeded
+N1694	constant	index out of bounds in constant expression: the length is *
+N1695	type	indexed type record exceeds source byte limit
+N1696	type	indexing requires an array
+N1697	type	indirect call argument count does not match
+N1698	type	indirect callable arguments are positional
+N1699	feature	indirect calls are not implemented yet
+N1700	type	inferred array length is outside the const parameter type range
+N1701	type	inherent associated constants require a nominal type
+N1702	name	inherent instance method is private
+N1703	name	inherent static method is private
+N1704	attribute	inline accepts no argument, 'always' or 'never'
+N1705	constant	integer constant *
+N1706	internal	integer constant method result type does not match
+N1707	constant	integer literal does not fit type *
+N1708	type	integer literal exceeds 128 bits
+N1709	type	integer literal is outside its type
+N1710	type	integer literal is outside its type's range
+N1711	type	integer literal is outside the *
+N1712	lex	integer literal requires digits
+N1713	constant	integer method '*
+N1714	constant	integer mutation requires a mutable place
+N1715	package	integer out of range
+N1716	constant	integer overflow in constant expression
+N1717	attribute	integer representation requires an enum
+N1718	type	interface Self does not satisfy Sized
+N1719	ownership	interface argument access does not match the parameter
+N1720	ownership	interface argument conflicts with an earlier argument
+N1721	type	interface argument does not satisfy the required bound
+N1722	type	interface arguments do not satisfy their declared constraints
+N1723	type	interface bound does not hold after region inference: *
+N1724	limit	interface bound elaboration limit exceeded
+N1725	limit	interface bound expansion limit exceeded
+N1726	limit	interface coherence nesting limit exceeded
+N1727	limit	interface declaration limit exceeded
+N1728	name	interface has no such associated function
+N1729	limit	interface hierarchy limit exceeded
+N1730	type	interface identity exceeds the compiler representation
+N1731	type	interface implementation requires a Sized type
+N1732	type	interface implementation requires a Static type
+N1733	type	interface inventory exceeds the compiler representation
+N1734	signature	interface method declarations require an explicit result type
+N1735	type	interface method is not dispatchable with this erased contract
+N1736	type	interface method is not implemented
+N1737	limit	interface method region solving is inconclusive
+N1738	type	interface region argument count does not match
+N1739	limit	interface region solving is inconclusive
+N1740	limit	interface solver resource limit exceeded
+N1741	type	interface type argument count does not match
+N1742	type	interface type argument must be sized
+N1743	type	interface witness does not satisfy the required associated type equality
+N1744	type	interface's 'Self' is unsized unless declared 'interface Name: Sized'
+N1745	feature	internal compiler error: cached borrow summaries no longer match the program; clear the query cache and retry
+N1746	feature	internal compiler error: inconsistent lowering facts
+N1747	feature	internal compiler error: invalid IR
+N1748	lex	interpolated text blocks are reserved
+N1749	type	intrinsic calls do not accept named arguments
+N1750	internal	invalid CFG in '*
+N1751	internal	invalid CFG type: *
+N1752	internal	invalid CFG type: recursive by-value layout
+N1753	internal	invalid IR (violation *, source *:*..*)
+N1754	type	invalid IR array-loop block reference
+N1755	type	invalid IR array-loop element reference
+N1756	type	invalid IR array-loop member reference
+N1757	type	invalid IR boolean
+N1758	type	invalid IR call-local parameter reference
+N1759	type	invalid IR enumeration tag
+N1760	type	invalid IR function index extent
+N1761	type	invalid IR function shape
+N1762	type	invalid IR function summary extent
+N1763	type	invalid IR instruction scope or method reference
+N1764	type	invalid IR lexical scope parent
+N1765	type	invalid IR local scope reference
+N1766	type	invalid IR opaque adapter
+N1767	type	invalid IR parameter reference
+N1768	type	invalid IR predecessor reference
+N1769	type	invalid IR source range
+N1770	type	invalid IR special local reference
+N1771	type	invalid IR static constant shape
+N1772	type	invalid IR string table reference
+N1773	type	invalid IR terminator block reference
+N1774	type	invalid IR within-flow parameter reference
+N1775	type	invalid IR witness method ordinal
+N1776	type	invalid JSON
+N1777	package	invalid SHA-256 checksum '*' for '*' *
+N1778	package	invalid SemVer version '*
+N1779	package	invalid SemVer version '*'
+N1780	type	invalid Thin type parameter constraint
+N1781	lex	invalid Unicode scalar escape
+N1782	constant	invalid UnsafeCell operands
+N1783	macro	invalid address or offset macro arguments
+N1784	package	invalid archive URL '*' in registry index
+N1785	type	invalid arguments to integer method '*
+N1786	type	invalid array count
+N1787	type	invalid array type or typed count
+N1788	type	invalid assembly register specification
+N1789	parse	invalid assembly template text
+N1790	internal	invalid associated projection identity
+N1791	build	invalid boolean
+N1792	lex	invalid byte escape
+N1793	internal	invalid call argument mapping during capture inference
+N1794	type	invalid callable capability
+N1795	type	invalid callable parameter constraint
+N1796	type	invalid callable parameter type
+N1797	type	invalid callable region parameter
+N1798	type	invalid callable result source
+N1799	type	invalid callee
+N1800	type	invalid callee signature
+N1801	type	invalid caller-tracking function contract
+N1802	lex	invalid character escape
+N1803	type	invalid character literal in constant expression
+N1804	type	invalid checked associated parameter inventory
+N1805	type	invalid checked associated projection
+N1806	type	invalid checked callable-bound contract
+N1807	type	invalid checked closure identity
+N1808	type	invalid checked constructor applicability: *
+N1809	type	invalid checked constructor identity
+N1810	type	invalid checked function directory
+N1811	type	invalid checked function offset
+N1812	type	invalid checked function signature inventory
+N1813	type	invalid checked implementation associated item
+N1814	type	invalid checked implementation candidate
+N1815	type	invalid checked implementation candidate directory
+N1816	type	invalid checked implementation header directory
+N1817	type	invalid checked implementation header inventory
+N1818	type	invalid checked implementation header offset
+N1819	type	invalid checked implementation method
+N1820	type	invalid checked implementation parameter inventory
+N1821	type	invalid checked interface identity
+N1822	type	invalid checked interface parameter inventory
+N1823	type	invalid checked literal-backed static constant
+N1824	type	invalid checked parameter binding
+N1825	type	invalid checked phase record identity
+N1826	type	invalid checked result contents source
+N1827	type	invalid checked result source
+N1828	type	invalid checked static constant inventory
+N1829	type	invalid checked static directory
+N1830	type	invalid checked static offset
+N1831	type	invalid checked type declaration directory
+N1832	type	invalid checked type declaration offset
+N1833	type	invalid checked within flow
+N1834	parse	invalid clobber_abi text
+N1835	ownership	invalid closure result source
+N1836	macro	invalid compiled macro library
+N1837	type	invalid conditional Unpin parameter
+N1838	type	invalid constant address conversion
+N1839	type	invalid constant bitwise or logical negation
+N1840	lex	invalid constant byte literal
+N1841	type	invalid constant call argument
+N1842	type	invalid constant constructor argument
+N1843	type	invalid constant enum variant
+N1844	type	invalid constant expression
+N1845	type	invalid constant expression arithmetic
+N1846	type	invalid constant expression operand types
+N1847	type	invalid constant negation
+N1848	type	invalid constant pointer cast
+N1849	type	invalid constant variant field
+N1850	type	invalid constructor storage
+N1851	type	invalid contextual Sized bound
+N1852	package	invalid decimal number
+N1853	type	invalid declaration boolean
+N1854	type	invalid declaration callable reference
+N1855	type	invalid declaration enumeration
+N1856	type	invalid declaration lookup directory
+N1857	type	invalid declaration lookup key
+N1858	type	invalid declaration lookup offset
+N1859	type	invalid declaration lookup reference
+N1860	type	invalid declaration region reference
+N1861	type	invalid declaration source extent
+N1862	type	invalid declaration source index
+N1863	type	invalid declaration source reference
+N1864	type	invalid declaration source reference table
+N1865	type	invalid declaration symbol directory
+N1866	type	invalid declaration symbol reference
+N1867	build	invalid deferred payload seal
+N1868	type	invalid demanded type projection
+N1869	type	invalid dynamic borrow guard field
+N1870	type	invalid dynamic borrow guard payload
+N1871	package	invalid entry name '*
+N1872	package	invalid entry name '*'
+N1873	type	invalid enumeration discriminant
+N1874	type	invalid erased associated type binding
+N1875	type	invalid erased method owner
+N1876	type	invalid erased method type
+N1877	type	invalid erased parent interface
+N1878	internal	invalid evaluated boolean value
+N1879	internal	invalid evaluated floating value
+N1880	internal	invalid evaluated integer value
+N1881	parse	invalid explicit assembly register text
+N1882	type	invalid exported function definition
+N1883	type	invalid exported semantic tag
+N1884	type	invalid exported symbol reference
+N1885	internal	invalid external optimization bodies
+N1886	internal	invalid external optimization body
+N1887	attribute	invalid external symbol name
+N1888	type	invalid failure ordering for compare-exchange
+N1889	type	invalid field projection
+N1890	type	invalid floating constant
+N1891	type	invalid floating literal
+N1892	lex	invalid floating-point literal
+N1893	type	invalid function address
+N1894	type	invalid function signature or empty block list
+N1895	type	invalid function-local IR operand reference
+N1896	type	invalid function-local IR place reference
+N1897	type	invalid function-local IR value reference
+N1898	internal	invalid generated LLVM module
+N1899	build	invalid generation mapping
+N1900	build	invalid generation origin
+N1901	internal	invalid generic instance inventory
+N1902	internal	invalid generic instance ownership
+N1903	type	invalid generic parameter list
+N1904	type	invalid generic product origin or arity
+N1905	type	invalid generic product origin parameter
+N1906	type	invalid generic product type argument
+N1907	package	invalid hexadecimal escape
+N1908	type	invalid hidden variadic invocation context
+N1909	build	invalid identity or table size
+N1910	attribute	invalid import library name
+N1911	type	invalid imported region kind
+N1912	type	invalid imported type kind
+N1913	type	invalid indexed declaration directory
+N1914	type	invalid indexed declaration offset
+N1915	type	invalid instruction scope
+N1916	type	invalid instruction types or operation
+N1917	type	invalid interface projection result type
+N1918	type	invalid interface projection subject, owner, or ordinal
+N1919	type	invalid intersection source count
+N1920	attribute	invalid linkage name
+N1921	type	invalid local scope
+N1922	type	invalid local slot
+N1923	type	invalid logical definition identity
+N1924	package	invalid macro name '*
+N1925	package	invalid macro name '*' (expected [a-z][a-z0-9_]*)
+N1926	type	invalid naked physical entry contract
+N1927	type	invalid native static declaration identity
+N1928	type	invalid native target vector descriptor
+N1929	type	invalid native vector shape
+N1930	type	invalid negative IR symbol
+N1931	internal	invalid numeric evaluation result type
+N1932	type	invalid operand count
+N1933	internal	invalid or absent CFG entry function
+N1934	type	invalid or duplicate erased associated binding
+N1935	type	invalid or duplicate function-local IR value definition
+N1936	build	invalid or duplicate generated source
+N1937	build	invalid or duplicate source-module reference
+N1938	type	invalid or truncated IR collection
+N1939	type	invalid ordering for atomic fence
+N1940	type	invalid ordering for atomic load
+N1941	type	invalid ordering for atomic store
+N1942	package	invalid package archive for '*' *: *
+N1943	package	invalid package name '*
+N1944	package	invalid package name '*' (expected [a-z][a-z0-9_-]*)
+N1945	type	invalid parameter mode
+N1946	type	invalid phi predecessor
+N1947	type	invalid pointer type
+N1948	internal	invalid prepared builtin method index
+N1949	type	invalid primitive operation or operand types
+N1950	type	invalid product field type
+N1951	type	invalid product layout
+N1952	type	invalid product origin
+N1953	type	invalid projected place
+N1954	constant	invalid raw slice components
+N1955	internal	invalid receiver reservation activation
+N1956	type	invalid region graph record
+N1957	type	invalid regional product origin
+N1958	package	invalid relative archive path '*' in registry index
+N1959	type	invalid remapped region kind
+N1960	package	invalid remote registry URL '*'
+N1961	type	invalid result source
+N1962	type	invalid root scope
+N1963	type	invalid scalar conversion
+N1964	type	invalid scope parent
+N1965	constant	invalid shift in constant expression
+N1966	type	invalid slice element
+N1967	build	invalid source reference
+N1968	type	invalid static floating constant
+N1969	type	invalid static storage identity
+N1970	package	invalid string escape
+N1971	type	invalid structural aggregate component
+N1972	type	invalid successor block
+N1973	build	invalid syntax context
+N1974	build	invalid syntax-context reference
+N1975	build	invalid syntax-context scope
+N1976	build	invalid table size
+N1977	type	invalid target pointer width
+N1978	lex	invalid text escape
+N1979	parse	invalid token after macro fragment
+N1980	constant	invalid transmute_copy operands
+N1981	type	invalid two-phase receiver signature
+N1982	type	invalid type graph boolean
+N1983	type	invalid type graph feature count
+N1984	type	invalid type graph magic
+N1985	type	invalid type graph semantic tag
+N1986	type	invalid type graph sequence length
+N1987	type	invalid type graph table count
+N1988	type	invalid type graph target pointer width
+N1989	type	invalid type lookup candidate
+N1990	type	invalid type lookup candidate count
+N1991	type	invalid type lookup directory
+N1992	type	invalid type lookup group range
+N1993	type	invalid type or constant parameter '*
+N1994	type	invalid typed IR numeric literal
+N1995	type	invalid typed constant expression
+N1996	internal	invalid typed static initializer or storage contract
+N1997	type	invalid user destructor
+N1998	type	invalid user destructor signature
+N1999	type	invalid value definition
+N2000	type	invalid value operand
+N2001	type	invalid variadic cursor offset field
+N2002	type	invalid variadic cursor pointer field
+N2003	type	invalid variant constructor
+N2004	package	invalid version '*' in registry index for '*'
+N2005	package	invalid version requirement '*
+N2006	package	invalid version requirement '*'
+N2007	type	invalid view access
+N2008	type	invalid view type
+N2009	request	is not implemented for enums without variants
+N2010	request	is not implemented for enums; implement Default manually to choose the default variant
+N2011	request	is not implemented for types with an init constructor
+N2012	request	is not implemented for unions
+N2013	constant	iteration over *
+N2014	type	iterator result does not match its associated Item type
+N2015	type	layout query requires exactly one type argument and no value arguments
+N2016	type	layout query requires one value
+N2017	attribute	layout requires comma-separated representations
+N2018	type	len requires no arguments
+N2019	constant	let-else block did not diverge
+N2020	type	let-else branch must diverge
+N2021	type	let-else fallback must diverge
+N2022	package	library emission requires a*
+N2023	name	library module '*
+N2024	name	library module 'std' is not available in a freestanding build
+N2025	package	library source '*
+N2026	attribute	link requires an imported declaration and one constant text
+N2027	attribute	link_name is for imports; export_name is for definitions
+N2028	attribute	linkage attributes require one constant text argument
+N2029	limit	literal backing exceeds target address space
+N2030	lex	literal is not a valid Unicode scalar
+N2031	type	literal pattern does not match its scrutinee type
+N2032	type	literal pattern type does not match the scrutinee
+N2033	limit	local binding limit exceeded
+N2034	lock	lock contains an invalid Git commit object ID
+N2035	package	lock entry needs '
+N2036	package	lock entry needs '*'
+N2037	package	lock package must be an object
+N2038	io	lock staging path is not a directory
+N2039	type	logical definition resolves to a missing type
+N2040	type	logical definition resolves to an incompatible type
+N2041	type	logical operands must both be bool
+N2042	type	loop control outside a loop
+N2043	type	loop transfer outside a loop
+N2044	macro	macro '*
+N2045	package	macro '*' is declared by both '*' and '*'
+N2046	package	macro '*' needs 'source' and 'api'
+N2047	parse	macro capture is used at the wrong repetition depth
+N2048	name	macro definition module has a different source
+N2049	name	macro definition module is shadowed
+N2050	name	macro definition source is unavailable
+N2051	macro	macro expansion did not converge within 257 passes
+N2052	macro	macro expansion limit exceeded
+N2053	macro	macro export exceeds the syntax nesting limit
+N2054	macro	macro export has an invalid source span
+N2055	macro	macro export requires a source revision identity
+N2056	macro	macro export requires registered source provenance
+N2057	macro	macro export requires revision-qualified source identities
+N2058	macro	macro is already defined
+N2059	name	macro lexical module does not match its provider
+N2060	name	macro lexical module is unavailable
+N2061	name	macro lookup failed
+N2062	macro	macro recursion limit of *
+N2063	macro	macro recursion limit of 256 exceeded
+N2064	package	macro source '*
+N2065	name	macro source has more than one module identity
+N2066	macro	macro source identity has conflicting byte extents
+N2067	lex	malformed character literal
+N2068	lex	malformed floating literal
+N2069	lex	malformed integer literal
+N2070	parse	malformed macro rule
+N2071	unsafe	manual *
+N2072	unsafe	manual Shareable implementation requires an unsafe extend
+N2073	unsafe	manual Transferable implementation requires an unsafe extend
+N2074	unsafe	manual Unpin implementation requires an unsafe extend
+N2075	feature	mask alias is unavailable on this target
+N2076	type	match arms must have the same result type
+N2077	type	match guard must be bool, found *
+N2078	ownership	mem.replace requires a mutable place
+N2079	type	memory operation requires a count
+N2080	type	memory operation requires a pointer
+N2081	macro	metavariable '$*
+N2082	type	method is ambiguous across superinterfaces
+N2083	type	method is not available through this erased interface
+N2084	type	method is not declared by the interface bound
+N2085	type	method is not declared by this interface
+N2086	type	method is not declared by this type parameter's bounds
+N2087	type	method signature does not match the interface
+N2088	type	misaligned IR package ownership
+N2089	type	mismatched enum types in constant expression
+N2090	type	mismatched floating types in constant expression
+N2091	type	mismatched integer types *
+N2092	type	mismatched operand types *
+N2093	parse	mismatched token tree delimiter
+N2094	type	missing IR assembly symbol
+N2095	type	missing IR closure function
+N2096	type	missing IR coroutine function
+N2097	type	missing IR dynamic drop function
+N2098	type	missing argument '*
+N2099	type	missing assembly register modifier
+N2100	type	missing associated item '*
+N2101	macro	missing built-in macro argument
+N2102	type	missing checked constructor applicability
+N2103	type	missing checked implementation candidate
+N2104	type	missing checked phase record
+N2105	type	missing constant call argument
+N2106	type	missing constructor argument
+N2107	type	missing exported region binder
+N2108	type	missing generic argument
+N2109	type	missing generic argument '*
+N2110	type	missing generic type argument
+N2111	internal	missing implementation region context
+N2112	type	missing interface method '*
+N2113	type	missing logical intersection source
+N2114	type	missing logical region binder
+N2115	type	missing logical region universe
+N2116	type	missing logical symbol mapper
+N2117	type	missing logical symbol resolver
+N2118	type	missing logical type definition identity
+N2119	type	missing mutable receiver
+N2120	internal	missing opaque interface adapter
+N2121	type	missing or unexpected logical definition identity
+N2122	type	missing or unknown terminator
+N2123	type	missing product field in constant constructor
+N2124	internal	missing receiver parameter during capture inference
+N2125	type	missing required argument
+N2126	type	missing required argument '*
+N2127	type	missing value definition
+N2128	build	module '*
+N2129	name	module collides with a dependency package or generated root module
+N2130	name	module is private
+N2131	limit	module loading limit exceeded
+N2132	limit	module nesting limit exceeded
+N2133	name	module path does not name a type or value
+N2134	macro	module_path! takes no arguments
+N2135	ownership	moving a captured place requires a take closure
+N2136	ownership	mut view requires a mutable place
+N2137	feature	mutable aggregate static initializer requires a product
+N2138	feature	mutable aggregate static initializer requires an array
+N2139	feature	mutable aggregate static initializer requires scalar or aggregate storage
+N2140	type	mutable argument requires the declared generic product
+N2141	ownership	mutable byte slice requires a scoped reborrow
+N2142	ownership	mutable byte slice requires an exclusive byte array or slice place
+N2143	type	mutable constant addresses require mutable raw storage
+N2144	ownership	mutable indexing requires a mutable-view IndexMut protocol
+N2145	ownership	mutable interface forwarding requires a mutable parameter
+N2146	ownership	mutable interface forwarding requires a mutable place
+N2147	ownership	mutable method requires a mutable place
+N2148	ownership	mutable method requires mutable self
+N2149	ownership	mutable place required for mutable borrow or receiver
+N2150	region	mutable receiver must name the declared region
+N2151	region	mutable result and receiver must name the declared region
+N2152	ownership	mutable slice conflicts with an earlier use
+N2153	ownership	mutable slice requires a mutable array
+N2154	type	mutable view handles require an invariant payload type
+N2155	unsafe	mutable-static access requires unsafe
+N2156	type	mutating method requires a mutable receiver
+N2157	feature	naked assembly has no supported unwind metadata form
+N2158	attribute	naked entries cannot have defaults or parameter patterns
+N2159	attribute	naked physical entries cannot own values requiring cleanup
+N2160	attribute	naked physical entries cannot return managed owners
+N2161	type	naked physical entry has a managed result
+N2162	type	naked physical entry has an owned cleanup root
+N2163	attribute	naked requires an unsafe non-generic physical ABI definition
+N2164	attribute	naked_asm requires a naked function
+N2165	type	named inference region
+N2166	type	named local region
+N2167	type	named region intersection
+N2168	feature	native atomic static initialization requires AtomicPtr.new with a constant pointer or integer expression
+N2169	feature	native by-value generic arguments require an explicit scalar or Copy nominal type
+N2170	type	native cleanup does not match product representation
+N2171	feature	native code generation supports only Linux targets
+N2172	type	native declaration IDs do not match archive ordinals
+N2173	type	native dereference interface has no projection method
+N2174	type	native dereference must return a matching view from its receiver
+N2175	type	native dereference projection has an incompatible signature
+N2176	parse	native generated item macro calls require a fixed name and an active same-file definition
+N2177	feature	native generic calls require explicit scalar type arguments
+N2178	feature	native generic methods require explicit type arguments
+N2179	feature	native inspection does not support this syntax yet
+N2180	parse	native item macro cannot separate overlapping template and captured names
+N2181	parse	native item macros must emit functions, extensions, or unqualified file-level macro calls
+N2182	name	native library dependency must follow core <- alloc <- std
+N2183	name	native library root requires NAME/module.ny in --library-dir
+N2184	link	native link failed
+N2185	macro	native macro expansion requires an expression invocation
+N2186	parse	native macro expansion requires file-level definitions
+N2187	type	native mask aliases do not take generic arguments
+N2188	internal	native object demand is unavailable
+N2189	type	native object refers to an unknown declaration
+N2190	type	native operator interface has incompatible parameters
+N2191	type	native operator interface has no required method
+N2192	type	native operator method has incompatible arity
+N2193	feature	native optional cell initialization requires UnsafeCell.new with a constant initializer
+N2194	feature	native owner syntax requires the alloc library
+N2195	feature	native regional generic specialization is not supported yet
+N2196	feature	native semantic checking does not support this construct yet
+N2197	type	native vector aliases do not take generic arguments
+N2198	type	native vector is missing its element/lane shape
+N2199	type	native vector is unavailable on the selected target
+N2200	feature	native vector physical ABI requires its declared target feature
+N2201	type	native vector shape mismatch
+N2202	feature	native vector type is unavailable on this target
+N2203	type	negative *
+N2204	type	negative Unpin declarations cannot specialize bounds
+N2205	type	negative unwind marker declarations are safe
+N2206	type	negative unwind marker requires a local nominal product
+N2207	type	nested stored view field requires a declared region source
+N2208	type	no applicable interface method implementation
+N2209	io	no cache directory (use --cache-dir or NYLON_CACHE_DIR)
+N2210	io	no cache directory (use --cache-dir or*
+N2211	package	no cache directory configured for remote registry (use --cache-dir or NYLON_CACHE_DIR)
+N2212	type	no constructor accepts this argument shape
+N2213	type	no constructor of '*
+N2214	type	no field '*
+N2215	type	no implementation of '*
+N2216	build	no library sources
+N2217	constant	no match arm matched the value in constant evaluation
+N2218	parse	no matching rule for macro invocation
+N2219	build	no program is built for this macro
+N2220	macro	no rule of macro '*
+N2221	assembly	nomem and readonly assembly options are mutually exclusive
+N2222	internal	non-Copy SSA value may already have been consumed
+N2223	ownership	non-Copy at-pattern cannot move both whole value and payload
+N2224	type	non-Copy callable value parameter
+N2225	type	non-Copy field in Copy product
+N2226	type	non-Copy value parameter requires an explicit consuming contract
+N2227	build	non-canonical syntax-context binder order
+N2228	constant	non-const function cannot be called in a constant expression
+N2229	constant	non-exhaustive constant match
+N2230	type	non-exhaustive match
+N2231	type	noncanonical compact or expanded array representation
+N2232	type	noncanonical evaluated constant expression
+N2233	type	noncanonical typed compact array count
+N2234	type	none requires an optional result type
+N2235	parse	nonempty macro repetition has no elements
+N2236	assembly	noreturn assembly cannot declare outputs
+N2237	attribute	not(...) takes exactly one predicate
+N2238	type	null pointer construction requires one type argument and no operands
+N2239	lex	numeric separators must occur between digits
+N2240	lock	nylon.lock is missing and --locked forbids creating it
+N2241	package	nylon.lock must contain an object
+N2242	lock	nylon.lock needs updating but --locked forbids changing it*
+N2243	package	nylon.pkg must contain an object
+N2244	package	nylon.pkg needs '
+N2245	package	nylon.pkg needs '*'
+N2246	attribute	object layout cannot be established for this representation
+N2247	package	offline mode has no cached repository
+N2248	feature	offset_of field alignment is dynamic
+N2249	type	offset_of path does not select product fields
+N2250	type	offset_of requires a field path
+N2251	type	offset_of requires a product type and field path
+N2252	type	omitted product fields require '..'
+N2253	type	on-demand IR headers require retained references and authenticated bodies
+N2254	package	only 'check', 'lint' and 'build' accept a package
+N2255	package	only 'check', 'lint' and 'build'*
+N2256	constant	only const functions can be called in a constant expression
+N2257	type	only integer and bool constants can be used as patterns
+N2258	type	opaque hidden type does not satisfy its Copy contract
+N2259	type	opaque hidden type does not satisfy its Sized contract
+N2260	type	opaque hidden type does not satisfy its Unpin contract
+N2261	type	opaque result has no established hidden type
+N2262	type	opaque return paths select different hidden types
+N2263	name	opaque return type does not expose hidden fields
+N2264	feature	open-ended range values require the core.iter range types
+N2265	type	operand of '*
+N2266	type	operand type does not match an available value
+N2267	assembly	operand type is not supported by the native assembly register class
+N2268	constant	operation '*
+N2269	type	operation requires a resolved bool or integer type
+N2270	unsafe	operation requires an unsafe block or unsafe function
+N2271	type	operator '*
+N2272	type	operator is not available for this scalar type
+N2273	parse	optional access requires a member name
+N2274	package	optional build-dependencies are not supported
+N2275	type	optional fallback requires an optional value
+N2276	parse	optional macro repetition has more than one element
+N2277	type	optional patterns require an optional scrutinee
+N2278	type	optional payload must be sized
+N2279	name	or-pattern alternatives must bind identical names
+N2280	constant	ordering operator does not apply to bool
+N2281	type	orphan interface implementation has no local owner
+N2282	type	outcome pattern requires an Outcome value
+N2283	io	output directory is a symlink
+N2284	io	output path contains a symlink
+N2285	io	output would overwrite the source
+N2286	type	overlapping *
+N2287	type	overlapping Unpin declarations
+N2288	type	overlapping constructor argument shapes
+N2289	type	overlapping constructor argument shapes for '*
+N2290	type	overlapping implementations cannot be selected by order
+N2291	type	overlapping inherent method declarations
+N2292	type	overlapping interface implementation
+N2293	type	overlapping unwind marker declarations
+N2294	internal	owned SSA value reaches return without transfer or cleanup
+N2295	internal	owned storage reaches return without scope cleanup
+N2296	name	owner types require the alloc library
+N2297	package	package '*
+N2298	package	package '*' has no feature '*'
+N2299	feature	package '*' requires nylon * or newer; running compiler is *
+N2300	package	package '*' was not found: *
+N2301	package	package archive for '*' * contains unsafe path '*'
+N2302	package	package data must be a regular file smaller than 4 GiB
+N2303	package	package name '*
+N2304	package	package name '*' collides with a reserved module root
+N2305	package	package options need a package directory or nylon.pkg
+N2306	package	package options need a package*
+N2307	package	package path is not valid UTF-8
+N2308	io	package target is a symlink
+N2309	backend	package*
+N2310	attribute	packed representation requires product or union storage
+N2311	attribute	packed storage cannot contain explicitly aligned storage without indirection
+N2312	constant	panic during constant evaluation
+N2313	type	parameter mode attached to owned local storage
+N2314	type	partition_point predicate must return bool
+N2315	type	partition_point requires one predicate
+N2316	package	path dependency '*
+N2317	package	path dependency '*' does not satisfy its version requirement
+N2318	package	path dependency '*' is the package '*'
+N2319	ownership	pattern binding '*
+N2320	ownership	pattern binding moves a non-copyable payload out of a viewed scrutinee
+N2321	type	pattern does not match *
+N2322	type	pattern length does not match
+N2323	type	pattern literal is outside the *
+N2324	limit	pattern nesting limit exceeded
+N2325	type	pattern payload count does not match
+N2326	type	pattern payload count does not match variant
+N2327	type	pattern requires a resolved aggregate type
+N2328	feature	pin projection of sum variants requires active-variant support
+N2329	parse	pinned construction requires an owner constructor
+N2330	attribute	pinned field attribute takes no arguments
+N2331	type	pinned requires a view or an owner; write `pinned heap T`, `pinned shared T` or `pinned local shared T` for owned storage
+N2332	type	pointer address requires usize
+N2333	type	pointer cast requires exactly one type argument
+N2334	type	pointer distance requires an origin
+N2335	type	pointer offset requires an integer
+N2336	type	pointer offset requires usize
+N2337	type	pointer operation requires a mutable pointer
+N2338	type	pointer replace requires one value
+N2339	type	pointer swap requires two pointers
+N2340	type	pointer view projection requires one region argument
+N2341	type	pointer write requires one value
+N2342	type	positional arguments must precede named arguments
+N2343	type	positional assembly template operand out of range
+N2344	type	predicate parameter must match the slice element
+N2345	type	present pattern requires an optional value
+N2346	type	primitive operation requires exactly one operand
+N2347	type	primitive operation requires one type argument
+N2348	type	primitive operations use positional arguments
+N2349	name	private macro '*
+N2350	name	private or restricted field
+N2351	name	private or restricted field '*
+N2352	name	private or restricted field is inaccessible
+N2353	name	private or restricted function '*
+N2354	build	procedural macro '
+N2355	build	procedural macro '*' of '*' *: *
+N2356	macro	procedural macro failed
+N2357	macro	procedural macro produced text that does not lex
+N2358	region	product borrows from a different source
+N2359	type	product comparisons require a declared comparison interface
+N2360	type	product constructor argument count does not match its fields
+N2361	limit	product declaration limit exceeded
+N2362	limit	product nesting limit exceeded
+N2363	type	product origin representation mismatch
+N2364	type	product pattern requires named fields
+N2365	parse	product rest must be the final field pattern
+N2366	type	product size exceeds target address space
+N2367	effects	propagated error must match the declared throws type
+N2368	assembly	pure assembly cannot combine with noreturn
+N2369	assembly	pure assembly requires an observable output
+N2370	assembly	pure assembly requires nomem or readonly
+N2371	type	query-driven types require an indexed graph
+N2372	type	range bounds must be integers
+N2373	type	range indexing protocol requires a matching safe receiver and view result
+N2374	type	range indexing protocol requires bounds usize and core.ops.RangeEnd
+N2375	type	range indexing requires an array, slice or a type implementing core.ops.IndexRange
+N2376	type	range pattern does not match *
+N2377	type	range pattern requires integer or char bounds
+N2378	type	range pattern requires integer or scalar bounds
+N2379	parse	range pattern requires literal bounds
+N2380	parse	ranges do not chain
+N2381	type	raw address requires a place
+N2382	type	raw address requires one place argument
+N2383	parse	raw pointers require read or mut access
+N2384	type	raw receiver method is ambiguous across interface bounds
+N2385	lex	raw text literals were removed; use a """ text block
+N2386	type	raw witness receiver requires an exact mutable nominal pointer
+N2387	ownership	read argument conflicts with the mutable receiver
+N2388	unsafe	reading a union field requires unsafe
+N2389	region	readonly receiver must name the declared region
+N2390	ownership	readonly slice conflicts with a mutable receiver
+N2391	limit	receiver dereference search limit exceeded
+N2392	type	receiver does not match the region parameter type
+N2393	type	receiver method is ambiguous across interfaces
+N2394	type	receiver plan requires a view at its native dereference
+N2395	type	receiver projection does not return a view
+N2396	type	receiver projection has an incompatible checked signature
+N2397	type	receiver projection has no checked signature
+N2398	type	receiver projection region would escape its binder
+N2399	internal	receiver reservation was not activated on every incoming path
+N2400	type	recursive async future cycle
+N2401	type	recursive async future cycle *
+N2402	type	recursive by-value product has no finite layout
+N2403	type	recursive generic type equality
+N2404	type	recursive inferred type
+N2405	constant	refutable pattern did not match in constant evaluation
+N2406	constant	refutable pattern in for loop
+N2407	type	refutable pattern requires 'else' branch
+N2408	type	refutable pattern requires a diverging else
+N2409	type	region and binder universes disagree
+N2410	type	region argument count does not match type '*
+N2411	type	region binder has inconsistent universes
+N2412	internal	region contract references a missing declaration
+N2413	parse	region parameters cannot have defaults
+N2414	type	region well-formedness nesting limit exceeded
+N2415	feature	region-bearing callable interface arguments require declaration-region substitution checking
+N2416	feature	region-generic nominal associated constants are not implemented
+N2417	type	regional field requires the declared nominal product
+N2418	region	regional product fields require compatible backing storage
+N2419	package	registry 'url' must use http://, https://, or git+
+N2420	package	registry * contains a NUL byte
+N2421	package	registry entry '*
+N2422	package	registry entry '*' contains package '*' *
+N2423	package	registry index 'archive' for '*' * must be a string
+N2424	package	registry index 'tree_checksum' for '*' * must be a string
+N2425	package	registry index 'url' for '*' * must be a string
+N2426	package	registry index 'versions' for '*' must be an array
+N2427	package	registry index 'yanked' for '*' * must be a boolean
+N2428	package	registry index checksum for '*' * must be a string
+N2429	package	registry index entry '*' * cannot specify both 'url' and 'archive'
+N2430	package	registry index entry '*' * is missing 'checksum'
+N2431	package	registry index entry for '*' must be an object
+N2432	package	registry index entry for '*' needs 'version'
+N2433	package	registry index for '*' must be an object
+N2434	package	registry index for '*' needs 'versions'
+N2435	package	registry index version for '*' must be a string
+N2436	package	registry path is not valid UTF-8
+N2437	package	remote archive for '*' * does not contain nylon.pkg
+N2438	package	remote package archive '*' was not found (HTTP 404)
+N2439	type	required associated constant has an incompatible type
+N2440	feature	required constant expression cannot use this static storage
+N2441	feature	required constant expression did not produce a checked value
+N2442	feature	required constant initializer did not produce a checked value
+N2443	type	required constant must be a scalar value
+N2444	type	required initialization cannot execute user functions
+N2445	type	required initialization cannot move from static storage
+N2446	constant	required initialization cannot read mutable or foreign storage
+N2447	constant	required initialization cannot read mutable storage
+N2448	type	required initializer does not name constant storage
+N2449	type	required integer constant is outside its type range
+N2450	type	required integer constant is outside the *
+N2451	type	required integer constant is outside the i32 range
+N2452	constant	required integer constant overflows
+N2453	constant	required integer expression needs a scalar associated constant
+N2454	constant	required integer expression needs scalar integer storage
+N2455	type	required interface type parameter follows a defaulted parameter
+N2456	type	required parameters cannot follow defaulted parameters
+N2457	feature	required projection of a non-Copy associated value is not implemented
+N2458	feature	required projection or view of a non-Copy associated value is not implemented
+N2459	type	required static expression has an incompatible integer type
+N2460	type	required static initializer overflows its type
+N2461	constant	required sum initialization requires a named variant
+N2462	assembly	reserved assembly register
+N2463	request	resident requests support check and*
+N2464	request	resident requests support check, build, fmt and lint
+N2465	type	resize_with generator must be a closure
+N2466	type	resolved package has invalid identity
+N2467	type	rest pattern requires an array context
+N2468	parse	rest patterns belong to slice patterns
+N2469	type	retain predicate must be a closure
+N2470	type	retained IR references do not own the resolver
+N2471	type	return product requires an interface not provided by the method
+N2472	type	return type does not match function
+N2473	type	return value does not match the function return type
+N2474	region	returned cell payload must come from the declared input source
+N2475	region	returned mutable place must come from the receiver
+N2476	region	returned product must match the source cell payload
+N2477	ownership	returned read place must come from the receiver
+N2478	ownership	returned view escapes local storage or its declared input sources
+N2479	feature	running or benchmarking a cross-target program is unsupported
+N2480	link	runtime archive is not a regular file: *
+N2481	link	runtime archive not found: *
+N2482	type	scalar atomic aliases do not accept type parameters
+N2483	type	scalar literal pattern cannot match a non-scalar tuple element
+N2484	type	scalar pattern cannot match a non-scalar scrutinee
+N2485	type	scalar type does not match
+N2486	ownership	selected mutable receiver is behind a read view
+N2487	ownership	selected mutable receiver requires matching DerefMut
+N2488	internal	selected target package has no source entry
+N2489	feature	several errors were reported
+N2490	package	several executable targets; select one with --entry NAME
+N2491	type	shift operands must both be integers
+N2492	type	shifts require integer operands
+N2493	region	slice borrows from a different source
+N2494	region	slice does not originate from the required region
+N2495	type	slice element must be sized
+N2496	type	slice element requires Sized
+N2497	type	slice element requires a sized type
+N2498	type	slice element type does not match product field
+N2499	type	slice len requires no arguments
+N2500	type	sort comparator must be a closure
+N2501	type	sort comparator must return Ordering
+N2502	type	sort comparator parameter cannot be mutable
+N2503	type	sort comparator parameter type does not match slice element type
+N2504	ownership	sort requires a mutable slice
+N2505	name	source allocator returned an occupied identity
+N2506	build	source change monitoring is unavailable on this platform
+N2507	build	source changed during snapshot: *
+N2508	build	source changed or could not be read: *
+N2509	feature	source compilation supports Darwin ARM64 and Linux x86-64 targets
+N2510	package	source entry '*' is not a regular file
+N2511	limit	source exceeds the source byte limit
+N2512	name	source file '*
+N2513	name	source file has more than one module identity
+N2514	limit	source file must be smaller than 4 GiB
+N2515	limit	source file with generated harness must be smaller than 4 GiB
+N2516	build	source filesystem has no supported local change notification
+N2517	macro	source inclusion is unavailable during macro expansion
+N2518	limit	source indices exceed the 32-bit span representation
+N2519	build	source inventory exceeds the compiler count limit
+N2520	lex	source is not valid UTF-8
+N2521	build	source link escapes the declared library root: *
+N2522	package	source link outside its directory: *
+N2523	macro	source path is not valid UTF-8
+N2524	build	source revision binding does not match its identity
+N2525	build	source size is unavailable or exceeds the compiler limit: *
+N2526	build	source-module table exceeds source table
+N2527	type	specialized *
+N2528	type	specialized Unpin declarations are not coherent
+N2529	type	split pattern must be Text or char
+N2530	type	stable_sort_by requires a slice and a closure comparator
+N2531	type	static associated function requires a type-qualified call
+N2532	type	static constant nesting exceeds compiler limit
+N2533	limit	static declaration limit exceeded
+N2534	type	static function requires a type-qualified call
+N2535	constant	static initializer depends on an unbound generic parameter
+N2536	type	static initializer integer is outside its type range
+N2537	type	static initializer literal has an incompatible type
+N2538	type	static initializer literal suffix does not match its type
+N2539	constant	static initializer requires a validated constant expression
+N2540	type	static initializer storage type does not match
+N2541	type	static initializer text literal has an incompatible type
+N2542	constant	static initializer type is not supported by the constant evaluator
+N2543	type	static inventory does not match its declaration directory
+N2544	type	static inventory exceeds its payload
+N2545	type	static product initializer has the wrong field count
+N2546	type	static storage requires a concrete sized type
+N2547	limit	static storage root limit exceeded
+N2548	signature	static symbol conflicts with the hosted entry point
+N2549	type	storage handle may be uninitialized
+N2550	type	storage of this type cannot be read in a constant expression
+N2551	type	storage type requires one payload type
+N2552	type	stored borrow guard requires a declared region source
+N2553	parse	stored outcomes use Outcome<T, E>; throws declares a callable effect
+N2554	type	structural aggregate component arity mismatch
+N2555	type	structural aggregate field arity mismatch
+N2556	type	structural aggregate field type mismatch
+N2557	internal	sum tags require variant construction
+N2558	limit	superinterface nesting limit exceeded
+N2559	type	suspension outside a coroutine body
+N2560	effects	suspension outside an async body
+N2561	attribute	symbol attributes require one constant text argument
+N2562	limit	syntax nesting limit exceeded
+N2563	limit	syntax node limit exceeded
+N2564	build	syntax-context binder count mismatch
+N2565	assembly	target assembly/code generation*
+N2566	assembly	target assembly/code*
+N2567	feature	target feature detector requires a string literal feature name
+N2568	type	target operation/call lacks a dominating feature contract or dispatch guard
+N2569	feature	target operation/call requires established target feature availability
+N2570	package	target source '*
+N2571	attribute	target_feature requires a list of recognized feature strings
+N2572	lex	text block line is indented less than its closing """
+N2573	package	text byte escape must not exceed 7f
+N2574	lex	text byte escape requires an ASCII value
+N2575	lex	text byte escape requires two hexadecimal digits no greater than 7f
+N2576	feature	text iteration is not supported in required constant evaluation
+N2577	feature	text literals require the library type core.text.Text
+N2578	type	text search operand must be Text or char
+N2579	type	text strip_prefix requires a Text or char prefix
+N2580	type	the Outcome of this expression is ignored; handle it, propagate it with 'try' or discard it with 'let _ ='
+N2581	type	the document is not open
+N2582	format	the formatted source *
+N2583	type	the new name must not be empty
+N2584	build	the program exited with status *
+N2585	type	the server is not initialized
+N2586	type	the server is shut down
+N2587	type	thin callable result refers to a captured environment
+N2588	type	thin pointer cannot supply byte-tail metadata
+N2589	feature	this C ABI implementation supports*
+N2590	constant	this call
+N2591	constant	this constant Cell pointer projection
+N2592	constant	this constant Cell storage
+N2593	constant	this constant array pointer projection
+N2594	constant	this constant call
+N2595	constant	this constant constructor
+N2596	constant	this constant drop query
+N2597	constant	this constant function effect
+N2598	constant	this constant layout
+N2599	constant	this constant length
+N2600	constant	this constant memory layout
+N2601	constant	this constant pointee
+N2602	constant	this constant pointer element layout
+N2603	constant	this constant pointer representation
+N2604	constant	this constant pointer type
+N2605	constant	this constant pointer view type
+N2606	constant	this constant product pattern
+N2607	constant	this constant receiver
+N2608	constant	this constant storage constructor
+N2609	constant	this constant storage extraction
+N2610	constant	this constant storage write
+N2611	constant	this constant transmute
+N2612	constant	this constant transmute representation
+N2613	constant	this constant uninitialized storage
+N2614	constant	this constant variant pattern
+N2615	constant	this enum operator
+N2616	feature	this erased conversion requires an explicit sized metadata adapter
+N2617	constant	this expression
+N2618	attribute	this field attribute is not supported
+N2619	constant	this inferred const function result
+N2620	constant	this integer method result shape
+N2621	feature	this layout representation is not implemented
+N2622	feature	this negative property is not implemented
+N2623	constant	this numeric operation
+N2624	constant	this offset_of layout
+N2625	constant	this parameter of '*
+N2626	constant	this pattern
+N2627	constant	this provenance-relative null comparison
+N2628	assembly	this register supports only discarded output clobbers
+N2629	constant	this text literal
+N2630	constant	this transmute_copy layout
+N2631	constant	this type
+N2632	constant	this type identity
+N2633	constant	this typed capture result
+N2634	feature	this unsized receiver requires an explicit sized metadata adapter
+N2635	constant	this viewed constant pattern
+N2636	effects	throw requires a typed failure result
+N2637	effects	throw requires an explicit throws contract
+N2638	effects	throwing call requires try or capture
+N2639	effects	throwing generic call requires try or capture
+N2640	effects	throwing operator requires try or capture
+N2641	limit	token limit exceeded
+N2642	limit	token tree nesting limit exceeded
+N2643	build	too many generated sources
+N2644	type	too many interface type arguments
+N2645	attribute	track_caller accepts no arguments
+N2646	feature	track_caller requires a native function
+N2647	feature	track_caller requires a synchronous native function
+N2648	type	trailing bytes in a demanded type record
+N2649	type	trailing bytes in an indexed type record
+N2650	type	trailing bytes in type graph
+N2651	type	trailing checked declaration bytes
+N2652	build	trailing data
+N2653	type	trailing data in IR archive
+N2654	type	trailing data in IR function body
+N2655	type	trailing data in IR function header
+N2656	type	trailing data in IR function index
+N2657	type	trailing data in IR record
+N2658	type	trailing declaration lookup bytes
+N2659	build	trailing generated-source data
+N2660	constant	transmute_copy destination is larger than source
+N2661	attribute	transparent enum representation requires exactly one variant
+N2662	attribute	transparent layout cannot be combined with align or packed
+N2663	attribute	transparent layout cannot combine with another representation
+N2664	package	tree checksum mismatch for '*' *: expected *, got *
+N2665	type	truncated IR archive
+N2666	type	truncated IR record
+N2667	type	truncated IR string
+N2668	build	truncated boolean
+N2669	type	truncated declaration integer
+N2670	type	truncated declaration string
+N2671	type	truncated indexed type record
+N2672	build	truncated integer
+N2673	build	truncated section
+N2674	build	truncated string
+N2675	build	truncated table
+N2676	type	truncated type graph
+N2677	type	truncated type graph definitions
+N2678	type	truncated type graph integer
+N2679	type	truncated type graph roots
+N2680	type	truncated type graph string
+N2681	type	truncated type graph symbol
+N2682	type	truncated type lookup index
+N2683	type	truncated type lookup key
+N2684	type	truncated type record table
+N2685	type	trusted IR headers require retained references
+N2686	effects	try/capture requires a typed throwing expression
+N2687	type	tuple component requires a sized type
+N2688	type	tuple element count does not match its type
+N2689	type	tuple field index is out of range
+N2690	type	tuple field selector must be an unsuffixed decimal index
+N2691	type	tuple index out of bounds
+N2692	type	tuple pattern arity does not match
+N2693	type	tuple pattern arity does not match subject
+N2694	type	tuple pattern arity mismatch
+N2695	type	tuple pattern length does not match the tuple type
+N2696	type	tuple pattern requires a tuple or product value
+N2697	type	tuple pattern requires a tuple value
+N2698	constant	type '*
+N2699	limit	type alias expansion limit exceeded
+N2700	type	type does not accept generic arguments
+N2701	type	type does not implement the required interface
+N2702	type	type does not implement this interface
+N2703	type	type graph exceeds compiler type count limit
+N2704	type	type graph exceeds source byte limit
+N2705	type	type graph integer is not representable
+N2706	type	type graph root table exceeds source byte limit
+N2707	type	type graph sequence exceeds source byte limit
+N2708	type	type graph string exceeds source byte limit
+N2709	type	type identities support equality comparisons only
+N2710	name	type import is private
+N2711	name	type is private
+N2712	type	type lookup index does not match projection
+N2713	type	type lookup index exceeds source byte limit
+N2714	limit	type nesting limit exceeded
+N2715	type	type record does not match its identity index
+N2716	type	type record table does not match its records
+N2717	type	type reference is outside the decoded graph
+N2718	type	type region arguments do not satisfy declared outlives constraints
+N2719	type	unaligned storage cannot form an ordinary view; use an explicit unaligned operation
+N2720	type	unbalanced brace in formatted panic message
+N2721	macro	unbalanced built-in macro arguments
+N2722	macro	unbalanced cfg_select! arms
+N2723	macro	unbalanced delimiters in the arguments of '*
+N2724	parse	unbound macro metavariable
+N2725	macro	unbound metavariable '$*
+N2726	feature	unchecked float conversion requires a concrete integer target
+N2727	type	unconstrained implementation parameter
+N2728	type	unconstrained implementation parameter '*
+N2729	constant	undefined behavior in constant expression
+N2730	package	unescaped control character in string
+N2731	type	unexpected assembly argument
+N2732	type	unexpected integer method type arguments
+N2733	type	unexpected nominal enum value
+N2734	io	unexpected output entry
+N2735	io	unexpected output entry:*
+N2736	package	unexpected text after data
+N2737	parse	unexpected token after assembly arguments
+N2738	attribute	unexpected tokens after the cfg predicate; combine predicates with all(...) or any(...)
+N2739	type	uninitialized by-value storage requires Sized
+N2740	internal	uninstantiated declaration reached executable admission
+N2741	type	union construction requires exactly one named field
+N2742	type	union constructor requires exactly one named field
+N2743	parse	union declarations contain fields only
+N2744	type	union field access lacks an unsafe context
+N2745	type	union field must have a sized type
+N2746	attribute	union fields cannot be structurally pinned
+N2747	type	union fields requiring destruction must use ManuallyDrop storage
+N2748	type	union must contain at least one field
+N2749	name	unit test source '*
+N2750	assembly	unknown AArch64 assembly register
+N2751	parse	unknown assembly operand mode
+N2752	assembly	unknown assembly register
+N2753	type	unknown assembly template operand
+N2754	name	unknown associated binding '*
+N2755	name	unknown associated item '*
+N2756	name	unknown associated region '*
+N2757	name	unknown atomic ordering
+N2758	attribute	unknown attribute
+N2759	attribute	unknown attribute '@*
+N2760	macro	unknown built-in macro '*
+N2761	name	unknown callable result source '*
+N2762	attribute	unknown cfg predicate
+N2763	macro	unknown cfg predicate '*
+N2764	type	unknown checked implementation interface
+N2765	type	unknown checked interface method
+N2766	type	unknown checked superinterface
+N2767	type	unknown constant address projection
+N2768	name	unknown constant enum variant
+N2769	type	unknown constant pattern field
+N2770	name	unknown constant product field
+N2771	type	unknown constant union field
+N2772	type	unknown constant variant argument
+N2773	region	unknown continue borrow source
+N2774	type	unknown declaration source index
+N2775	type	unknown declaration source revision
+N2776	type	unknown declaration type reference
+N2777	attribute	unknown derive '*
+N2778	type	unknown enum receiver method
+N2779	name	unknown enum type in pattern
+N2780	name	unknown enum variant
+N2781	name	unknown enum variant field
+N2782	name	unknown field '*
+N2783	name	unknown field in struct variant pattern
+N2784	name	unknown floating associated constant
+N2785	attribute	unknown floating relaxation
+N2786	attribute	unknown floating relaxation '*
+N2787	macro	unknown fragment kind '*
+N2788	name	unknown function '*
+N2789	region	unknown generic region
+N2790	type	unknown instruction
+N2791	type	unknown interface bound
+N2792	type	unknown interface bound '*
+N2793	package	unknown key '*
+N2794	package	unknown key '*' in a dependency
+N2795	package	unknown key '*' in a macro
+N2796	package	unknown key '*' in an entry
+N2797	package	unknown key '*' in nylon.pkg
+N2798	package	unknown lock key '*
+N2799	package	unknown lock key '*'
+N2800	package	unknown lock package key '*
+N2801	package	unknown lock package key '*'
+N2802	package	unknown locked dependency '*
+N2803	package	unknown locked dependency '*'
+N2804	type	unknown logical declaration symbol: *
+N2805	name	unknown method for this erased interface
+N2806	name	unknown name '*
+N2807	feature	unknown native assembly form
+N2808	name	unknown offset_of field '*
+N2809	type	unknown or excess argument
+N2810	type	unknown or excess constructor argument
+N2811	type	unknown or excess generic-call argument
+N2812	type	unknown or excess variant argument
+N2813	type	unknown or unavailable function target feature
+N2814	feature	unknown or unavailable target feature detector
+N2815	name	unknown outlives region '*
+N2816	name	unknown pattern constructor '*
+N2817	name	unknown pattern field '*
+N2818	name	unknown region argument '*
+N2819	region	unknown region or view source
+N2820	type	unknown region or view source '*
+N2821	option	unknown sanitizer '*'
+N2822	type	unknown static initializer field
+N2823	feature	unknown target feature
+N2824	feature	unknown target feature '*
+N2825	name	unknown union constructor field
+N2826	name	unknown variant '*
+N2827	name	unknown variant pattern '*
+N2828	type	unknown view result source '*
+N2829	type	unmapped IR logical symbol
+N2830	type	unmapped IR type reference
+N2831	type	unmapped demanded type lookup key
+N2832	type	unmapped exported symbol
+N2833	type	unmapped exported type lookup key
+N2834	type	unmapped or invalid IR logical symbol
+N2835	type	unmapped or invalid IR source reference
+N2836	type	unmatched assembly template brace
+N2837	type	unordered declaration lookup directory
+N2838	type	unordered or empty type lookup group
+N2839	type	unpredictable hint requires a conditional branch
+N2840	type	unreachable code: the previous statement never completes
+N2841	type	unreachable match arm
+N2842	type	unreachable or-pattern alternative
+N2843	constant	unreachable_unchecked reached during constant evaluation
+N2844	type	unreachable_unchecked takes no arguments
+N2845	type	unrepresented primitive type
+N2846	name	unresolved assembly output
+N2847	name	unresolved constant value
+N2848	type	unresolved declaration contract lookup source
+N2849	type	unresolved declaration hygiene binder
+N2850	type	unresolved declaration lookup source
+N2851	type	unresolved declaration source revision
+N2852	type	unresolved declaration type
+N2853	name	unresolved default method argument
+N2854	name	unresolved default method value
+N2855	constant	unresolved demand in deferred constant initializer
+N2856	name	unresolved field in constant
+N2857	type	unresolved function pointer result
+N2858	type	unresolved header symbol identity
+N2859	type	unresolved header type identity
+N2860	type	unresolved imported symbol: *
+N2861	name	unresolved interface
+N2862	type	unresolved interface witness method
+N2863	type	unresolved interface witness method on erased type
+N2864	name	unresolved local interface
+N2865	type	unresolved local type
+N2866	name	unresolved local variable in constant
+N2867	type	unresolved logical declaration symbol
+N2868	type	unresolved method for this receiver type
+N2869	name	unresolved module
+N2870	name	unresolved or inaccessible function
+N2871	name	unresolved or inaccessible function '*
+N2872	name	unresolved or inaccessible import
+N2873	name	unresolved or inaccessible macro invocation
+N2874	name	unresolved or inaccessible module
+N2875	name	unresolved or inaccessible name
+N2876	name	unresolved or inaccessible name '*
+N2877	name	unresolved or inaccessible type
+N2878	type	unresolved or inaccessible type '*
+N2879	name	unresolved or inaccessible type namespace
+N2880	type	unresolved or non-callable function '*
+N2881	type	unresolved type
+N2882	name	unresolved type alias target
+N2883	name	unresolved value '*
+N2884	name	unresolved value in generic function
+N2885	name	unresolved, inaccessible, ambiguous or cyclic import '*
+N2886	type	unsafe extend requires an unsafe interface or native property
+N2887	constant	unsafe integer method requires an unsafe context
+N2888	unsafe	unsafe interface implementation requires an unsafe extend
+N2889	type	unsatisfied Unpin condition
+N2890	type	unsatisfied Unpin condition after region checking
+N2891	type	unsatisfied Unpin requirement
+N2892	type	unsatisfied interface bound '*
+N2893	type	unsatisfied interface bound 'Copy'
+N2894	type	unsatisfied interface bound 'Shareable'
+N2895	type	unsatisfied interface bound 'Transferable'
+N2896	type	unsatisfied interface bound: projection base does not implement this interface
+N2897	type	unsatisfied interface obligation: a by-value interface argument must be sized
+N2898	type	unsatisfied interface obligation: no implementation of '*
+N2899	type	unsatisfied interface obligation: type does not implement this interface
+N2900	feature	unsized aggregate tails require metadata-bearing layout lowering
+N2901	type	unsized byte slice has no static layout
+N2902	type	unsized field is not the final field
+N2903	type	unsized function result requires a view or owner
+N2904	type	unsized owned SSA value
+N2905	type	unsized owned storage
+N2906	type	unsized product has no static layout
+N2907	type	unsized product requires a readonly view
+N2908	type	unsized slice element
+N2909	type	unsized type has no static layout
+N2910	type	unsized value requires a view or a metadata-supporting owner
+N2911	type	unsized well-formedness nesting limit exceeded
+N2912	type	unsizing cannot upgrade read access to mutable access
+N2913	assembly	unsupported AArch64 assembly register class
+N2914	type	unsupported IR archive format or version
+N2915	feature	unsupported architecture operation in the initial target inventory
+N2916	type	unsupported arithmetic in verified IR
+N2917	assembly	unsupported assembly clobber ABI
+N2918	assembly	unsupported assembly option
+N2919	assembly	unsupported assembly register: required feature 'avx'
+N2920	assembly	unsupported assembly register: required feature 'avx512f'
+N2921	feature	unsupported call in native required constant
+N2922	lex	unsupported character or literal
+N2923	type	unsupported checked declaration schema
+N2924	lex	unsupported constant text escape
+N2925	feature	unsupported core feature detection: optional Darwin ARM64 features require a hosted detector
+N2926	package	unsupported emit format '*'
+N2927	feature	unsupported expression in native required constant
+N2928	type	unsupported field access in constant
+N2929	feature	unsupported for iterable in native required constant
+N2930	feature	unsupported foreign ABI '*
+N2931	feature	unsupported foreign callable ABI '*
+N2932	build	unsupported format
+N2933	feature	unsupported macro API major version *
+N2934	package	unsupported macro API major version * (supported: 1)
+N2935	parse	unsupported matcher or template in native macro expansion
+N2936	type	unsupported method *
+N2937	feature	unsupported module attribute '*
+N2938	feature	unsupported native assembly operand mode
+N2939	feature	unsupported native assembly register class
+N2940	assembly	unsupported native assembly register modifier
+N2941	feature	unsupported native type in the initial target inventory
+N2942	type	unsupported operation in required constant integer/scalar expression
+N2943	feature	unsupported operator in native required constant
+N2944	package	unsupported or missing lock format version (expected *
+N2945	package	unsupported or missing lock format version (expected 3)
+N2946	feature	unsupported pattern in constant expression
+N2947	feature	unsupported pointer dereference in constant
+N2948	type	unsupported runtime feature detector
+N2949	build	unsupported source entry: *
+N2950	feature	unsupported static storage attribute
+N2951	feature	unsupported target feature profile
+N2952	feature	unsupported target; native compilation supports * and aarch64-unknown-linux-gnu
+N2953	parse	unterminated attribute arguments
+N2954	lex	unterminated backtick identifier
+N2955	lex	unterminated block comment
+N2956	macro	unterminated cfg predicate
+N2957	lex	unterminated character literal
+N2958	lex	unterminated f-string literal
+N2959	parse	unterminated interpolation
+N2960	package	unterminated list
+N2961	package	unterminated object
+N2962	package	unterminated string
+N2963	lex	unterminated text block
+N2964	lex	unterminated text literal
+N2965	parse	unterminated token tree
+N2966	assembly	unused assembly operand
+N2967	type	unwind marker declaration must belong to the type's package
+N2968	parse	use Unit in type positions; () is a value
+N2969	parse	use `var` for a mutable local binding
+N2970	type	value cannot be erased to this interface
+N2971	type	value count does not match definitions
+N2972	type	value definition does not dominate its use
+N2973	type	value does not match the expected Outcome type
+N2974	type	value does not match the expected Text type
+N2975	type	value does not match the expected byte array or view type
+N2976	type	value does not match the expected callable type
+N2977	type	value does not match the expected nominal enum type
+N2978	type	value does not match the expected nominal product type
+N2979	type	value does not match the expected nominal readonly byte product
+N2980	type	value does not match the expected optional type
+N2981	type	value does not match the expected raw pointer type
+N2982	type	value does not match the expected slice type
+N2983	type	value does not match the expected type
+N2984	ownership	value may have been moved
+N2985	signature	variadic argument has no C-compatible representation
+N2986	signature	variadic callable types require a foreign ABI
+N2987	parse	variadic callable types require a foreign ABI and a fixed parameter
+N2988	type	variadic cursor field arity mismatch
+N2989	signature	variadic functions require a foreign ABI
+N2990	ownership	variadic non-Copy arguments require explicit take
+N2991	type	variadic vector target mismatch
+N2992	type	variant argument count does not match
+N2993	type	variant argument count does not match its payload
+N2994	internal	variant payload accessed without a valid tag refinement
+N2995	type	variant payload requires pattern matching
+N2996	type	vector lane is outside the target vector
+N2997	type	view comparisons require explicitly comparing the referenced values
+N2998	region	view region or invariant payload does not satisfy its declared relationship
+N2999	region	view region or invariant payload does not satisfy the required region
+N3000	ownership	view result has no eligible input source
+N3001	ownership	view result source is not viewed input storage
+N3002	region	viewed source does not outlive the required region
+N3003	type	weak handles cannot be pinned
+N3004	type	weak requires a shared owner
+N3005	type	without_provenance requires exactly one type argument
+N3006	parse	write `extend Type implements Interface`
+N3007	ownership	write `match take <expr>` to consume the payload
+N3008	type	wrong arguments for '*
+N3009	type	wrong number of float method arguments
+N3010	io	* is not a nylon store in the native cache format; refusing to delete
+N3011	alignment	@alignment
+N3012	cache	@cache
+N3013	metadata	@metadata
+N3014	io	cannot *: *
+N3015	link	native * failed: *
+N3016	name	'package' is not a path head; use the package name `*
+N3017	name	'package' is not a path head; use the package name instead
+N3018	type	ASCII method requires u8
+N3019	type	Unpin instance proof is unavailable
+N3020	type	abs requires a signed integer
+N3021	name	ambiguous import for '*
+N3022	type	array length exceeds compiler resource limit
+N3023	type	assembly const requires a resolved integer constant
+N3024	assembly	assembly const requires an integer constant
+N3025	assembly	assembly operand type does not match register class '*
+N3026	assembly	assembly operands must be Copy register values
+N3027	assembly	att_syntax is only available on x86-64
+N3028	type	bit_width requires an unsigned integer
+N3029	region	by-value use of a possibly unsized type parameter requires a Sized bound; an interface's 'Self' is unsized unless declared 'interface Name: Sized'
+N3030	type	callable environment has no generated body
+N3031	type	callable specialization limit exceeded
+N3032	type	cannot infer field source type; add ': Type'
+N3033	type	cannot infer generic arguments of variant '*
+N3034	type	cannot share an empty database record
+N3035	type	cannot share an empty record
+N3036	type	capability constraint requires a type parameter
+N3037	type	carry operation requires unsigned inputs
+N3038	type	checked default index
+N3039	type	checked parameter index
+N3040	type	cleanup place limit exceeded
+N3041	assembly	clobber_abi requires explicit output registers
+N3042	type	closure definition requires a closure type
+N3043	type	closure signature index limit exceeded
+N3044	type	concrete callable does not satisfy its declared capability
+N3045	assembly	conflicting assembly registers '*
+N3046	type	constant expression requires two operands
+N3047	type	constant logical operation requires bool operands
+N3048	type	constant operands have different types
+N3049	type	constant type update requires a const parameter
+N3050	type	coroutine body is not a closure
+N3051	type	coroutine body is not an async closure
+N3052	type	cyclic structural region erasure
+N3053	parse	declaration does not belong to this module
+N3054	parse	deferred declaration index
+N3055	type	deferred definitions require a fresh graph
+N3056	feature	derive(*) is not implemented for enums*
+N3057	feature	derive(*) is not implemented for types with an init constructor
+N3058	assembly	duplicate assembly operand name
+N3059	name	duplicate function or value binding *
+N3060	region	erased owner payload view does not outlive the expected from sources
+N3061	ownership	erased writeback source limit exceeded
+N3062	ownership	erased writeback traversal limit exceeded
+N3063	macro	explicit compile-time failure
+N3064	type	explicit drop has an invalid place
+N3065	assembly	explicit registers cannot appear in template placeholders
+N3066	type	formatted panic has more arguments than placeholders
+N3067	ownership	frozen referent limit exceeded
+N3068	name	function or value binding
+N3069	type	generic array iteration CFG limit exceeded
+N3070	type	generic array iteration local limit exceeded
+N3071	type	generic call refers to an invalid declaration
+N3072	region	generic callable argument violates its declared relationship
+N3073	type	generic destructor refers to an invalid function
+N3074	type	generic instance argument count does not match
+N3075	type	generic normalization resource limit exceeded
+N3076	type	generic result source is not a parameter
+N3077	type	generic specialization limit exceeded
+N3078	assembly	global/naked assembly accepts only raw and target syntax options
+N3079	assembly	global/naked assembly cannot declare clobber_abi
+N3080	assembly	global/naked assembly permits only const and sym operands
+N3081	assembly	high-byte explicit input registers are unsupported; use reg_abcd with the h modifier
+N3082	type	implementation substitution depth limit exceeded
+N3083	type	imported callable index is not semantic
+N3084	type	imported declaration ID
+N3085	type	imported definition requires a stored type
+N3086	type	imported function is not representable
+N3087	type	imported type definition kind mismatch
+N3088	type	imported type ranges require a fresh store
+N3089	type	indexed imports require a reserved type range
+N3090	assembly	inout input/output register types are incompatible
+N3091	type	integer method requires an integer owner
+N3092	type	interface call has no uniquely selected concrete implementation
+N3093	assembly	invalid assembly register template modifier
+N3094	type	invalid deferred function contract
+N3095	type	invalid deferred type record
+N3096	type	invalid deferred type record loader
+N3097	type	invalid integer logarithm in constant expression
+N3098	type	invalid integer method operand
+N3099	type	invalid integer method operand count
+N3100	type	invalid integer signedness cast
+N3101	type	invalid mixed integer method signedness
+N3102	type	invalid parent region universe
+N3103	type	invalid target integer pointer width
+N3104	type	missing imported symbol remap
+N3105	ownership	missing resolved static storage root
+N3106	type	multiple operation requires unsigned inputs
+N3107	type	negative square root in constant expression
+N3108	assembly	nomem and readonly cannot be combined
+N3109	type	noncontiguous deferred type identities
+N3110	assembly	noreturn assembly cannot have outputs
+N3111	region	outlives constraint solving is inconclusive
+N3112	type	package ownership requires a product type
+N3113	type	pattern exhaustiveness limit exceeded
+N3114	type	power of two requires an unsigned integer
+N3115	type	product snapshot requires a product type
+N3116	assembly	pure requires nomem or readonly and cannot combine with noreturn
+N3117	region	quantified callable region solving is inconclusive
+N3118	type	region binder identity limit exceeded
+N3119	region	region constraint solving is inconclusive
+N3120	type	region identity limit exceeded
+N3121	type	regional type substitution limit exceeded
+N3122	type	required scalar constant is outside its type range
+N3123	assembly	reserved assembly register '*
+N3124	build	resident message exceeds string representation
+N3125	build	resident socket name exceeds host representation
+N3126	type	sign query requires a signed integer
+N3127	type	signed difference requires unsigned inputs
+N3128	type	thin constraint requires a type parameter
+N3129	type	type identity index
+N3130	type	type identity limit exceeded
+N3131	type	type is not a parameter or constant
+N3132	type	type record index
+N3133	assembly	unknown assembly register '*
+N3134	assembly	unknown assembly register class '*
+N3135	assembly	unknown assembly template operand '*
+N3136	assembly	unknown or unsupported assembly option '*
+N3137	type	unsigned_abs requires a signed integer
+N3138	assembly	unsupported assembly clobber ABI '*
+N3139	assembly	unsupported assembly register: required feature '*
+N3140	assembly	unsupported assembly target; initial profiles are Linux x86-64 and Darwin ARM64
+N3141	type	unsupported operator in required integer constant
+N3142	assembly	unterminated assembly operand placeholder
+N3143	ownership	view effect analysis limit exceeded
+N3144	ownership	view effect projection limit exceeded
+N3145	ownership	view origin limit exceeded
+N3146	ownership	view projection limit exceeded

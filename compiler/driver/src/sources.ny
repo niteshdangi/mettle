@@ -21,12 +21,12 @@ fn load_module(read source: path.Path, index: usize, package_index: usize, paren
     read overrides: Map<path.PathBuf, List<u8>>, quiet: bool = false,
     target: Target = hosted_target()): (SourceModule, MacroSource)? throws io.Error {
     if index > 4294967295usize {
-        if !quiet { io.eprint("error[limit]: source indices exceed the 32-bit span representation\n") }
+        if !quiet { io.eprint("error[limit]: source indices exceed the 32-bit span representation [N2518]\n") }
         return none
     }
     let bytes = if let present(live) = overrides.get(source.to_path_buf()) {
         if live.len() > 4294967295usize {
-            if !quiet { io.eprint("error[limit] 0:0 source file must be smaller than 4 GiB\n") }
+            if !quiet { io.eprint("error[limit] 0:0 source file must be smaller than 4 GiB [N2514]\n") }
             return none
         }
         live.as_slice().to_vec()
@@ -39,7 +39,7 @@ fn load_module(read source: path.Path, index: usize, package_index: usize, paren
             }
         }
         let present(file_bytes) = loaded else {
-            if !quiet { io.eprint("error[limit] 0:0 source file must be smaller than 4 GiB\n") }
+            if !quiet { io.eprint("error[limit] 0:0 source file must be smaller than 4 GiB [N2514]\n") }
             return none
         }
         take file_bytes
@@ -274,7 +274,7 @@ fn script_error(read scripts: List<HostTool>, owner: usize, read message: Text):
     for tool in scripts.as_slice() {
         if tool.package == owner { tool_error(tool, false, message); return }
     }
-    io.eprint(f"nylon: error[build]: {message}\n")
+    io.eprint(f"nylon: error[build]: {message} [N0461]\n")
 }
 
 fn run_scripts(read graph: PackageGraph, read plan: HostPlan, read library_dir: path.Path,
@@ -626,12 +626,12 @@ pub parent fn load_graph(read graph: PackageGraph, read library_dir: path.Path, 
         let source = match read package.entry {
             present(entry) => entry.as_path(),
             none => {
-                if !quiet { io.eprint("nylon: error[internal]: selected target package has no source entry\n") }
+                if !quiet { io.eprint("nylon: error[internal]: selected target package has no source entry [N2488]\n") }
                 return none
             }
         }
         if seen.insert(source.to_path_buf(), ()).is_present() {
-            if !quiet { io.eprint("error[name]: source file has more than one module identity\n") }
+            if !quiet { io.eprint("error[name]: source file has more than one module identity [N2513]\n") }
             return none
         }
         let index = sources.len()

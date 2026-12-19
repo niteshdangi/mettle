@@ -692,7 +692,9 @@ private:
                   : space == Namespace::Module ? "module"
                                                : "function or value binding";
       diagnostics.error("name", span,
-                        "duplicate " + std::string(kind) + " '" + name + "'");
+                        "duplicate " + std::string(kind) + " '" + name + "'",
+                        {{"note", result.definitions[bindings.front().definition].span,
+                          "first declaration here"}});
       return;
     }
     auto id = result.definitions.size();

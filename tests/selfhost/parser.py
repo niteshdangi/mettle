@@ -24,7 +24,7 @@ def run_parser(evidence, executable, seed, directory, run, source, selected, dig
                 run([native, *command, str(control)], memory_limit=memory_limit)
                 result = run([native, *command, str(path)], 1, memory_limit=memory_limit)
                 assert not result.stdout, result.stdout
-                assert result.stderr == "error[limit] 0:0 source file must be smaller than 4 GiB\n", result.stderr
+                assert result.stderr == "error[limit] 0:0 source file must be smaller than 4 GiB [N2514]\n", result.stderr
             evidence["cases"].append({"name": "source-limit", "source_bytes": path.stat().st_size,
                                       "memory_limit": memory_limit})
         finally:

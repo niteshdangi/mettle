@@ -47,6 +47,7 @@ pub type LspDiagnostic {
     pub severity: usize
     pub phase: read Text from static
     pub message: List<u8>
+    pub related: (usize, usize)?
 }
 
 copy type SymbolFrame { owner: usize; next: usize }

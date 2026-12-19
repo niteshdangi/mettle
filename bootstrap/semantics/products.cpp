@@ -63,8 +63,13 @@ void Checker::products() {
       continue;
     }
     for (const auto &field : product.fields) {
-      if (!names.insert(field.name).second)
-        error("name", field.span, "duplicate field '" + field.name + "'");
+      if (!names.insert(field.name).second) {
+        const auto &first = *std::ranges::find_if(product.fields, [&](const auto &other) {
+          return other.name == field.name;
+        });
+        error("name", field.span, "duplicate field '" + field.name + "'",
+              {{"note", first.span, "first declaration here"}});
+      }
       fields.push_back(
           {field.name, annotation(field.annotation, field.span, product.name)});
       fieldSpans[i].push_back(field.span);

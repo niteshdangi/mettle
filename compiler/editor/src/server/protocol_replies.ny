@@ -57,6 +57,13 @@ pub fn lsp_diagnostics(read uri: [u8], read lines: LineIndex, read diagnostics: 
         json_string(mut out, issue.phase.as_bytes())
         out.extend_from_slice(",\"source\":\"nylon\",\"message\":".as_bytes())
         json_string(mut out, issue.message.as_slice())
+        if let present(at) = issue.related {
+            out.extend_from_slice(b",\"relatedInformation\":[{\"location\":{\"uri\":")
+            json_string(mut out, uri)
+            out.extend_from_slice(b",\"range\":")
+            range(mut out, TextRange(lines.position(at.0), lines.position(at.1)))
+            out.extend_from_slice(b"},\"message\":\"Related source location\"}]")
+        }
         out.push(b'}')
     }
     out.extend_from_slice("]}}".as_bytes())

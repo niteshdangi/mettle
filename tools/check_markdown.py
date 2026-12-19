@@ -88,7 +88,7 @@ def check(document, blocks, compiler, execute):
                 if not offset.isdecimal() or not 1 <= int(offset) <= len(block.code):
                     raise ValueError(f"{document}:{block.line}: invalid error location")
                 row = block.line + int(offset)
-                if re.fullmatch(r"N[0-9]{4}", diagnostic):
+                if re.fullmatch(r"N[0-9]{4,}", diagnostic):
                     expectations[row, diagnostic] += 1
                 else:
                     # Keep supporting exact phase and text for uncatalogued errors.
@@ -118,7 +118,7 @@ def check(document, blocks, compiler, execute):
             diagnostic = re.fullmatch(r"error\[([^]]+)\]: (.+)", detail)
             if diagnostic:
                 message = diagnostic[2]
-                code = re.search(r" \[(N[0-9]{4})\]$", message)
+                code = re.search(r" \[(N[0-9]{4,})\]$", message)
                 if code and (original, code[1]) in expectations:
                     errors[original, code[1]] += 1
                 else:

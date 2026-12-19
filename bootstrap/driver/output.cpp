@@ -211,7 +211,7 @@ int linkInProcess(llvm::ArrayRef<std::string> arguments) {
   std::cout << output;
   std::cerr << diagnostic;
   if (!result.canRunAgain) {
-    std::cerr << "nylon: error[link]: embedded linker cannot recover\n";
+    std::cerr << "nylon: error[link]: embedded linker cannot recover [N1347]\n";
     std::cout.flush();
     std::cerr.flush();
     lld::exitLld(result.retCode ? result.retCode : 1);
@@ -222,7 +222,7 @@ int linkInProcess(llvm::ArrayRef<std::string> arguments) {
 
 int ioFailure(const std::string &action, const std::error_code &error) {
   std::cerr << "nylon: error[io]: " << action << ": " << error.message()
-            << '\n';
+            << " [N0468]\n";
   return 1;
 }
 
@@ -652,7 +652,7 @@ static int emitOne(const Options &options, const Source &source,
   auto inputPath = std::filesystem::weakly_canonical(source.path, fileError);
   if (!fileError && inputPath == std::filesystem::weakly_canonical(
                                      options.output, fileError)) {
-    std::cerr << "nylon: error[io]: output would overwrite the source\n";
+    std::cerr << "nylon: error[io]: output would overwrite the source [N2285]\n";
     return 1;
   }
   std::string linker;
@@ -661,13 +661,13 @@ static int emitOne(const Options &options, const Source &source,
   const bool archive = options.emit == "static";
   if (nativeLink || (archive && !options.freestanding))
     if (auto reason = linkUnavailable(options, linker, nativeLink)) {
-      std::cerr << "nylon: error[link]: " << *reason << '\n';
+      std::cerr << "nylon: error[link]: " << *reason << " [N0471]\n";
       return 1;
     }
   Temporary output;
   if (auto error = output.create(options.output + ".nylon-%%%%%%")) {
     std::cerr << "nylon: error[io]: cannot create output beside "
-              << options.output << ": " << error.message() << '\n';
+              << options.output << ": " << error.message() << " [N0812]\n";
     return 1;
   }
   bool release = options.profile == "release";
@@ -700,7 +700,7 @@ static int emitOne(const Options &options, const Source &source,
         program.program().target.baseline != facts.baseline) {
       std::cerr
           << "nylon: error[internal]: checked target facts disagree with "
-             "the selected backend target\n";
+             "the selected backend target [N0945]\n";
       return 1;
     }
     bool foreign = false, foreignUnwind = false;
@@ -721,18 +721,18 @@ static int emitOne(const Options &options, const Source &source,
         !((target.getArch() == llvm::Triple::x86_64 && target.isOSLinux()) ||
           (target.getArch() == llvm::Triple::aarch64 && target.isOSDarwin()))) {
       std::cerr << "nylon: error[feature]: this C ABI implementation supports "
-                   "Linux x86-64 and Darwin ARM64\n";
+                   "Linux x86-64 and Darwin ARM64 [N2589]\n";
       return 1;
     }
     if (options.freestanding && foreignUnwind) {
       std::cerr << "nylon: error[feature]: freestanding abort mode cannot "
-                   "require a foreign unwind runtime\n";
+                   "require a foreign unwind runtime [N1549]\n";
       return 1;
     }
     if (auto error = nylon::backend::checkTargetLayout(
             *program.program().types, options.target)) {
       std::cerr << "nylon: error[internal]: "
-                << llvm::toString(std::move(error)) << '\n';
+                << llvm::toString(std::move(error)) << " [N0467]\n";
       return 1;
     }
     // The comp_dir is the root source's directory, never a temporary path.
@@ -777,7 +777,7 @@ static int emitOne(const Options &options, const Source &source,
         llvm::Triple(llvm::Triple::normalize(options.target)));
     if ((options.emit == "llvm" || sharedBackend) &&
         llvm::verifyModule(*module, &llvm::errs())) {
-      std::cerr << "nylon: error[internal]: invalid generated LLVM module\n";
+      std::cerr << "nylon: error[internal]: invalid generated LLVM module [N1898]\n";
       return 1;
     }
     if (options.emit == "llvm") {
@@ -788,7 +788,7 @@ static int emitOne(const Options &options, const Source &source,
               printed, options.sanitizers.contains("address"),
               options.sanitizers.contains("thread"))) {
         std::cerr << "nylon: error[backend]: "
-                  << llvm::toString(std::move(error)) << '\n';
+                  << llvm::toString(std::move(error)) << " [N0460]\n";
         return 1;
       }
       llvm::raw_fd_ostream out(output.path, fileError);
@@ -921,7 +921,7 @@ static int emitOne(const Options &options, const Source &source,
           }
           if (!found) {
             std::cerr << "nylon: error[cache]: "
-                      << llvm::toString(found.takeError()) << '\n';
+                      << llvm::toString(found.takeError()) << " [N3012]\n";
             return 1;
           }
           if (*found == packages::Store::Lookup::Hit) {
@@ -946,7 +946,7 @@ static int emitOne(const Options &options, const Source &source,
           if (package.library && !(source = package.library())) {
             std::cerr << "nylon: error[internal]: cannot specialize library "
                          "package "
-                      << cacheIdentity << '\n';
+                      << cacheIdentity << " [N0880]\n";
             return 1;
           }
           if (native && options.explain)
@@ -982,13 +982,13 @@ static int emitOne(const Options &options, const Source &source,
           };
           if (auto error = emitDependency()) {
             std::cerr << "nylon: error[backend]: package " << cacheIdentity
-                      << ": " << llvm::toString(std::move(error)) << '\n';
+                      << ": " << llvm::toString(std::move(error)) << " [N2309]\n";
             return 1;
           }
           if (backend.failed) {
             std::cerr << "nylon: error[assembly]: target assembly/code "
                          "generation rejected package '"
-                      << package.identity << "':\n"
+                      << package.identity << "': [N2566]\n"
                       << backend.diagnostics;
             return 1;
           }
@@ -1023,13 +1023,13 @@ static int emitOne(const Options &options, const Source &source,
                     identity, store, nativeArtifacts, nativeLog)) {
               nativeLog << "nylon: error[backend]: package "
                         << identity.substr(7) << ": "
-                        << llvm::toString(std::move(error)) << '\n';
+                        << llvm::toString(std::move(error)) << " [N2309]\n";
               return 1;
             }
             if (entry.backend->failed) {
               nativeLog << "nylon: error[assembly]: target assembly/code "
                            "generation rejected package '"
-                        << identity.substr(7) << "':\n"
+                        << identity.substr(7) << "': [N2566]\n"
                         << entry.backend->diagnostics;
               return 1;
             }
@@ -1063,12 +1063,12 @@ static int emitOne(const Options &options, const Source &source,
       if (options.explain)
         std::cerr << rootLog.str();
       if (!rootError.empty()) {
-        std::cerr << "nylon: error[backend]: " << rootError << '\n';
+        std::cerr << "nylon: error[backend]: " << rootError << " [N0460]\n";
         return 1;
       }
       if (backend.failed) {
         std::cerr << "nylon: error[assembly]: target assembly/code generation "
-                     "rejected the program:\n"
+                     "rejected the program: [N2565]\n"
                   << backend.diagnostics;
         return 1;
       }
@@ -1087,7 +1087,7 @@ static int emitOne(const Options &options, const Source &source,
         auto object = llvm::NewArchiveMember::getFile(objectPath, true);
         if (!object) {
           std::cerr << "nylon: error[io]: "
-                    << llvm::toString(object.takeError()) << '\n';
+                    << llvm::toString(object.takeError()) << " [N0468]\n";
           return 1;
         }
         object->MemberName = "main.o";
@@ -1103,7 +1103,7 @@ static int emitOne(const Options &options, const Source &source,
               llvm::object::Archive::create(runtimeBuffer->getMemBufferRef());
           if (!runtime) {
             std::cerr << "nylon: error[link]: "
-                      << llvm::toString(runtime.takeError()) << '\n';
+                      << llvm::toString(runtime.takeError()) << " [N0471]\n";
             return 1;
           }
           runtimeArchive = std::move(*runtime);
@@ -1113,14 +1113,14 @@ static int emitOne(const Options &options, const Source &source,
             if (!member) {
               llvm::consumeError(std::move(error));
               std::cerr << "nylon: error[link]: "
-                        << llvm::toString(member.takeError()) << '\n';
+                        << llvm::toString(member.takeError()) << " [N0471]\n";
               return 1;
             }
             members.push_back(std::move(*member));
           }
           if (error) {
             std::cerr << "nylon: error[link]: "
-                      << llvm::toString(std::move(error)) << '\n';
+                      << llvm::toString(std::move(error)) << " [N0471]\n";
             return 1;
           }
         }
@@ -1129,7 +1129,7 @@ static int emitOne(const Options &options, const Source &source,
                 llvm::object::Archive::getDefaultKindForTriple(target), true,
                 false)) {
           std::cerr << "nylon: error[link]: "
-                    << llvm::toString(std::move(error)) << '\n';
+                    << llvm::toString(std::move(error)) << " [N0471]\n";
           return 1;
         }
       } else if (nativeLink) {
@@ -1150,7 +1150,7 @@ static int emitOne(const Options &options, const Source &source,
             auto retained = retainedArchive(path);
             if (!retained) {
               std::cerr << "nylon: error[link]: "
-                        << llvm::toString(retained.takeError()) << '\n';
+                        << llvm::toString(retained.takeError()) << " [N0471]\n";
               return false;
             }
             whole = *retained;
@@ -1246,7 +1246,7 @@ static int emitOne(const Options &options, const Source &source,
           std::filesystem::remove(linkLog, ignored);
         }
         if (linkStatus != 0) {
-          std::cerr << "nylon: error[link]: native link failed\n";
+          std::cerr << "nylon: error[link]: native link failed [N2184]\n";
           return 1;
         }
         if (options.debugInfo && llvm::Triple(options.target).isOSDarwin()) {
@@ -1268,7 +1268,7 @@ static int emitOne(const Options &options, const Source &source,
             std::vector<llvm::StringRef> symbolArguments{tool, linked, "-o",
                                                          bundle};
             if (llvm::sys::ExecuteAndWait(tool, symbolArguments) != 0) {
-              std::cerr << "nylon: error[debug]: dsymutil failed\n";
+              std::cerr << "nylon: error[debug]: dsymutil failed [N1239]\n";
               return 1;
             }
           }
@@ -1294,7 +1294,7 @@ static int emitOne(const Options &options, const Source &source,
   }
   if (auto error = llvm::sys::fs::rename(output.path, options.output)) {
     std::cerr << "nylon: error[io]: cannot publish output: " << error.message()
-              << '\n';
+              << " [N0861]\n";
     return 1;
   }
   output.path.clear();
@@ -1306,7 +1306,7 @@ int emit(const Options &options, const Source &source,
          const std::vector<PackageObject> &packageObjects,
          packages::Store *store, std::function<void()> releaseProgram) {
   if (outputOverwritesSource(options, source, diagnostics)) {
-    std::cerr << "nylon: error[io]: output would overwrite the source\n";
+    std::cerr << "nylon: error[io]: output would overwrite the source [N2285]\n";
     return 1;
   }
   const llvm::Triple target(options.target);
@@ -1346,7 +1346,7 @@ int emit(const Options &options, const Source &source,
         directory / "backups" / ("backup-" + std::to_string(artifacts.size()));
     std::error_code error;
     if (fs::equivalent(source.path, artifact.destination, error)) {
-      std::cerr << "nylon: error[io]: output would overwrite the source\n";
+      std::cerr << "nylon: error[io]: output would overwrite the source [N2285]\n";
       return 1;
     }
     error.clear();
