@@ -17,13 +17,9 @@ CODE = re.compile(r" \[(N[0-9]{4,})\]$")
 
 
 def cases(files):
-    if files:
-        for path in files:
-            yield path, []
-        return
-    for path in sorted((ROOT / "tests/source/fail").rglob("*.ny")):
+    for path in files or sorted((ROOT / "tests/source/fail").rglob("*.ny")):
         options, _ = directives.parse(path.read_text(errors="replace"))
-        if "expect-error" not in options:
+        if not files and "expect-error" not in options:
             continue
         flags = shlex.split(options.get("flags", [""])[0])
         if "arch" in options:
@@ -46,6 +42,35 @@ def invoke(compiler, path, flags, build):
     return result
 
 
+def matches_fixture(path, stderr):
+    options, _ = directives.parse(path.read_text(errors="replace"))
+    lines = [m.group() for m in ERROR.finditer(stderr)]
+    if not options.get("expect-error"):
+        return any(re.match(re.escape(str(path)) + r":\d+:\d+: error\[", line)
+                   for line in lines)
+    if "expect-error-count" in options and len(lines) != int(options["expect-error-count"][0]):
+        return False
+    suffix = options.get("expect-error-source", [None])[0]
+    expected = [directives.parse_error(entry) for entry in options["expect-error"]]
+    # Match each diagnostic once, even for overlapping message fragments.
+    assigned = {}
+
+    def assign(error, visited):
+        for index, line in enumerate(lines):
+            if index in visited or not directives.matches_error(
+                    path, error, line, source_suffix=suffix):
+                continue
+            visited.add(index)
+            if index not in assigned or assign(assigned[index], visited):
+                assigned[index] = error
+                return True
+        return False
+
+    return (all(assign(error, set()) for error in expected)
+            and all(f"{kind}: {message}" in stderr for kind in ("note", "help")
+                    for message in options.get("expect-" + kind, [])))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", default="nylon")
@@ -58,10 +83,11 @@ def main():
     seen = set()
     for path, flags in cases(args.files):
         inputs += 1
-        result = invoke(args.compiler, path, flags, not args.files)
+        result = invoke(args.compiler, path, flags, not args.files or "expect-error" in directives.parse(
+            path.read_text(errors="replace"))[0])
         messages = ERROR.findall(result.stderr)
         label = " ".join([str(path), *flags])
-        if result.returncode != 1 or not messages:
+        if result.returncode != 1 or not messages or not matches_fixture(path, result.stderr):
             print(f"{label} exited with {result.returncode}, expected a diagnosed failure\n"
                   f"{result.stderr}", file=sys.stderr)
             missing += 1

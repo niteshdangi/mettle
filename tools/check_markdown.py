@@ -2,6 +2,7 @@
 """Check complete nylon examples in Markdown. See docs/book/README.md."""
 
 import argparse
+import json
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -67,6 +68,15 @@ def examples(document):
         group = options.get("group", number)
         groups.setdefault(group, []).append(Block(number, code, filename, options))
     return groups.values()
+
+
+def has_entry(compiler, target, root):
+    result = subprocess.run([compiler, "syntax", str(target)], cwd=root,
+                            stdout=subprocess.PIPE, text=True)
+    if result.returncode:
+        return False
+    return any(fn["name"] == "main" and not fn.get("receiver") and fn.get("body")
+               for fn in json.loads(result.stdout)["functions"])
 
 
 def check(document, blocks, compiler, execute):
@@ -138,7 +148,7 @@ def check(document, blocks, compiler, execute):
         elif result.returncode == 0:
             # Standalone check also accepts library files. A misspelled
             # entry must not silently turn a program into a passing library.
-            if target.is_file() and not re.search(r"(?m)^\s*(?:pub\s+)?fn\s+main\s*\(", target.read_text()):
+            if target.is_file() and not has_entry(compiler, target, root):
                 print(f"{document}:{blocks[0].line}: missing fn main in {target.name}", file=sys.stderr)
                 return False
             if execute and "true" in permissions:

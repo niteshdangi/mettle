@@ -83,6 +83,17 @@ class Suggestions(unittest.TestCase):
         self.assertIn("1 diagnostics checked", self.invoke(*audit, bad))
         self.assertIn("expected a diagnosed failure", self.invoke(*audit, self.source, bad, status=1))
 
+    def test_audit_rejects_unrelated_errors(self):
+        compiler = self.work / "fake"
+        audit = [sys.executable, ROOT / "tools/check_diagnostic_codes.py", "--compiler", compiler]
+        self.source.write_text("// expect-error: type 2:1 mismatch\nfn main() {}\n")
+        for message in ("nylon: error[io]: cannot read a file [N0866]",
+                        "other.ny:2:1: error[type]: mismatch [N0003]",
+                        f"{self.source}:2:1: error[type]: different [N0003]"):
+            compiler.write_text(f"#!/bin/sh\necho '{message}' >&2\nexit 1\n")
+            compiler.chmod(0o755)
+            self.assertIn("expected a diagnosed failure", self.invoke(*audit, self.source, status=1))
+
     def test_diagnostic_identity(self):
         for fn, code in [
             ("fn main() { loop { break label missing 42 } }", "N0012"),
@@ -243,7 +254,7 @@ class Suggestions(unittest.TestCase):
     def test_markdown_entry_typo(self):
         chapter = self.work / "typo.md"
         command = [sys.executable, ROOT / "tools/check_markdown.py", "--compiler", NYLON, chapter]
-        chapter.write_text("```nylon\nfn mian() { 7 }\n```\n")
+        chapter.write_text("```nylon\n/*\nfn main() {}\n*/\nfn mian() { 7 }\n```\n")
         self.assertIn("missing fn main", self.invoke(*command, status=1))
         chapter.write_text("```nylon\nfn mian() { missing() }\n```\n")
         self.assertIn("typo.md:2:", self.invoke(*command, status=1))
