@@ -2346,25 +2346,13 @@ internal fn resolve_signatures(mut store: nylon_types.TypeStore, read sources: L
         for implementation in implementations.as_slice() {
             let contract_owner = implementation.definition.module_index
             for edge in declarations[contract_owner].interfaces.parents(implementation.definition.index) {
-                let parent = edge.contract
-                if !edge.arguments.is_empty() {
-                    let arguments = declarations[contract_owner].interfaces.instance_arguments(implementation.index)
-                    var inherited = with_capacity<Pointee>(edge.arguments.len())
-                    for slot in edge.arguments.as_slice() {
-                        inherited.push(if slot == arguments.len() { implementation.target.pointee() } else { arguments[slot] })
-                    }
-                    match capture declarations[parent.module_index].interfaces.require_applied_parent(parent.index, implementation.target,
-                        take inherited, implementation.span) {
-                        success(_) => {},
-                        failure(error) => { throw error }
-                    }
-                } else {
-                    match capture declarations[parent.module_index].interfaces.require_instance(parent.index, implementation.target,
-                        Map<usize, Pointee>(), implementation.span) {
-                        success(_) => {},
-                        failure(error) => { throw error }
-                    }
+                let table = read declarations[contract_owner].interfaces
+                let present(inherited) = interfaces.parent_instance_arguments(edge, implementation.target,
+                    table.instance_arguments(implementation.index), table.self_slot(implementation.definition.index)) else {
+                    throw unsupported_reason(implementation.span, CheckReason.UnsupportedInterfaceBound)
                 }
+                try declarations[edge.contract.module_index].interfaces.require_applied_parent(edge.contract.index,
+                    implementation.target, take inherited, implementation.span)
             }
             let receiver_product = if let interfaces.Target.Product(product) = implementation.target { present(product) } else { none }
             if let present(product) = receiver_product,

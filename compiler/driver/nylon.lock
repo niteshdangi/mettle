@@ -41,7 +41,7 @@ packages: [
         version: "0.1.0"
         id: "nylon-frontend@0.1.0|path+../frontend|target"
         source: "path+../frontend"
-        checksum: "sha256-tree-2:866a7034563badf748723f64a5a2973e6f3d69b2c12873f86ddd8099a586f4b9"
+        checksum: "sha256-tree-2:db5df356052dded553567b910995dc1b3da19ac9149a74ac4e3a1edbac24c3b2"
         features: []
         dependencies: ["nylon-foundation@0.1.0|path+../foundation|target", "nylon-syntax@0.1.0|path+../syntax|target", "nylon-types@0.1.0|path+../types|target"]
     }
