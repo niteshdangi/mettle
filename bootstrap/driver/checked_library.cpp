@@ -319,7 +319,7 @@ bool CheckedLibrary::prepareArchive(std::string &error) {
           related.span = remap(*related.span);
       candidate.add(std::move(diagnostic.severity), std::move(diagnostic.phase),
                     diagnostic.span, std::move(diagnostic.message),
-                    std::move(diagnostic.related));
+                    std::move(diagnostic.related), diagnostic.code);
     }
     if (!valid || diagnostics.empty()) {
       error = "checked-library failure has invalid or absent diagnostics";

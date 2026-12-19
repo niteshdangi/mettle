@@ -427,7 +427,7 @@ pub parent fn generic_application_call<region r>(read context: Context<region r>
                 for candidate in 0usize..state.fields.len() {
                     if state.fields[candidate].name.as_slice() == spelling.as_slice() { field = candidate; break }
                 }
-                if field == state.fields.len() { throw CheckError(CheckPhase.Name, node(parsed, raw).span, "unknown field") }
+                if field == state.fields.len() { throw CheckError(CheckPhase.Name, node(parsed, raw).span, "unknown field", CheckReason.UnknownField) }
                 arg = child(parsed, node(parsed, raw), 1u32)
             } else if union_type {
                 throw CheckError(CheckPhase.Type, node(parsed, raw).span, "union constructor requires exactly one named field")

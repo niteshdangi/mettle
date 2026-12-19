@@ -112,7 +112,7 @@ fn binary_default_result(read sources: List<SourceModule>, read declarations: Li
             if !argument.kind.is(NodeKind.Name) || !matches {
                 throw CheckError(CheckPhase.Type, argument.span, "constructor operand does not match the ordered type parameter")
             }
-            if moved[slot] { throw CheckError(CheckPhase.Ownership, argument.span, "generic binding has already been moved") }
+            if moved[slot] { throw CheckError(CheckPhase.Ownership, argument.span, "generic binding has already been moved", CheckReason.MovedBinding) }
             moved[slot] = true
         } else {
             let present(scalar) = primitive_scalar(spelling) else { throw unsupported_reason(annotation.span, CheckReason.UnsupportedBinaryDefaultField) }

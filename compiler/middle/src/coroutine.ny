@@ -550,7 +550,7 @@ fn is_local_live<region r>(read builder: Builder<region r>, read preds: List<Lis
             ei -= 1usize
             match evs[ei] {
                 LocalEvent.Initialize(id) | LocalEvent.Assign(id, _) => { if id == local_id { found = present(true); break } },
-                LocalEvent.Move(id) | LocalEvent.Declare(id, _) => { if id == local_id { found = present(false); break } },
+                LocalEvent.Move(id, _) | LocalEvent.Declare(id, _) => { if id == local_id { found = present(false); break } },
                 LocalEvent.Read(_, _) => {}
             }
         }

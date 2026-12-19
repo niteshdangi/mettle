@@ -568,8 +568,8 @@ fn judge_compile_fail(read expected_phase: [u8], error: CompileError): TestResul
     let (phase_name_text, is_checking, is_infra) = match error {
         CompileError.Check(err) => (check_phase_name(err.phase), check_phase_is_checking(err.phase), false),
         CompileError.Lower(LoweringError.Unsupported(_, _)) => ("feature", false, false),
-        CompileError.Lower(LoweringError.Uninitialized(_)) => ("ownership", true, false),
-        CompileError.Lower(LoweringError.Borrow(_, _)) => ("ownership", true, false),
+        CompileError.Lower(LoweringError.Uninitialized(_, _)) => ("ownership", true, false),
+        CompileError.Lower(LoweringError.Borrow(_, _, _)) => ("ownership", true, false),
         CompileError.Lower(LoweringError.BorrowGap(_)) => ("feature", false, false),
         CompileError.Lower(_) => ("internal", false, true)
     }

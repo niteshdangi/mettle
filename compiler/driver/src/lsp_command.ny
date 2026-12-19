@@ -13,6 +13,7 @@ import nylon_foundation.Span
 import nylon_pipeline.{ CheckError, CompileError, LoweringError, ModuleLink, SourceFile, SourceModule, active_items, check_modules_with_detail, source_file }
 import super.{ NYLON_VERSION, MacroSource, check_phase_name, diagnostic_help, phase_name, supported_target }
 import super.diagnostic_names.describe_name
+import super.diagnostic_codes
 
 import super.sources.{ PackageSources, load_standalone_modules_with_overrides }
 
@@ -207,7 +208,14 @@ fn canonical_uri_for(read uri: [u8]): List<u8> throws io.Error {
     uri_from_path(canonical.as_os_str().as_bytes())
 }
 
+fn lsp_code(error: CheckError): read Text from static {
+    let code = diagnostic_codes.code(error.reason)
+    if code.is_empty() { check_phase_name(error.phase) } else { code }
+}
+
 fn static_phase_name(read phase: Text): read Text from static {
+    let code = diagnostic_codes.canonical(phase)
+    if !code.is_empty() { return code }
     let b = phase.as_bytes()
     if b == b"lex" { "lex" }
     else if b == b"parse" { "parse" }
@@ -281,7 +289,7 @@ fn lsp_document_diagnostics(read canonical_path: path.Path, read bytes: [u8], re
             success(items) => take items,
             failure(error) => {
                 if first {
-                    push_lsp_issue(mut diagnostics, bytes, error.span, check_phase_name(error.phase), error.message())
+                    push_lsp_issue(mut diagnostics, bytes, error.span, lsp_code(error), error.message())
                     return (take diagnostics, take extra, take dep_uris, false)
                 }
                 break
@@ -310,7 +318,7 @@ fn lsp_document_diagnostics(read canonical_path: path.Path, read bytes: [u8], re
         match capture check_modules_with_detail(loaded.sources, loaded.mounts, false, mut detail, loaded.libraries) {
             failure(CompileError.Check(error)) => {
                 let message = lsp_check_message(loaded, error, detail.as_text())
-                push_loaded_lsp_issue(mut diagnostics, mut extra, loaded, bytes, error.span, check_phase_name(error.phase), message.as_text())
+                push_loaded_lsp_issue(mut diagnostics, mut extra, loaded, bytes, error.span, lsp_code(error), message.as_text())
                 round += 1usize
                 if round >= 16usize { break }
                 if !stub_failing_function(loaded, error.span, mut local_overrides) { break }
@@ -319,11 +327,11 @@ fn lsp_document_diagnostics(read canonical_path: path.Path, read bytes: [u8], re
                 push_loaded_lsp_issue(mut diagnostics, mut extra, loaded, bytes, span, "feature", reason.message())
                 break
             },
-            failure(CompileError.Lower(LoweringError.Uninitialized(span))) => {
+            failure(CompileError.Lower(LoweringError.Uninitialized(span, _))) => {
                 push_loaded_lsp_issue(mut diagnostics, mut extra, loaded, bytes, span, "ownership", "use of possibly uninitialized binding")
                 break
             },
-            failure(CompileError.Lower(LoweringError.Borrow(span, _))) => {
+            failure(CompileError.Lower(LoweringError.Borrow(span, _, _))) => {
                 push_loaded_lsp_issue(mut diagnostics, mut extra, loaded, bytes, span, "ownership", "borrow violation")
                 break
             },

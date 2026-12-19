@@ -133,12 +133,12 @@ fn reporting_keeps_independent_borrow_failures(): Unit {
         failure(error) => core.panic.panic(error.message())
     }
     var reported = List<LoweringError>()
-    let failure(LoweringError.Borrow(first, _)) = capture check_initialization_reporting(sources, mut checked, mut reported) else {
+    let failure(LoweringError.Borrow(first, _, _)) = capture check_initialization_reporting(sources, mut checked, mut reported) else {
         core.panic.panic("expected the first borrow rejection")
     }
     assert(reported.len() == 2usize, "independent borrow rejections must both be reported")
-    let LoweringError.Borrow(recorded, _) = reported[0usize] else { core.panic.panic("first report must be the primary rejection") }
-    let LoweringError.Borrow(second, _) = reported[1usize] else { core.panic.panic("second report must be a borrow rejection") }
+    let LoweringError.Borrow(recorded, _, _) = reported[0usize] else { core.panic.panic("first report must be the primary rejection") }
+    let LoweringError.Borrow(second, _, _) = reported[1usize] else { core.panic.panic("second report must be a borrow rejection") }
     assert(first.source == recorded.source && first.begin == recorded.begin && first.end == recorded.end,
         "the first report must retain the primary failure")
     assert(second.source == first.source && second.begin > first.begin, "the second report must retain its own source location")
@@ -391,9 +391,9 @@ fn lower_partition_point_with_capture(): Unit {
             core.panic.panic_fmt(f"invalid verified partition flow at {error.span.begin}, violation {error.violation as u32}"),
         failure(LoweringError.Inconsistent(span)) => core.panic.panic_fmt(f"inconsistent partition facts at {span.begin}"),
         failure(LoweringError.DelayedBinding(span, _, _)) => core.panic.panic_fmt(f"invalid delayed binding at {span.begin}"),
-        failure(LoweringError.Uninitialized(span)) => core.panic.panic_fmt(f"uninitialized partition value at {span.begin}"),
+        failure(LoweringError.Uninitialized(span, _)) => core.panic.panic_fmt(f"uninitialized partition value at {span.begin}"),
         failure(LoweringError.Unsupported(span, reason)) => core.panic.panic_fmt(f"unsupported partition lowering at {span.begin}"),
-        failure(LoweringError.Borrow(span, _)) => core.panic.panic_fmt(f"unexpected borrow error at {span.begin}"),
+        failure(LoweringError.Borrow(span, _, _)) => core.panic.panic_fmt(f"unexpected borrow error at {span.begin}"),
         failure(LoweringError.BorrowGap(gap)) => core.panic.panic_fmt(f"borrow lowering gap at {gap.span.begin}"),
         failure(LoweringError.SummaryRemapMiss(_)) => core.panic.panic("borrow summary remap miss")
     }

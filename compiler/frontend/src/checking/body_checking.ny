@@ -56,7 +56,7 @@ fn loop_target(read source: SourceFile, read loops: List<LoopScope>, item: Synta
                 if target.as_slice() == spelling.as_slice() { return index }
             }
         }
-        throw CheckError(CheckPhase.Name, item.span, "unknown loop label")
+        throw CheckError(CheckPhase.Name, item.span, "unknown loop label", CheckReason.UnknownLoopLabel)
     }
     if loops.is_empty() { throw CheckError(CheckPhase.Type, item.span, "loop control outside a loop") }
     loops.len() - 1usize

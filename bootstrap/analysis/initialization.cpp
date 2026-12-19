@@ -469,7 +469,10 @@ void checkFunction(const ir::Function &function, const TypeStore &types,
               diagnostics.error(moved ? "ownership" : "type", instruction.span,
                                 moved ? "binding '" + tree.name(index) +
                                             "' may have been moved"
-                                      : "view handle may be uninitialized");
+                                      : "view handle may be uninitialized",
+                                {},
+                                moved ? DiagnosticCode::MovedBinding
+                                      : DiagnosticCode::UninitializedBinding);
               invalidHandle = true;
             }
             reference = true;
@@ -489,6 +492,26 @@ void checkFunction(const ir::Function &function, const TypeStore &types,
         if (!invalidHandle && !tree.all(state.definite, index)) {
           bool moved = tree.any(state.moved, index);
           std::vector<DiagnosticMessage> related;
+          if (moved) {
+            // A direct move in this block is unambiguous. Never guess across a
+            // join.
+            const ir::Instruction *origin = nullptr;
+            for (const auto &prior : function.blocks[b].instructions) {
+              if (&prior == &instruction)
+                break;
+              if (prior.place.root == instruction.place.root &&
+                  (prior.op == ir::Op::Move || prior.op == ir::Op::Store ||
+                   prior.op == ir::Op::Declare))
+                origin = prior.op == ir::Op::Move &&
+                                 (prior.place.fields.empty() ||
+                                  prior.place == instruction.place)
+                             ? &prior
+                             : nullptr;
+            }
+            if (origin && origin->span != instruction.span)
+              related.push_back(
+                  {"note", origin->span, "ownership transferred here"});
+          }
           // Replay incoming edges only on failure, using converged inputs.
           if (!moved && predecessors[b].size() > 1) {
             auto saved = state;
@@ -515,7 +538,9 @@ void checkFunction(const ir::Function &function, const TypeStore &types,
               moved ? "ownership" : "type", instruction.span,
               "binding '" + tree.name(index) +
                   (moved ? "' may have been moved" : "' may be uninitialized"),
-              std::move(related));
+              std::move(related),
+              moved ? DiagnosticCode::MovedBinding
+                    : DiagnosticCode::UninitializedBinding);
         }
       }
       if (instruction.op == ir::Op::Move) {
@@ -611,11 +636,19 @@ void checkFunction(const ir::Function &function, const TypeStore &types,
                  "if this value should change, declare it with 'var " +
                      binding.name + "'"});
         }
-        diagnostics.error("type", instruction.span,
-                          "cannot assign immutable binding '" +
-                              tree.name(tree.index(instruction.place)) +
-                              "' more than once",
-                          std::move(related));
+        if (binding.storage == StorageDuration::Static &&
+            !binding.mutableBinding && !reference) {
+          diagnostics.error(
+              "ownership", instruction.span,
+              "cannot write to immutable static storage",
+              {{"note", binding.span, "immutable static declared here"}},
+              DiagnosticCode::ImmutableStaticWrite);
+        } else
+          diagnostics.error(
+              "type", instruction.span,
+              "cannot assign immutable binding '" +
+                  tree.name(tree.index(instruction.place)) + "' more than once",
+              std::move(related), DiagnosticCode::ImmutableReassignment);
       }
       apply(state, instruction);
     }

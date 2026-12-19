@@ -50,7 +50,7 @@ Move `let observed = inspect(counter)` above `increment(mut counter)`. The first
 
 You can transfer ownership without calling a function. Save this short example separately and run `nylon check` on it. The call to `io.print` deliberately reads from the old owner.
 
-```nylon,compile_fail,error=10:ownership:binding 'first.value' may have been moved
+```nylon,compile_fail,error=10:N0003
 import std.io
 
 type Counter {

@@ -21,7 +21,7 @@ internal fn materialize_generic_enum_member(read sources: List<SourceModule>, mu
     mut registry: TypeRegistry, mut applications: ProductApplications, mut pending: Deque<DefinitionWork>,
     target: EnumId, read member_name: List<u8>, span: Span): Unit throws CheckError {
     let present((ext_owner, extension, member_id, raw_subs)) = take find_generic_enum_extension_member(registry.store, sources, declarations, mounts, libraries, target, member_name) else {
-        throw CheckError(CheckPhase.Name, span, "unresolved or inaccessible function")
+        throw CheckError(CheckPhase.Name, span, "unresolved or inaccessible function", CheckReason.UnresolvedFunction)
     }
     var substitutions = take raw_subs
     let _ = substitutions.insert(b"Self".to_vec(), registry.store.identity_named(Pointee.Enumeration(target)))
@@ -231,7 +231,7 @@ internal fn materialize_generic_slice_member(read sources: List<SourceModule>, m
     element: TypeId, read member_name: List<u8>, span: Span): Unit throws CheckError {
     let present((ext_owner, extension, member_id, raw_subs)) = take find_generic_slice_extension_member(registry.store,
         sources, declarations, element, member_name) else {
-        throw CheckError(CheckPhase.Name, span, "unresolved or inaccessible function")
+        throw CheckError(CheckPhase.Name, span, "unresolved or inaccessible function", CheckReason.UnresolvedFunction)
     }
     var substitutions = take raw_subs
     let slice_id = registry.store.slice_type(element)
@@ -438,7 +438,7 @@ internal fn materialize_generic_optional_member(read sources: List<SourceModule>
     payload: TypeId, read member_name: List<u8>, span: Span): Unit throws CheckError {
     let present(found) = take find_generic_optional_extension_member(registry.store,
         sources, declarations, payload, member_name) else {
-        throw CheckError(CheckPhase.Name, span, "unresolved or inaccessible function")
+        throw CheckError(CheckPhase.Name, span, "unresolved or inaccessible function", CheckReason.UnresolvedFunction)
     }
     let owner = InherentOwner.Optional(payload)
     var components = List<TypeId>()
@@ -545,7 +545,7 @@ internal fn materialize_generic_outcome_member(read sources: List<SourceModule>,
     outcome: TypeId, read member_name: List<u8>, span: Span): Unit throws CheckError {
     let present(found) = take find_generic_outcome_extension_member(registry.store,
         sources, declarations, outcome, member_name) else {
-        throw CheckError(CheckPhase.Name, span, "unresolved or inaccessible function")
+        throw CheckError(CheckPhase.Name, span, "unresolved or inaccessible function", CheckReason.UnresolvedFunction)
     }
     try materialize_generic_structural_member(sources, mut declarations, mut layouts, mounts, libraries, mut registry,
         mut applications, mut pending, take found, InherentOwner.Outcome(outcome), outcome, member_name, span)
@@ -689,7 +689,7 @@ internal fn materialize_generic_scalar_member(read sources: List<SourceModule>, 
     scalar: Scalar, read member_name: List<u8>, span: Span): Unit throws CheckError {
     let present((ext_owner, extension, member_id, raw_subs)) = take find_blanket_extension_member(registry.store,
         sources, declarations, mounts, libraries, Pointee.Scalar(scalar), true, member_name, true) else {
-        throw CheckError(CheckPhase.Name, span, "unresolved or inaccessible function")
+        throw CheckError(CheckPhase.Name, span, "unresolved or inaccessible function", CheckReason.UnresolvedFunction)
     }
     var substitutions = take raw_subs
     let present(slice_identity) = registry.store.find_identity_named(Pointee.Scalar(scalar)) else { throw unsupported_reason(span, CheckReason.UnsupportedGenericIdentity) }

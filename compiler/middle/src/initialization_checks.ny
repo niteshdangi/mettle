@@ -185,16 +185,16 @@ internal fn report_borrows_with_queries(read sources: List<SourceModule>, mut ch
         return_store(mut checked, take coro_saved, take store)
         if report_gaps {
             for index in 0usize..errors.len() {
-                reported.push(LoweringError.Borrow(errors[index].span, errors[index].violation))
+                reported.push(LoweringError.Borrow(errors[index].span, errors[index].violation, errors[index].origin))
             }
         }
         // The legacy notes list the other rejections; the first is still the error thrown.
         if std.env.var_os(std.ffi.os_str_from_text("NYLON_LOWERING_NOTES")).is_present() {
             for index in 1usize..errors.len() {
-                report_lowering_error(sources, LoweringError.Borrow(errors[index].span, errors[index].violation))
+                report_lowering_error(sources, LoweringError.Borrow(errors[index].span, errors[index].violation, errors[index].origin))
             }
         }
-        throw LoweringError.Borrow(errors[0usize].span, errors[0usize].violation)
+        throw LoweringError.Borrow(errors[0usize].span, errors[0usize].violation, errors[0usize].origin)
     }
     if !gaps.is_empty() {
         return_store(mut checked, take coro_saved, take store)
@@ -277,13 +277,13 @@ internal fn report_lowering_error(read sources: List<SourceModule>, error: Lower
         LoweringError.Inconsistent(span) => report_lowering_issue(sources, "inconsistent lowering facts", 0u32, span),
         LoweringError.Unsupported(span, reason) => report_lowering_issue(sources, reason.message(), 0u32, span),
         LoweringError.Invalid(issue) => report_lowering_issue(sources, "invalid IR", issue.violation as u32, issue.span),
-        LoweringError.Borrow(span, violation) => report_lowering_issue(sources, borrow_message(violation), 0u32, span),
+        LoweringError.Borrow(span, violation, _) => report_lowering_issue(sources, borrow_message(violation), 0u32, span),
         LoweringError.BorrowGap(gap) => report_lowering_issue(sources, "borrow checker gap", gap.code(), gap.span),
         LoweringError.SummaryRemapMiss(at) => {
             if let present(span) = at { print_issue(sources, "cached borrow summaries no longer match the program", 0u32, span) }
             else { print_issue(sources, "cached borrow summaries no longer match the program", 0u32, Span.no_source()) }
         },
         LoweringError.DelayedBinding(span, _, _) => report_lowering_issue(sources, "invalid delayed initialization", 0u32, span),
-        LoweringError.Uninitialized(span) => report_lowering_issue(sources, "uninitialized value", 0u32, span)
+        LoweringError.Uninitialized(span, _) => report_lowering_issue(sources, "uninitialized value", 0u32, span)
     }
 }

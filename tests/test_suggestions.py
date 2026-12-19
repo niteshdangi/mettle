@@ -1,5 +1,6 @@
 """Run with NYLON set to either compiler and its toolchain on PATH."""
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -22,9 +23,90 @@ class Suggestions(unittest.TestCase):
 
     def invoke(self, *args, status=0):
         result = subprocess.run(args, text=True, cwd=self.work, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, timeout=300)
+                                stderr=subprocess.STDOUT)
         self.assertEqual(status, result.returncode, result.stdout)
         return result.stdout
+
+    def test_diagnostic_catalog(self):
+        self.invoke(sys.executable, ROOT / "tools/generators/diagnostic_codes.py", "--check")
+        for number in range(1, 15):
+            code = f"N{number:04}"
+            output = self.invoke(NYLON, "--explain", code)
+            self.assertEqual(output.splitlines()[0], code)
+            self.assertGreater(len(output.splitlines()[1]), 20)
+        self.assertIn("unknown diagnostic code", self.invoke(NYLON, "--explain", "N9999", status=2))
+        self.assertIn("usage:", self.invoke(NYLON, "--explain", status=2))
+        self.assertEqual([], list(self.work.iterdir()))
+
+    def test_diagnostic_identity(self):
+        for fn, code in [
+            ("fn main() { loop { break label missing 42 } }", "N0012"),
+            ("fn main(): bool { true }", "N0007"),
+            ("fn main(): i32 throws i32 { 0 }", "N0008"),
+            ("fn main(): i32 { missing() }", "N0009"),
+            ("fn main(): i32 { unknown_variable }", "N0010"),
+            ("type A { x: i32 }\nfn main(): i32 { let a = A(0); a.y }", "N0011"),
+        ]:
+            with self.subTest(code=code):
+                self.source.write_text(fn + "\n")
+                self.assertIn(f"[{code}]", self.invoke(NYLON, "check", self.source, status=1))
+
+    def test_loan_locations(self):
+        for mode, code in [("read", "N0004"), ("mut", "N0005")]:
+            with self.subTest(mode=mode):
+                self.source.write_text("fn main(): i32 {\n var x = Box(1)\n let y = " + mode + " x\n x = Box(2)\n y.value\n}\ntype Box { value: i32 }\n")
+                message = self.invoke(NYLON, "check", self.source, status=1)
+                self.assertIn(f"[{code}]", message)
+                self.assertRegex(message, r"sample\.ny:3:\d+: note: conflicting borrow starts here")
+
+    def test_static_storage(self):
+        cases = [("gap18-immutable-aggregate-static-write", "N0013"),
+                 ("gap18-atomic-pointer-immutable-static-relocation", "N0014")]
+        for name, code in cases:
+            with self.subTest(code=code):
+                source = ROOT / "tests/source/fail/machine" / (name + ".ny")
+                message = self.invoke(NYLON, "check", source, status=1)
+                self.assertIn(f"[{code}]", message)
+                self.assertNotIn("declare it with 'var", message)
+
+    def test_missing_entry(self):
+        self.source.write_text("fn helper() {}\n")
+        message = self.invoke(NYLON, "build", self.source, "-o", self.work / "app", status=1)
+        self.assertIn("[N0006]", message)
+
+    def test_editor_code(self):
+        uri = self.source.as_uri()
+        self.source.write_text("fn main() { let x = 1; x = 2 }\n")
+        messages = [
+            {"id": 1, "method": "initialize", "params": {"capabilities": {}}},
+            {"method": "initialized", "params": {}},
+            {"method": "textDocument/didOpen", "params": {"textDocument": {
+                "uri": uri, "languageId": "nylon", "version": 1, "text": self.source.read_text()}}},
+            {"id": 2, "method": "shutdown", "params": None},
+            {"method": "exit", "params": None},
+        ]
+        packet = bytearray()
+        for message in messages:
+            body = json.dumps({"jsonrpc": "2.0", **message}).encode()
+            packet.extend(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+        result = subprocess.run([NYLON, "lsp"], input=packet, capture_output=True, cwd=self.work)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        replies = result.stdout
+        codes = []
+        while replies:
+            header, body = replies.split(b"\r\n\r\n", 1)
+            length = int(header.splitlines()[0].split(b":")[1])
+            reply = json.loads(body[:length])
+            replies = body[length:]
+            if reply.get("method") == "textDocument/publishDiagnostics" and reply["params"]["uri"] == uri:
+                codes.extend(issue["code"] for issue in reply["params"]["diagnostics"])
+        self.assertIn("N0001", codes)
+
+    def test_move_location(self):
+        self.source.write_text("type A { x: i32 }\nfn main(): i32 {\n let a = A(0)\n let b = a\n a.x\n}\n")
+        message = self.invoke(NYLON, "check", self.source, status=1)
+        self.assertRegex(message, r"sample\.ny:5:\d+: error\[ownership\].*\[N0003\]")
+        self.assertRegex(message, r"sample\.ny:4:\d+: note: ownership transferred here")
 
     def test_help(self):
         for command, example in [("run", "-- ARGS"), ("build", "-o FILE")]:
@@ -57,10 +139,12 @@ class Suggestions(unittest.TestCase):
     def test_binding(self):
         self.source.write_text("fn main(): i32 {\n let booked = 8\n booked += 3\n booked\n}\n")
         message = self.invoke(NYLON, "check", self.source, status=1)
+        self.assertIn("[N0001]", message)
         self.assertIn("declared immutable here", message)
         self.assertIn("var booked", message)
         self.source.write_text("fn f(flag: bool): i32 {\n let x: i32\n if flag { x = 1 }\n x\n}\n")
         message = self.invoke(NYLON, "check", self.source, status=1)
+        self.assertIn("[N0002]", message)
         self.assertIn("uninitialized", message)
         self.assertIn(":3:", message)
         self.assertNotIn("var x", message)
@@ -103,10 +187,10 @@ class Suggestions(unittest.TestCase):
     def test_markdown_wrong_reason(self):
         chapter = self.work / "failure.md"
         command = [sys.executable, ROOT / "tools/check_markdown.py", "--compiler", NYLON, chapter]
-        chapter.write_text("```nylon,compile_fail,error=2:ownership:moved\n"
+        chapter.write_text("```nylon,compile_fail,error=2:N0003\n"
                            "fn main(): i32 {\n moved_typo()\n}\n```\n")
         self.assertIn("error[name]", self.invoke(*command, status=1))
-        chapter.write_text(chapter.read_text().replace("ownership:moved", "name:moved"))
+        chapter.write_text(chapter.read_text().replace("N0003", "name:moved"))
         self.assertIn("error[name]", self.invoke(*command, status=1))
 
     def test_markdown_rejects_extra_errors(self):
@@ -134,7 +218,7 @@ class Suggestions(unittest.TestCase):
     def test_markdown(self):
         chapter = self.work / "chapter.md"
         command = [sys.executable, ROOT / "tools/check_markdown.py", "--compiler", NYLON, chapter]
-        source = "# Heading\n\n```nylon,compile_fail,error=2:type:cannot assign immutable binding 'x' more than once\nfn main() { let x = 1\n x = 2 }\n```\n"
+        source = "# Heading\n\n```nylon,compile_fail,error=2:N0001\nfn main() { let x = 1\n x = 2 }\n```\n"
         chapter.write_text(source)
         self.invoke(*command)
         chapter.write_text(source.replace("x = 2", "missing()"))

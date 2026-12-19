@@ -699,8 +699,15 @@ std::optional<StaticConstant> Checker::staticInitializer(const Node &node,
       return fail("constant address type does not match its storage");
     if (slice)
       result.scalar.magnitude[0] = *checked.types->arrayLength(payload);
-    if (mutableAddress && (!checked.types->isPointer(type) ||
-                           !module.statics.header(*index).mutableBinding))
+    if (mutableAddress && !module.statics.header(*index).mutableBinding) {
+      error("ownership", addressPlace->span,
+            "cannot borrow immutable static storage as mutable",
+            {{"note", module.statics.header(*index).span,
+              "immutable static declared here"}},
+            DiagnosticCode::MutableStaticBorrow);
+      return std::nullopt;
+    }
+    if (mutableAddress && !checked.types->isPointer(type))
       return fail("mutable constant addresses require mutable raw storage");
     if (module.statics.header(*index).mutableBinding)
       requireUnsafe(node.span);

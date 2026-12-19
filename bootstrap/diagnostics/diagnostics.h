@@ -1,4 +1,5 @@
 #pragma once
+#include "diagnostics/codes.h"
 #include "source/source.h"
 #include <algorithm>
 #include <functional>
@@ -26,6 +27,7 @@ struct Diagnostic {
   // "error" or "warning"; only lint findings are warnings.
   std::string severity = "error";
   std::vector<DiagnosticMessage> related;
+  DiagnosticCode code = DiagnosticCode::Uncoded;
 };
 
 // Provenance of a compiler-generated source (an attribute expansion). Spans
@@ -123,15 +125,17 @@ public:
     SourceId previous;
   };
   void error(std::string phase, Span span, std::string message,
-             std::vector<DiagnosticMessage> related = {}) {
-    add("error", std::move(phase), span, std::move(message),
-        std::move(related));
+             std::vector<DiagnosticMessage> related = {},
+             DiagnosticCode code = DiagnosticCode::Uncoded) {
+    add("error", std::move(phase), span, std::move(message), std::move(related),
+        code);
   }
   void warning(std::string phase, Span span, std::string message) {
     add("warning", std::move(phase), span, std::move(message), {});
   }
   void add(std::string severity, std::string phase, Span span,
-           std::string message, std::vector<DiagnosticMessage> related = {}) {
+           std::string message, std::vector<DiagnosticMessage> related = {},
+           DiagnosticCode code = DiagnosticCode::Uncoded) {
     if (span.source == 0)
       span.source = currentSource;
     // A repeated report of the same fault at the same place adds no
@@ -142,7 +146,7 @@ public:
              .second)
       return;
     items.push_back({std::move(phase), span, std::move(message),
-                     std::move(severity), std::move(related)});
+                     std::move(severity), std::move(related), code});
   }
   void generated(Generation generation) {
     generations.emplace_back(std::move(generation));
@@ -202,10 +206,14 @@ public:
   std::size_t count() const { return items.size(); }
   void print(const Source &source, std::ostream &out) const {
     for (const auto &item : items) {
+      const auto code = diagnosticCode(item.code);
+      auto message = item.message;
+      if (!code.empty())
+        message += " [" + std::string(code) + "]";
       const auto *generation = findGeneration(item.span.source);
       if (!generation) {
         printItem(sourceOf(source, item.span), item.span.begin,
-                  item.severity + "[" + item.phase + "]", item.message, out);
+                  item.severity + "[" + item.phase + "]", message, out);
         printRelated(source, item, out);
         continue;
       }
@@ -226,7 +234,7 @@ public:
           break;
         }
       printItem(sourceOf(source, target), target.begin,
-                item.severity + "[" + item.phase + "]", item.message, out);
+                item.severity + "[" + item.phase + "]", message, out);
       printRelated(source, item, out);
       if (!exact &&
           (target.begin != origin.begin || target.source != origin.source))

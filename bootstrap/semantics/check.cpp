@@ -10,13 +10,14 @@
 
 namespace nylon {
 void Checker::error(std::string phase, Span span, std::string message,
-                    std::vector<DiagnosticMessage> related) {
+                    std::vector<DiagnosticMessage> related,
+                    DiagnosticCode code) {
   if (phase == "type" && std::any_of(staticStates.begin(), staticStates.end(),
                                      [](auto state) { return state == 1; }))
     phase = "constant";
   ++reportedErrors;
   diagnostics.error(std::move(phase), span, std::move(message),
-                    std::move(related));
+                    std::move(related), code);
 }
 
 void Checker::prepareFunction(Function &f) {
@@ -1183,7 +1184,8 @@ std::optional<CheckedModule> Checker::run() {
                : std::nullopt;
   auto main = names.find("main");
   if (main == names.end())
-    error("name", {}, "missing entry function 'main'");
+    error("name", {}, "missing entry function 'main'", {},
+          DiagnosticCode::MissingEntry);
   else {
     auto &f = module.functions[main->second];
     if (!facts(f).targetFeatures.empty() &&
@@ -1194,10 +1196,12 @@ std::optional<CheckedModule> Checker::run() {
     if (!f.parameters.empty() ||
         (facts(f).result != Type::I32 && facts(f).result != Type::Unit))
       error("type", f.span,
-            "entry function must have no parameters and return i32 or Unit");
+            "entry function must have no parameters and return i32 or Unit", {},
+            DiagnosticCode::InvalidEntry);
     if (facts(f).error != Type::Unknown)
       error("effects", f.span,
-            "entry function cannot expose an unhandled typed failure");
+            "entry function cannot expose an unhandled typed failure", {},
+            DiagnosticCode::UnhandledEntryFailure);
   }
   if (!diagnostics.empty())
     return std::nullopt;

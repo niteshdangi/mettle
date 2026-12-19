@@ -78,7 +78,10 @@ void Checker::controlFlow(Function &function) {
       if (target == targets.rend())
         error(node.label.empty() ? "type" : "name", node.span,
               node.label.empty() ? "loop control outside a loop"
-                                 : "unknown loop label '" + node.label + "'");
+                                 : "unknown loop label '" + node.label + "'",
+              {},
+              node.label.empty() ? DiagnosticCode::Uncoded
+                                 : DiagnosticCode::UnknownLoopLabel);
       else
         facts(node).control = facts(**target).control;
     }

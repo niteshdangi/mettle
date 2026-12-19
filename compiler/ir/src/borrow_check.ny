@@ -54,7 +54,7 @@ extend OriginFacts {
 pub copy enum LoanViolation {
     EscapingStore, EscapingResult, ReservationNotActivated, InvalidActivation, ExclusiveConflict, ReadConflict, Limit
 }
-pub copy type LoanError { pub violation: LoanViolation; pub span: Span }
+pub copy type LoanError { pub violation: LoanViolation; pub span: Span; pub origin: Span? }
 
 extend LoanError {
     pub fn message(): read [u8] from static {
@@ -391,7 +391,7 @@ pub fn check_loans(read function: BorrowFunction, read types: TypeStore, read fa
         }
         if !seen {
             { let copied0 = span; reported.push(copied0) }
-            errors.push(LoanError(LoanViolation.EscapingStore, span))
+            errors.push(LoanError(LoanViolation.EscapingStore, span, none))
         }
     }
 
@@ -616,7 +616,7 @@ pub fn check_loans(read function: BorrowFunction, read types: TypeStore, read fa
                 direct = last_uses(take direct, available, point)
                 rewind(mut available, mut remaining, available_in[block], point)
                 if live.len() > ACTIVE_LOAN_LIMIT {
-                    errors.push(LoanError(LoanViolation.Limit, function.blocks[block].instructions[at].span))
+                    errors.push(LoanError(LoanViolation.Limit, function.blocks[block].instructions[at].span, none))
                     return
                 }
             }
@@ -741,7 +741,7 @@ fn check_returned(read function: BorrowFunction, read types: TypeStore, read fac
             }
             if !declared {
                 note_escape(function, types, root)
-                errors.push(LoanError(LoanViolation.EscapingResult, function.blocks[block].exit.span))
+                errors.push(LoanError(LoanViolation.EscapingResult, function.blocks[block].exit.span, none))
                 return
             }
         }
@@ -760,7 +760,7 @@ fn check_instruction(read function: BorrowFunction, read types: TypeStore, read 
                     let id = sources.items[position]
                     if let present(loan) = facts.loans.find(id), loan.reserved,
                         pending.contains(id) || !active.contains(id) {
-                        errors.push(LoanError(LoanViolation.ReservationNotActivated, instruction.span))
+                        errors.push(LoanError(LoanViolation.ReservationNotActivated, instruction.span, none))
                     }
                 }
             }
@@ -798,7 +798,7 @@ fn check_instruction(read function: BorrowFunction, read types: TypeStore, read 
             let id = activating.items[position]
             let present(loan) = facts.loans.find(id) else { continue }
             if !loan.reserved || active.contains(id) {
-                errors.push(LoanError(LoanViolation.InvalidActivation, instruction.span))
+                errors.push(LoanError(LoanViolation.InvalidActivation, instruction.span, none))
                 continue
             }
             for index in 0usize..loan.targets.len() { targets.push(loan.targets[index].duplicate()) }
@@ -823,6 +823,7 @@ fn check_instruction(read function: BorrowFunction, read types: TypeStore, read 
 
     var conflict = false
     var exclusive_conflict = false
+    var origin: Span? = none
     var reason = 0u8
     for position in 0usize..current.len() {
         let id = current.items[position]
@@ -874,6 +875,7 @@ fn check_instruction(read function: BorrowFunction, read types: TypeStore, read 
         }
         if conflict && !prior_conflict {
             exclusive_conflict = loan.exclusive
+            origin = loan_origin(function, facts, id)
             note_conflict(function, instruction, loan.targets, (reads || writes) && !introduced, reason, writes)
         }
     }
@@ -890,8 +892,21 @@ fn check_instruction(read function: BorrowFunction, read types: TypeStore, read 
     if conflict {
         errors.push(LoanError(
             if exclusive_conflict { LoanViolation.ExclusiveConflict } else { LoanViolation.ReadConflict },
-            instruction.span))
+            instruction.span, origin))
     }
+}
+
+// Find the defining instruction only on a rejected access. Parameter loans
+// and synthetic origins need not have a source instruction.
+fn loan_origin(read function: BorrowFunction, read facts: OriginFacts, id: usize): Span? {
+    for block in 0usize..facts.points.len() {
+        for index in 0usize..facts.points[block].len() {
+            if facts.points[block][index].defines.contains(id) && index < function.blocks[block].instructions.len() {
+                return present(function.blocks[block].instructions[index].span)
+            }
+        }
+    }
+    none
 }
 
 // A shared cell handle freezes its lifetime, not its payload. Only a checked

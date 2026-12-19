@@ -115,7 +115,7 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
                                 if count > 0usize { builder.register_field_tracks(s, count) } else { 0usize }
                             }
                             if let present(info) = builder.field_tracks.get(s), member < (*info).1 {
-                                builder.work.push(Work.MoveLocal(fbase + member))
+                                builder.work.push(Work.MoveLocal(fbase + member, span))
                                 builder.has_field_events = true
                             }
                         }
@@ -205,7 +205,7 @@ pub parent fn evaluate<region r>(mut builder: Builder<region r>, read sources: L
         let position = try builder.local_position(slot, span)
         builder.blocks[builder.current].locals.push(LocalEvent.Read(slot, span))
         if let present(Binding.TakeLocal(_)) = fact.binding {
-            builder.blocks[builder.current].locals.push(LocalEvent.Move(slot))
+            builder.blocks[builder.current].locals.push(LocalEvent.Move(slot, span))
         }
         // Preserve the place itself. Loading it would copy the pointee.
         builder.values.push(builder.locals[position].value)

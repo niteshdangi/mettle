@@ -4,7 +4,7 @@ import nylon_foundation.Span
 import nylon_ir.Terminator
 import super.{ LocalEvent, LoweringError, PendingBlock }
 
-copy enum Initialization { RequiresEntry, Initialized, Moved, Declared }
+copy enum Initialization { RequiresEntry, Initialized, Moved(Span), Declared }
 
 pub parent fn successors(read terminator: Terminator): (usize?, usize?) {
     match terminator {
@@ -46,7 +46,7 @@ pub parent fn verify_initialization(read blocks: List<PendingBlock>): Unit throw
         for event in current.locals.as_slice() {
             let slot = match event {
                 LocalEvent.Read(slot, _) => slot,
-                LocalEvent.Move(slot) => slot,
+                LocalEvent.Move(slot, _) => slot,
                 LocalEvent.Initialize(slot) => slot,
                 LocalEvent.Declare(slot, _) => slot,
                 LocalEvent.Assign(slot, _) => slot
@@ -55,7 +55,7 @@ pub parent fn verify_initialization(read blocks: List<PendingBlock>): Unit throw
                 LocalEvent.Read(_, span) => {
                     if let present(previous) = transfers.get((block, slot)) {
                         if let Initialization.Declared = *previous { throw LoweringError.DelayedBinding(span, false, none) }
-                        if let Initialization.Moved = *previous { throw LoweringError.Uninitialized(span) }
+                        if let Initialization.Moved(at) = *previous { throw LoweringError.Uninitialized(span, at) }
                         continue
                     }
                     required_reads.push((block, slot, span))
@@ -69,7 +69,7 @@ pub parent fn verify_initialization(read blocks: List<PendingBlock>): Unit throw
                     if immutable.contains(id) {
                         if let present(previous) = transfers.get((block, id)) {
                             match *previous {
-                                Initialization.Initialized | Initialization.Moved => {
+                                Initialization.Initialized | Initialization.Moved(_) => {
                                     throw LoweringError.DelayedBinding(span, true, none)
                                 },
                                 Initialization.Declared => {},
@@ -81,7 +81,7 @@ pub parent fn verify_initialization(read blocks: List<PendingBlock>): Unit throw
                     }
                     Initialization.Initialized
                 },
-                LocalEvent.Move(_) => Initialization.Moved,
+                LocalEvent.Move(_, at) => Initialization.Moved(at),
                 LocalEvent.Initialize(_) => Initialization.Initialized
             }
             let _ = transfers.insert((block, slot), state)
@@ -108,7 +108,7 @@ pub parent fn verify_initialization(read blocks: List<PendingBlock>): Unit throw
                 let witness = if split { present(blocks[previous].span) } else { path }
                 if let present(state) = transfers.get((previous, slot)) {
                     if let Initialization.Declared = *state { throw LoweringError.DelayedBinding(span, false, witness) }
-                    if let Initialization.Moved = *state { throw LoweringError.Uninitialized(span) }
+                    if let Initialization.Moved(at) = *state { throw LoweringError.Uninitialized(span, at) }
                     if let Initialization.Initialized = *state { continue }
                 }
                 if checked.insert((previous, slot)) { paths.push((previous, witness)) }
@@ -125,7 +125,7 @@ pub parent fn verify_initialization(read blocks: List<PendingBlock>): Unit throw
             if !seen.insert(block_index) { continue }
             for previous in predecessors[current].as_slice() {
                 if let present(state) = transfers.get((previous, slot)) {
-                    if let Initialization.Initialized | Initialization.Moved = *state { throw LoweringError.DelayedBinding(span, true, none) }
+                    if let Initialization.Initialized | Initialization.Moved(_) = *state { throw LoweringError.DelayedBinding(span, true, none) }
                     if let Initialization.Declared = *state { continue }
                 }
                 visit.push(previous)

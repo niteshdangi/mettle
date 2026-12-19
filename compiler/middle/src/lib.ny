@@ -120,7 +120,7 @@ extend BorrowGap {
 }
 
 // A remap miss identifies the first affected checked declaration when source is available.
-pub copy enum LoweringError { Inconsistent(Span), Unsupported(Span, UnsupportedReason), Invalid(InvalidIr), Uninitialized(Span), DelayedBinding(Span, bool, Span?), Borrow(Span, LoanViolation), BorrowGap(BorrowGap), SummaryRemapMiss(Span?) }
+pub copy enum LoweringError { Inconsistent(Span), Unsupported(Span, UnsupportedReason), Invalid(InvalidIr), Uninitialized(Span, Span), DelayedBinding(Span, bool, Span?), Borrow(Span, LoanViolation, Span?), BorrowGap(BorrowGap), SummaryRemapMiss(Span?) }
 
 copy type Value { slot: usize; value_type: DataType; root: usize? }
 
@@ -156,7 +156,7 @@ type PendingBlock {
 }
 
 copy enum LocalEvent {
-    Read(usize, Span), Move(usize), Initialize(usize),
+    Read(usize, Span), Move(usize, Span), Initialize(usize),
     Declare(usize, bool), Assign(usize, Span)
 }
 
@@ -213,7 +213,7 @@ copy enum Work {
     BindTuplePattern(NodeId), BindOwnedTuplePattern(NodeId, usize),
     BindNestedPattern(NodeId, usize?, usize?, usize, NodeId?),
     ConstructPresent(CopyPayload, Span), BlackBox(NodeId),
-    Unit(Span), Boolean(bool, Span), Discard(Span), DropRoot(usize, Span), ForgetRoot(usize, Span), Enter(usize), Jump(usize), MoveLocal(usize)
+    Unit(Span), Boolean(bool, Span), Discard(Span), DropRoot(usize, Span), ForgetRoot(usize, Span), Enter(usize), Jump(usize), MoveLocal(usize, Span)
 }
 
 type Builder<region r> {
@@ -406,7 +406,7 @@ extend<region r> Builder<region r> {
             let (base, count) = *info
             if member < count {
                 self.blocks[self.current].locals.push(LocalEvent.Read(base + member, span))
-                self.blocks[self.current].locals.push(LocalEvent.Move(base + member))
+                self.blocks[self.current].locals.push(LocalEvent.Move(base + member, span))
                 self.has_field_events = true
             }
         }
@@ -500,7 +500,7 @@ extend<region r> Builder<region r> {
         let position = try self.local_position(id, span)
         let owner = self.locals[position].value
         self.blocks[self.current].locals.push(LocalEvent.Read(id, span))
-        self.blocks[self.current].locals.push(LocalEvent.Move(id))
+        self.blocks[self.current].locals.push(LocalEvent.Move(id, span))
         owner
     }
 

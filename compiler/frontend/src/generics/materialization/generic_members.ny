@@ -6,7 +6,7 @@ import nylon_syntax.{ NodeId, NodeKind }
 import nylon_types.{ DataType, InlineHint, Pointee, PointerAccess, ProductId, Scalar, SliceBacking, TypeId }
 import nylon_types.TypeIdentity
 import super.super.super.interface_solving.interfaces
-import super.super.super.{ ActiveItem, CheckError, CheckPhase, ConstParameter, Declarations, DefaultArguments, DefinitionWork, Function, FunctionDeclaration, FunctionHeader, FunctionId, GenericArgument, GenericBounds, GenericSignature, GenericType, InherentOwner, ModuleVisibility, ProductApplications, ProductState, SourceModule, child, has_byte_tail, name, node, source_file }
+import super.super.super.{ ActiveItem, CheckError, CheckPhase, CheckReason, ConstParameter, Declarations, DefaultArguments, DefinitionWork, Function, FunctionDeclaration, FunctionHeader, FunctionId, GenericArgument, GenericBounds, GenericSignature, GenericType, InherentOwner, ModuleVisibility, ProductApplications, ProductState, SourceModule, child, has_byte_tail, name, node, source_file }
 import super.super.super.types.nominal_types.{ canonical_format_message, signature_type }
 import super.super.super.types.type_registry.{ TypeRegistry }
 import super.super.super.declaration.declarations.default_helper_parameter
@@ -39,7 +39,7 @@ internal fn materialize_generic_member(read sources: List<SourceModule>, mut dec
         else { member_name.as_slice().to_vec() }
     let present((ext_owner, extension, member_id, raw_subs)) = take find_generic_extension_member(
         registry.store, sources, declarations, mounts, libraries, product, lookup_name, is_constructor) else {
-        throw CheckError(CheckPhase.Name, span, "unresolved or inaccessible function")
+        throw CheckError(CheckPhase.Name, span, "unresolved or inaccessible function", CheckReason.UnresolvedFunction)
     }
     var substitutions = take raw_subs
     let _ = substitutions.insert(b"Self".to_vec(), registry.store.identity_named(Pointee.Product(product)))

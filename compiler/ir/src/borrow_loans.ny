@@ -136,7 +136,7 @@ fn trace_function(read program: BorrowProgram, index: usize, rank: usize, steps:
 }
 
 fn limit_error(read program: BorrowProgram, index: usize, mut errors: List<LoanError>): Unit {
-    errors.push(LoanError(LoanViolation.Limit, program.functions[index].span))
+    errors.push(LoanError(LoanViolation.Limit, program.functions[index].span, none))
 }
 
 pub fn check_program(mut program: BorrowProgram, read types: TypeStore): List<LoanError> {
@@ -191,7 +191,7 @@ pub fn check_program_with_summaries(mut program: BorrowProgram, read types: Type
         var info = match take capture origins(program.functions[f], types, program, summaries) {
             success(found) => found,
             failure(limit) => {
-                errors.push(LoanError(LoanViolation.Limit, limit.span))
+                errors.push(LoanError(LoanViolation.Limit, limit.span, none))
                 return errors
             }
         }

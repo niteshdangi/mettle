@@ -171,7 +171,7 @@ internal fn lower_function(read sources: List<SourceModule>, owner: usize, read 
                 }
             },
             Work.EvaluateDirect(id) => { try evaluate(mut builder, sources, source, expressions, signature, checked, id) },
-            Work.MoveLocal(slot) => builder.blocks[builder.current].locals.push(LocalEvent.Move(slot)),
+            Work.MoveLocal(slot, at) => builder.blocks[builder.current].locals.push(LocalEvent.Move(slot, at)),
             Work.LoadView(at) => {
                 let value = try builder.pop_value(at)
                 if let present((_, _)) = builder.types.scalar_place(value.value_type) {

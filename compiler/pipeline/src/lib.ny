@@ -1,10 +1,11 @@
 import alloc.hash_map.Map
 import alloc.vec.List
 import nylon_ir.VerifiedProgram
+import nylon_ir.borrow_check.LoanViolation
 import nylon_frontend as frontend
 import nylon_middle.{ BorrowSummaryCache, borrow_message, check_initialization, check_initialization_reporting, check_initialization_with_queries, lower }
 
-pub import nylon_frontend.{ CheckError, CheckPhase, ReportedError, is_several_errors, LibraryRoot, ModuleLink, ModuleVisibility, QueryStats, SourceFile, SourceModule, TestFunction, source_file, active_items, expand_modules, imported_module_candidates, module_declarations, library_references, prepare_test_functions, refresh_inline_items, shadows_library }
+pub import nylon_frontend.{ CheckError, CheckPhase, CheckReason, ReportedError, is_several_errors, LibraryRoot, ModuleLink, ModuleVisibility, QueryStats, SourceFile, SourceModule, TestFunction, source_file, active_items, expand_modules, imported_module_candidates, module_declarations, library_references, prepare_test_functions, refresh_inline_items, shadows_library }
 pub import nylon_middle.{ BorrowGap, BorrowGapKind, LoweringError }
 
 pub type QueryCache {
@@ -20,12 +21,21 @@ extend QueryCache {
 
 pub copy enum CompileError { Check(CheckError), Lower(LoweringError) }
 
+pub fn borrow_error(span: nylon_foundation.Span, violation: LoanViolation, origin: nylon_foundation.Span?): CheckError {
+    let reason = match violation {
+        LoanViolation.ReadConflict => CheckReason.ReadConflict,
+        LoanViolation.ExclusiveConflict => CheckReason.ExclusiveConflict,
+        _ => CheckReason.Ownership
+    }
+    CheckError(CheckPhase.Ownership, span, borrow_message(violation), reason).with_related(origin)
+}
+
 fn lowering_error(error: LoweringError): CompileError {
     if let LoweringError.Invalid(invalid) = error, let nylon_ir.Violation.UninitializedResult = invalid.violation {
         return CompileError.Check(CheckError(CheckPhase.Type, invalid.span, "constructor field may be uninitialized"))
     }
-    if let LoweringError.Borrow(span, violation) = error {
-        return CompileError.Check(CheckError(CheckPhase.Ownership, span, borrow_message(violation)))
+    if let LoweringError.Borrow(span, violation, origin) = error {
+        return CompileError.Check(borrow_error(span, violation, origin))
     }
     if let LoweringError.BorrowGap(_) = error {
         return CompileError.Lower(error)
@@ -35,12 +45,12 @@ fn lowering_error(error: LoweringError): CompileError {
     }
     if let LoweringError.DelayedBinding(span, repeated, path) = error {
         if repeated {
-            return CompileError.Check(CheckError(CheckPhase.Type, span, "cannot assign immutable binding more than once"))
+            return CompileError.Check(CheckError(CheckPhase.Type, span, "cannot assign immutable binding more than once", CheckReason.ImmutableReassignment))
         }
-        return CompileError.Check(CheckError(CheckPhase.Type, span, "binding may be uninitialized").with_path(path))
+        return CompileError.Check(CheckError(CheckPhase.Type, span, "binding may be uninitialized", CheckReason.UninitializedBinding).with_related(path))
     }
-    if let LoweringError.Uninitialized(span) = error {
-        CompileError.Check(CheckError(CheckPhase.Ownership, span, "binding may have been moved"))
+    if let LoweringError.Uninitialized(span, at) = error {
+        CompileError.Check(CheckError(CheckPhase.Ownership, span, "binding may have been moved", CheckReason.MovedBinding).with_related(present(at)))
     } else { CompileError.Lower(error) }
 }
 
@@ -53,12 +63,12 @@ fn lowering_report(error: LoweringError): ReportedError {
         CompileError.Lower(LoweringError.Invalid(issue)) => CheckError(CheckPhase.Feature, issue.span, "internal compiler error: invalid IR"),
         CompileError.Lower(LoweringError.SummaryRemapMiss(at)) => CheckError(CheckPhase.Feature, at.or(nylon_foundation.Span.no_source()),
             "internal compiler error: cached borrow summaries no longer match the program; clear the query cache and retry"),
-        CompileError.Lower(LoweringError.Borrow(span, violation)) => CheckError(CheckPhase.Ownership, span, borrow_message(violation)),
+        CompileError.Lower(LoweringError.Borrow(span, violation, origin)) => borrow_error(span, violation, origin),
         CompileError.Lower(LoweringError.DelayedBinding(span, repeated, path)) => {
-            if repeated { CheckError(CheckPhase.Type, span, "cannot assign immutable binding more than once") }
-            else { CheckError(CheckPhase.Type, span, "binding may be uninitialized").with_path(path) }
+            if repeated { CheckError(CheckPhase.Type, span, "cannot assign immutable binding more than once", CheckReason.ImmutableReassignment) }
+            else { CheckError(CheckPhase.Type, span, "binding may be uninitialized", CheckReason.UninitializedBinding).with_related(path) }
         },
-        CompileError.Lower(LoweringError.Uninitialized(span)) => CheckError(CheckPhase.Ownership, span, "binding may have been moved")
+        CompileError.Lower(LoweringError.Uninitialized(span, at)) => CheckError(CheckPhase.Ownership, span, "binding may have been moved", CheckReason.MovedBinding).with_related(present(at))
     }
     ReportedError(check, alloc.string.from_text(""))
 }

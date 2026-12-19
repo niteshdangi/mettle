@@ -8,6 +8,7 @@ Run `nylon run --help` or `nylon build --help` for usage and an example, even ou
 
 | Invocation | Effect |
 | --- | --- |
+| `nylon --explain CODE` | Explain a diagnostic without opening a package |
 | `nylon check [INPUT]` | Check a file or package |
 | `nylon check [INPUT] --report-gaps` | Continue through independent lowering and borrow failures |
 | `nylon build [INPUT] -o FILE` | Compile and name the output |
@@ -64,6 +65,40 @@ nylon run src/main.ny -- requests.txt
 A diagnostic such as `error[parse]` identifies a category. Read its primary source location and related spans together. A program that checks successfully may still fail during native linking. A nonzero status from `run` can also come from the executed program.
 
 See [packages](packages.md), [test selection](testing.md) and [debugging](editor.md).
+
+## Diagnostic codes
+
+A code identifies the same kind of error across both compilers. Source locations, names and wording can change while the code stays the same. For example, assigning twice to an immutable local produces a diagnostic like this.
+
+```text
+seats.ny:3:5: error[type]: cannot assign immutable binding 'booked' more than once [N0001]
+    booked += 3
+    ^
+seats.ny:2:5: note: declared immutable here
+    let booked = 8
+    ^
+```
+
+Use `nylon --explain N0001` anywhere to read the reason and possible repairs. The separate command `nylon build --explain` still reports [cache decisions](build.md). The language server uses the same identifiers in its diagnostic `code` field. Diagnostics outside this table retain their category.
+
+| Code | Meaning |
+| --- | --- |
+| `N0001` | Reassignment of an immutable binding |
+| `N0002` | Read before definite initialization |
+| `N0003` | Use after a possible move |
+| `N0004` | Conflict with a live read loan |
+| `N0005` | Conflict with a live exclusive loan |
+| `N0006` | Missing executable entry point |
+| `N0007` | Invalid parameters or return type on `main` |
+| `N0008` | Unhandled typed failure on `main` |
+| `N0009` | Unresolved or inaccessible function |
+| `N0010` | Unresolved value |
+| `N0011` | Unknown field |
+| `N0012` | Unknown loop label |
+| `N0013` | Write to immutable static storage |
+| `N0014` | Mutable borrow of immutable static storage |
+
+When a move or a borrow has a known origin, the compiler can point to it in a separate source note. [Book checks](../book/README.md#check-a-chapter-from-the-repository) can require a code on a particular line without matching the English message.
 
 ## Isolate a failure
 

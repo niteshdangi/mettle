@@ -86,7 +86,7 @@ Checker::Binding Checker::lookup(const std::string &name, Span span,
     return {localVariables[current][slot], static_cast<int>(slot), current};
   }
   error("name", span, "unresolved value '" + displayPath(name) + "'",
-        vocabularyHelp(name));
+        vocabularyHelp(name), DiagnosticCode::UnresolvedValue);
   return {inference.fresh(), -1};
 }
 // A path container qualifies a following segment: a module, a type (including

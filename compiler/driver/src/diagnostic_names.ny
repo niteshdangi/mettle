@@ -1,7 +1,7 @@
 import alloc.string.{ String, from_text }
 import nylon_syntax.{ Kind, NodeKind }
 import nylon_foundation.Span
-import nylon_pipeline.{ CheckError, SourceFile }
+import nylon_pipeline.{ CheckError, CheckReason, SourceFile }
 
 // A group selector's span names one member; recover its import path for diagnostics.
 fn import_group_name(read source: SourceFile, span: Span): String? {
@@ -209,13 +209,7 @@ pub parent fn owner_position(read source: SourceFile, error: CheckError): Span {
 // Only offer an edit for a direct assignment to a simple initialized local.
 // Search enclosing blocks, excluding declarations in completed sibling scopes.
 pub parent fn binding_note(read source: SourceFile, error: CheckError): (Span, bool)? {
-    let repeated = error.message() == "cannot assign immutable binding more than once"
-    if !repeated {
-        let present(path) = error.uninitialized_path else { return none }
-        if !path.has_source() || path.source != error.span.source || path.begin >= path.end ||
-            path.end as usize > source.bytes.len() { return none }
-        return present((path, false))
-    }
+    if !error.reason.is(CheckReason.ImmutableReassignment) { return none }
     let parsed = read source.syntax
     let bytes = source.bytes.as_slice()
     var target: Span? = none

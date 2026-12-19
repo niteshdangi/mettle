@@ -1368,7 +1368,7 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                         body.mut_slice_locals.contains(place.path.root.index)
                     } else { false }
                 if !place.target.writable && !is_mut_slice {
-                    throw CheckError(CheckPhase.Type, target.span, "cannot assign immutable binding more than once")
+                    throw CheckError(CheckPhase.Type, target.span, "cannot assign immutable binding more than once", CheckReason.ImmutableReassignment)
                 }
             }
             if let present(ty) = expected {
@@ -1385,7 +1385,7 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
             if target.kind.is(NodeKind.Field) {
                 if let present(mutable) = try static_aggregate_target(context, body, lhs) {
                     if !mutable {
-                        throw CheckError(CheckPhase.Ownership, target.span, "cannot write to immutable static storage")
+                        throw CheckError(CheckPhase.Ownership, target.span, "cannot write to immutable static storage", CheckReason.ImmutableStaticWrite)
                     }
                     if !body.unsafe_context {
                         throw CheckError(CheckPhase.Unsafe, target.span, "operation requires an unsafe block or unsafe function")
@@ -1426,7 +1426,7 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                     }
                     if let ConstantType.StaticScalar(scalar, slot) = constant.ty {
                         if !constant.mutable || is_immutable_static_decl(context, constant) {
-                            throw CheckError(CheckPhase.Ownership, target.span, "cannot write to immutable static storage")
+                            throw CheckError(CheckPhase.Ownership, target.span, "cannot write to immutable static storage", CheckReason.ImmutableStaticWrite)
                         }
                         if !body.unsafe_context {
                             throw CheckError(CheckPhase.Unsafe, target.span, "operation requires an unsafe block or unsafe function")
@@ -1443,11 +1443,11 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
                         return res
                     }
                     if let ConstantType.StaticAtomic(_, _) | ConstantType.StaticOptionalCell(_, _) = constant.ty {
-                        throw CheckError(CheckPhase.Ownership, target.span, "cannot write to immutable static storage")
+                        throw CheckError(CheckPhase.Ownership, target.span, "cannot write to immutable static storage", CheckReason.ImmutableStaticWrite)
                     }
                     throw CheckError(CheckPhase.Type, target.span, "cannot assign immutable binding")
                 }
-                throw CheckError(CheckPhase.Name, target.span, "unresolved value")
+                throw CheckError(CheckPhase.Name, target.span, "unresolved value", CheckReason.UnresolvedValue)
             }
             throw unsupported_reason(target.span, CheckReason.UnsupportedAssignmentTarget)
         }
@@ -1477,7 +1477,7 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
         if place.read_only && !(simple && place.view_field) {
             if simple && !place.path.root.parameter && place.path.fields.is_empty() && !found.writable &&
                 !body.delayed_locals.contains(place.path.root.index) {
-                throw CheckError(CheckPhase.Type, item.span, "cannot assign immutable binding more than once")
+                throw CheckError(CheckPhase.Type, item.span, "cannot assign immutable binding more than once", CheckReason.ImmutableReassignment)
             }
             throw CheckError(CheckPhase.Ownership, target.span, "cannot write through a read parameter")
         }
@@ -1564,7 +1564,7 @@ fn check_assignment<region r>(read context: Context<region r>, mut body: Body, i
         }
         let delayed_init = simple && !place.path.root.parameter && body.delayed_locals.contains(place.path.root.index)
         if !found.writable && !delayed_init && !(simple && place.view_field) {
-            throw CheckError(CheckPhase.Type, item.span, "cannot assign immutable binding more than once")
+            throw CheckError(CheckPhase.Type, item.span, "cannot assign immutable binding more than once", CheckReason.ImmutableReassignment)
         }
         if simple && place.path.fields.is_empty(), let Binding.Local(slot) = found.binding {
             if let present(av) = actual, is_mutable_slice_value(context, body, rhs, av) {

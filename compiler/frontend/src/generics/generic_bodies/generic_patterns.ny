@@ -180,7 +180,7 @@ pub parent fn check_generic_match<region r>(read context: Context<region r>, rea
             } else { none }
         } else if let present(parameter) = parameters.get(spelling) {
             let slot = *parameter
-            if moved.slots[slot] { throw CheckError(CheckPhase.Ownership, expression.span, "generic binding has already been moved") }
+            if moved.slots[slot] { throw CheckError(CheckPhase.Ownership, expression.span, "generic binding has already been moved", CheckReason.MovedBinding) }
             let value = signature.parameters[slot]
             if (if let GenericType.Outcome(_, _) | GenericType.CapturedOutcome(_, _) = value { true } else if let GenericType.Store(vtid) = value { context.types.store.optional_generic_param_slot(vtid).is_present() } else { false }) ||
                 gt_optional(context.types.store, value).is_present() {
@@ -199,7 +199,7 @@ pub parent fn check_generic_match<region r>(read context: Context<region r>, rea
                     if let GenericType.Outcome(_, _) | GenericType.CapturedOutcome(_, _) = value {
                         let root = signature.parameters.len() + index
                         if moved.slots[root] {
-                            throw CheckError(CheckPhase.Ownership, place.span, "generic binding has already been moved")
+                            throw CheckError(CheckPhase.Ownership, place.span, "generic binding has already been moved", CheckReason.MovedBinding)
                         }
                         borrowed_root = present(root)
                         read_outcome = present(value)

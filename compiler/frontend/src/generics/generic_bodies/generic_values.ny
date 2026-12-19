@@ -560,7 +560,7 @@ pub parent fn check_generic_copy_fields<region r>(read context: Context<region r
 fn use_generic_binding(read store: nylon_types.TypeStore, mut slots: List<bool>, slot: usize, value: GenericType, owned: bool,
     taking: bool, copyable: bool, span: Span): GenericType throws CheckError {
     if let GenericType.DirectCallback(_, _) = value { throw unsupported_reason(span, CheckReason.UnsupportedGenericCallable) }
-    if slots[slot] { throw CheckError(CheckPhase.Ownership, span, "generic binding has already been moved") }
+    if slots[slot] { throw CheckError(CheckPhase.Ownership, span, "generic binding has already been moved", CheckReason.MovedBinding) }
     if taking {
         if let GenericType.BorrowedProduct(_, _) | GenericType.BorrowedText(_) | GenericType.BorrowedBytes(_) | GenericType.ReadRefCell(_, _) | GenericType.RefCellParameter(_, _) = value {
             throw CheckError(CheckPhase.Ownership, span, "cannot move from a readonly place")

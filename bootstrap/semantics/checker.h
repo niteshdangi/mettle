@@ -284,7 +284,8 @@ private:
     return checked.function(module.functions.indexOf(&function));
   }
   void error(std::string phase, Span span, std::string message,
-             std::vector<DiagnosticMessage> related = {});
+             std::vector<DiagnosticMessage> related = {},
+             DiagnosticCode code = DiagnosticCode::Uncoded);
   void diagnoseBorrowedMatchMove(const Node &expression, int variable);
   bool inOrdinaryMatchPattern = false;
   // Resolving a pinned receiver's own (non-target) methods.

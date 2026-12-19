@@ -434,6 +434,7 @@ void check(const ir::Function &function, const ir::Program &program,
       }
       bool conflict = false;
       bool exclusiveConflict = false;
+      std::optional<int> conflictingLoan;
       auto dynamicPayload = [&](const Origins &sources) {
         for (auto source : ancestors(sources, info.loans))
           if (info.loans.at(source).interiorPayload)
@@ -529,8 +530,10 @@ void check(const ir::Function &function, const ir::Program &program,
               ancestors({id}, info.loans).contains(moved) &&
               overlapsLoans(loan, info.loans.at(moved)))
             conflict = true;
-        if (conflict && !priorConflict)
+        if (conflict && !priorConflict) {
           exclusiveConflict = loan.mode == ParameterMode::Mut;
+          conflictingLoan = id;
+        }
       }
       // A loan a destructor effect creates here (writing a view into outer
       // storage) outlives the storage that dies at this same point.
@@ -539,11 +542,29 @@ void check(const ir::Function &function, const ir::Program &program,
           for (const auto &referent : info.loans.at(id).targets)
             if (overlapping(dead, referent.place))
               conflict = true;
-      if (conflict)
+      if (conflict) {
+        std::vector<DiagnosticMessage> related;
+        if (conflictingLoan) {
+          for (std::size_t block = 0;
+               block < info.points.size() && related.empty(); ++block)
+            for (const auto &[index, origin] : info.points[block])
+              if (origin.defines.contains(*conflictingLoan) &&
+                  index < function.blocks[block].instructions.size()) {
+                auto at = function.blocks[block].instructions[index].span;
+                if (at != instruction.span && at.end > at.begin)
+                  related.push_back(
+                      {"note", at, "conflicting borrow starts here"});
+                break;
+              }
+        }
         diagnostics.error(
             "ownership", instruction.span,
             std::string("access or storage conflicts with a live ") +
-                (exclusiveConflict ? "exclusive" : "read") + " loan");
+                (exclusiveConflict ? "exclusive" : "read") + " loan",
+            std::move(related),
+            exclusiveConflict ? DiagnosticCode::ExclusiveConflict
+                              : DiagnosticCode::ReadConflict);
+      }
       live = before(std::move(live), available, b, i, true);
       direct = before(std::move(direct), available, b, i, false);
       rewindAvailability(available, remaining, b, i);

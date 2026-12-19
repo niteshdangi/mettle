@@ -13,9 +13,10 @@ import nylon_syntax.macros.Origin
 import nylon_syntax.reference_kind
 import nylon_foundation.{ Phase, Diagnostics, SOURCE_BYTES, Span, invalid_utf8 }
 import nylon_packages.{ ClearError, PackageError, PackageGraph, PackagePhase, ResolveOptions, ResolvedPackage, cache_root, clear_store, resolve_with }
-import nylon_pipeline.{ CheckError, CheckPhase, CompileError, ReportedError, is_several_errors, LibraryRoot, LoweringError, ModuleLink, ModuleVisibility, SourceFile, SourceModule, active_items, check_modules, check_modules_reporting, check_modules_with_detail, compile_modules, compile_modules_with_detail, expand_modules, imported_module_candidates, library_references, module_declarations, prepare_test_functions, refresh_inline_items, shadows_library, source_file }
+import nylon_pipeline.{ CheckError, CheckPhase, CheckReason, borrow_error, CompileError, ReportedError, is_several_errors, LibraryRoot, LoweringError, ModuleLink, ModuleVisibility, SourceFile, SourceModule, active_items, check_modules, check_modules_reporting, check_modules_with_detail, compile_modules, compile_modules_with_detail, expand_modules, imported_module_candidates, library_references, module_declarations, prepare_test_functions, refresh_inline_items, shadows_library, source_file }
 import nylon_syntax.inspect.{ InspectionError, project, project_recovered }
 
+module diagnostic_codes;
 module diagnostic_names;
 module inspection;
 module harness;
@@ -291,7 +292,24 @@ fn write_check_error(mut out: Writer, read source: path.PathInput, read bytes: [
             phase, "a closure cannot capture a 'format' parameter")
     }
     let message = if detail.is_empty() { error.message() } else { read detail }
-    try write_mapped_issue(mut out, display, bytes, line_starts(bytes), origins, error.span.begin as usize, phase, message)
+    let code = diagnostic_codes.code(error.reason)
+    let starts = line_starts(bytes)
+    if code.is_empty() {
+        try write_mapped_issue(mut out, display, bytes, starts, origins, error.span.begin as usize, phase, message)
+    } else {
+        let shown = format(f"{message} [{code}]")
+        try write_mapped_issue(mut out, display, bytes, starts, origins, error.span.begin as usize, phase, shown.as_text())
+    }
+    if let present(at) = error.related_span, at.has_source() && at.source == error.span.source &&
+        at.begin != error.span.begin && at.begin < at.end && (origins.is_empty() && (at.end as usize) <= bytes.len()) {
+        let note = match error.reason {
+            CheckReason.UninitializedBinding => "this path may leave the binding uninitialized",
+            CheckReason.MovedBinding => "ownership transferred here",
+            CheckReason.ReadConflict | CheckReason.ExclusiveConflict => "conflicting borrow starts here",
+            _ => "related location"
+        }
+        try write_source_issue(mut out, display, bytes, starts, at.begin as usize, "", note)
+    }
     try write_diagnostic_help(mut out, message)
 }
 
@@ -374,7 +392,12 @@ fn write_module_error(mut out: List<u8>, read loaded: PackageSources, index: usi
     if !error.span.has_source() {
         let message = if detail.is_empty() { error.message() } else { read detail }
         let phase = check_phase_name(error.phase)
-        out.extend_from_slice(format(f"nylon: error[{phase}]: {message}\n").as_text().as_bytes())
+        let code = diagnostic_codes.code(error.reason)
+        if code.is_empty() {
+            out.extend_from_slice(format(f"nylon: error[{phase}]: {message}\n").as_text().as_bytes())
+        } else {
+            out.extend_from_slice(format(f"nylon: error[{phase}]: {message} [{code}]\n").as_text().as_bytes())
+        }
         return
     }
     let file = loaded.sources[index].file
@@ -389,10 +412,7 @@ fn write_module_error(mut out: List<u8>, read loaded: PackageSources, index: usi
             try write_check_error(mut out, path.source.as_path(), original, shown, origins, description.as_text())
             if origins.is_empty(), let present(note) = diagnostic_names.binding_note(source_file(loaded.sources, file), error) {
                 let at = note.0.begin as usize
-                let message = if error.message() == "binding may be uninitialized" {
-                    "this path may leave the binding uninitialized"
-                } else { "declared immutable here" }
-                try write_source_issue(mut out, path.source.as_path(), original, line_starts(original), at, "", message)
+                try write_source_issue(mut out, path.source.as_path(), original, line_starts(original), at, "", "declared immutable here")
                 if note.1 {
                     let name = String.from_utf8_lossy(read original[at..note.0.end as usize])
                     try out.write_line(f"help: if this value should change, declare it with 'var {name}'")
@@ -496,10 +516,11 @@ fn write_compile_error(mut out: List<u8>, read loaded: PackageSources, error: Co
         },
         CompileError.Lower(LoweringError.DelayedBinding(span, repeated, path)) => {
             let message = if repeated { "cannot assign immutable binding more than once" } else { "binding may be uninitialized" }
-            try write_module_error(mut out, loaded, span.source as usize, CheckError(CheckPhase.Type, span, message).with_path(path))
+            let reason = if repeated { CheckReason.ImmutableReassignment } else { CheckReason.UninitializedBinding }
+            try write_module_error(mut out, loaded, span.source as usize, CheckError(CheckPhase.Type, span, message, reason).with_related(path))
         },
-        CompileError.Lower(LoweringError.Borrow(span, _)) => try write_module_error(mut out, loaded, span.source as usize,
-            CheckError(CheckPhase.Ownership, span, "borrow check failed")),
+        CompileError.Lower(LoweringError.Borrow(span, violation, origin)) => try write_module_error(mut out, loaded, span.source as usize,
+            borrow_error(span, violation, origin)),
         CompileError.Lower(LoweringError.BorrowGap(gap)) => try write_module_error(mut out, loaded, gap.span.source as usize,
             CheckError(CheckPhase.Feature, gap.span, "borrow checker cannot translate this construct yet")),
         CompileError.Lower(LoweringError.SummaryRemapMiss(at)) => {
@@ -509,13 +530,8 @@ fn write_compile_error(mut out: List<u8>, read loaded: PackageSources, error: Co
                 out.extend_from_slice(b"nylon: error[internal]: cached borrow summaries no longer match the program; clear the query cache and retry\n")
             }
         },
-        CompileError.Lower(LoweringError.Uninitialized(span)) => {
-            let source = span.source
-            let begin = span.begin
-            let end = span.end
-            let line = format(f"nylon: error[ownership]: uninitialized value at source {source}:{begin}..{end}\n")
-            out.extend_from_slice(line.as_text().as_bytes())
-        }
+        CompileError.Lower(LoweringError.Uninitialized(span, at)) => try write_module_error(mut out, loaded, span.source as usize,
+            CheckError(CheckPhase.Ownership, span, "binding may have been moved", CheckReason.MovedBinding).with_related(present(at)))
     }
 }
 
@@ -944,6 +960,7 @@ fn write_tokens(mut out: Writer, read bytes: [u8], read tokens: [Token]): Unit t
 
 fn print_usage(): Unit {
     io.print("Usage: nylon <command> [options]\n")
+    io.print("  nylon --explain CODE        Explain a diagnostic, e.g. N0001\n")
     io.print("\n")
     io.print("  nylon check [INPUT]         Check a file or package\n")
     io.print("  nylon build [INPUT] [-o FILE]  Compile a file or package\n")
@@ -963,6 +980,20 @@ fn print_usage(): Unit {
 
 fn run(): i32 throws io.Error {
     let args = env.args_os()
+    if args.len() >= 2 && args[1].as_os_str().same(os_str_from_text("--explain")) {
+        if args.len() != 3 {
+            io.eprint("usage: nylon --explain CODE\n")
+            return 2
+        }
+        let present(key) = args[2].as_os_str().to_str() else { return invalid_arguments() }
+        let explanation = diagnostic_codes.explanation(key)
+        if explanation.is_empty() {
+            io.eprint(f"nylon: unknown diagnostic code '{key}'\n")
+            return 2
+        }
+        io.print(f"{key}\n{explanation}\n")
+        return 0
+    }
     if args.len() == 2 && (args[1].as_os_str().same(os_str_from_text("--version")) ||
         args[1].as_os_str().same(os_str_from_text("-V"))) {
         io.print(f"nylon {NYLON_VERSION}\n")

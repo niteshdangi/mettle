@@ -78,7 +78,7 @@ pub parent fn check_bare_call<region r>(read context: Context<region r>, read si
             let binding = try name(bytes, parsed, actual)
             if let present(index) = moved.find_local(binding.as_slice()) {
                 let root = signature.parameters.len() + index
-                if moved.slots[root] { throw CheckError(CheckPhase.Ownership, at, "generic binding has already been moved") }
+                if moved.slots[root] { throw CheckError(CheckPhase.Ownership, at, "generic binding has already been moved", CheckReason.MovedBinding) }
                 let value = moved.locals[index].value
                 try moved.require_live_view(value, moved.slots.len(), at)
                 if exclusive {
@@ -103,7 +103,7 @@ pub parent fn check_bare_call<region r>(read context: Context<region r>, read si
             }
             let present(found) = parameters.get(binding) else { throw unsupported_reason(at, CheckReason.UnsupportedGenericInterfaceArgument) }
             let slot = *found
-            if moved.slots[slot] { throw CheckError(CheckPhase.Ownership, at, "generic binding has already been moved") }
+            if moved.slots[slot] { throw CheckError(CheckPhase.Ownership, at, "generic binding has already been moved", CheckReason.MovedBinding) }
             if let GenericType.Store(tid) = signature.parameters[slot] {
                 let dt = DataType.Store(tid)
                 if exclusive {

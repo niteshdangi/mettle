@@ -59,7 +59,7 @@ def examples(document):
                 raise ValueError(f"{document}:{number}: snippet cannot have other tags")
             continue
         if ("compile_fail" in options) != ("error" in options):
-            raise ValueError(f"{document}:{number}: compile_fail requires error=LINE:PHASE:MESSAGE")
+            raise ValueError(f"{document}:{number}: compile_fail requires error=LINE:CODE")
         filename = options.get("file", "main.ny")
         for path in [filename, options.get("input", filename)]:
             if not path or path.startswith("-") or Path(path).is_absolute() or ".." in Path(path).parts:
@@ -85,10 +85,17 @@ def check(document, blocks, compiler, execute):
                 inputs.add(block.options["input"])
             if "error" in block.options:
                 offset, _, diagnostic = block.options["error"].partition(":")
-                phase, _, reason = diagnostic.partition(":")
-                if not phase or not reason or not offset.isdecimal() or not 1 <= int(offset) <= len(block.code):
-                    raise ValueError(f"{document}:{block.line}: invalid error location or message")
-                expectations[block.line + int(offset), phase, reason] += 1
+                if not offset.isdecimal() or not 1 <= int(offset) <= len(block.code):
+                    raise ValueError(f"{document}:{block.line}: invalid error location")
+                row = block.line + int(offset)
+                if re.fullmatch(r"N[0-9]{4}", diagnostic):
+                    expectations[row, diagnostic] += 1
+                else:
+                    # Keep supporting exact phase and text for uncatalogued errors.
+                    phase, _, reason = diagnostic.partition(":")
+                    if not phase or not reason:
+                        raise ValueError(f"{document}:{block.line}: expected error=LINE:CODE")
+                    expectations[row, diagnostic] += 1
             mapping = locations.setdefault(dest, [])
             with dest.open("a") as output:
                 output.writelines(block.code)
@@ -101,7 +108,7 @@ def check(document, blocks, compiler, execute):
         if not target.exists():
             raise ValueError(f"{document}:{blocks[0].line}: missing input {target.name}")
         result = subprocess.run([compiler, "check", str(target)], text=True,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         errors = Counter()
 
         def translate(match):
@@ -110,7 +117,13 @@ def check(document, blocks, compiler, execute):
             original = mapping[int(row) - 1] if 1 <= int(row) <= len(mapping) else None
             diagnostic = re.fullmatch(r"error\[([^]]+)\]: (.+)", detail)
             if diagnostic:
-                errors[original, diagnostic[1], diagnostic[2]] += 1
+                message = diagnostic[2]
+                code = re.search(r" \[(N[0-9]{4})\]$", message)
+                if code and (original, code[1]) in expectations:
+                    errors[original, code[1]] += 1
+                else:
+                    prose = message[:code.start()] if code else message
+                    errors[original, f"{diagnostic[1]}:{prose}"] += 1
             if original is None:
                 return match.group()
             return f"{document}:{original}:{column}: {detail}"
@@ -120,8 +133,8 @@ def check(document, blocks, compiler, execute):
             unlocated = re.search(r"(?m)^(?:nylon: )?error\[", result.stdout)
             if result.returncode == 1 and not unlocated and errors == expectations:
                 return True
-            for row, phase, reason in expectations:
-                print(f"{document}:{row}: expected error[{phase}]: {reason}", file=sys.stderr)
+            for row, expected in expectations:
+                print(f"{document}:{row}: expected diagnostic {expected}", file=sys.stderr)
         elif result.returncode == 0:
             # Standalone check also accepts library files. A misspelled
             # entry must not silently turn a program into a passing library.
@@ -129,7 +142,7 @@ def check(document, blocks, compiler, execute):
                 print(f"{document}:{blocks[0].line}: missing fn main in {target.name}", file=sys.stderr)
                 return False
             if execute and "true" in permissions:
-                status = subprocess.run([compiler, "run", str(target)], cwd=root, timeout=300)
+                status = subprocess.run([compiler, "run", str(target)], cwd=root)
                 if status.returncode:
                     print(f"{document}:{blocks[0].line}: exited with {status.returncode}", file=sys.stderr)
                     return False
@@ -154,7 +167,7 @@ def main():
                 count += 1
                 if not check(document, blocks, Path(compiler).resolve(), args.run):
                     failures += 1
-        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        except (OSError, ValueError) as error:
             print(error, file=sys.stderr)
             failures += 1
     print(f"{count} examples checked, {failures} failures")

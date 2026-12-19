@@ -194,7 +194,7 @@ fn atomic_pointer_expression<region r>(read context: Context<region r>, arg_id: 
                     let ConstantType.StaticScalar(sc, slot) = context.constants[index].ty,
                     sc.is(expected) && context.constants[index].is_static {
                     if from_mut && (!context.constants[index].mutable || is_immutable_static_decl(context, context.constants[index])) {
-                        throw CheckError(CheckPhase.Ownership, target.span, "cannot borrow immutable static storage as mutable")
+                        throw CheckError(CheckPhase.Ownership, target.span, "cannot borrow immutable static storage as mutable", CheckReason.MutableStaticBorrow)
                     }
                     return nylon_types.StaticInitializer.AtomicRelocation(expected, slot)
                 }
@@ -1156,7 +1156,7 @@ fn check_byte_pointer_intrinsic<region r>(read context: Context<region r>, mut b
             let present(index) = try constant_target(context, context.owner.module_index, try name(bytes, parsed, target), target.span),
             let ConstantType.StaticScalar(sc, _) = context.constants[index].ty, context.constants[index].is_static {
             if !context.constants[index].mutable || is_immutable_static_decl(context, context.constants[index]) {
-                throw CheckError(CheckPhase.Ownership, target.span, "cannot borrow immutable static storage as mutable")
+                throw CheckError(CheckPhase.Ownership, target.span, "cannot borrow immutable static storage as mutable", CheckReason.MutableStaticBorrow)
             }
             let value = try expression(context, mut body, inner, reachable, false, false, none, false, false, true)
             let res = if value.is_present() {

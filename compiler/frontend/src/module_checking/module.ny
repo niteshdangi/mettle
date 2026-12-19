@@ -1367,7 +1367,7 @@ internal fn check_modules_impl(read sources: List<SourceModule>, read mounts: Li
         let parsed = read source_file(sources, 0).syntax
         let present(main) = declarations[0].names.get(b"main".to_vec()) else {
             let root = try root_node(parsed)
-            throw CheckError(CheckPhase.Name, Span(root.span.source, 0, 0), "missing entry function 'main'")
+            throw CheckError(CheckPhase.Name, Span(root.span.source, 0, 0), "missing entry function 'main'", CheckReason.MissingEntry)
         }
         let present(index) = declarations[0].definition_ids[*main] else {
             throw CheckError(CheckPhase.Type, node(parsed, declarations[0].function_headers[*main].declaration).span,
@@ -1389,10 +1389,10 @@ internal fn check_modules_impl(read sources: List<SourceModule>, read mounts: Li
         }
         if function.error.is_present() {
             throw CheckError(CheckPhase.Effects, node(parsed, function.declaration).span,
-                "entry function cannot expose an unhandled typed failure")
+                "entry function cannot expose an unhandled typed failure", CheckReason.UnhandledEntryFailure)
         }
         if (!function.result.is_scalar(Scalar.I32) && !function.result.is_scalar(Scalar.Unit)) || !function.parameters.is_empty() {
-            throw CheckError(CheckPhase.Type, node(parsed, function.declaration).span, "entry function must have no parameters and return i32 or Unit")
+            throw CheckError(CheckPhase.Type, node(parsed, function.declaration).span, "entry function must have no parameters and return i32 or Unit", CheckReason.InvalidEntry)
         }
         entry = present(index)
     }

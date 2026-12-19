@@ -14,6 +14,7 @@ Options::Options()
 void usage() {
   std::cout << R"(Usage: nylon <command> [options]
 
+  nylon --explain CODE        Explain a diagnostic, e.g. N0001
   nylon check [INPUT]         Check a file or package
   nylon build [INPUT] [-o FILE]  Compile a file or package
   nylon run [INPUT] [-- ARGS...]  Build and run a program

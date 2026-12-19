@@ -32,7 +32,7 @@ packages: [
         version: "0.1.0"
         id: "nylon-ir@0.1.0|path+../../ir|target"
         source: "path+../../ir"
-        checksum: "sha256-tree-2:78e2b7c2344992e3cc8054f264b45828b5bd5484a2ba8403044e8a2d30a640b4"
+        checksum: "sha256-tree-2:c8ee60acae58ee68b83f62f944b70e8c0575a77ffae5204410fe912b239da119"
         features: []
         dependencies: ["nylon-foundation@0.1.0|path+../../foundation|target", "nylon-types@0.1.0|path+../../types|target"]
     }

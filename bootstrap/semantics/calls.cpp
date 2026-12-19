@@ -551,7 +551,8 @@ int Checker::call(Node &n, bool reachable) {
                          n.children[0]->text.starts_with("Self::")
                      ? "; 'Self' is only available inside a type or extend "
                        "body"
-                     : ""));
+                     : ""),
+            {}, DiagnosticCode::UnresolvedFunction);
       return result;
     }
     facts(n).callee = static_cast<int>(found->second);
@@ -896,7 +897,8 @@ void Checker::fields(bool final) {
         index = static_cast<int>(i);
     if (index < 0) {
       error("name", request.node->span,
-            "unknown field '" + request.node->text + "'");
+            "unknown field '" + request.node->text + "'", {},
+            DiagnosticCode::UnknownField);
       continue;
     }
     facts(*request.node).field = index;

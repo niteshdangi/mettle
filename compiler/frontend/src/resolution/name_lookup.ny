@@ -162,7 +162,7 @@ internal fn function_target<region r>(read context: Context<region r>, scope: us
     } else { context.owner.module_index }
     if let present(index) = declarations.names.get(spelling) {
         if !visible_at(context.sources, scope, from, declarations.function_headers[*index].visibility) {
-            throw CheckError(CheckPhase.Name, span, "function is private")
+            throw CheckError(CheckPhase.Name, span, "function is private", CheckReason.UnresolvedFunction)
         }
         return FunctionDeclaration(scope, *index)
     }
@@ -183,7 +183,7 @@ internal fn function_target<region r>(read context: Context<region r>, scope: us
         let present(index) = context.declarations[panic_mod.index].names.get(spelling) {
         return FunctionDeclaration(panic_mod.index, *index)
     }
-    throw CheckError(CheckPhase.Name, span, "unresolved function")
+    throw CheckError(CheckPhase.Name, span, "unresolved function", CheckReason.UnresolvedFunction)
 }
 
 internal fn constant_target<region r>(read context: Context<region r>, scope: usize,

@@ -316,7 +316,7 @@ internal fn place_argument<region r>(read context: Context<region r>, mut body: 
             try name(context.source.bytes.as_slice(), parsed, place), place.span),
             let ConstantType.StaticScalar(_, _) = context.constants[const_idx].ty {
             if !context.constants[const_idx].mutable {
-                throw CheckError(CheckPhase.Ownership, place.span, "cannot borrow immutable static storage as mutable")
+                throw CheckError(CheckPhase.Ownership, place.span, "cannot borrow immutable static storage as mutable", CheckReason.MutableStaticBorrow)
             }
             let actual = try expression(context, mut body, operand, reachable, false, false, expected, false, false, false)
             if let present(fact) = checked_fact(body, operand), let present(Binding.StaticScalar(index)) = fact.binding,
@@ -332,7 +332,7 @@ internal fn place_argument<region r>(read context: Context<region r>, mut body: 
     let actual = try expression(context, mut body, operand, reachable, false, false, expected, false, false, projecting)
     if let present(fact) = checked_fact(body, operand), let present(Binding.StaticScalar(index)) = fact.binding,
         let present(ValueType.Concrete(scalar)) = actual {
-        if !projecting { throw CheckError(CheckPhase.Ownership, place.span, "cannot borrow immutable static storage as mutable") }
+        if !projecting { throw CheckError(CheckPhase.Ownership, place.span, "cannot borrow immutable static storage as mutable", CheckReason.MutableStaticBorrow) }
         let _ = body.mutable_arguments.insert(id.index, MutArgument.StaticScalar(index, scalar))
         return actual
     }

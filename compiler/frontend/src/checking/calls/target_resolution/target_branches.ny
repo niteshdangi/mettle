@@ -923,7 +923,7 @@ pub parent fn resolve_target_default<region r>(read context: Context<region r>, 
                 for candidate in 0usize..fields.len() {
                     if fields[candidate].name.as_slice() == spelled.as_slice() { selected = candidate; break }
                 }
-                if selected == fields.len() { throw CheckError(CheckPhase.Name, raw.span, "unknown field") }
+                if selected == fields.len() { throw CheckError(CheckPhase.Name, raw.span, "unknown field", CheckReason.UnknownField) }
             } else if union_type {
                 throw CheckError(CheckPhase.Type, raw.span, "union constructor requires exactly one named field")
             }

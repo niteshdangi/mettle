@@ -644,11 +644,14 @@ private:
                   std::to_string(column) + ": " + message;
         end = contents.empty() ? 0 : nextCharacter(contents, 0);
       }
-      list.push(Json::object({{"range", rangeJson(doc.lines, begin, end)},
-                              {"severity", Json::integer(1)},
-                              {"code", Json::string(item.phase)},
-                              {"source", Json::string("nylon")},
-                              {"message", Json::string(message)}}));
+      list.push(Json::object(
+          {{"range", rangeJson(doc.lines, begin, end)},
+           {"severity", Json::integer(1)},
+           {"code", Json::string(item.code == DiagnosticCode::Uncoded
+                                     ? item.phase
+                                     : std::string(diagnosticCode(item.code)))},
+           {"source", Json::string("nylon")},
+           {"message", Json::string(message)}}));
     }
     auto dumped = list.dump();
     bool changed = !doc.analyzed || dumped != doc.published;

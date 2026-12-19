@@ -770,7 +770,7 @@ pub parent fn evaluate_integer<region r>(mut builder: Builder<region r>, read so
         }
         else if spelling.is(Operator.Negate) { builder.work.push(Work.Negate(span)) }
         else if spelling.is(Operator.Complement) { builder.work.push(Work.Complement(span)) }
-        else if let present(Binding.TakeLocal(slot)) = fact.binding { builder.work.push(Work.MoveLocal(slot)) }
+        else if let present(Binding.TakeLocal(slot)) = fact.binding { builder.work.push(Work.MoveLocal(slot, span)) }
         else if (spelling.is(Operator.Mut) || spelling.is(Operator.Read)), parsed.nodes[inner.index as usize].kind.is(NodeKind.Name),
             let present(inf) = expressions.expression(inner),
             let present(Binding.TakeOwned(a_param, a_idx)) = inf.binding {
@@ -808,7 +808,7 @@ pub parent fn evaluate_integer<region r>(mut builder: Builder<region r>, read so
                     if count > 0usize { builder.register_field_tracks(s, count) } else { 0usize }
                 }
                 if let present(info) = builder.field_tracks.get(s), member < (*info).1 {
-                    builder.work.push(Work.MoveLocal(fbase + member))
+                    builder.work.push(Work.MoveLocal(fbase + member, span))
                     builder.has_field_events = true
                 }
             }

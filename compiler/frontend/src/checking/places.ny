@@ -102,7 +102,7 @@ internal fn product_field_index<region r>(read context: Context<region r>, produ
         }
         return index
     }
-    throw CheckError(CheckPhase.Name, Span(field.span.source, field.span.begin, identifier.span.end), "unknown field")
+    throw CheckError(CheckPhase.Name, Span(field.span.source, field.span.begin, identifier.span.end), "unknown field", CheckReason.UnknownField)
 }
 
 internal fn stored_view_field<region r>(read context: Context<region r>, owner: ProductId, index: usize): bool {
@@ -435,7 +435,7 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
                 let identifier = node(parsed, child(parsed, projection, 1u32))
                 let member_bytes = read context.source.bytes.as_slice()[identifier.span.begin as usize..identifier.span.end as usize]
                 let present((idx, field_tid, _)) = store_field_info(context, ptr_rec.payload, member_bytes) else {
-                    throw CheckError(CheckPhase.Name, Span(projection.span.source, projection.span.begin, identifier.span.end), "unknown field")
+                    throw CheckError(CheckPhase.Name, Span(projection.span.source, projection.span.begin, identifier.span.end), "unknown field", CheckReason.UnknownField)
                 }
                 if !mode_is_mut(ptr_rec.mode) { read_only = true }
                 path.fields.push(idx)
@@ -470,7 +470,7 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
             let identifier = node(parsed, child(parsed, projection, 1u32))
             let member_bytes = read context.source.bytes.as_slice()[identifier.span.begin as usize..identifier.span.end as usize]
             let present((idx, field_tid, field_writable)) = store_field_info(context, tid, member_bytes) else {
-                throw CheckError(CheckPhase.Name, Span(projection.span.source, projection.span.begin, identifier.span.end), "unknown field")
+                throw CheckError(CheckPhase.Name, Span(projection.span.source, projection.span.begin, identifier.span.end), "unknown field", CheckReason.UnknownField)
             }
             if !field_writable { read_only = true }
             path.fields.push(idx)
@@ -497,7 +497,7 @@ internal fn checked_place<region r>(read context: Context<region r>, mut body: B
                 owner
             },
             present(ValueType.VaList) => {
-                throw CheckError(CheckPhase.Name, Span(projection.span.source, projection.span.begin, node(parsed, child(parsed, projection, 1u32)).span.end), "unknown field")
+                throw CheckError(CheckPhase.Name, Span(projection.span.source, projection.span.begin, node(parsed, child(parsed, projection, 1u32)).span.end), "unknown field", CheckReason.UnknownField)
             },
             _ => throw unsupported_reason(projection.span, CheckReason.UnsupportedFieldProjection)
         }

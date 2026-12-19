@@ -45,7 +45,7 @@ The snapshot is an independent integer. Even after `studio.free` reaches zero, `
 
 Here’s a small program that the ownership checker should reject. The problem occurs during a single call.
 
-```nylon,compile_fail,error=9:ownership:access or storage conflicts with a live read loan
+```nylon,compile_fail,error=9:N0004
 type Count {
     value: i32
     fn view(): read i32 from self { read self.value }

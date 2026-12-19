@@ -1,3 +1,4 @@
+#include "diagnostics/codes.h"
 #include "driver/language_server.h"
 #include "driver/options.h"
 #include "driver/session.h"
@@ -6,6 +7,19 @@
 #include <string_view>
 
 int main(int argc, char **argv) {
+  if (argc >= 2 && std::string_view(argv[1]) == "--explain") {
+    if (argc == 3) {
+      for (const auto &entry : nylon::diagnosticCatalog)
+        if (entry.code == argv[2]) {
+          std::cout << entry.code << "\n" << entry.explanation << "\n";
+          return 0;
+        }
+      std::cerr << "nylon: unknown diagnostic code '" << argv[2] << "'\n";
+    } else {
+      std::cerr << "usage: nylon --explain CODE\n";
+    }
+    return 2;
+  }
   if (argc == 2 && (std::string_view(argv[1]) == "--version" ||
                     std::string_view(argv[1]) == "-V")) {
     std::cout << "nylon " NYLON_VERSION "\n";

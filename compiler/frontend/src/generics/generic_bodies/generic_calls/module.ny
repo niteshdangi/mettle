@@ -467,7 +467,7 @@ pub parent fn check_generic_call<region r>(read context: Context<region r>, read
             let root = signature.parameters.len() + index
             let value = moved.locals[index].value
             try moved.require_live_view(value, moved.slots.len(), base.span)
-            if moved.slots[root] { throw CheckError(CheckPhase.Ownership, base.span, "generic binding has already been moved") }
+            if moved.slots[root] { throw CheckError(CheckPhase.Ownership, base.span, "generic binding has already been moved", CheckReason.MovedBinding) }
             if capturing.is_none() && args.children.begin == args.children.end,
                 let present(result) = try generic_optional_method(context, mut moved, value, method_name, method.span, present(root)) {
                 return result

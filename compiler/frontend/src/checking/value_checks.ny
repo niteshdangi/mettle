@@ -1967,7 +1967,7 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                                 let member_node = node(parsed, child(parsed, item, 1u32))
                                 let member_bytes = read bytes[member_node.span.begin as usize..member_node.span.end as usize]
                                 let present((_, field_tid, _)) = store_field_info(context, ptid, member_bytes) else {
-                                    throw CheckError(CheckPhase.Name, Span(item.span.source, item.span.begin, member_node.span.end), "unknown field")
+                                    throw CheckError(CheckPhase.Name, Span(item.span.source, item.span.begin, member_node.span.end), "unknown field", CheckReason.UnknownField)
                                 }
                                 let result = present(store_value_type(context, field_tid))
                                 body.record(id, Fact(result, none, none))
@@ -1988,7 +1988,7 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                     let member_node = node(parsed, child(parsed, item, 1u32))
                     let member_bytes = read bytes[member_node.span.begin as usize..member_node.span.end as usize]
                     let present((_, field_tid, _)) = store_field_info(context, tid, member_bytes) else {
-                        throw CheckError(CheckPhase.Name, Span(item.span.source, item.span.begin, member_node.span.end), "unknown field")
+                        throw CheckError(CheckPhase.Name, Span(item.span.source, item.span.begin, member_node.span.end), "unknown field", CheckReason.UnknownField)
                     }
                     if context.types.store.is_view(field_tid) {
                         let _ = body.safe_view_nodes.insert(id.index + 0u32)
@@ -2004,7 +2004,7 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
                     ValueType.ReadProduct(product) => (product, true),
                     ValueType.ReadByteProduct(product) => (product, false),
                     ValueType.VaList => {
-                        throw CheckError(CheckPhase.Name, Span(item.span.source, item.span.begin, node(parsed, child(parsed, item, 1u32)).span.end), "unknown field")
+                        throw CheckError(CheckPhase.Name, Span(item.span.source, item.span.begin, node(parsed, child(parsed, item, 1u32)).span.end), "unknown field", CheckReason.UnknownField)
                     },
                     _ => throw unsupported_reason(item.span, CheckReason.UnsupportedFieldValue)
                 }
@@ -2395,7 +2395,7 @@ internal fn check_name_or_field<region r>(read context: Context<region r>, mut b
             binding = present(Binding.Construct(product))
             present(ValueType.Product(product))
         } else {
-            throw CheckError(CheckPhase.Name, item.span, "unresolved value")
+            throw CheckError(CheckPhase.Name, item.span, "unresolved value", CheckReason.UnresolvedValue)
         }
     }
     finish_expression(mut body, id, scalar, binding, byte_view)
